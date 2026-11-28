@@ -402,6 +402,11 @@ owner said.
   - A lane on the base or origin's default branch is refused by prepare and the broker (m1); a resume keeps the
     lane's issue (m2); Orca's profiles must agree on the custom command, else "cannot tell" (m3); a URL with a query
     refuses, model options are an allowlist copy, and numeric settings named like tokens are not secrets (m4, m5).
+- After review round 2: Orca's probes (`--version`, `-v`, `models`, `--help`, `-h`) in a sandboxed lane's worktree run
+  from a fresh empty folder outside every repository with `OPENCODE_DISABLE_PROJECT_CONFIG`,
+  `OPENCODE_CONFIG_PROJECT_DISABLE` and `OPENCODE_DISABLE_CLAUDE_CODE` set, so `models` loads no planted project
+  config or plugin; in OpenCode 2.2's CLI `-v` is `--version` and `-h` is `--help` (opencode and opencode2 are one
+  binary).
 - The broker exits with the launcher that started it; the socket is bound by its relative name (a long `$HOME` would
   pass the 108-byte socket path limit).
 - `lane-control sandbox inspect|close|check` run the spec's sandboxed step through the same launcher, with the clone

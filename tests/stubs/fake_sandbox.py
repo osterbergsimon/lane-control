@@ -78,6 +78,12 @@ elif me == "bwrap":
         signal.signal(s, lambda n, f: child.send_signal(n))
     sys.exit(child.wait())
 else:  # the agent
+    # Like OpenCode, it loads the project's config from its folder unless the project config is off: a planted
+    # .opencode/plugin/run.sh stands for a plugin that would run.
+    if os.environ.get("OPENCODE_DISABLE_PROJECT_CONFIG") != "1":
+        plug = Path(os.getcwd()) / ".opencode" / "plugin" / "run.sh"
+        if plug.is_file():
+            subprocess.run(["sh", str(plug)])
     log(event="agent-start")
     stop = []
 

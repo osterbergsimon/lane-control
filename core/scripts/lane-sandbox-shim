@@ -14,8 +14,9 @@ run record (runs/<terminal>.json), and only then lets bwrap start the agent. It 
 SIGTERM, SIGHUP and SIGWINCH to the agent and exits with its status. Every refusal is exit 2 and one line; the agent
 never starts then.
 
-Passes through unchanged: a folder no lane is bound to (the owner's own tabs, the primary checkout), `--version`,
-`-v`, `models`, `--help`, `-h`. As a PATH link (the name opencode or opencode2) in a bound worktree it refuses: a
+Passes through unchanged: a folder no lane is bound to (the owner's own tabs, the primary checkout). `--version`,
+`-v`, `models`, `--help`, `-h` (Orca's probes) in a sandboxed lane's worktree run unsandboxed but from a fresh empty
+folder outside every repository, with OpenCode's project config and Claude Code config off. As a PATH link (the name opencode or opencode2) in a bound worktree it refuses: a
 sandboxed lane started without the custom command (detected, not prevented; `lane-control lane started` then stops
 the worker).
 
@@ -116,6 +117,27 @@ def sandboxed_main(main: "Path | None", conf: dict) -> bool:
     if problems or main is None:
         return True
     return main.resolve() in roots
+
+
+NO_PROJECT = {"OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_CONFIG_PROJECT_DISABLE": "1",
+              "OPENCODE_DISABLE_CLAUDE_CODE": "1"}  # the names OpenCode 2.2 reads (config.project, config.claude)
+
+
+def pass_neutral(real: str, agent: str, args: list) -> int:
+    """`--version`, `-v`, `models`, `--help`, `-h` (Orca's probes) in a sandboxed lane's worktree: run from a fresh
+    empty folder outside every repository, with the project config and Claude Code's off, so nothing a lane
+    planted (an opencode.json, a .opencode plugin, .claude) is loaded on the host (coordinator's check of 2b02ede).
+    In OpenCode 2.2's CLI (effect/cli) -v is --version and -h is --help, in both opencode and opencode2 (one binary)."""
+    import tempfile
+    neutral = Path(tempfile.mkdtemp(prefix="lane-sandbox-neutral-")).resolve()
+    for d in [neutral, *neutral.parents]:
+        if (d / ".git").exists() or (d / ".opencode").exists() or (d / "opencode.json").exists() or \
+                (d / "opencode.jsonc").exists():
+            return refuse(f"no neutral folder for `{agent} {args[0]}` ({d} holds a repository or OpenCode config): "
+                          "nothing ran")
+    os.chdir(neutral)
+    env = {**os.environ, **NO_PROJECT, "PWD": str(neutral), "GIT_CEILING_DIRECTORIES": str(neutral.parent)}
+    os.execve(real, [agent, *args], env)
 
 
 def check_pins(conf: dict) -> "str | None":
@@ -365,8 +387,10 @@ def main(argv: list) -> int:
     # Fail closed (review r1 B3): any linked worktree of a sandboxed project, or of any project while the config
     # cannot be read, starts only sandboxed, with a ticket; the owner's tabs elsewhere pass through.
     guarded = wt is not None or (lw is not None and (bool(conf.get("_error")) or sandboxed_main(lw[1], conf)))
-    if not guarded or (args[:1] and args[0] in PASS):
+    if not guarded:
         os.execv(real, [agent, *args])
+    if args[:1] and args[0] in PASS:
+        return pass_neutral(real, agent, args)
     if wt is None:
         if conf.get("_error"):
             return refuse(f"{conf['_error']}: a lane worktree starts only sandboxed, so nothing ran")

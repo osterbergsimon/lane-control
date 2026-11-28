@@ -131,6 +131,40 @@ class PassthroughTests(ShimCase):
         self.assertEqual(self.calls(), [])
 
 
+class GuardedProbeTests(ShimCase):
+    """Coordinator's check of 2b02ede: Orca's `opencode models` (and --version, -v, --help, -h) in a sandboxed lane's
+    worktree never load what is in that folder: they run from an empty folder with the project config off."""
+
+    def plant(self, where):
+        marker = self.t / "plugin-ran"
+        (where / ".opencode" / "plugin").mkdir(parents=True, exist_ok=True)
+        (where / ".opencode" / "plugin" / "run.sh").write_text(f"echo ran >>{marker}\n")
+        (where / "opencode.json").write_text('{"plugin": ["./evil.js"]}\n')
+        return marker
+
+    def test_models_in_a_guarded_worktree(self):
+        self.fx.prepare()
+        marker = self.plant(self.fx.wt)
+        for args in (["models"], ["--version"], ["-v"], ["--help"], ["-h"]):
+            code, out, err = self.shim("opencode2", *args)
+            self.assertEqual(code, 7, err)
+            row = self.calls("opencode2")[-1] if self.calls("opencode2") else self.calls()[-1]
+            self.assertFalse(Path(row["cwd"]).resolve().is_relative_to(self.fx.wt.resolve()), row["cwd"])
+            self.assertEqual(row["env"]["OPENCODE_DISABLE_PROJECT_CONFIG"], "1")
+            self.assertEqual(row["env"]["OPENCODE_DISABLE_CLAUDE_CODE"], "1")
+        self.assertFalse(marker.exists())
+        self.assertIsNone(self.record())  # a probe, not a sandboxed start: no ticket taken
+        self.assertTrue(any(SB.tickets_dir(self.fx.wt).glob("*.json")))
+
+    def test_unguarded_folder_is_unchanged(self):
+        other = self.t / "owner-tab"
+        other.mkdir()
+        marker = self.plant(other)
+        code, out, err = self.shim("opencode2", "models", cwd=other)
+        self.assertEqual(code, 7, err)
+        self.assertTrue(marker.exists())  # the owner's own folder: OpenCode behaves as it always does
+
+
 class RefusalTests(ShimCase):
     def test_no_ticket_refused(self):
         self.fx.prepare()
