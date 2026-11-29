@@ -236,6 +236,94 @@ class ReleasedWorkersRuleTests(Stubs):
         self.assertEqual((step, what), ("orca cleanup workers", "check"))
 
 
+GLOBAL_PATH = "Settings -> Workspace Cleanup"
+OWN = "the project's own page in Settings, its 'Workspace cleanup' section -> 'Custom', with "
+
+
+class BoxProjectTests(Stubs):
+    """lc-l78.30: cleanup rules are per server. For a project on a box (`box`: that machine's name) every line names the
+    server the preview read, and every place to turn a rule on is the project's own setting, never the global rules."""
+
+    def report(self, rows, **kw):
+        lines = cleanup.orca_report(self.orca(rows, **kw), str(self.repo), box="trial-vps")
+        return {step: (what, detail) for step, what, detail in lines}
+
+    def rows(self, **ev):
+        return [main_row(path=str(self.repo)), *([row("lane-1", **ev)] if ev else [])]
+
+    def check(self, lines):
+        for what, detail in lines.values():
+            self.assertIn("the Orca server on the box trial-vps", detail, what)
+            self.assertNotIn(GLOBAL_PATH, detail, what)
+
+    def test_rules_off_names_the_projects_own_rule_for_both_rules(self):
+        lines = self.report(self.rows(cause="rules-off"))
+        self.check(lines)
+        what, detail = lines[cleanup.ORCA_STEP]
+        self.assertEqual(what, "off")
+        self.assertIn("no cleanup rule is on", detail)
+        self.assertIn(OWN + "'Delete merged workspaces' on", detail)
+        self.assertIn("'Use global' follows that server's own global rules", detail)
+        self.assertIn("lane-control does not change Orca's settings", detail)
+        what, detail = lines[cleanup.WORKERS_STEP]
+        self.assertEqual(what, "off")
+        self.assertIn(OWN + "'Delete released orchestration worker workspaces' on", detail)
+        self.assertIn("never count on an unmerged lane's worktree", detail)
+
+    def test_project_off_names_the_projects_own_rule_for_both_rules(self):
+        lines = self.report(self.rows(cause="project-off"))
+        self.check(lines)
+        what, detail = lines[cleanup.ORCA_STEP]
+        self.assertEqual(what, "off")
+        self.assertIn("cleanup is off for this project", detail)
+        self.assertIn(OWN + "'Delete merged workspaces' on", detail)
+        self.assertIn("'Use global' follows that server's own global rules", detail)
+        what, detail = lines[cleanup.WORKERS_STEP]
+        self.assertEqual(what, "off")
+        self.assertIn("is off too", detail)
+        self.assertIn(OWN + "'Delete released orchestration worker workspaces' on", detail)
+
+    def test_a_rule_that_is_on_but_not_named_points_at_the_projects_own_rule(self):
+        lines = self.report(self.rows(cause="no-rule-matched"))
+        self.check(lines)
+        self.assertEqual([w for w, _ in lines.values()], ["check", "check"])
+        self.assertIn(OWN + "'Delete merged workspaces' on", lines[cleanup.ORCA_STEP][1])
+        self.assertIn("cannot tell", lines[cleanup.WORKERS_STEP][1])
+        self.assertIn(OWN + "'Delete released orchestration worker workspaces' on", lines[cleanup.WORKERS_STEP][1])
+
+    def test_a_new_box_project_with_no_lane_yet_is_told_to_set_its_own_rule_now(self):
+        lines = self.report(self.rows())
+        self.check(lines)
+        what, detail = lines[cleanup.ORCA_STEP]
+        self.assertEqual(what, "unknown")
+        self.assertIn("set the project's own rule now", detail)
+        self.assertIn(OWN + "'Delete merged workspaces' on", detail)
+
+    def test_the_rules_that_matched_still_name_the_server_that_was_read(self):
+        for reason, step in (("merged", cleanup.ORCA_STEP), ("orchestration-worker", cleanup.WORKERS_STEP)):
+            lines = self.report(self.rows(action="delete", reason=reason))
+            self.assertEqual(lines[step][0], "exists")
+            self.check(lines)
+
+    def test_an_unreadable_preview_names_the_box_and_the_projects_own_rules(self):
+        lines = self.report(None, raw="boom", code=2)
+        self.check(lines)
+        what, detail = lines[cleanup.ORCA_STEP]
+        self.assertEqual(what, "skipped")
+        self.assertIn(OWN + "'Delete merged workspaces' on", detail)
+        self.assertIn("'Delete released orchestration worker workspaces'", detail)
+
+    def test_a_project_the_box_does_not_list_names_the_box(self):
+        lines = self.report([main_row(repo="other", repo_id="r-other", path="/src/other")])
+        self.check(lines)
+        self.assertEqual(lines[cleanup.ORCA_STEP][0], "unknown")
+
+    def test_without_a_box_the_report_names_no_server_and_keeps_the_settings_path(self):
+        (_, _, detail), *_ = cleanup.orca_report(self.orca(self.rows(cause="rules-off")), str(self.repo))
+        self.assertIn(GLOBAL_PATH, detail)
+        self.assertNotIn("box", detail)
+
+
 class MachineWideTests(Stubs):
     def machine(self, rows, **kw):
         return [l for l in cleanup.orca_report(self.orca(rows, **kw), None) if l[0] != cleanup.WORKERS_STEP]

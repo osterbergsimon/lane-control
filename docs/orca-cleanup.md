@@ -28,8 +28,9 @@ From the field report 2026-11-26 (a site running native Orca with paired boxes);
 - So a new project on a box is unprotected until its own rule is set: the global rules you turned on at the desktop do
   not apply to it. Set the project's own rule ("Custom").
 - When the app is only a client of the server that was read, "No rule is on here" (`rules-off`) reports that server,
-  not what the app's Settings page shows. The paths to the global rules in this page and in setup's report are for
-  the Orca of the machine you sit at; for a box's project, use the project's own setting.
+  not what the app's Settings page shows. The paths to the global rules in this page are for the Orca of the machine
+  you sit at; for a box's project, use the project's own setting. `project-setup`'s report says so itself
+  ([below](#what-lane-control-does)).
 
 ## What "merged" means
 
@@ -135,6 +136,14 @@ on the branch on origin.
   for the project (`project-off`), with the exact path in Orca's Settings. They report only, never change Orca's
   settings, and an Orca without the command or a failing CLI is a `skipped` line. The preview cannot say which rule is
   on, so a project shown as "on" is told to check that "Delete merged workspaces" is one of them.
+- **For a project on a box**, `project-setup` runs on the box and reads the box's own preview. Each of its cleanup
+  lines names that server ("the Orca server on the box `<name>`", the box's host name). Where a rule is to be turned
+  on, it names the project's own page in Settings, section "Workspace cleanup" -> "Custom", with that rule on, in
+  place of the global Settings paths. (Labels from Orca 1.4.274's shipped code, read-only.) It knows a box by `box`
+  (kept by a run with a host) or `paired_environment` in the project's settings store; a box set up with
+  `--no-desktop-lanes` before the store kept `box` is known after one more full run with the host (`--refresh`
+  does not read the preview or keep `box`). `machine-setup`'s
+  machine-wide lines do not do this yet: on a box they still name the global paths (lc-l78.34).
 - They report the recommended released-workers rule in its own line (`orca cleanup workers`): `off` when no rule is on or
   the project has cleanup off (then it is off too), `exists` when a row's reason is `orchestration-worker` (a rule that
   matched it, so it is on), and otherwise `check`: "cannot tell; turn it on at Settings -> Workspace Cleanup -> Cleanup

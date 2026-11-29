@@ -60,6 +60,9 @@ workspaces" (lane-control lanes run as supervised workers), and say "cannot tell
 matched; they never change Orca's settings. That rule does not wait for a merge to the main branch, so never count on
 an unmerged lane's worktree ([what it matches](
 ../../docs/orca-cleanup.md#the-released-workers-rule-does-not-wait-for-a-merge)).
+For a project on a box, `lane-control project setup` names the box's server it read and the project's own rule
+("Workspace cleanup" -> "Custom"), not the global Settings paths: rules are per server (`machine setup`'s lines do
+not yet).
 `lane-control project setup` also turns on GitHub's "Automatically delete head branches" in a terminal (recommended:
 Enter, y or yes turns it on, anything else leaves it off; without a terminal it only says so; a re-run says `exists`).
 
