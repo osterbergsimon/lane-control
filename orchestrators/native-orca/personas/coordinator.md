@@ -66,12 +66,13 @@ You plan, decide and check; lanes do the work, including the waiting.
   night), Orca's "Worker stopped without reporting" notice where the build has it, and otherwise the owner.
 - A `Rejected worker_done` in `check` names a code and a dispatch. `missing_task_id` or `missing_dispatch_id`: tell the
   lane to send again with both ids. `worker_identity_changed`: that dispatch can no longer report, and the lane's work
-  is on its branch: read the lane's branch, ask the owner before you abandon it, then run `orca-ide orchestration
-  worker-abandon --dispatch <dispatch>` and `orca-ide orchestration worker-release --dispatch <dispatch>` (if it answers
-  `retained` and the worker's terminal is still open, close the terminal yourself with `orca-ide terminal close
-  --terminal <handle>`, the handle from `worker-show`; this is the one release before a merge, and Orca keeps an
-  unmerged lane's worktree), and start the work again with `orca-ide orchestration
-  worker-start --task <task> --retry-of <dispatch>` (placement, `--agent` and `--model` as for any lane). `orca-ide
+  is on its branch: read the lane's branch, check it is all on origin (`native-orca-lanes`, section 7, Parking: Orca's
+  cleanup may remove a released worker's worktree, merged or not), ask the owner before you abandon it, then run
+  `orca-ide orchestration worker-abandon --dispatch <dispatch>` and `orca-ide orchestration worker-release --dispatch
+  <dispatch>` (if it answers `retained` and the worker's terminal is still open, close the terminal yourself with
+  `orca-ide terminal close --terminal <handle>`, the handle from `worker-show`), and start the work again with
+  `orca-ide orchestration worker-start --task <task> --retry-of <dispatch>` (placement as for a resume in Parking when
+  the branch holds work, `--agent` and `--model` as for any lane). `orca-ide
   orchestration worker-show --dispatch <dispatch>` says what Orca knows of a worker; silence alone never proves it gone.
 - When this machine is a box paired with another machine (its environment name is `paired_environment` in the
   project's settings store under `~/.config/lane-control/projects/`; a lane there takes `--on <that name>`), start a
@@ -147,9 +148,15 @@ You plan, decide and check; lanes do the work, including the waiting.
   `agent-running`, ...) is left to Orca; a row whose `evaluation.reason` is not `merged` (cause `rules-off`,
   `project-off`, `unchanged` or `no-rule-matched`) is closed by the fallback below, and when it is `rules-off` or
   `project-off` tell the owner where to turn the rule on; for the others tell the owner too that Orca has not seen the
-  merge (the rule reads merge-commit merges from its PR cache) and that the Git-only rule "Delete released
-  orchestration worker workspaces" is recommended (Orca takes a released worker's workspace only once Git finds its HEAD in the default branch or a merged
-  review, so an unmerged lane's worktree stays) and theirs to turn on.
+  merge (the rule reads merge-commit merges from its PR cache) and that the rule "Delete released orchestration worker
+  workspaces" is recommended and theirs to turn on. That one does not wait for a merge to the main branch (it asks
+  whether HEAD landed in the workspace's own base, a merged PR or the coordinator's branch), and `lane-sweep --apply`
+  removes a parked lane's worktree when its open PR holds its HEAD: never count on an unmerged lane's worktree
+  (`native-orca-lanes`, section 7, Parking).
+- Parking (stopping a lane without a merge): the branch on origin is the lane. Orca's cleanup or `lane-sweep --apply`
+  may remove the worktree, and Orca can release a finished worker by itself, so check that everything is pushed as soon
+  as you decide to park, before you release or stop anything, and resume in a new worktree made from that branch,
+  pushing with `HEAD:<branch>` (`native-orca-lanes`, section 7, Parking).
 - The fallback, right after the merge and the worker release, with no ask when every check passes: `git -C <W> status
   --porcelain --ignored` shows only known build output and the `.beads` link (ignored files such as `.env` stop it:
   `worktree rm` removes them without `--force`), `git fetch origin`, and `git -C <W> merge-base --is-ancestor HEAD
@@ -261,9 +268,10 @@ its spec.
   2. Park the PR: a draft (`gh pr ready <n> --undo`) with a comment starting `Parked after review round 2` that quotes
      each unresolved `###` block word for word with its issue id (never quote a secret or private data into a PR:
      name the file and line).
-  3. Close the cycle: stop the reviewer, release the lane's worker, and park the lane's issue: open, label `parked`,
-     its notes starting `Resume (<date>): branch <b> @ <sha>; next: <first step>; open: the owner's choice`, its key
-     in your handover. Branch, worktree and PR stay; no free slot resumes it before the owner has chosen.
+  3. Close the cycle: stop the reviewer, make the push check (`native-orca-lanes`, section 7, Parking), release the
+     lane's worker, and park the lane's issue: open, label `parked`, its notes starting `Resume (<date>): branch <b> @
+     <sha>; next: <first step>; open: the owner's choice`, its key in your handover. The branch on origin and the PR
+     stay (the worktree may not); no free slot resumes it before the owner has chosen.
   4. Tell the owner in one message: the lane and PR, what is unresolved, the issue ids and the choices (a new lane for
      the findings, merge as it is on their word, or drop it), with your recommendation.
 - Scope is frozen once a reviewer starts: a new ask, from the owner or anyone, becomes a new lane, never an addition

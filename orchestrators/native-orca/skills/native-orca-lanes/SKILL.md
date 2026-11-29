@@ -213,11 +213,12 @@ takes your `LANE:` line.
    `gh pr comment <n> --body-file <file>` posts a comment that starts `Parked after review round 2` and quotes each
    unresolved `###` block word for word with its issue id. Write the file outside the repo, and never quote a secret
    or private data into a PR: name the file and line instead. Never merge, close or delete anything here.
-3. Close the cycle: stop the reviewer and release the lane's worker (`orca-ide orchestration worker-release`). Park
+3. Close the cycle: stop the reviewer, make the push check of section 7, Parking, then release the lane's worker
+   (`orca-ide orchestration worker-release`). Park
    the lane's issue (lane-control's `core/issues.md`, Parking): `bd update <id> --status open`, label `parked`, notes
    starting `Resume (<date>): branch <b> @ <sha>; next: <first step>; open: the owner's choice`, the key in your
-   handover. Card: `--comment "<KEY> parked after review 2: PR #<n>, <issue ids>"`. The branch, the worktree and the PR
-   stay, and no free slot resumes it before the owner has chosen.
+   handover. Card: `--comment "<KEY> parked after review 2: PR #<n>, <issue ids>"`. The branch on origin and the PR
+   stay (the worktree may not: section 7, Parking), and no free slot resumes it before the owner has chosen.
 4. Tell the owner in one message: the lane and PR, what is unresolved, the issue ids, and the choices (a new lane for
    the findings, merge as it is on their word, or drop it), with your recommendation.
 
@@ -254,11 +255,13 @@ lane's worktree, `evaluation.reason` and `evaluation.cause`), not the project's 
   cleanup is off for the project (project-setup said `orca cleanup: off`): tell the owner once where to turn it on:
   Settings -> Workspace Cleanup -> Cleanup rules -> 'Delete merged workspaces', or the project's own 'Workspace
   cleanup' page in Settings. `unchanged` or `no-rule-matched` with the rule on means Orca has not seen the PR as merged
-  (it reads merge-commit merges from its own PR cache, which the app refreshes). The Git-only rule "Delete released
-  orchestration worker workspaces" in the same Cleanup rules list does not need that cache. It is recommended: lanes run
-  as supervised workers, and Orca removes a released worker's workspace only once Git finds its HEAD in the default
-  branch or a merged review, so an unmerged lane's worktree stays. Setup reports it (project-setup's `orca cleanup
-  workers` line); turning it on is still the owner's.
+  (it reads merge-commit merges from its own PR cache, which the app refreshes). The rule "Delete released
+  orchestration worker workspaces" in the same Cleanup rules list can take such a lane without that cache. It is
+  recommended: lanes run as supervised workers. It does not wait for a merge to the main branch: it takes a released
+  worker's workspace once its HEAD has landed in the workspace's own base, a merged PR or the coordinator's branch.
+  And `lane-sweep --apply` removes a parked lane's worktree when its open PR holds its HEAD. So never count on an
+  unmerged lane's worktree (Parking, below). Setup reports the rule (project-setup's `orca cleanup workers` line);
+  turning it on is still the owner's.
 
 The fallback, right after the merge and the worker release, with no ask when every check passes. Before any
 command that closes or removes: `git -C <W> status --porcelain --ignored` shows only known build output and the
@@ -275,4 +278,30 @@ automatic, for a lane whose work did not merge (its branch stays: no `--delete-b
 The remote branch goes at the merge when the repo has GitHub's "Automatically delete head branches" on (project-setup
 offers it, `github: exists` when it is); when it is off, say so to the owner and never delete the remote branch
 yourself. Stop a live lane only on the owner's word: `orca-ide orchestration worker-stop`, then put its issue back to
-open (`bd update <id> --status open`) with a Resume note (`--notes`).
+open (`bd update <id> --status open`) with a Resume note (`--notes`): it is parked (below).
+
+### Parking a lane, and resuming it
+Parking is stopping a lane without a merge: a review that did not pass, budget, a reboot, other priorities.
+**The branch on origin is the lane.** Its worktree is only a checkout: never count on an unmerged lane's worktree.
+Orca can release a finished worker by itself (auto-release, on by default: about 2 minutes after an accepted
+`worker_done`, unless kept open), and its released-workers rule does not wait for a merge, so do not rely on holding
+back `worker-release`. And `lane-sweep --apply` needs no release: by design it removes a lane whose open PR holds its
+HEAD once it is clean, quiet for 30 minutes and no agent runs in it, ignored files included (lane-control's
+`docs/orca-cleanup.md`).
+
+1. Everything is pushed. Check at once, before you release or stop anything (`<W>` the lane's worktree): `git -C <W>
+   status --porcelain --ignored` shows no uncommitted work and nothing you need among the ignored files (ignored files
+   never reach origin), then `git -C <W> fetch origin`, and `git -C <W> merge-base --is-ancestor HEAD origin/<branch>`
+   is true. If not, have the lane commit and push (a live one: before you stop it); when it cannot, ask the owner.
+   A worktree already gone: `git ls-remote origin refs/heads/<branch>` shows the commit the lane last reported; if it
+   does not, tell the owner.
+2. Park the issue (lane-control's `core/issues.md`, Parking), with `<branch> @ <sha>` in its Resume note.
+3. Resume in a new worktree made from that branch, also when the old one is still there. `git fetch origin`, then open
+   it as any lane (section 2), from the branch: `orca-ide orchestration worker-start --spec-file <brief> --worktree
+   new-child --base-branch origin/<branch> --agent <id> --model <model>`. Where you make the worktree first (OpenCode,
+   extras): `orca-ide worktree create ... --base-branch origin/<branch>`. The brief carries the Resume note and says:
+   the new local branch has another name, so push with `git push origin HEAD:<branch>`, never forced; the PR is
+   `#<n>` into `<BASE>`, and `<BASE>` is what to merge in. Open no second PR.
+
+A sandboxed lane's work is in its clone, so step 1's checks in its Orca worktree prove nothing: what it pushed is what
+is kept, and it resumes with `lane prepare` again (section 2).

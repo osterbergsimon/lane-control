@@ -5,9 +5,10 @@ You work in this Orca worktree only (branch <BRANCH>, from <BASE>).
    (`$(git rev-parse --git-dir)/orca-setup-done`, at most 10 minutes) before any check; if it never comes, report
    `blocked`. Read AGENTS.md and AGENTS.lane-control.md fully. `bd show <ISSUE_ID>`, claim it, do exactly what it
    asks; list anything else you notice under "Also noticed" in your report instead of doing it. Never close an issue:
-   the coordinator does at merge. If you stop without merging, set your issue back to open (`bd update <ISSUE_ID>
-   --status open`) with a Resume note (`--notes`). Search (`bd search`) before filing a follow-up, and put nits in
-   the PR body, not in new issues. Never install bd git hooks.
+   the coordinator does at merge. If you stop before your work is finished, commit and push your branch first (the
+   branch on origin is the lane; your worktree may be removed). If you stop without merging, set your issue back to
+   open (`bd update <ISSUE_ID> --status open`) with a Resume note (`--notes`). Search (`bd search`) before filing a
+   follow-up, and put nits in the PR body, not in new issues. Never install bd git hooks.
 2. Relevant: <files, docs, ids>. Heavy builds and full test suites run only through `~/.agents/bin/lane-heavy
    <command>`, waiting outside the slot (it may wait for a machine-wide slot, so run it in the background); never
    read whole logs.

@@ -59,8 +59,9 @@ Owner-approved 2026-11-22. Goal: a project moves between machines without losing
 ## Parking
 Parking a lane (stopping it without a merge: budget, reboot, priorities) must be resumable; owner 2026-10-31: "we cannot park stuff without being sure of how to resume; things will be forgotten".
 - **Three things, all verified:** (1) label `parked` on the issue; (2) the issue's notes begin with one line `Resume (<date>): branch <b> @ <commit>; next: <first step>; open: <questions or none>`; (3) the issue key listed in the coordinator's handover.
+- **The branch on origin is the lane.** A worktree is only a checkout, and a cleanup may remove it: the orchestrator's own (Orca's rules), or `lane-sweep --apply`, which removes a lane whose open PR holds its HEAD once it is clean and quiet, ignored files included (`docs/orca-cleanup.md`, Parking). So push everything first, work in progress too; nothing you need stays uncommitted or in ignored files, which never reach origin.
 - **Delete the task (the orchestrator's lane) only after** all three are verified and `branch @ commit` exists on origin.
-- **Resume** = a fresh lane on that branch, brief = the Resume note. Remove the `parked` label when resumed.
+- **Resume** = a fresh lane in a new worktree made from that branch on origin, brief = the Resume note. If its local branch has another name, it pushes with `git push origin HEAD:<branch>`, never forced. Remove the `parked` label when resumed.
 - **Free slots take `bd ready --label parked` first**, by priority, before other ready issues.
 - `scripts/park-check.sh` checks this daily (below).
 
