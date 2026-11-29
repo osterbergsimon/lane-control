@@ -1749,6 +1749,53 @@ class PublicRepoPathTests(unittest.TestCase):
             self.assertFalse(any(p.search(ok) for p in self.PATTERNS.values()), ok)
 
 
+class PipefailHeadTests(unittest.TestCase):
+    """lc-blx4: head leaves once it has what it wants; a writer that is still writing then dies of SIGPIPE, and with
+    pipefail the pipeline exits 141. It depends on timing and output size, so it passes in tests and fails later.
+
+    Covers each tracked file, of any type, whose text turns pipefail on with an -o option: set, bash or shopt, also in
+    an sh -c string or a quoted argv list in Python. In such a file every pipe into head fails, comments and other
+    shell strings in it too, also with the pipe at a line's end or a VAR=value or `command` before head. Not covered: a
+    file that only inherits pipefail (sourced, SHELLOPTS, a CI runner's default shell), head behind another wrapper
+    (xargs, env, timeout), and other readers that leave early (grep -q, grep -m1)."""
+
+    SETS_PIPEFAIL = re.compile(r"""(?<![\w-])-[A-Za-z]*o["',\s]+pipefail\b""")
+    PIPE_TO_HEAD = re.compile(
+        r"(?<!\|)\|&?(?:\s|\\\n)*(?:(?:command|[A-Za-z_]\w*=[^\s|;]*)\s+)*(?:[\w./-]*/)?head(?![\w./=-])")
+
+    def hits(self, text):
+        """The line number of each pipe into head in a text that turns pipefail on."""
+        if not self.SETS_PIPEFAIL.search(text):
+            return []
+        return [text.count("\n", 0, m.start()) + 1 for m in self.PIPE_TO_HEAD.finditer(text)]
+
+    def test_no_pipe_into_head_where_pipefail_is_set(self):
+        found = []
+        for path in PublicRepoPathTests.tracked():
+            if path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts:
+                found += [f"{path.relative_to(ROOT)}:{n}" for n in self.hits(path.read_text(errors="ignore"))]
+        self.assertEqual(found, [], "a pipe into head under pipefail can exit 141; use sed -n 1p, awk 'NR==1', "
+                         "tail -n 1 or the command's own limit (git log -1, grep -m1)")
+
+    def test_the_check_catches_what_it_is_for(self):
+        # In pieces, so this file does not turn pipefail on for its own check.
+        on = "pipe" + "fail"
+        for setting in (f"set -o {on}", f"set -euo {on}", f"set -eo {on}", f"set -e -o {on}",
+                        f"set -o errexit -o {on}", f"bash -o {on} -c 'x'", f"#!/usr/bin/env -S bash -euo {on}",
+                        f"""subprocess.run(["sh", "-c", "set -o {on}; x"])""",
+                        f"""["bash", "-euo", "{on}", "-c", cmd]""", f"""['bash', '-o',\n '{on}']"""):
+            self.assertEqual(self.hits(setting + "\nx | head -1\n"), [setting.count("\n") + 2], setting)
+        for pipe in ("x | head", "x | head -1", "x | head -n 1", 'x | head -n "$n"', "x | head -c 8", "x|head -3",
+                     "x |& head -1", "v=$(x | head)", 'sh -c "x | head"', "x |\n  head -1", "x \\\n  | head -1",
+                     "x | /usr/bin/head -1", "x | LC_ALL=C head -c 8", "x | command head -1"):
+            self.assertEqual(len(self.hits(f"set -o {on}\n{pipe}\n")), 1, pipe)
+        for ok in ("head -n 1 file", "x || head -1 file", "x | sed -n 1p", "x | tail -n 1", "git rev-parse HEAD",
+                   "x | headline", "x | head_sha", "x | head-of-list"):
+            self.assertEqual(self.hits(f"set -o {on}\n{ok}\n"), [], ok)
+        for off in ("set -eu\nx | head -1\n", f"# {on} is not set here\nx | head -1\n"):
+            self.assertEqual(self.hits(off), [], off)
+
+
 # --- cross-host route (lc-dac): Orca has no run: route across servers --------------------------------------------------
 NATIVE_DIR = ROOT / "orchestrators" / "native-orca"
 CROSS_HOST = re.compile(r"another host|other hosts?|across hosts|cross-host|another server|other server|the box|a box", re.I)

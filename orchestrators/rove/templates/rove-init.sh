@@ -11,7 +11,7 @@ THIRD_PARTY_VENDOR="<vendor>"                     # the vendor string Rove repor
 vendor=""
 if [ -n "${ROVE_TASK_ID:-}" ] && command -v rove >/dev/null; then
   vendor=$(rove api get-task --task-id "$ROVE_TASK_ID" 2>/dev/null \
-    | sed -n 's/.*"vendor":"\([^"]*\)".*/\1/p' | head -n 1) || vendor=""
+    | sed -n 's/.*"vendor":"\([^"]*\)".*/\1/p' | sed -n 1p) || vendor=""
 fi
 
 main=$(git worktree list --porcelain | sed -n '1s/^worktree //p')
