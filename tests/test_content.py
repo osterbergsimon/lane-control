@@ -1775,7 +1775,8 @@ class PipefailHeadTests(unittest.TestCase):
         found = []
         for path in PublicRepoPathTests.tracked():
             if path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts:
-                found += [f"{path.relative_to(ROOT)}:{n}" for n in self.hits(path.read_text(errors="ignore"), path.name)]
+                text = path.read_text(errors="ignore")
+                found += [f"{path.relative_to(ROOT)}:{n}" for n in self.hits(text, path.name)]
         self.assertEqual(found, [], "a pipe into head under pipefail can exit 141; use a reader that consumes all its "
                          "input (sed -n 1p, awk 'NR==1') or a limit on a command that is not reading a pipe "
                          "(git log -1, grep -m1 PATTERN FILE)")
