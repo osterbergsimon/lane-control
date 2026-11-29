@@ -26,7 +26,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 S=${1:-$(mktemp -d "${TMPDIR:-/tmp}/sbx-spike.XXXXXX")}
 mkdir -p "$S"; S=$(cd "$S" && pwd)
-store() { nix build --no-link --print-out-paths "$1" | head -1; }
+store() { nix build --no-link --print-out-paths "$1" | sed -n 1p; }
 BWRAP=${BWRAP:-$(store nixpkgs#bubblewrap)/bin/bwrap}
 PASTA=${PASTA:-$(store nixpkgs#passt)/bin/pasta}
 UL=$(store nixpkgs#util-linux.bin)/bin
