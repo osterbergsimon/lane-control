@@ -25,9 +25,12 @@ Tiers are roles (swift, standard, deep, top); the machine's config maps them to 
 
 - **Third-party lanes** (any engine that sends what it reads off the machine): simple, well-scoped work
   only. These lanes are **code only**: no task that needs private data, and the worker never opens
-  `<private data dirs>` (`.rove/init.sh` does not link them for these lanes); tests use synthetic
-  fixtures. Gates on private data and whole-branch reviews stay with the trusted tiers. A worker that
-  finds the task needs private data or is harder than scoped stops and reports `NEEDS_STANDARD: <reason>`.
+  `<private data dirs>`; tests use synthetic fixtures. `.rove/init.sh` links those dirs into a new task
+  worktree only when `rove api get-task` succeeds and the one vendor its reply names is in the script's
+  `FIRST_PARTY_VENDORS`; in every other case (a third-party or unlisted vendor, no `rove` or task id, a
+  failed, empty or unreadable reply) it links nothing and prints why. Gates on private data and
+  whole-branch reviews stay with the trusted tiers. A worker that finds the task needs private data or is
+  harder than scoped stops and reports `NEEDS_STANDARD: <reason>`.
 
 - **Host-acting code:** list here every route, script or button that acts on the host (reboot, shutdown,
   delete, network or service control). Workers never call these against a real backend; they stub them

@@ -35,7 +35,7 @@ Orchestrator: Rove
 - **Permissions:** launch with the engine's auto-approve command, or the worker stalls on permission prompts.
 - **First prompt:** it often sits unsubmitted although `send` reports delivered. Check the engine's session list in the worktree and the issue claim; nudge once.
 - **Config format:** a new engine version may silently ignore a config in the wrong shape. Verify every config change with the engine's config dump.
-- **Privacy:** third-party lanes see everything they read. Keep them code-only, with no private data links (the init script branches on the task's vendor).
+- **Privacy:** third-party lanes see everything they read. Keep them code-only, with no private data links. The init script fails closed: it links only when the task lookup succeeds and the one vendor in the reply is on the project's first-party list.
 
 ## 6. Survive a coordinator crash
 Orchestrator: Rove
