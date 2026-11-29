@@ -1753,19 +1753,21 @@ class PipefailHeadTests(unittest.TestCase):
     """lc-blx4: head leaves once it has what it wants; a writer that is still writing then dies of SIGPIPE, and with
     pipefail the pipeline exits 141. It depends on timing and output size, so it passes in tests and fails later.
 
-    Covers each tracked file, of any type, whose text turns pipefail on with an -o option: set, bash or shopt, also in
-    an sh -c string or a quoted argv list in Python. In such a file every pipe into head fails, comments and other
-    shell strings in it too, also with the pipe at a line's end or a VAR=value or `command` before head. Not covered: a
-    file that only inherits pipefail (sourced, SHELLOPTS, a CI runner's default shell), head behind another wrapper
-    (xargs, env, timeout), and other readers that leave early (grep -q, grep -m1)."""
+    Covers each tracked file but Markdown (a doc runs nothing, and its tables look like pipes) whose text turns pipefail
+    on with set or bash and an -o option, or with shopt, also in an sh -c string or a quoted argv list in Python. In
+    such a file every pipe into head fails, comments and other shell strings in it too, also with the pipe at a line's
+    end, or with `(`, `{`, a VAR=value or `command` before head. Not covered: commands written in Markdown, a file that
+    only inherits pipefail (sourced, SHELLOPTS, a CI runner's default shell), head behind another wrapper (xargs, env,
+    timeout) or later in a group (`| { read x; head; }`), and other readers that stop early (grep -q, grep -m1)."""
 
-    SETS_PIPEFAIL = re.compile(r"""(?<![\w-])-[A-Za-z]*o["',\s]+pipefail\b""")
+    SETS_PIPEFAIL = re.compile(r"""(?<![\w-])-[A-Za-z]*o["',\s]+pipefail\b|\bshopt(?:\s+-[a-z]+)+\s+pipefail\b""")
     PIPE_TO_HEAD = re.compile(
-        r"(?<!\|)\|&?(?:\s|\\\n)*(?:(?:command|[A-Za-z_]\w*=[^\s|;]*)\s+)*(?:[\w./-]*/)?head(?![\w./=-])")
+        r"(?<!\|)\|&?(?:\s|\\\n)*(?:(?:\(|\{(?=\s))(?:\s|\\\n)*)*"  # the pipe, then any ( or { that opens a group
+        r"(?:(?:command|[A-Za-z_]\w*=[^\s|;]*)\s+)*(?:[\w./-]*/)?head(?![\w./=-])")
 
-    def hits(self, text):
+    def hits(self, text, name="x.sh"):
         """The line number of each pipe into head in a text that turns pipefail on."""
-        if not self.SETS_PIPEFAIL.search(text):
+        if name.lower().endswith(".md") or not self.SETS_PIPEFAIL.search(text):
             return []
         return [text.count("\n", 0, m.start()) + 1 for m in self.PIPE_TO_HEAD.finditer(text)]
 
@@ -1773,9 +1775,10 @@ class PipefailHeadTests(unittest.TestCase):
         found = []
         for path in PublicRepoPathTests.tracked():
             if path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts:
-                found += [f"{path.relative_to(ROOT)}:{n}" for n in self.hits(path.read_text(errors="ignore"))]
-        self.assertEqual(found, [], "a pipe into head under pipefail can exit 141; use sed -n 1p, awk 'NR==1', "
-                         "tail -n 1 or the command's own limit (git log -1, grep -m1)")
+                found += [f"{path.relative_to(ROOT)}:{n}" for n in self.hits(path.read_text(errors="ignore"), path.name)]
+        self.assertEqual(found, [], "a pipe into head under pipefail can exit 141; use a reader that consumes all its "
+                         "input (sed -n 1p, awk 'NR==1') or a limit on a command that is not reading a pipe "
+                         "(git log -1, grep -m1 PATTERN FILE)")
 
     def test_the_check_catches_what_it_is_for(self):
         # In pieces, so this file does not turn pipefail on for its own check.
@@ -1783,17 +1786,27 @@ class PipefailHeadTests(unittest.TestCase):
         for setting in (f"set -o {on}", f"set -euo {on}", f"set -eo {on}", f"set -e -o {on}",
                         f"set -o errexit -o {on}", f"bash -o {on} -c 'x'", f"#!/usr/bin/env -S bash -euo {on}",
                         f"""subprocess.run(["sh", "-c", "set -o {on}; x"])""",
-                        f"""["bash", "-euo", "{on}", "-c", cmd]""", f"""['bash', '-o',\n '{on}']"""):
+                        f"""["bash", "-euo", "{on}", "-c", cmd]""", f"""['bash', '-o',\n '{on}']""",
+                        f"shopt -os {on}", f"shopt -o -s {on}", f"shopt -s -o {on}"):
             self.assertEqual(self.hits(setting + "\nx | head -1\n"), [setting.count("\n") + 2], setting)
         for pipe in ("x | head", "x | head -1", "x | head -n 1", 'x | head -n "$n"', "x | head -c 8", "x|head -3",
                      "x |& head -1", "v=$(x | head)", 'sh -c "x | head"', "x |\n  head -1", "x \\\n  | head -1",
-                     "x | /usr/bin/head -1", "x | LC_ALL=C head -c 8", "x | command head -1"):
+                     "x | /usr/bin/head -1", "x | LC_ALL=C head -c 8", "x | command head -1",
+                     "x | { head -1; }", "x | (head -1)", "x | ( LC_ALL=C head -1 )", "x |\n{\n  head -1\n}"):
             self.assertEqual(len(self.hits(f"set -o {on}\n{pipe}\n")), 1, pipe)
         for ok in ("head -n 1 file", "x || head -1 file", "x | sed -n 1p", "x | tail -n 1", "git rev-parse HEAD",
-                   "x | headline", "x | head_sha", "x | head-of-list"):
+                   "x | headline", "x | head_sha", "x | head-of-list",
+                   'print(f"| {head} |")', 'echo "| ${head} |"'):
             self.assertEqual(self.hits(f"set -o {on}\n{ok}\n"), [], ok)
         for off in ("set -eu\nx | head -1\n", f"# {on} is not set here\nx | head -1\n"):
             self.assertEqual(self.hits(off), [], off)
+
+    def test_the_check_leaves_markdown_alone(self):
+        doc = "Use `set -euo " + "pipe" + "fail`.\n\n| head | base |\n|---|---|\n"
+        for name in ("notes.md", "docs/Review.MD"):
+            self.assertEqual(self.hits(doc, name), [], name)
+        for name in ("x.sh", "x.py", "run", "orca.yaml"):
+            self.assertEqual(self.hits(doc, name), [3], name)
 
 
 # --- cross-host route (lc-dac): Orca has no run: route across servers --------------------------------------------------

@@ -9,8 +9,9 @@ setup, notes, adapter, docs, scripts, personas, skills, templates). `scripts/orc
 ## Checks
 - `python3 -m unittest discover -s tests`: must pass before any commit. Fast; stubs Orca and Cotal (`tests/stubs/`).
 - `sh -n` / `bash -n` on every shell script you change.
-- Where pipefail is set, never pipe into `head` (it can exit 141 by timing): use `sed -n 1p`, `awk 'NR==1'`,
-  `tail -n 1` or the command's own limit (`git log -1`, `grep -m1`). `tests/test_content.py` checks it.
+- Where pipefail is set, never pipe into a reader that stops early, such as `head` (it can exit 141 by timing): use
+  one that consumes all its input (`sed -n 1p`, `awk 'NR==1'`) or a limit on a command that is not reading a pipe
+  (`git log -1`, `grep -m1 PATTERN FILE`). `tests/test_content.py` checks pipes into `head` only.
 - Never run `tests/test-orca-host-install.sh` unless the issue says so: it wipes a real host user's Orca. Say in your
   report that you did not.
 
