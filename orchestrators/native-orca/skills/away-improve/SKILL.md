@@ -100,9 +100,13 @@ worker, the idle time, the deadline).
   record a new budget (`--budget-min`). **One worker per worktree:** start a fresh worker on the same worktree and PR
   (`worker-start --worktree path:<its worktree>`, the brief naming the issue, the PR and what is left; record it with
   `--phase build --dispatch <new id>`) only once `orchestration worker-list` shows every worker on that worktree settled
-  or stopped. Stopping a live one is the owner's word. While it is unknown, or a worker waits, never reuse the
-  worktree: ask the worker, ask the owner, or park the item: write its findings to a file outside the project and run
-  `lane-control ratchet cycle <your project> --close parked --findings-file <path>`. Then the next cycle.
+  or stopped. Stopping a live one is the owner's word. When that worktree is gone (a settled worker is released, and a
+  cleanup may then have removed it), start the fresh worker in a new worktree from the branch on origin instead
+  (`native-orca-lanes`, section 7, Parking). While it is unknown, or a worker waits, never reuse the worktree: ask the
+  worker, ask the owner, or park the item: first make the push check of `native-orca-lanes`, section 7, Parking (the
+  branch on origin is the lane), then write its findings, with anything that check found unpushed, to a file outside the
+  project and run `lane-control ratchet cycle <your project> --close parked --findings-file <path>`. Then the next
+  cycle.
 - A terminal that exists, a port that answers or a worker Orca cannot speak for is not proof that a lane is working.
 - Do not reply: the message comes from an automation run that has ended. The watchdog backs off by itself (the wait
   doubles, never beyond the lane's budget), sends nothing at the budget's stop step or while the project is paused, and

@@ -110,6 +110,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -284,7 +285,7 @@ def free_port(start: int) -> int:
 SETTING_KEYS = ("root", "name", "models", "permission_mode", "private", "port",
                 "claude_setup", "attached", "orchestrator", "runs", "old_runs", "terminals", "paused",
                 "paired_environment", "beads_repo", "lane_control", "lane_control_dirty", "forced_starts",
-                "maintenance_paths")  # all that is ever written: names and choices, never a secret
+                "maintenance_paths", "box")  # all that is ever written: names and choices, never a secret
 DEFAULT_PINS = {"coordinator": "claude/opus", "reviewer": "claude/opus"}
 
 
@@ -987,17 +988,27 @@ def beads_report(repo, override=None):
             say(step, what, detail)
 
 
+def box_name(repo: Path) -> "str | None":
+    """This machine's name when the project is on a box, so the Orca read here is the box's own server and not the one
+    the owner sits at: set up from another machine (--host; the store keeps `box`), or paired back with it
+    (`paired_environment`). None otherwise."""
+    kept = settings(repo)
+    return socket.gethostname() if kept.get("box") or kept.get("paired_environment") else None
+
+
 def lane_cleanup(repo: Path) -> None:
     """Lane close leaves the worktree to Orca's merged cleanup rule (and the recommended released-workers rule) and the
     remote branch to GitHub (core/cleanup.py): says where the owner turns the rules on when they are off (Orca's
     settings are never touched) and, on the owner's yes in a terminal, turns on GitHub's "Automatically delete head
-    branches". Never stops a run."""
+    branches". For a project on a box (box_name) it names this box's server and the project's own rule. Never stops a
+    run."""
     core = str(HERE / "core")
     if core not in sys.path:
         sys.path.insert(0, core)
     import cleanup
     yes = (lambda q: owner_says_yes(q, "github", default=True)) if has_terminal() else None
-    for step, what, detail in [*cleanup.orca_report(LOCAL.argv()[0], repo), *cleanup.github_report(repo, yes)]:
+    report = cleanup.orca_report(LOCAL.argv()[0], repo, box=box_name(repo))
+    for step, what, detail in [*report, *cleanup.github_report(repo, yes)]:
         if what in cleanup.PROBLEMS:
             print(f"project-setup: note: {step}: {what} {detail}", file=sys.stderr)
         else:
@@ -2847,7 +2858,7 @@ def validate_settings(repo: Path, st: dict) -> None:
     f = store_dir(repo) / "settings.json"
     want = {"private": list, "attached": list, "models": dict, "design_lead": bool, "name": str, "root": str,
             "permission_mode": str, "port": int, "orchestrator": str, "beads_repo": str, "runs": dict, "old_runs": list, "terminals": dict, "paused": bool,
-            "maintenance_paths": list}
+            "maintenance_paths": list, "box": bool}
     for k, t in want.items():
         if k in st and (not isinstance(st[k], t) or (t is int and isinstance(st[k], bool))):
             raise Fail(f"{f}: {k} must be a {'list' if t is list else 'JSON object' if t is dict else t.__name__}, "
@@ -4083,6 +4094,8 @@ def native_main(a, tiers: Path) -> int:
         branch_protection_report(repo)
         validate_settings(repo, settings(repo))
         drop_design_lead_settings(repo)
+        if a.via_host:  # started from another machine with --host: later runs here know it too (box_name)
+            settings(repo, box=True)
         if a.desktop_environment:  # this box is paired with that machine (direction 2); the coordinator reads it
             settings(repo, paired_environment=a.desktop_environment)
             say("paired environment", "recorded", f"{a.desktop_environment} (lanes there: --on {a.desktop_environment})")

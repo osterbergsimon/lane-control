@@ -5,6 +5,9 @@ Report only, for Orca: `orca-ide workspace cleanup preview --json` removes nothi
 Orca's settings or files; it says where the owner turns the rules on: "Delete merged workspaces" and the
 recommended "Delete released orchestration worker workspaces". GitHub's "Automatically delete head
 branches" is set only when handed the owner's yes (`yes` is a function that asks; None means no terminal).
+Cleanup rules are per Orca server (docs/orca-cleanup.md, "Rules are per server"). For a project on a box (`box`, that
+machine's name) the report names the server the preview read and the project's own rule there, never the global
+Settings paths: those are for the Orca of the machine you sit at.
 Every function returns `say` triples `(step, what, detail)` (project-setup's message shape); `what` in PROBLEMS
 means the owner should read it. A missing or failing CLI is a `skipped` line, never an exception.
 """
@@ -25,6 +28,24 @@ WHERE_WORKERS = "Settings -> Workspace Cleanup -> Cleanup rules -> 'Delete relea
 WHERE_PROJECT = ("the project's own page in Settings, its 'Workspace cleanup' section: 'Use global' follows "
                  "Settings -> Workspace Cleanup, 'Custom' sets rules for the project alone, 'Off' stops cleanup there")
 NOT_CHANGED = "lane-control does not change Orca's settings"
+# A project on a box: its own setting is the one to name. The section's labels are Orca 1.4.274's.
+BOX_PROJECT = "the project's own page in Settings, its 'Workspace cleanup' section -> 'Custom'"
+BOX_GLOBAL = "'Use global' follows that server's own global rules, not the ones you set for the Orca on the machine you sit at"
+MERGED_RULE = "'Delete merged workspaces'"
+WORKERS_RULE = "'Delete released orchestration worker workspaces'"
+
+
+def _server(box: str) -> str:
+    return f"the Orca server on the box {box}"
+
+
+def _read_on(box) -> str:
+    """Names the server the preview read; nothing for the Orca of the machine you sit at."""
+    return f" in the preview read from {_server(box)}" if box else ""
+
+
+def _own(box_rule: str) -> str:
+    return f"{BOX_PROJECT}, with {box_rule} on"
 
 
 def _run(cmd, cwd=None, timeout=TIMEOUT) -> subprocess.CompletedProcess:
@@ -85,7 +106,11 @@ def _status(rows) -> str:
     return "on"
 
 
-def _off_detail(status: str, names: str) -> str:
+def _off_detail(status: str, names: str, box=None) -> str:
+    if box:
+        head = "cleanup is off for this project" if status == "project-off" else "no cleanup rule is on"
+        return (f"({head}{names}{_read_on(box)}, so Orca will not remove a merged lane's worktree. Turn on the project's "
+                f"own rule in Orca: {_own(MERGED_RULE)} ({BOX_GLOBAL}). {NOT_CHANGED})")
     if status == "project-off":
         return (f"(cleanup is off for this project{names}, so Orca will not remove a merged lane's worktree. Turn it "
                 f"on in Orca: {WHERE_PROJECT}; the rule to have on is 'Delete merged workspaces'. {NOT_CHANGED})")
@@ -100,9 +125,23 @@ UNKNOWN_DETAIL = ("(no lane worktree yet, and the preview shows no rule for a ma
                   f"once a lane exists, or look in Orca: {WHERE_RULE})")
 
 
-WORKERS_WHY = ("lane-control lanes run as supervised workers, and Orca removes a released worker's workspace only once "
-               "Git finds its HEAD in the default branch or a merged review, so an unmerged lane's worktree stays and a "
-               "merged lane's goes without Orca's pull request cache")
+def _box_detail(status: str, box: str) -> str:
+    """The merged rule's line for a box project that is not off."""
+    if status == "merged":
+        return f"(the merged rule is on{_read_on(box)}: Orca removes a merged lane's worktree itself)"
+    if status == "on":
+        return (f"(a cleanup rule is on{_read_on(box)}, but the preview does not say which; {MERGED_RULE} must be one of "
+                "them, and a lane's row shows `reason: merged` once one has merged. To be sure, set the project's own "
+                f"rule in Orca: {_own(MERGED_RULE)})")
+    return (f"(no lane worktree yet, and no rule shows for a main workspace{_read_on(box)}: set the project's own rule "
+            f"now, if it is not set yet, in Orca: {_own(MERGED_RULE)} ({BOX_GLOBAL}); run project-setup again once a "
+            "lane exists)")
+
+
+WORKERS_WHY = ("lane-control lanes run as supervised workers, and Orca removes a released worker's workspace once its "
+               "HEAD has landed (in the workspace's own base, a merged pull request or the coordinator's branch), so a "
+               "merged lane's can go without a cached pull request; that is not 'merged into the main branch': never "
+               "count on an unmerged lane's worktree, push everything first, the branch on origin is the lane")
 WORKERS_ON = "(the released-workers rule is on: a released worker's row matched it)"
 
 
@@ -113,7 +152,11 @@ def _workers_rows(rs) -> bool:
     return any(_evaluation(r).get("reason") == "orchestration-worker" for r in rs)
 
 
-def _workers_off(status: str, names: str) -> str:
+def _workers_off(status: str, names: str, box=None) -> str:
+    if box:
+        head = (f"cleanup is off for this project{names}{_read_on(box)}, so the recommended rule {WORKERS_RULE} is off too"
+                if status == "project-off" else f"the recommended rule {WORKERS_RULE} is off{names}{_read_on(box)}")
+        return (f"({head}; {WORKERS_WHY}. Turn it on for the project in Orca: {_own(WORKERS_RULE)}. {NOT_CHANGED})")
     if status == "project-off":
         return (f"(cleanup is off for this project{names}, so the recommended rule 'Delete released orchestration "
                 f"worker workspaces' is off too; {WORKERS_WHY}. Turn cleanup on for the project: {WHERE_PROJECT}, "
@@ -122,13 +165,14 @@ def _workers_off(status: str, names: str) -> str:
             f"Turn it on in Orca: {WHERE_WORKERS}. {NOT_CHANGED})")
 
 
-def _workers_unsure(names: str) -> str:
-    return (f"(cannot tell whether the recommended rule 'Delete released orchestration worker workspaces' is on{names}: "
-            f"the preview shows it only on a released worker's row; {WORKERS_WHY}. Turn it on at {WHERE_WORKERS} if it "
+def _workers_unsure(names: str, box=None) -> str:
+    where = _own(WORKERS_RULE) if box else WHERE_WORKERS
+    return (f"(cannot tell whether the recommended rule {WORKERS_RULE} is on{names}{_read_on(box)}: "
+            f"the preview shows it only on a released worker's row; {WORKERS_WHY}. Turn it on at {where} if it "
             f"is not on already. {NOT_CHANGED})")
 
 
-def _workers_lines(projects, repo_ids=None) -> list:
+def _workers_lines(projects, repo_ids=None, box=None) -> list:
     """The released-workers rule, per project (`projects`: repoId -> (name, rows)); `repo_ids` limits it to those."""
     on, off, project_off, unsure = [], [], [], []
     for rid, (name, rs) in projects.items():
@@ -147,22 +191,29 @@ def _workers_lines(projects, repo_ids=None) -> list:
     nm = lambda names: "" if one else f" for {', '.join(sorted(names))}"  # noqa: E731
     lines = []
     if on:
-        lines.append((WORKERS_STEP, "exists", WORKERS_ON if one else f"{WORKERS_ON[:-1]}; projects: {', '.join(sorted(on))})"))
+        said = WORKERS_ON[:-1] + (f"; read from {_server(box)}" if box else "")
+        lines.append((WORKERS_STEP, "exists", said + ("" if one else f"; projects: {', '.join(sorted(on))}") + ")"))
     if off:
-        lines.append((WORKERS_STEP, "off", _workers_off("rules-off", nm(off))))
+        lines.append((WORKERS_STEP, "off", _workers_off("rules-off", nm(off), box)))
     if project_off:
-        lines.append((WORKERS_STEP, "off", _workers_off("project-off", nm(project_off))))
+        lines.append((WORKERS_STEP, "off", _workers_off("project-off", nm(project_off), box)))
     if unsure:
-        lines.append((WORKERS_STEP, "check", _workers_unsure(nm(unsure))))
+        lines.append((WORKERS_STEP, "check", _workers_unsure(nm(unsure), box)))
     return lines
 
 
-def orca_report(orca: str, repo=None, timeout: float = TIMEOUT) -> list:
+def orca_report(orca: str, repo=None, timeout: float = TIMEOUT, box: str = None) -> list:
     """What Orca's cleanup rules would do for lane worktrees: the merged rule (`ORCA_STEP`) and the recommended
     released-workers rule (`WORKERS_STEP`). With `repo` (a project's checkout) only that project; without it, every
-    project Orca lists (the machine-wide part, for machine-setup)."""
+    project Orca lists (the machine-wide part, for machine-setup). `box` (with `repo`): the project is on this box, whose
+    Orca server `orca` reads."""
     rows, why = _rows(orca, timeout)
     if rows is None:
+        if box:
+            return [(ORCA_STEP, "skipped", f"(`orca-ide workspace cleanup preview` could not be read from "
+                                           f"{_server(box)}: {why}; neither the merged rule nor the released-workers "
+                                           f"rule is checked. Set the project's own rules in Orca: {_own(MERGED_RULE)}; "
+                                           f"recommended there too: {WORKERS_RULE} ({BOX_GLOBAL}))")]
         return [(ORCA_STEP, "skipped", f"(`orca-ide workspace cleanup preview` could not be read: {why}; neither the "
                                        f"merged rule nor the released-workers rule is checked. {WHERE_RULE}; "
                                        f"recommended too: {WHERE_WORKERS})")]
@@ -175,15 +226,18 @@ def orca_report(orca: str, repo=None, timeout: float = TIMEOUT) -> list:
         mine = [rid for rid, (_, rs) in projects.items()
                 if any(Path(str(r.get("path"))).resolve() == want for r in rs)]
         if not mine:
-            return [(ORCA_STEP, "unknown", f"({want} is not in Orca's project list yet, so its cleanup rules cannot "
+            listed = f"the project list of {_server(box)}" if box else "Orca's project list"
+            return [(ORCA_STEP, "unknown", f"({want} is not in {listed} yet, so its cleanup rules cannot "
                                            f"be read; add it in Orca, then run again)")]
         status = _status(projects[mine[0]][1])
         if status in ("project-off", "rules-off"):
-            merged = [(ORCA_STEP, "off", _off_detail(status, ""))]
+            merged = [(ORCA_STEP, "off", _off_detail(status, "", box))]
         else:
             what = {"unknown": "unknown", "merged": "exists", "on": "check"}[status]
-            merged = [(ORCA_STEP, what, {"unknown": UNKNOWN_DETAIL, "merged": MERGED_DETAIL, "on": ON_DETAIL}[status])]
-        return merged + _workers_lines(projects, {mine[0]})
+            detail = _box_detail(status, box) if box else \
+                {"unknown": UNKNOWN_DETAIL, "merged": MERGED_DETAIL, "on": ON_DETAIL}[status]
+            merged = [(ORCA_STEP, what, detail)]
+        return merged + _workers_lines(projects, {mine[0]}, box)
     by = {}
     for name, rs in projects.values():
         by.setdefault(_status(rs), []).append(name)

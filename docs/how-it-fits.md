@@ -433,7 +433,9 @@ and source; no row was verified by a run. It also says:
 - **`STUCK` reports (pending, lc-cnm):** the sweep's stuck report, and the night manager repeating it, may give way to
   Orca's own worker notices for supervised workers, after a trial. Today both still report it.
 - **Removing merged lanes (pending, lc-93i):** Orca's cleanup rule does the everyday removal. `lane-sweep --apply` is
-  your manual bulk fallback; no automation runs it. The plan is that it removes only lanes Orca's rules did not take.
+  your manual bulk fallback. The `lane sweep` automation that machine setup makes only reports; an automation made by
+  hand can run `--apply`, and then it removes lanes by itself, parked ones too. (Setup names an older hand-made one with
+  the command to remove it.) The plan is that the sweep removes only lanes Orca's rules did not take.
   **Not built yet:** today `--apply` removes any merged lane that passes its own checks, and also a clean, quiet lane
   whose open pull request already holds everything in it.
 
@@ -474,12 +476,18 @@ More: [the ratchet, the owner's guide](away-improve.md).
 - **Orca removes a merged lane's worktree**, with its own rule "Delete merged workspaces". Orca's rules are off by
   default and you turn them on; setup reports what it can tell and never changes Orca's settings. "Delete released
   orchestration worker workspaces" is recommended beside it.
+- **That second rule does not wait for a merge to the main branch**, and Orca can release a finished worker by itself:
+  never count on an unmerged lane's worktree. `lane-sweep --apply` too removes a parked lane's worktree, when its open
+  pull request holds its HEAD. A lane that stops without a merge is parked: everything is pushed, the
+  branch on origin is the lane, and it resumes in a new worktree made from that branch
+  ([parking](orca-cleanup.md#parking-a-lane-the-branch-on-origin-is-the-lane)).
 - The rules are each Orca server's own. The app's Settings page does not set a box's global rules, so give each
   project on a box its own rule ([rules are per server](orca-cleanup.md#rules-are-per-server)).
 - GitHub's "Automatically delete head branches" removes the remote branch; `lane-control project setup` offers to turn
   it on.
 - When Orca does not take a merged lane, the coordinator removes it by hand, after checks.
-- `lane-sweep` reports what is left over. Without `--apply` it removes nothing.
+- `lane-sweep` reports what is left over. Without `--apply` it removes nothing. With `--apply` it also removes a parked
+  lane whose open pull request holds its HEAD.
 
 More: [lane cleanup](orca-cleanup.md).
 

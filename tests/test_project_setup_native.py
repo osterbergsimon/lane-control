@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import unittest
@@ -1883,6 +1884,40 @@ class CleanupSetupTests(Case):
         self.assertIn("note: orca cleanup workers: check", r.stderr)
         self.assertIn("cannot tell", r.stderr)
         self.assertNotIn("orca cleanup workers: exists", r.stdout)
+
+    def box_report(self, *args):
+        """The cleanup lines of a run, joined: `*args` as the host's copy gets them."""
+        r = self.e.run(str(self.repo), "--no-start", *args)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        return "\n".join(l for l in (r.stdout + r.stderr).splitlines() if "orca cleanup" in l)
+
+    def assert_names_the_box(self, text):
+        self.assertIn(f"the Orca server on the box {socket.gethostname()}", text)
+        self.assertIn("its 'Workspace cleanup' section -> 'Custom', with 'Delete merged workspaces' on", text)
+        self.assertNotIn("Settings -> Workspace Cleanup", text)
+
+    def test_a_run_started_from_another_machine_names_the_box_projects_own_rule(self):
+        self.e.set_state(cleanup_cause="rules-off")
+        self.assert_names_the_box(self.box_report("--via-host"))
+
+    def test_a_later_run_on_the_box_itself_still_knows_it_is_a_box(self):
+        # no pairing back (--no-desktop-lanes): only the store says this project came from another machine
+        self.e.set_state(cleanup_cause="rules-off")
+        self.box_report("--via-host")
+        self.assertIs(self.e.settings(self.repo)["box"], True)
+        self.assert_names_the_box(self.box_report())
+
+    def test_a_box_paired_before_the_store_said_box_is_one_too(self):
+        self.e.set_state(cleanup_cause="rules-off")
+        self.assert_names_the_box(self.box_report("--desktop-environment", "desk"))
+        self.assertNotIn("box", self.e.settings(self.repo))
+
+    def test_a_project_set_up_where_you_sit_is_no_box(self):
+        self.e.set_state(cleanup_cause="rules-off")
+        text = self.box_report()
+        self.assertIn("Settings -> Workspace Cleanup -> Cleanup rules -> 'Delete merged workspaces'", text)
+        self.assertNotIn("on the box", text)
+        self.assertNotIn("box", self.e.settings(self.repo))
 
     def test_it_never_runs_a_cleanup_or_changes_orca(self):
         self.e.set_state(cleanup_cause="rules-off")

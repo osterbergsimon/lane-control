@@ -1749,6 +1749,67 @@ class PublicRepoPathTests(unittest.TestCase):
             self.assertFalse(any(p.search(ok) for p in self.PATTERNS.values()), ok)
 
 
+class PipefailHeadTests(unittest.TestCase):
+    """lc-blx4: head leaves once it has what it wants; a writer that is still writing then dies of SIGPIPE, and with
+    pipefail the pipeline exits 141. It depends on timing and output size, so it passes in tests and fails later.
+
+    Covers each tracked file but Markdown (a doc runs nothing, and its tables look like pipes) whose text turns pipefail
+    on with set or bash and an -o option, or with shopt, also in an sh -c string or a quoted argv list in Python. In
+    such a file every pipe into head fails, comments and other shell strings in it too, also with the pipe at a line's
+    end, or with `(`, `{`, a VAR=value or `command` before head. Not covered: commands written in Markdown, a file that
+    only inherits pipefail (sourced, SHELLOPTS, a CI runner's default shell), head behind another wrapper (xargs, env,
+    timeout) or later in a group (`| { read x; head; }`), and other readers that stop early (grep -q, grep -m1)."""
+
+    SETS_PIPEFAIL = re.compile(r"""(?<![\w-])-[A-Za-z]*o["',\s]+pipefail\b|\bshopt(?:\s+-[a-z]+)+\s+pipefail\b""")
+    PIPE_TO_HEAD = re.compile(
+        r"(?<!\|)\|&?(?:\s|\\\n)*(?:(?:\(|\{(?=\s))(?:\s|\\\n)*)*"  # the pipe, then any ( or { that opens a group
+        r"(?:(?:command|[A-Za-z_]\w*=[^\s|;]*)\s+)*(?:[\w./-]*/)?head(?![\w./=-])")
+
+    def hits(self, text, name="x.sh"):
+        """The line number of each pipe into head in a text that turns pipefail on."""
+        if name.lower().endswith(".md") or not self.SETS_PIPEFAIL.search(text):
+            return []
+        return [text.count("\n", 0, m.start()) + 1 for m in self.PIPE_TO_HEAD.finditer(text)]
+
+    def test_no_pipe_into_head_where_pipefail_is_set(self):
+        found = []
+        for path in PublicRepoPathTests.tracked():
+            if path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts:
+                text = path.read_text(errors="ignore")
+                found += [f"{path.relative_to(ROOT)}:{n}" for n in self.hits(text, path.name)]
+        self.assertEqual(found, [], "a pipe into head under pipefail can exit 141; use a reader that consumes all its "
+                         "input (sed -n 1p, awk 'NR==1') or a limit on a command that is not reading a pipe "
+                         "(git log -1, grep -m1 PATTERN FILE)")
+
+    def test_the_check_catches_what_it_is_for(self):
+        # In pieces, so this file does not turn pipefail on for its own check.
+        on = "pipe" + "fail"
+        for setting in (f"set -o {on}", f"set -euo {on}", f"set -eo {on}", f"set -e -o {on}",
+                        f"set -o errexit -o {on}", f"bash -o {on} -c 'x'", f"#!/usr/bin/env -S bash -euo {on}",
+                        f"""subprocess.run(["sh", "-c", "set -o {on}; x"])""",
+                        f"""["bash", "-euo", "{on}", "-c", cmd]""", f"""['bash', '-o',\n '{on}']""",
+                        f"shopt -os {on}", f"shopt -o -s {on}", f"shopt -s -o {on}"):
+            self.assertEqual(self.hits(setting + "\nx | head -1\n"), [setting.count("\n") + 2], setting)
+        for pipe in ("x | head", "x | head -1", "x | head -n 1", 'x | head -n "$n"', "x | head -c 8", "x|head -3",
+                     "x |& head -1", "v=$(x | head)", 'sh -c "x | head"', "x |\n  head -1", "x \\\n  | head -1",
+                     "x | /usr/bin/head -1", "x | LC_ALL=C head -c 8", "x | command head -1",
+                     "x | { head -1; }", "x | (head -1)", "x | ( LC_ALL=C head -1 )", "x |\n{\n  head -1\n}"):
+            self.assertEqual(len(self.hits(f"set -o {on}\n{pipe}\n")), 1, pipe)
+        for ok in ("head -n 1 file", "x || head -1 file", "x | sed -n 1p", "x | tail -n 1", "git rev-parse HEAD",
+                   "x | headline", "x | head_sha", "x | head-of-list",
+                   'print(f"| {head} |")', 'echo "| ${head} |"'):
+            self.assertEqual(self.hits(f"set -o {on}\n{ok}\n"), [], ok)
+        for off in ("set -eu\nx | head -1\n", f"# {on} is not set here\nx | head -1\n"):
+            self.assertEqual(self.hits(off), [], off)
+
+    def test_the_check_leaves_markdown_alone(self):
+        doc = "Use `set -euo " + "pipe" + "fail`.\n\n| head | base |\n|---|---|\n"
+        for name in ("notes.md", "docs/Review.MD"):
+            self.assertEqual(self.hits(doc, name), [], name)
+        for name in ("x.sh", "x.py", "run", "orca.yaml"):
+            self.assertEqual(self.hits(doc, name), [3], name)
+
+
 # --- cross-host route (lc-dac): Orca has no run: route across servers --------------------------------------------------
 NATIVE_DIR = ROOT / "orchestrators" / "native-orca"
 CROSS_HOST = re.compile(r"another host|other hosts?|across hosts|cross-host|another server|other server|the box|a box", re.I)
@@ -2157,14 +2218,14 @@ class LaneCloseContentTests(unittest.TestCase):
             self.assertIn("`reason: merged`", t, name)
             self.assertIn("Delete released orchestration worker workspaces", t, name)
             self.assertIn("recommended", t, name)
-            self.assertIn("only once Git finds its HEAD in the default branch or a merged review", t, name)
-            self.assertIn("an unmerged lane's worktree stays", t, name)
+            self.assertIn("does not wait for a merge", t, name)
+            self.assertIn("never count on an unmerged lane's worktree", t, name)
             self.assertNotIn("released only after", t, name)
             self.assertNotIn("is the owner's to turn on too", t, name)
         d = flat(ROOT / "docs" / "orca-cleanup.md")
         self.assertIn("Delete released orchestration worker workspaces", d)
         self.assertIn("**recommended**", d)
-        self.assertIn("only once Git finds its HEAD in the default branch or a merged review", d)
+        self.assertIn("does not ask whether the lane merged", d)
         self.assertNotIn("released only after", d)
         self.assertNotIn("Delete released orchestration workers", d)
         self.assertIn("depends on Orca's PR cache", d)
@@ -2563,8 +2624,9 @@ class ScratchHomeAndMachineConfContentTests(unittest.TestCase):
         self.assertNotIn("COORDINATORS", note)
 
     def test_no_text_tells_an_agent_to_release_a_worker_when_done(self):
-        """Review round 1 (M1): a worker is released after its merge, never at its worker_done; the one earlier release
-        (a dispatch that can no longer report) says Orca keeps an unmerged lane's worktree."""
+        """Review round 1 (M1): a worker is released after its merge, never at its worker_done; the earlier release of
+        a dispatch that can no longer report first checks the work is on origin (lc-96b: Orca may remove the
+        worktree)."""
         files = [*NATIVE.glob("*.md"), NATIVE_DIR / "setup.md", NATIVE_DIR / "templates" / "agents-section.md", NATIVE_SKILL]
         for path in files:
             t = flat(path)
@@ -2576,12 +2638,136 @@ class ScratchHomeAndMachineConfContentTests(unittest.TestCase):
         seg = c[i:i + 700]
         self.assertIn("orchestration worker-abandon", seg)
         self.assertIn("orchestration worker-release", seg)
-        self.assertIn("Orca keeps an unmerged lane's worktree", seg)
+        self.assertIn("section 7, Parking", seg)
+        self.assertIn("may remove a released worker's worktree, merged or not", seg)
 
     def test_setup_says_it_reports_the_released_workers_rule(self):
         t = flat(NATIVE_DIR / "setup.md")
         self.assertIn('the recommended rule "Delete released orchestration worker workspaces"', t)
         self.assertIn('"cannot tell"', t)
+
+
+class ParkingTests(unittest.TestCase):
+    """lc-96b, lc-h20: our texts said an unmerged lane's worktree stays. Orca's released-worker rule asks whether HEAD
+    has landed somewhere (the workspace's own base first), never whether the lane merged. And on 2026-11-26 two parked
+    lanes' worktrees went: not by that rule, but by a lane sweep with --apply, which takes a lane whose open PR holds
+    its HEAD. So the texts promise no worktree, name both removers, and say what parking means: the branch on origin
+    is the lane."""
+
+    FALSE_CLAIMS = (r"unmerged lane's worktree stays", r"[Oo]rca keeps an unmerged lane's worktree",
+                    r"is what keeps an unmerged lane's worktree",
+                    r"only once Git finds its HEAD in the default branch or a merged review",
+                    r"(?i)\bbranch, (the )?worktree and (the )?PR stay", r"an unmerged one is kept",
+                    r"parked unmerged lanes' worktrees have gone", r"does not explain",
+                    r"what removed them is not known", r"no automation runs it")
+
+    def read(self, *parts):
+        return flat(ROOT.joinpath(*parts))
+
+    def test_no_current_text_promises_that_an_unmerged_lanes_worktree_stays(self):
+        # docs/research and docs/superpowers are dated history; only current texts are read
+        files = [ROOT / "README.md", *(ROOT / "docs").glob("*.md"), *(ROOT / "core").rglob("*.md"),
+                 ROOT / "core" / "cleanup.py", *(ROOT / "orchestrators").rglob("*.md")]
+        self.assertGreater(len(files), 20)
+        for path in files:
+            t = flat(path).replace('" "', "")
+            for claim in self.FALSE_CLAIMS:
+                self.assertNotRegex(t, claim, str(path.relative_to(ROOT)))
+
+    def test_every_text_about_the_rule_says_never_to_count_on_the_worktree(self):
+        for t, name in ((flat(NATIVE_SKILL), "skill"), (flat(NATIVE / "coordinator.md"), "coordinator"),
+                        (self.read("docs", "orca-cleanup.md"), "orca-cleanup.md"),
+                        (self.read("docs", "how-it-fits.md"), "how-it-fits.md"),
+                        (flat(NATIVE_DIR / "setup.md"), "setup.md")):
+            self.assertIn("never count on an unmerged lane's worktree", t.lower(), name)
+
+    def test_parking_means_the_branch_on_origin_and_a_new_worktree(self):
+        for t, name in ((flat(NATIVE_SKILL), "skill"), (self.read("docs", "orca-cleanup.md"), "orca-cleanup.md"),
+                        (self.read("core", "issues.md"), "issues.md")):
+            self.assertIn("the branch on origin is the lane", t.lower(), name)
+            self.assertIn("new worktree", t, name)
+            self.assertIn("HEAD:<branch>", t, name)
+            self.assertIn("ignored files", t, name)
+        for t, name in ((flat(NATIVE / "coordinator.md"), "coordinator"),
+                        (self.read("docs", "how-it-fits.md"), "how-it-fits.md")):
+            self.assertIn("the branch on origin is the lane", t.lower(), name)
+
+    def test_the_skill_checks_the_push_before_a_parked_release_and_resumes_from_origin(self):
+        t = flat(NATIVE_SKILL)
+        section = t[t.index("### Parking a lane"):]
+        for needle in ("git -C <W> status --porcelain --ignored", "git -C <W> fetch origin",
+                       "git -C <W> merge-base --is-ancestor HEAD origin/<branch>",
+                       "--worktree new-child --base-branch origin/<branch>", "git push origin HEAD:<branch>",
+                       "Open no second PR", "git ls-remote origin refs/heads/<branch>"):
+            self.assertIn(needle, section, needle)
+        self.assertLess(section.index("merge-base --is-ancestor HEAD origin/<branch>"),
+                        section.index("--base-branch origin/<branch>"))
+        ending = t[t.index("### The ending after the second round"):t.index("## 7. Close")]
+        self.assertIn("section 7, Parking", ending)
+        self.assertLess(ending.index("section 7, Parking"), ending.index("worker-release"))
+
+    def test_the_coordinator_points_every_early_release_at_the_one_copy(self):
+        t = flat(NATIVE / "coordinator.md")
+        self.assertGreaterEqual(t.count("section 7, Parking"), 3)  # lost dispatch, the cleanup rule, the park ending
+        self.assertIn("Orca can release a finished worker by itself", t)
+
+    def test_every_parking_text_names_the_sweep_beside_orca_as_a_remover(self):
+        skill, persona = flat(NATIVE_SKILL), flat(NATIVE / "coordinator.md")
+        issues, how = self.read("core", "issues.md"), self.read("docs", "how-it-fits.md")
+        doc = self.read("docs", "orca-cleanup.md")
+        sections = {
+            "skill, Parking": skill[skill.index("### Parking a lane"):],
+            "skill, the cleanup rule": skill[skill.index("Orca removes the worktree, not you"):
+                                             skill.index("The fallback, right after the merge")],
+            "coordinator, the cleanup rule": persona[persona.index("Orca removes a merged lane's worktree"):
+                                                     persona.index("- Parking (stopping a lane")],
+            "coordinator, Parking": persona[persona.index("- Parking (stopping a lane"):][:500],
+            "issues.md, Parking": issues[issues.index("## Parking"):issues.index("## Daily parked-lane check")],
+            "how-it-fits.md, Cleanup": how[how.index("That second rule does not wait"):][:700],
+            "orca-cleanup.md, Parking": doc[doc.index("## Parking a lane"):
+                                            doc.index("## What keeps a matched workspace")],
+        }
+        for name, section in sections.items():
+            self.assertIn("lane-sweep --apply", section.replace("`", ""), name)
+        for name in ("skill, Parking", "issues.md, Parking", "orca-cleanup.md, Parking"):
+            self.assertRegex(sections[name], r"open (PR|pull request) holds its HEAD", name)
+            self.assertIn("ignored files", sections[name], name)
+
+    def test_the_sweeps_removal_rule_in_the_texts_is_the_scripts_own(self):
+        sweep = (ROOT / "core" / "scripts" / "lane-sweep").read_text()
+        self.assertIn('opened.get("headRefOid") == head and not dirty and is_quiet and not agent', sweep)
+        self.assertIn('git(path, "status", "--porcelain", "--untracked-files=normal")', sweep)  # no --ignored
+        self.assertIn('"--delete-branch"', sweep)
+
+    def test_how_it_fits_says_which_automation_never_applies(self):
+        t = self.read("docs", "how-it-fits.md")
+        self.assertIn("The `lane sweep` automation that machine setup makes only reports", t)
+        self.assertIn("an automation made by hand can run `--apply`", t)
+        self.assertIn("With `--apply` it also removes", t)
+
+    def test_the_cleanup_doc_says_what_the_rule_matches_and_what_removed_the_lanes(self):
+        t = self.read("docs", "orca-cleanup.md")
+        for needle in ("1.4.274", "the workspace's own base", "coordinator's branch", "no commits of its own",
+                       "skips the unpushed-commits check"):
+            self.assertIn(needle, t, needle)
+        self.assertIn("never count on an unmerged lane's worktree", t.lower())
+        happened = t[t.index("**What happened on 2026-11-26.**"):t.index("## Parking a lane")]
+        for needle in ("It was not this rule", "lane sweep with `--apply`", "`PR-REMOVED`",
+                       "Nothing we have shows this rule removing an unmerged lane"):
+            self.assertIn(needle, happened, needle)
+        self.assertNotIn("Git config", happened)  # deleting a branch drops its config: that proved nothing
+
+    def test_the_away_watchdog_route_parks_and_resumes_as_the_skill_says(self):
+        t = flat(ROOT / "orchestrators" / "native-orca" / "skills" / "away-improve" / "SKILL.md")
+        route = t[t.index("**A deadline**"):t.index("## 1b.")]
+        self.assertGreaterEqual(route.count("`native-orca-lanes`, section 7, Parking"), 2)
+        self.assertIn("When that worktree is gone", route)
+        self.assertIn("in a new worktree from the branch on origin", route)
+        self.assertLess(route.index("make the push check"), route.index("--close parked"))
+
+    def test_a_lane_that_stops_pushes_its_work_first(self):
+        t = flat(NATIVE_BRIEF)
+        self.assertIn("If you stop before your work is finished, commit and push your branch first", t)
 
 
 class PrivateNamesTests(unittest.TestCase):

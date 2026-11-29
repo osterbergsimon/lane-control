@@ -2,7 +2,7 @@
 """lane-idle: how long a lane-control session has been idle, and waiting for it (core/harnesses/session-record.md).
 
   lane-idle [--checkout DIR] [--role ROLE] [--harness claude|opencode]
-      Prints the whole minutes since the newest write of that role's session in DIR (default: the current folder,
+      Prints the whole minutes since the last activity of that role's session in DIR (default: the current folder,
       role coordinator). The session is the one recorded by a server or session started with LANE_ROLE and
       LANE_PERSONA (project-setup starts the standing roles so); the harness is found from the record, and named
       with --harness when a role has both.
