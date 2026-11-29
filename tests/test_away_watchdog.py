@@ -2,6 +2,7 @@
 `status --json` of lane-improve (B3, B4, B5), and the summary PR's body written over REST (B6). Temp HOME and XDG, temp git
 repos, stubs for orca-ide and gh; nothing real is sent, merged or edited."""
 import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
+import datetime as dt
 import json
 import os
 import sys
@@ -12,6 +13,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_lane_away import ImproveTest  # noqa: E402
 from test_machine_setup import write_exec  # noqa: E402
+
+# The watchdog tests' clock (LANE_NOW): today's local noon, read once. The watchdog stamps its daily summary by date, so
+# with offsets from the real time, watch(5) and watch(20) fell on two dates just before midnight (lc-l6rd). Today's and
+# not a set date: git and file times in a test still come from the real clock.
+NOON = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
 
 # orca-ide stand-in for the watchdog: `terminal list`, `orchestration worker-show` and `orchestration send`, answered from
 # $WD_ORCA (JSON: terminals, workers {dispatch: {verdict, outcome}}, send_fail [addresses], down); every argv is logged as
@@ -62,7 +68,8 @@ class WatchTest(ImproveTest):
     def setUp(self):
         super().setUp()
         write_exec(self.bin / "orca-ide", WD_ORCA_STUB)
-        self.env.update(WD_ORCA=str(self.tmp / "wd-orca.json"), WD_ORCA_LOG=str(self.tmp / "wd-orca.log"))
+        self.env.update(WD_ORCA=str(self.tmp / "wd-orca.json"), WD_ORCA_LOG=str(self.tmp / "wd-orca.log"),
+                        LANE_NOW=str(NOON))  # every script, `on` too: a stamp from the real time could be after at(0)
         self.mc = self.home / "machine-coordinator"
         self.mc.mkdir()
         self.conf(night_end=24)  # no daily summary unless a test asks for one
@@ -94,7 +101,7 @@ class WatchTest(ImproveTest):
         return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
 
     def at(self, minutes) -> dict:
-        return {"LANE_NOW": str(time.time() + minutes * 60)}
+        return {"LANE_NOW": str(NOON + minutes * 60)}
 
     def git_heads(self, name) -> str:
         from test_lane_away import git
@@ -389,7 +396,6 @@ class CycleStateTests(WatchTest):
         rec = json.loads(self.cycle("--json").stdout)
         self.assertEqual((rec["phase"], rec["item"], rec["dispatch"], rec["address"], rec["round"]),
                          ("build", "Add y", "ctx_9", "term_self", 0))
-        import datetime as dt
         left = dt.datetime.fromisoformat(rec["deadline"]) - dt.datetime.fromisoformat(rec["lane_started"])
         self.assertEqual(left, dt.timedelta(minutes=90))
 
