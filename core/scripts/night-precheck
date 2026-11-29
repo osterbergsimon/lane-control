@@ -25,8 +25,9 @@ else = skip the run, which costs nothing.
 Due only while the owner counts as away (LANE_OWNER_AWAY from lane-limits.sh: night, NIGHT_START-NIGHT_END, or the
 away file; a stopped budget never counts, since a check-in spends budget), and then for a coordinator idle at least
 IDLE_MIN minutes and not checked in on for RECHECK_MIN minutes, or a runner of RUNNER_REPOS offline. Idle is the
-newest write of the coordinator's own session (the one started with LANE_ROLE/LANE_PERSONA), read by its harness
-adapter; Orca's terminal output is no idle signal (status-line redraws keep it fresh).
+time since the last activity of the coordinator's own session (the one started with LANE_ROLE/LANE_PERSONA), read by
+its harness adapter (core/harnesses/session-record.md); Orca's terminal output is no idle signal (status-line redraws
+keep it fresh).
 
 A coordinator's harness and address are not in machine.conf (`<name> <checkout>`; a third and fourth column, harness
 and terminal title, override): they are looked up from Orca, as the single agent terminal whose folder is the

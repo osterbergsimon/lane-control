@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 HARNESSES = ROOT / "core" / "harnesses"
@@ -558,11 +559,40 @@ class ClaudeAdapterTests(HomeTest):
         d.mkdir(parents=True)
         return d
 
-    def transcript(self, d, name, age_min, now):
-        f = d / name
+    # The record types Claude Code appends to a session that takes no turn. Synthetic: only the type names are real.
+    UNTIMED = ("last-prompt", "ai-title", "mode", "permission-mode", "atis-latch", "session-owner")
+    TIMED_NOT_TURNS = ("system", "attachment", "pr-link", "queue-operation")
+
+    @staticmethod
+    def stamp(age_min, now):
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(now - age_min * 60, timezone.utc).isoformat(timespec="milliseconds").replace(
+            "+00:00", "Z")
+
+    def turn(self, age_min, now, kind="assistant", **extra):
+        return {"type": kind, "timestamp": self.stamp(age_min, now), **extra}
+
+    def metadata(self, now):
+        """What an idle session's transcript ends in: untimestamped records, and timestamped ones that are no turn."""
+        return ([{"type": t, "timestamp": self.stamp(0, now)} for t in self.TIMED_NOT_TURNS]
+                + [{"type": t} for t in self.UNTIMED])
+
+    def write_transcript(self, f, records, mtime_age_min, now, tail=""):
+        import json
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text("{}\n")
-        os.utime(f, (now - age_min * 60, now - age_min * 60))
+        f.write_text("".join(json.dumps(r) + "\n" for r in records) + tail)
+        os.utime(f, (now - mtime_age_min * 60, now - mtime_age_min * 60))
+
+    def transcript(self, d, name, age_min, now):
+        """A transcript whose last turn is age_min old and whose mtime is fresh: metadata was appended since."""
+        self.write_transcript(d / name, [self.turn(age_min + 5, now, "user"), self.turn(age_min, now)]
+                              + self.metadata(now), 1, now)
+
+    def coordinator(self, records, mtime_age_min, now, tail=""):
+        d = self.transcripts(self.checkout)
+        self.write_transcript(d / "coord-1.jsonl", records, mtime_age_min, now, tail)
+        self.record("claude", "coord-1")
+        return d
 
     def test_claude_idle_own_session_only(self):
         # Review M4: another session in the coordinator's checkout (a worker, a reviewer) does not count.
@@ -576,6 +606,84 @@ class ClaudeAdapterTests(HomeTest):
         self.transcript(d, "coord-1/subagents/agent-a.jsonl", 30, now)  # its own sub-agents are its activity
         self.assertEqual(self.a.idle_minutes(self.checkout, now), 30)
         self.assertEqual(self.a.idle_minutes(self.checkout, now, role="design-lead"), None)
+
+    def test_claude_idle_ignores_metadata_appended_to_an_idle_session(self):
+        # lc-pol: Claude Code appends records to a stalled session, so the mtime says "just active".
+        now = 1_800_000_000.0
+        self.coordinator([self.turn(480, now)] + self.metadata(now) * 3, 0, now)
+        self.assertEqual(self.a.idle_minutes(self.checkout, now), 480)
+
+    def test_claude_idle_a_user_record_is_a_turn_and_the_newest_wins(self):
+        now = 1_800_000_000.0
+        self.coordinator([self.turn(90, now), self.turn(20, now, "user"), self.turn(21, now)] + self.metadata(now),
+                         0, now)
+        self.assertEqual(self.a.idle_minutes(self.checkout, now), 20)
+
+    def test_claude_idle_a_sub_agent_without_a_turn_does_not_bring_the_mtime_back(self):
+        now = 1_800_000_000.0
+        d = self.coordinator([self.turn(300, now)] + self.metadata(now), 0, now)
+        self.write_transcript(d / "coord-1" / "subagents" / "agent-a.jsonl", self.metadata(now), 0, now)
+        self.assertEqual(self.a.idle_minutes(self.checkout, now), 300)
+
+    def test_claude_idle_falls_back_to_the_mtime_when_no_record_is_a_turn(self):
+        now = 1_800_000_000.0
+        d = self.coordinator(self.metadata(now), 70, now)
+        self.assertEqual(self.a.idle_minutes(self.checkout, now), 70)
+        self.write_transcript(d / "coord-1" / "subagents" / "agent-a.jsonl", [], 40, now)
+        self.assertEqual(self.a.idle_minutes(self.checkout, now), 40)
+
+    def test_claude_idle_skips_lines_it_cannot_use(self):
+        # a half-written last line, a line that is no object, times that are no time, and "user" below the top level
+        import json
+        now = 1_800_000_000.0
+        odd = [{"type": "user"}, {"type": "user", "timestamp": 5}, {"type": "user", "timestamp": "soon"},
+               {"type": "user", "timestamp": self.stamp(0, now)[:-1]},  # no zone: whose clock?
+               {"type": ["user"], "timestamp": self.stamp(0, now)},
+               {"type": "last-prompt", "message": self.turn(0, now, "user")}, ["user"], "user", None]
+        half = json.dumps(self.turn(0, now))[:-3]
+        self.coordinator([self.turn(55, now)] + odd, 0, now, tail="not json\n\n" + "[" * 100_000 + "\n" + half)
+        self.assertEqual(self.a.idle_minutes(self.checkout, now), 55)
+
+    def test_claude_idle_finds_a_turn_behind_and_inside_long_lines(self):
+        # one tool result can be megabytes: the window grows until it holds the whole line
+        now = 1_800_000_000.0
+        big = "x" * (3 * self.a.TAIL_FIRST)
+        for name, records in (("inside", [self.turn(900, now), self.turn(45, now, "user", message=big)]),
+                              ("behind", [self.turn(45, now), {"type": "file-history-snapshot", "snapshot": big}])):
+            with self.subTest(name):
+                d = self.a.project_dir(self.checkout)
+                self.write_transcript(d / "coord-1.jsonl", records, 0, now)
+                self.record("claude", "coord-1")
+                self.assertEqual(self.a.idle_minutes(self.checkout, now), 45)
+
+    def test_claude_idle_keeps_a_line_that_starts_where_the_window_does(self):
+        import json
+        now = 1_800_000_000.0
+        last = json.dumps(self.turn(33, now)) + "\n"
+        pad = json.dumps({"type": "mode", "mode": ""}) + "\n"
+        rest = json.dumps({"type": "mode", "mode": "x" * (self.a.TAIL_FIRST - len(last) - len(pad))}) + "\n"
+        self.assertEqual(len(last + rest), self.a.TAIL_FIRST)  # the turn is the window's first line
+        self.coordinator([self.turn(800, now)], 0, now, tail=last + rest)
+        with mock.patch.object(self.a, "TAIL_MAX", self.a.TAIL_FIRST):
+            self.assertEqual(self.a.idle_minutes(self.checkout, now), 33)
+
+    def test_claude_idle_reads_the_tail_only(self):
+        # a turn further than TAIL_MAX from the end is not looked for: the file is never read whole
+        now = 1_800_000_000.0
+        filler = [{"type": "mode", "mode": "x" * 1000}] * 40
+        self.coordinator([self.turn(500, now)] + filler, 7, now)
+        self.assertEqual(self.a.idle_minutes(self.checkout, now), 500)
+        with mock.patch.object(self.a, "TAIL_FIRST", 1024), mock.patch.object(self.a, "TAIL_MAX", 8192):
+            self.assertEqual(self.a.idle_minutes(self.checkout, now), 7)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_claude_idle_unreadable_transcript_raises(self):
+        now = 1_800_000_000.0
+        d = self.coordinator([self.turn(10, now)], 0, now)
+        (d / "coord-1.jsonl").chmod(0)
+        self.addCleanup((d / "coord-1.jsonl").chmod, 0o600)
+        with self.assertRaises(OSError):
+            self.a.idle_minutes(self.checkout, now)
 
     @unittest.skipIf(os.geteuid() == 0, "root reads any folder")
     def test_claude_idle_unreadable_folder_raises(self):

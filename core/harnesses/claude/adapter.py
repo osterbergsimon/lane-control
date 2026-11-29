@@ -3,7 +3,7 @@
 Persona: a SessionStart hook (matchers startup|resume|clear|compact) in the checkout's uncommitted
 .claude/settings.local.json runs core/harnesses/persona-hook.sh (path shell-quoted: Claude runs hook commands in a
 shell), which prints $LANE_PERSONA for the session started with the markers and nothing for any other.
-Idle: the newest transcript write in ~/.claude/projects/<encoded path>/.
+Idle: the time of the newest turn in the transcripts in ~/.claude/projects/<encoded path>/.
 """
 import json
 import os
@@ -12,6 +12,7 @@ import shlex
 import stat
 import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
@@ -24,6 +25,9 @@ ORCA_AGENT_ID = "claude"
 MODEL_FLAGS = frozenset({"model", "effort"})
 MATCHER = beads.OUR_HOOK_MATCHER  # one place, so beads.hook_notes can tell our own entry from another
 HOOK_TAIL = ("core", "harnesses", "persona-hook.sh")
+TURN_TYPES = ("user", "assistant")
+TAIL_FIRST = 64 * 1024
+TAIL_MAX = 16 * 1024 * 1024  # one line can be megabytes (a tool result): the longest seen was under 5 MB
 
 
 def start_command(role: str, persona: Path, model: str, permission_mode: "str | None") -> list:
@@ -238,31 +242,63 @@ def project_dir(checkout: Path) -> Path:
     return base / "projects" / harnesses.encode_path(checkout)
 
 
-def _mtime(path: Path) -> "float | None":
+def _turn_time(line: bytes) -> "float | None":
+    """The time of one transcript line when it is a turn (a user or assistant record with a timestamp that names its
+    zone), else None."""
     try:
-        return path.stat().st_mtime
+        record = json.loads(line)
+        if record["type"] not in TURN_TYPES:
+            return None
+        at = datetime.fromisoformat(record["timestamp"].replace("Z", "+00:00"))
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None  # half-written, not an object, or no usable timestamp
+    return at.timestamp() if at.tzinfo else None
+
+
+def _read_tail(path: Path) -> "tuple[float | None, float] | None":
+    """(time of the newest turn near the end of a transcript, its mtime); None when the file is gone. Reads the last
+    TAIL_FIRST bytes and grows that only while they hold no turn, never past TAIL_MAX; the time is None when none of
+    the bytes read is a turn. An unreadable file raises OSError."""
+    try:
+        f = path.open("rb")
     except FileNotFoundError:
         return None
+    with f:
+        st = os.fstat(f.fileno())
+        window = TAIL_FIRST
+        while True:
+            start = max(0, st.st_size - window)
+            f.seek(max(0, start - 1))
+            lines = f.read(st.st_size - f.tell()).split(b"\n")
+            if start:  # the end of a line that began earlier; empty when a line starts right at `start`
+                del lines[0]
+            times = [t for t in map(_turn_time, lines) if t is not None]
+            if times or not start or window >= TAIL_MAX:
+                return max(times, default=None), st.st_mtime
+            window = min(window * 4, TAIL_MAX)
 
 
 def idle_minutes(checkout: Path, now: float, role: str = "coordinator") -> "int | None":
-    """Minutes since the newest transcript write of the checkout's <role> session (recorded by persona-hook.sh when
-    the session started with the markers), its own sub-agents' transcripts included. Other sessions in the same
-    checkout do not count. None when no marked session is recorded or its transcript is gone. An unreadable folder
-    or record raises OSError, so a caller can tell it from "no session"."""
+    """Minutes since the newest turn of the checkout's <role> session (recorded by persona-hook.sh when the session
+    started with the markers), its own sub-agents' turns included. A turn is a user or assistant record. The
+    transcript's mtime is not used while any of them has one: Claude Code appends untimestamped metadata to a session
+    that is doing nothing. With no turn in any of them, the newest mtime stands in. Other sessions in the same
+    checkout do not count. None when no marked session is recorded or its transcript is gone. An unreadable folder,
+    record or transcript raises OSError, so a caller can tell it from "no session"."""
     sid = harnesses.read_session(checkout, role, NAME)
     if sid is None:
         return None
     d = project_dir(Path(checkout).resolve())
-    times = [_mtime(d / f"{sid}.jsonl")]
+    paths = [d / f"{sid}.jsonl"]
     sub = d / sid
     if sub.is_dir():
         for root, _dirs, files in os.walk(sub, onerror=_raise):
-            times += [_mtime(Path(root) / f) for f in files if f.endswith(".jsonl")]
-    times = [t for t in times if t is not None]
-    if not times:
+            paths += [Path(root) / f for f in files if f.endswith(".jsonl")]
+    tails = [t for t in map(_read_tail, paths) if t is not None]
+    if not tails:
         return None
-    return max(0, int((now - max(times)) // 60))
+    newest = max([turn for turn, _ in tails if turn is not None] or [mtime for _, mtime in tails])
+    return max(0, int((now - newest) // 60))
 
 
 def _raise(err: OSError):

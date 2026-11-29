@@ -42,9 +42,11 @@ skipped without an error, since the record is a convenience and never stops a se
 
 ## What a record says
 The record names a session; it does not say the session is alive or busy. Idle is the age of the session's newest
-write in its harness's own store: Claude, the newest `*.jsonl` of the session in `~/.claude/projects/<checkout>/`
-(its sub-agents' included; `$CLAUDE_CONFIG_DIR` when set); OpenCode, the newest `time_updated` of the session's
-family in `session_v2` and `session_message` of `$XDG_DATA_HOME/opencode/opencode.db`. A record whose session is not
+activity in its harness's own store: Claude, the newest `timestamp` of a `user` or `assistant` record near the end of
+the session's `*.jsonl` in `~/.claude/projects/<checkout>/` (its sub-agents' included; `$CLAUDE_CONFIG_DIR` when
+set), not the file's mtime, which untimestamped metadata appended to an idle session moves (the mtime stands in only
+when no such record is found); OpenCode, the newest `time_updated` of the session's family in `session_v2` and
+`session_message` of `$XDG_DATA_HOME/opencode/opencode.db`. A record whose session is not
 in the store (removed, never written to) is the same as no record: no record means no marked session.
 
 ## How to read it
