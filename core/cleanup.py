@@ -100,9 +100,10 @@ UNKNOWN_DETAIL = ("(no lane worktree yet, and the preview shows no rule for a ma
                   f"once a lane exists, or look in Orca: {WHERE_RULE})")
 
 
-WORKERS_WHY = ("lane-control lanes run as supervised workers, and Orca removes a released worker's workspace only once "
-               "Git finds its HEAD in the default branch or a merged review, so an unmerged lane's worktree stays and a "
-               "merged lane's goes without Orca's pull request cache")
+WORKERS_WHY = ("lane-control lanes run as supervised workers, and Orca removes a released worker's workspace once its "
+               "HEAD has landed (in the workspace's own base, a merged pull request or the coordinator's branch), so a "
+               "merged lane's can go without a cached pull request; that is not 'merged into the main branch': never "
+               "count on an unmerged lane's worktree, push everything first, the branch on origin is the lane")
 WORKERS_ON = "(the released-workers rule is on: a released worker's row matched it)"
 
 

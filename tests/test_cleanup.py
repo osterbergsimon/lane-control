@@ -169,8 +169,11 @@ class ReleasedWorkersRuleTests(Stubs):
         self.assertEqual(what, "off")
         self.assertIn("recommended", detail)
         self.assertIn(WORKERS, detail)
-        self.assertIn("only once Git finds its HEAD in the default branch or a merged review", detail)
-        self.assertIn("an unmerged lane's worktree stays", detail)
+        self.assertIn("HEAD has landed (in the workspace's own base, a merged pull request or the coordinator's branch)", detail)
+        self.assertIn("that is not 'merged into the main branch'", detail)
+        self.assertIn("never count on an unmerged lane's worktree", detail)
+        self.assertIn("the branch on origin is the lane", detail)
+        self.assertNotIn("an unmerged lane's worktree stays", detail)
         self.assertNotIn("released only after", detail)
         self.assertIn("lane-control does not change Orca's settings", detail)
 

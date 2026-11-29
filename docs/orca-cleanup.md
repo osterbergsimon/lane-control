@@ -50,13 +50,9 @@ A workspace has the reason `merged` when either of these holds:
    (`reason: merged` on its row).
 
 The companion rule **"Delete released orchestration worker workspaces"** ("Workspaces an orchestration worker used,
-once the coordinator has released it") is **recommended**: lane-control lanes run as supervised workers, and Orca
-removes a released worker's workspace only once Git finds its HEAD in the default branch or a merged review, so an
-unmerged lane's worktree stays. It needs no PR cache: it matches a workspace a worker start created, whose worker was
-released and whose HEAD Git finds in the default branch, a merged review or the coordinator's branch (the row's reason
-is `orchestration-worker`). The coordinator releases a lane's worker after its merge; Orca's own check, not the
-release, is what keeps an unmerged lane's worktree. Turn it on beside the merged
-rule; turning it on is the owner's, and lane-control only says so.
+once the coordinator has released it") is **recommended**: lane-control lanes run as supervised workers. It is not a
+second merged rule ([below](#the-released-workers-rule-does-not-wait-for-a-merge)). Turn it on beside the merged rule;
+turning it on is the owner's, and lane-control only says so.
 
 A workspace with no commits beyond the default branch is `unchanged`, a different rule, not `merged`.
 
@@ -64,7 +60,50 @@ A lane merged only into a side branch (away-improve's `away/<date>`) is not `mer
 default branch, so `no-rule-matched` is correct there (field report 2026-11-26). How that fits case 1 above, read from
 the source and naming no base branch, has not been checked.
 
-## What keeps a merged workspace (so it is not removed at once)
+## The released-workers rule does not wait for a merge
+"Delete released orchestration worker workspaces" does not ask whether the lane merged. From Orca 1.4.274's help and
+shipped code, read-only (2026-11-29): it matches a workspace that a worker start created, whose worker is released, and
+whose HEAD has **landed**. Any one of these is enough:
+
+1. **In the base.** HEAD has no commits beyond the base, or Git finds its content there already (a squash or a rebase).
+   Orca looks at one base: the workspace's own base ref (what it was started from), else the project's base ref, else
+   the default branch. It passes over one that is a bare commit id or a branch with the lane's own local name.
+2. **In a merged pull request** that holds HEAD, as Orca's PR cache has it.
+3. **In the coordinator's branch**, the local branch of the workspace's parent, by the same two tests as the base.
+
+So lanes whose work never reached the main branch can match:
+- a lane with no commits of its own (a scout, a reviewer, a lane stopped before its first commit). Seen on 2026-11-29:
+  the preview row of such a released lane read `orchestration-worker`;
+- a lane resumed in a new worktree made from its own branch on origin, under another local name: that branch is its
+  base, so once pushed it has landed (from the source, not run);
+- a lane merged only into the side branch it started from, such as away-improve's `away/<date>` (from the source, not
+  run).
+
+**The release is not only the coordinator's.** Orca can release a finished worker by itself: its auto-release setting
+is on by default, and an accepted `worker_done` then releases the worker about 2 minutes later unless it is kept open
+(`worker-start --keep-open`, `worker-keep-open`; a start whose receipt says `keepOpenByDefault` is kept open too).
+So do not rely on holding back `worker-release` until after a merge: Orca may have released the worker already.
+
+**What happened on 2026-11-26.** The worktrees of two parked lanes were gone after their workers were released,
+although neither branch was merged; nothing was lost, both branches were on origin. It was recorded as this rule's
+work. What was left on 2026-11-29 does not explain which of the conditions above held, if any: neither head is in the
+main branch, the repo's Git config has no base for either lane, and `workspace cleanup report` keeps only recent runs
+(20 hourly ones then). A condition held that can no longer be read, or this reading misses a path, or something else
+removed them. So never count on an unmerged lane's worktree.
+
+## Parking a lane: the branch on origin is the lane
+Parking is stopping a lane without a merge. **The branch on origin is the lane**; its worktree is only a checkout.
+- **Push everything** first, work in progress too. Nothing you need stays uncommitted or in ignored files, which
+  never reach origin.
+- **Keep the way back**: the branch on origin, its pull request and the issue's Resume note
+  ([parking](../core/issues.md#parking)).
+- **Resume in a new worktree** made from that branch (`--base-branch origin/<branch>`). Its local branch has another
+  name, so the lane pushes with `git push origin HEAD:<branch>`, never forced.
+
+The coordinator's checks and commands are in the `native-orca-lanes` skill, section 7, Parking. A sandboxed lane's
+work is in its own clone, not in its Orca worktree: it resumes with `lane-control lane prepare` again.
+
+## What keeps a matched workspace (so it is not removed at once)
 
 `rows[].evaluation.cause` says why. The ones a lane meets: `rules-off` (no rule is on, lane-control's case to report),
 `project-off` (cleanup off for that project), `not-removable` (a main workspace or folder project: Orca decides this
@@ -72,7 +111,12 @@ before it looks at any rule, so a project with only its main workspace shows not
 `recently-active` (used in the last hour), `agent-running`, `terminal-running`, `uncommitted-changes`,
 `unpushed-commits`, `ignored-files` (files such as `.env`; `node_modules` and build output do not count; the setting is
 "Keep workspaces with ignored files"), `pinned`. So a lane's worker is released and its reviewer stopped before the rule
-can take the worktree. A merged branch is deleted with its workspace; an unmerged one is kept.
+can take the worktree. These keep a workspace whichever rule matched it, with one exception: once HEAD has landed (so
+for every released-workers match) Orca skips the unpushed-commits check, and the place it landed can be one only this
+machine has (the coordinator's local branch, a local base). `ignored-files` keeps one only while "Keep workspaces with
+ignored files" is on (Orca's default). A merged branch is deleted with its workspace. For an unmerged lane count only
+on the branch on origin: on 2026-11-29 neither local branch of the two lanes above was there (what removed them is not
+known).
 
 ## What lane-control does
 
