@@ -150,12 +150,13 @@ You plan, decide and check; lanes do the work, including the waiting.
   `project-off` tell the owner where to turn the rule on; for the others tell the owner too that Orca has not seen the
   merge (the rule reads merge-commit merges from its PR cache) and that the rule "Delete released orchestration worker
   workspaces" is recommended and theirs to turn on. That one does not wait for a merge to the main branch (it asks
-  whether HEAD landed in the workspace's own base, a merged PR or the coordinator's branch), and parked unmerged lanes'
-  worktrees have gone: never count on an unmerged lane's worktree (`native-orca-lanes`, section 7, Parking).
-- Parking (stopping a lane without a merge): the branch on origin is the lane. Orca can release a finished worker by
-  itself, so check that everything is pushed as soon as you decide to park, before you release or stop anything, and
-  resume in a new worktree made from that branch, pushing with `HEAD:<branch>` (`native-orca-lanes`, section 7,
-  Parking).
+  whether HEAD landed in the workspace's own base, a merged PR or the coordinator's branch), and `lane-sweep --apply`
+  removes a parked lane's worktree when its open PR holds its HEAD: never count on an unmerged lane's worktree
+  (`native-orca-lanes`, section 7, Parking).
+- Parking (stopping a lane without a merge): the branch on origin is the lane. Orca's cleanup or `lane-sweep --apply`
+  may remove the worktree, and Orca can release a finished worker by itself, so check that everything is pushed as soon
+  as you decide to park, before you release or stop anything, and resume in a new worktree made from that branch,
+  pushing with `HEAD:<branch>` (`native-orca-lanes`, section 7, Parking).
 - The fallback, right after the merge and the worker release, with no ask when every check passes: `git -C <W> status
   --porcelain --ignored` shows only known build output and the `.beads` link (ignored files such as `.env` stop it:
   `worktree rm` removes them without `--force`), `git fetch origin`, and `git -C <W> merge-base --is-ancestor HEAD

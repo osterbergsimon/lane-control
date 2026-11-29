@@ -2587,15 +2587,18 @@ class ScratchHomeAndMachineConfContentTests(unittest.TestCase):
 
 
 class ParkingTests(unittest.TestCase):
-    """lc-96b, lc-h20: on 2026-11-26 Orca's released-worker rule removed two parked lanes' worktrees although their
-    branches were unmerged, while our texts said an unmerged lane's worktree stays. The rule asks whether HEAD has
-    landed somewhere (the workspace's own base first), never whether the lane merged. So the texts promise no worktree,
-    and say what parking means: the branch on origin is the lane."""
+    """lc-96b, lc-h20: our texts said an unmerged lane's worktree stays. Orca's released-worker rule asks whether HEAD
+    has landed somewhere (the workspace's own base first), never whether the lane merged. And on 2026-11-26 two parked
+    lanes' worktrees went: not by that rule, but by a lane sweep with --apply, which takes a lane whose open PR holds
+    its HEAD. So the texts promise no worktree, name both removers, and say what parking means: the branch on origin
+    is the lane."""
 
     FALSE_CLAIMS = (r"unmerged lane's worktree stays", r"[Oo]rca keeps an unmerged lane's worktree",
                     r"is what keeps an unmerged lane's worktree",
                     r"only once Git finds its HEAD in the default branch or a merged review",
-                    r"(?i)\bbranch, (the )?worktree and (the )?PR stay", r"an unmerged one is kept")
+                    r"(?i)\bbranch, (the )?worktree and (the )?PR stay", r"an unmerged one is kept",
+                    r"parked unmerged lanes' worktrees have gone", r"does not explain",
+                    r"what removed them is not known", r"no automation runs it")
 
     def read(self, *parts):
         return flat(ROOT.joinpath(*parts))
@@ -2647,11 +2650,59 @@ class ParkingTests(unittest.TestCase):
         self.assertGreaterEqual(t.count("section 7, Parking"), 3)  # lost dispatch, the cleanup rule, the park ending
         self.assertIn("Orca can release a finished worker by itself", t)
 
-    def test_the_cleanup_doc_says_what_the_rule_matches_and_what_was_not_explained(self):
+    def test_every_parking_text_names_the_sweep_beside_orca_as_a_remover(self):
+        skill, persona = flat(NATIVE_SKILL), flat(NATIVE / "coordinator.md")
+        issues, how = self.read("core", "issues.md"), self.read("docs", "how-it-fits.md")
+        doc = self.read("docs", "orca-cleanup.md")
+        sections = {
+            "skill, Parking": skill[skill.index("### Parking a lane"):],
+            "skill, the cleanup rule": skill[skill.index("Orca removes the worktree, not you"):
+                                             skill.index("The fallback, right after the merge")],
+            "coordinator, the cleanup rule": persona[persona.index("Orca removes a merged lane's worktree"):
+                                                     persona.index("- Parking (stopping a lane")],
+            "coordinator, Parking": persona[persona.index("- Parking (stopping a lane"):][:500],
+            "issues.md, Parking": issues[issues.index("## Parking"):issues.index("## Daily parked-lane check")],
+            "how-it-fits.md, Cleanup": how[how.index("That second rule does not wait"):][:700],
+            "orca-cleanup.md, Parking": doc[doc.index("## Parking a lane"):
+                                            doc.index("## What keeps a matched workspace")],
+        }
+        for name, section in sections.items():
+            self.assertIn("lane-sweep --apply", section.replace("`", ""), name)
+        for name in ("skill, Parking", "issues.md, Parking", "orca-cleanup.md, Parking"):
+            self.assertRegex(sections[name], r"open (PR|pull request) holds its HEAD", name)
+            self.assertIn("ignored files", sections[name], name)
+
+    def test_the_sweeps_removal_rule_in_the_texts_is_the_scripts_own(self):
+        sweep = (ROOT / "core" / "scripts" / "lane-sweep").read_text()
+        self.assertIn('opened.get("headRefOid") == head and not dirty and is_quiet and not agent', sweep)
+        self.assertIn('git(path, "status", "--porcelain", "--untracked-files=normal")', sweep)  # no --ignored
+        self.assertIn('"--delete-branch"', sweep)
+
+    def test_how_it_fits_says_which_automation_never_applies(self):
+        t = self.read("docs", "how-it-fits.md")
+        self.assertIn("The `lane sweep` automation that machine setup makes only reports", t)
+        self.assertIn("an automation made by hand can run `--apply`", t)
+        self.assertIn("With `--apply` it also removes", t)
+
+    def test_the_cleanup_doc_says_what_the_rule_matches_and_what_removed_the_lanes(self):
         t = self.read("docs", "orca-cleanup.md")
         for needle in ("1.4.274", "the workspace's own base", "coordinator's branch", "no commits of its own",
-                       "skips the unpushed-commits check", "2026-11-26", "does not explain"):
+                       "skips the unpushed-commits check"):
             self.assertIn(needle, t, needle)
+        self.assertIn("never count on an unmerged lane's worktree", t.lower())
+        happened = t[t.index("**What happened on 2026-11-26.**"):t.index("## Parking a lane")]
+        for needle in ("It was not this rule", "lane sweep with `--apply`", "`PR-REMOVED`",
+                       "Nothing we have shows this rule removing an unmerged lane"):
+            self.assertIn(needle, happened, needle)
+        self.assertNotIn("Git config", happened)  # deleting a branch drops its config: that proved nothing
+
+    def test_the_away_watchdog_route_parks_and_resumes_as_the_skill_says(self):
+        t = flat(ROOT / "orchestrators" / "native-orca" / "skills" / "away-improve" / "SKILL.md")
+        route = t[t.index("**A deadline**"):t.index("## 1b.")]
+        self.assertGreaterEqual(route.count("`native-orca-lanes`, section 7, Parking"), 2)
+        self.assertIn("When that worktree is gone", route)
+        self.assertIn("in a new worktree from the branch on origin", route)
+        self.assertLess(route.index("make the push check"), route.index("--close parked"))
 
     def test_a_lane_that_stops_pushes_its_work_first(self):
         t = flat(NATIVE_BRIEF)

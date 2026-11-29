@@ -258,9 +258,10 @@ lane's worktree, `evaluation.reason` and `evaluation.cause`), not the project's 
   (it reads merge-commit merges from its own PR cache, which the app refreshes). The rule "Delete released
   orchestration worker workspaces" in the same Cleanup rules list can take such a lane without that cache. It is
   recommended: lanes run as supervised workers. It does not wait for a merge to the main branch: it takes a released
-  worker's workspace once its HEAD has landed in the workspace's own base, a merged PR or the coordinator's branch, and
-  parked unmerged lanes' worktrees have gone, so never count on an unmerged lane's worktree (Parking, below). Setup
-  reports it (project-setup's `orca cleanup workers` line); turning it on is still the owner's.
+  worker's workspace once its HEAD has landed in the workspace's own base, a merged PR or the coordinator's branch.
+  And `lane-sweep --apply` removes a parked lane's worktree when its open PR holds its HEAD. So never count on an
+  unmerged lane's worktree (Parking, below). Setup reports the rule (project-setup's `orca cleanup workers` line);
+  turning it on is still the owner's.
 
 The fallback, right after the merge and the worker release, with no ask when every check passes. Before any
 command that closes or removes: `git -C <W> status --porcelain --ignored` shows only known build output and the
@@ -284,7 +285,9 @@ Parking is stopping a lane without a merge: a review that did not pass, budget, 
 **The branch on origin is the lane.** Its worktree is only a checkout: never count on an unmerged lane's worktree.
 Orca can release a finished worker by itself (auto-release, on by default: about 2 minutes after an accepted
 `worker_done`, unless kept open), and its released-workers rule does not wait for a merge, so do not rely on holding
-back `worker-release` (lane-control's `docs/orca-cleanup.md`).
+back `worker-release`. And `lane-sweep --apply` needs no release: by design it removes a lane whose open PR holds its
+HEAD once it is clean, quiet for 30 minutes and no agent runs in it, ignored files included (lane-control's
+`docs/orca-cleanup.md`).
 
 1. Everything is pushed. Check at once, before you release or stop anything (`<W>` the lane's worktree): `git -C <W>
    status --porcelain --ignored` shows no uncommitted work and nothing you need among the ignored files (ignored files

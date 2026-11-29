@@ -84,15 +84,27 @@ is on by default, and an accepted `worker_done` then releases the worker about 2
 (`worker-start --keep-open`, `worker-keep-open`; a start whose receipt says `keepOpenByDefault` is kept open too).
 So do not rely on holding back `worker-release` until after a merge: Orca may have released the worker already.
 
-**What happened on 2026-11-26.** The worktrees of two parked lanes were gone after their workers were released,
-although neither branch was merged; nothing was lost, both branches were on origin. It was recorded as this rule's
-work. What was left on 2026-11-29 does not explain which of the conditions above held, if any: neither head is in the
-main branch, the repo's Git config has no base for either lane, and `workspace cleanup report` keeps only recent runs
-(20 hourly ones then). A condition held that can no longer be read, or this reading misses a path, or something else
-removed them. So never count on an unmerged lane's worktree.
+**What happened on 2026-11-26.** The worktrees of two parked lanes were gone although neither branch was merged;
+nothing was lost, both branches were on origin. It was first laid to this rule. It was not this rule: a lane sweep with
+`--apply`, run by an automation on that machine, removed both and logged them as `PR-REMOVED` (open pull request,
+pushed and clean). Each lane's HEAD was then its open pull request's head, and removing such a lane is what the sweep
+is designed to do ([parking](#parking-a-lane-the-branch-on-origin-is-the-lane)). That sweep was an older hand-made
+script with the same open-PR rule as lane-control's `lane-sweep --apply`. Nothing we have shows this rule removing an
+unmerged lane; what it can match, above, is read from the source. The sweep removes some unmerged lanes and this rule
+can match others, so never count on an unmerged lane's worktree.
 
 ## Parking a lane: the branch on origin is the lane
 Parking is stopping a lane without a merge. **The branch on origin is the lane**; its worktree is only a checkout.
+Two things can remove it:
+- **Orca's cleanup rules**, as above.
+- **`lane-sweep --apply`**, by design (owner, 2026-11-19; [reliability, entry 30](../core/reliability.md)): it removes a
+  lane whose open pull request holds its HEAD (the PR's head is exactly HEAD) once `git status` is clean, no terminal
+  has printed for 30 minutes and no agent runs in it. It asks for no release and no merge. It does not look at ignored
+  files, so they go with the worktree, and it deletes the local branch (`--delete-branch`); the pull request and the
+  branch on origin stay. A path listed in `lane-sweep.hold` is skipped. The sweep automation that machine setup makes
+  only reports; a person, or an automation made by hand, runs `--apply`.
+
+So, when you park:
 - **Push everything** first, work in progress too. Nothing you need stays uncommitted or in ignored files, which
   never reach origin.
 - **Keep the way back**: the branch on origin, its pull request and the issue's Resume note
@@ -115,8 +127,7 @@ can take the worktree. These keep a workspace whichever rule matched it, with on
 for every released-workers match) Orca skips the unpushed-commits check, and the place it landed can be one only this
 machine has (the coordinator's local branch, a local base). `ignored-files` keeps one only while "Keep workspaces with
 ignored files" is on (Orca's default). A merged branch is deleted with its workspace. For an unmerged lane count only
-on the branch on origin: on 2026-11-29 neither local branch of the two lanes above was there (what removed them is not
-known).
+on the branch on origin.
 
 ## What lane-control does
 
