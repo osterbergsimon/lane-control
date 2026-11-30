@@ -1445,7 +1445,8 @@ class AwayDenyTests(HomeTest):
         self.settings.parent.mkdir(parents=True, exist_ok=True)
         self.settings.write_text(json.dumps(obj, indent=2) + "\n")
 
-    OURS = ["Bash(gh pr merge:*)", "Bash(git push origin develop:*)", "Bash(git push origin HEAD:develop:*)",
+    # pushes only: a merge is judged by the guard hook beside them (tests/test_claude_away_guard.py, lc-ljsz)
+    OURS = ["Bash(git push origin develop:*)", "Bash(git push origin HEAD:develop:*)",
             "Bash(git push origin HEAD:refs/heads/develop:*)"]
 
     def test_denies_added_and_removed_exactly(self):
@@ -1476,7 +1477,7 @@ class AwayDenyTests(HomeTest):
     def test_existing_denies_untouched(self):
         self.write({"permissions": {"deny": ["Bash(rm:*)", "Bash(gh pr merge:*)"]}})
         self.a.install_away_denies(self.checkout, "develop")
-        self.assertEqual(self.data()["permissions"]["deny"], ["Bash(rm:*)", "Bash(gh pr merge:*)", *self.OURS[1:]])
+        self.assertEqual(self.data()["permissions"]["deny"], ["Bash(rm:*)", "Bash(gh pr merge:*)", *self.OURS])
         self.a.remove_away_denies(self.checkout)
         # the owner's own entries stay, including the one that was theirs before ours
         self.assertEqual(self.data(), {"permissions": {"deny": ["Bash(rm:*)", "Bash(gh pr merge:*)"]}})
@@ -1522,10 +1523,11 @@ class AwayDenyTests(HomeTest):
     def test_the_beads_backup_is_not_blocked_but_an_integration_push_is(self):
         rules = self.a.away_deny_rules("main")
         for ok in ("git -C /srv/proj-beads push", "git push", "bd dolt push", "cd ../proj-beads && git push && bd dolt push",
-                   "git -C ../proj-beads push origin main", "git push origin feature-x", "gh pr view 3"):
+                   "git -C ../proj-beads push origin main", "git push origin feature-x", "gh pr view 3",
+                   "gh pr merge 5 --merge"):  # a merge is the guard hook's to judge, not a rule's
             self.assertFalse(self.blocked(rules, ok), ok)
         for bad in ("git push origin main", "git push origin HEAD:main", "git push origin HEAD:refs/heads/main",
-                    "gh pr merge 5 --merge", "cd /x && git push origin main"):
+                    "cd /x && git push origin main"):
             self.assertTrue(self.blocked(rules, bad), bad)
         # the recorded gaps (claude/record.md, the skill): a prefix rule gets past `-C`, other refspecs and `-f`, and it
         # cannot tell the beads repo's `main` from the project's, which is why the persona pushes it with `git -C`

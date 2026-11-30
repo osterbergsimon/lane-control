@@ -67,6 +67,18 @@ Adapter: `adapter.py`. Orca agent id `claude`; Orca passes `--model` and `--effo
   own beads backup is never blocked: it runs `git -C <beads-repo> push` (the `-C` form matches none of them), and a
   rule cannot tell the beads repo from the project's. `away-merge` needs no allow rule under `bypassPermissions`;
   under `auto` or `default` a prompt for it may stall a cycle while the owner is away.
+- 2026-11-30 queued work merges on its own target (lc-ljsz): `Bash(gh pr merge:*)` is gone (an older period's is taken
+  out at `--continue`), so a lane running or queued when the ratchet started merges into main as usual. In its place a
+  PreToolUse hook on Bash, `away-merge-guard.py` beside this file, installed and removed with the push rules (which
+  stay, as above): for a `gh pr merge <number>` it asks `gh pr view <n> --json baseRefName,headRefName` (in the
+  directory the command runs in, or with its `-R`) and exits 2, which blocks the call and shows the reason, when the
+  base is `away/*` (away-merge's) or the head is (the summary PR, the owner's). It fails closed when it cannot tell: a
+  PR named by branch or URL, an option it does not know, a merge it cannot read (a command substitution, `bash -c`,
+  `eval`, `xargs`, a gh alias), a `cd` to a variable, gh failing or giving no base and head, a hook call it cannot
+  read, or an error of its own. The installed command is `<path> || exit 2`: a guard that cannot start blocks every
+  Bash call, loudly. A hook, not a rule: a rule matches only the command's text. Commands naming no gh and no merge
+  cost nothing (no gh call). Still a backstop, not a wall: `gh api` with a query from a file, another tool's merge,
+  and a maintenance item's PR (base main, so it looks like queued work) get past it.
 
 ## Retest when
 - Claude Code changes its hook events or its transcript folder layout.

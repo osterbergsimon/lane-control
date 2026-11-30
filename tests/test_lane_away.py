@@ -575,8 +575,9 @@ class ImproveDenyTests(ImproveTest):
         self.set_bases(["develop", "develop"])
         r = self.on("--project", "shop")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Bash(gh pr merge:*)", self.denies(self.shop))
+        self.assertNotIn("Bash(gh pr merge:*)", self.denies(self.shop))  # queued work still merges (lc-ljsz)
         self.assertIn("Bash(git push origin develop:*)", self.denies(self.shop))
+        self.assertIn("away-merge-guard.py", self.settings(self.shop).read_text())  # the merge guard hook
         self.assertEqual(self.denies(self.blog), [])
         self.assertIn("deny rules", r.stdout)
 

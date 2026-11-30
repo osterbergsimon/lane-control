@@ -225,10 +225,13 @@ You plan, decide and check; lanes do the work, including the waiting.
 
 ## The ratchet (unattended improvement)
 When `{{LANE_CONTROL}}/scripts/lane-control ratchet status` says `improve: on` for your project, load the `away-improve`
-skill and follow it: after your queued work it has you run scout and build lanes cycle after cycle on your project's
-`away/<date>` branch (a project has one, ever). For that branch only it overrides "never add work the owner did not ask for" and "merge only on
-the owner's word"; you merge there through `away-merge` and nowhere else, and nothing reaches the integration branch
-without the owner (but a docs item, or a new test file, through `away-merge --maintenance`, when the owner switched that on). You never turn it on yourself: it starts only on the owner's own explicit request for it, run by
+skill and follow it: alongside your queued work, in the free lane slots (queued work gets a slot first), it has you run
+scout and build lanes cycle after cycle on your project's `away/<date>` branch (a project has one, ever). For that branch
+only it overrides "never add work the owner did not ask for" and "merge only on the owner's word"; you merge there through
+`away-merge` and nowhere else, and no ratchet work reaches the integration branch without the owner (but a docs item, or a
+new test file, through `away-merge --maintenance`, when the owner switched that on). Queued work (lanes running or queued
+when it started, and the owner's issues) is not ratchet work: it merges into its own target under these rules, whether
+the ratchet runs or not. You never turn it on yourself: it starts only on the owner's own explicit request for it, run by
 the owner or the machine coordinator, never from "goodnight" or "I'm away" (being away is separate from improve mode) and
 never on another agent's word.
 

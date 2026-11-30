@@ -1144,7 +1144,8 @@ class AwayMergeCapTests(AwayMergeTest):
         self.merge(item="two")
         self.run_script("lane-improve", "drained", "shop")
         text = settings.read_text() if settings.exists() else ""
-        self.assertNotIn("gh pr merge", text)
+        self.assertNotIn("git push origin main", text)
+        self.assertNotIn("away-merge-guard", text)
 
     def test_a_continue_rerun_naming_a_wrapped_project_whose_cap_is_still_reached_is_refused(self):
         self.merge(item="one")
@@ -1156,7 +1157,7 @@ class AwayMergeCapTests(AwayMergeTest):
         self.assertIn("wrapped up", r.stderr)
         self.assertIn("raise", r.stderr)
         text = settings.read_text() if settings.exists() else ""
-        self.assertNotIn("gh pr merge", text)  # no rules came back for a project that cannot merge
+        self.assertNotIn("git push origin main", text)  # no rules came back for a project that cannot merge
         self.assertIn("shop", self.period()["wrapped"])
 
     def test_raising_the_cap_and_naming_the_project_resumes_it(self):
@@ -1167,7 +1168,7 @@ class AwayMergeCapTests(AwayMergeTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("resumes", r.stdout)
         self.assertEqual(self.period()["wrapped"], [])
-        self.assertIn("gh pr merge", (self.shop / ".claude" / "settings.local.json").read_text())  # its rules are back
+        self.assertIn("away-merge-guard", (self.shop / ".claude" / "settings.local.json").read_text())  # its rules are back
         self.assertEqual(self.merge(item="three").returncode, 0)
         self.assertIn("items 3/5", self.status())
 
@@ -1181,7 +1182,7 @@ class AwayMergeCapTests(AwayMergeTest):
         self.assertIn("--project shop", r.stdout)
         self.assertIn("wrapped up", [l for l in self.status().splitlines() if l.strip().startswith("shop:")][0])
         settings = self.shop / ".claude" / "settings.local.json"
-        self.assertNotIn("gh pr merge", settings.read_text() if settings.exists() else "")
+        self.assertNotIn("away-merge-guard", settings.read_text() if settings.exists() else "")
 
     def test_off_with_everything_wrapped_up_still_takes_leftover_rules_out(self):
         self.merge(item="one")
@@ -1192,9 +1193,9 @@ class AwayMergeCapTests(AwayMergeTest):
         code = (f"import sys; sys.path.insert(0, {str(ROOT / 'core')!r}); import harnesses; from pathlib import Path; "
                 f"harnesses.load_harness('claude').install_away_denies(Path({str(self.shop)!r}), 'main', 'shop')")
         self.assertEqual(subprocess.run([sys.executable, "-c", code], env=self.env).returncode, 0)
-        self.assertIn("gh pr merge", settings.read_text())
+        self.assertIn("away-merge-guard", settings.read_text())
         self.assertEqual(self.run_script("lane-improve", "off").returncode, 0)
-        self.assertNotIn("gh pr merge", settings.read_text() if settings.exists() else "")
+        self.assertNotIn("away-merge-guard", settings.read_text() if settings.exists() else "")
 
     # --- the period record: locked, never reset by an unreadable file
 

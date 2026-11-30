@@ -12,12 +12,14 @@ new one.
 
 ## What it does
 
-- After its queued work is done, a coordinator keeps starting lanes: a scout lane proposes ideas (fixes, research, new
-  features, anything it judges better for the product), a build lane builds one, a reviewer on a different model
-  reviews it, and the coordinator merges it into the project's away branch with `away-merge`.
+- Alongside its queued work, in free lane slots (queued work gets a slot first), a coordinator keeps starting lanes: a
+  scout lane proposes ideas (fixes, research, new features, anything it judges better for the product), a build lane
+  builds one, a reviewer on a different model reviews it, and the coordinator merges it into the project's away branch
+  with `away-merge`. Queued work (lanes running or queued when the ratchet starts, and your issues) is not ratchet work:
+  it merges into its own target branch under the project's usual rules, ratchet on or off.
 - Everything lands on `away/<YYYY-MM-DD>`, cut from the project's integration branch (main or develop) plus one start
-  commit, `away: start <date>`, that is empty (it adds no file). Nothing reaches the integration branch without your word,
-  unless you switch on maintenance merges for docs (and, if you name them, new test files; below).
+  commit, `away: start <date>`, that is empty (it adds no file). No ratchet work reaches the integration branch without
+  your word, unless you switch on maintenance merges for docs (and, if you name them, new test files; below).
 - A project has **one away branch, ever**. A second period continues the same branch; there is never a pile of
   unrelated ones.
 - There is no log file on the branch. Each item's log entry (what, why, what it builds on, existing work checked, how to
@@ -136,7 +138,7 @@ that turn green, so `tests` is off unless you name it.
   kind (`docs/`, `tests/`, `test/`) or name `README.md` or `CHANGELOG.md`: `**`, `**/*.md` or `core/**` is refused when it is
   read, and so is every maintenance merge until it is fixed.
 - **One route.** The coordinator merges it with `away-merge --maintenance --project <name> --pr <n> --item "<title>"`, never
-  by hand: the deny rules and the OpenCode guard still block every other merge and push to the integration branch. Every check
+  by hand: the guards still block a merge into or from the away branch and a push to the integration branch. Every check
   of an away merge holds (the review comment for the exact head, the entry, the secret and private-name scans, your deny
   paths, the caps, your gate hooks), with the integration branch as the base and CI green on the head (no
   `--local-suite-ok`). It also reads the files at the head sha from GitHub (the compare of the integration branch with the
@@ -288,9 +290,11 @@ Be clear about what is enforced and what is a backstop.
   when under 4 letters or on the common-word list (`root`, `main`, `nixos`...; the merge says so); camelCase spellings
   of a name are not caught; and your deny paths. It merges pinned to the head it checked.
 - **Deny rules are a backstop, not a wall.** A Claude coordinator's session gets deny rules (uncommitted, in the
-  checkout's `settings.local.json`) for merging a PR and for pushing to the integration branch; an OpenCode coordinator
-  gets a guard plugin that refuses the same in its shell tool. Both read the command text, so other routes past them
-  exist (`git -C <repo> push`, a script that pushes, a lane's own shell, which has no rules at all). The real guards are
+  checkout's `settings.local.json`) for pushing to the integration branch, and a hook that refuses merging a PR into or
+  from an `away/*` branch (it asks gh; a merge it cannot place is refused too), so queued work still merges into main as
+  usual; an OpenCode coordinator gets a guard plugin that refuses the same in its shell tool. Both read the command text,
+  so other routes past them exist (`git -C <repo> push`, a script that pushes, a lane's own shell, which has no rules at
+  all, and a maintenance item's PR, whose base is main). The real guards are
   `away-merge`, the persona's rule and branch protection where the repo has it. Turn on branch protection on your
   integration branches before you rely on this. lane-control's own main and the integration branches of the owner's own
   projects now require a PR for everyone, admins included (set by the owner on 2026-11-23); `lane-control project setup`

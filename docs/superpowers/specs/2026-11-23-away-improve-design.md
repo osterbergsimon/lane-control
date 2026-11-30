@@ -289,3 +289,27 @@ On the owner's ask, a period may take maintenance merges (`on --maintenance [doc
 branch through `away-merge --maintenance`, and the away branch then takes the integration branch in. This changes "Nothing
 reaches the integration branch without the owner's word" for those items only, when the owner switched it on; the design is
 `2026-11-27-ratchet-maintenance-merges-design.md`.
+
+## Queued work merges on its own target (2026-11-30, RAT-3; lc-ljsz)
+
+Owner, 2026-11-30: "if lanes are already running when starting ratchet, or we have other work queued up, that should be
+allowed to merge on its target branch. ratchet is to keep finding things to do while i am away, and building them, not
+interfering with queued work." This amends "it finishes queued work first", "Permission rules back up away-merge" and
+"No merge to the integration branch" above:
+- **Queued work** (lanes running or queued when the ratchet starts, and the owner's issues) merges into its own target
+  branch under the project's usual merge rules (the owner's word for that lane, the gate, a pinned merge), ratchet on or off.
+- **Only ratchet work is restricted:** a PR into an `away/*` branch merges only through `away-merge`; the summary PR (head
+  `away/*`) is never merged by an agent; a ratchet build lane's PR never reaches the integration branch, except a
+  maintenance item through `away-merge --maintenance`.
+- **The ratchet runs alongside queued work,** in free lane slots (`lane-room`); queued work gets a slot first. The coordinator
+  no longer waits for the queue to empty before a cycle.
+- **The guards narrow to match.** The blanket `Bash(gh pr merge:*)` deny rule is gone. A Claude coordinator gets a PreToolUse
+  hook on Bash (`core/harnesses/claude/away-merge-guard.py`, installed and removed with the push rules, which stay): it asks
+  gh for the base and head of a `gh pr merge <number>` and refuses it only when either is an `away/*` branch. It fails closed
+  when it cannot tell: a PR named by branch or URL, an option it does not know, a merge it cannot read (a command
+  substitution, `bash -c`, `eval`, `xargs`, a gh alias), a repository it cannot place, gh failing or answering without both
+  branches, or an error of its own; its installed command adds `|| exit 2`, so a guard that cannot start blocks too. A hook,
+  not a rule, because a permission rule matches only the command's text and cannot tell a PR into `main` from one into
+  `away/*`. OpenCode's `lane-away-guard.js` makes the same call. Both stay a backstop, not a wall: away-merge, the persona rule
+  and branch protection are the real guards. One gap is stated, not closed: a maintenance item's PR has the integration
+  branch as its base, so the guards cannot tell it from queued work; the skill's rule (`away-merge --maintenance` only) holds it.

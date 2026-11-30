@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_claude_away_guard import GH_STUB  # noqa: E402
 from test_harnesses import HARNESSES, NODE, HomeTest, clean_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,6 +62,16 @@ class GuardTests(HomeTest):
         self.copy = self.t / "lane-away-guard.mjs"  # .mjs so node loads it as a module; the shipped bytes
         if GUARD.exists():
             self.copy.write_bytes(GUARD.read_bytes())
+        # gh is a stub (tests/test_claude_away_guard.py): `pr view N --json ...` from prs.json; no PR there by default, so
+        # a merge it is asked about cannot be placed and is refused
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        (self.bin / "gh").write_text(GH_STUB)
+        (self.bin / "gh").chmod(0o755)
+        self.prs = self.t / "prs.json"
+        self.prs.write_text("{}")
+        self.gh_log = self.t / "gh.log"
+        self.gh_log.write_text("")
 
     GOOD = {"started": "2026-11-23T10:00:00+00:00", "end": "until-back", "limits": "", "deny_paths": [],
             "projects": "all", "unmetered": False, "branches": {"shop": "away/2026-11-23"}, "integration": {"shop": "main"}}
@@ -76,7 +87,8 @@ class GuardTests(HomeTest):
 
     def run_guard(self, events, role="coordinator", cwd=None, **env):
         e = clean_env(**{**testhome.env_for(self.home), "LANE_IMPROVE_FILE": str(self.improve),
-                         "XDG_STATE_HOME": str(self.t / "state"), **env})
+                         "XDG_STATE_HOME": str(self.t / "state"), "PATH": f"{self.bin}:{os.environ['PATH']}",
+                         "GH_FAKE_PRS": str(self.prs), "GH_FAKE_LOG": str(self.gh_log), **env})
         if role:
             e["LANE_ROLE"] = role
         r = subprocess.run([NODE, str(self.driver), str(self.copy), json.dumps(events)], capture_output=True, text=True,
@@ -133,13 +145,54 @@ class GuardTests(HomeTest):
         self.assertEqual([c for c, g in zip(cmds, got) if g != "refused"], [])
         msg = out["results"][0]["message"]
         self.assertIn("away-merge", msg)
-        self.assertIn("away-improve", msg)
+        self.assertIn("ratchet is on", msg)
 
     def test_allowed_commands_while_improve_is_on(self):
         self.on()
         cmds = self.fill(self.ALLOWED)
         got, _, _ = self.verdicts(cmds)
         self.assertEqual([c for c, g in zip(cmds, got) if g != "ok"], [])
+
+    PRS = {"7": {"baseRefName": "main", "headRefName": "osterberg/rat-9"},
+           "8": {"baseRefName": "away/2026-11-23", "headRefName": "osterberg/away-item"},
+           "9": {"baseRefName": "main", "headRefName": "away/2026-11-23"},
+           "10": "garbage", "12": {"baseRefName": "", "headRefName": "x"}}
+
+    def gh_calls(self):
+        return [json.loads(line) for line in self.gh_log.read_text().splitlines()]
+
+    def test_queued_work_merges_into_its_own_target_and_ratchet_work_is_refused(self):  # lc-ljsz
+        self.on()
+        self.prs.write_text(json.dumps(self.PRS))
+        other = self.t / "code" / "other"
+        other.mkdir()
+        cmds = ["gh pr merge 7 --merge --match-head-commit 0123abcd", "gh pr merge 7 --merge --match-head-commit=0123abcd -d",
+                "gh -R o/shop pr merge 7 --merge", f"cd {other} && gh pr merge 7", "timeout 60 gh pr merge 7",
+                "gh pr merge 8 --merge", "gh pr merge 9 --merge", "gh pr merge 404", "gh pr merge 10", "gh pr merge 12",
+                "gh pr merge 7 && gh pr merge 8"]
+        got, out, _ = self.verdicts(cmds)
+        self.assertEqual(got, ["ok"] * 5 + ["refused"] * 6)
+        msgs = [r.get("message", "") for r in out["results"]]
+        self.assertIn("away/2026-11-23, an away branch", msgs[5])
+        self.assertIn("summary PR", msgs[6])
+        self.assertIn("cannot tell", msgs[7])
+        self.assertIn("Queued work", msgs[5])
+        calls = self.gh_calls()
+        self.assertEqual(calls[0]["argv"][:3], ["pr", "view", "7"])
+        self.assertEqual(calls[0]["cwd"], str(self.checkout))
+        self.assertEqual(calls[3]["cwd"], str(other))
+
+    def test_a_merge_it_cannot_tell_is_refused_without_asking_gh(self):
+        self.on()
+        self.prs.write_text(json.dumps(self.PRS))
+        cmds = ["gh pr merge osterberg/rat-9", "gh pr merge https://github.com/o/shop/pull/7", "gh pr merge --merge",
+                "gh pr merge 7 8", "gh pr merge 7 --frobnicate", "gh pr merge '#7'", 'gh pr merge "$N"', "gh pr merge 07",
+                "gh pr merge 7 --match-head-commit", 'cd "$SOMEWHERE" && gh pr merge 7', "gh pr merge $(cat n)",
+                "gh alias set m 'pr merge'", "gh api -X PUT repos/o/r/pulls/7/merge", "GH=gh; $GH pr merge 7",
+                "$(echo gh) pr merge 7"]
+        got, _, _ = self.verdicts(cmds)
+        self.assertEqual([c for c, g in zip(cmds, got) if g != "refused"], [])
+        self.assertEqual(self.gh_calls(), [])
 
     def test_the_beads_backup_is_allowed_and_a_push_to_the_integration_branch_is_refused(self):
         self.on()

@@ -1,9 +1,13 @@
 // lane-away-guard.js: lane-control's OpenCode v2 plugin for away-improve mode (core/harnesses/opencode/). Installed in
 // OpenCode's plugin folder beside lane-persona.js by the opencode harness adapter (install_away_guard). It is the
-// OpenCode half of the deny rules Claude coordinators get: while improve mode is on for the project, the coordinator's
-// shell tool refuses `gh pr merge` (and a gh api call that merges), and a git push to the project's integration
-// branch, and the refusal says to use away-merge. It is a backstop, not a wall: it reads the command text, so a
-// determined agent has other routes; the real guards are away-merge, the persona rule and branch protection.
+// OpenCode half of the guards Claude coordinators get: while improve mode is on for the project, the coordinator's
+// shell tool refuses a merge of ratchet work and a git push to the project's integration branch, and the refusal says
+// to use away-merge. Queued work merges into its own target as usual (lc-ljsz): a `gh pr merge <number>` runs when gh
+// says the PR's base and head are not away/* branches (into away/*: away-merge's; head away/*: the summary PR, the
+// owner's). It fails closed when it cannot tell: a PR named by branch or URL, an option it does not know, a repository
+// it cannot place, gh failing or giving no base and head. A gh api call that merges and a gh alias naming a merge are
+// refused. It is a backstop, not a wall: it reads the command text, so a determined agent has other routes; the real
+// guards are away-merge, the persona rule and branch protection.
 //
 // OpenCode 2.2.1 plugin API (probed live): a default export { id, setup }; setup(ctx) registers
 // ctx.tool.hook("execute.before", fn); fn(event) runs before every tool call, event = { tool, sessionID, input, ... },
@@ -23,6 +27,7 @@
 // repository and is never blocked. An explicit push to the integration branch is refused in the project's checkout or
 // when the repository cannot be told; a bare push (no refspec, --all, HEAD) only in the project's checkout, where
 // the persona keeps the integration branch checked out. A dry run is never refused.
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -310,16 +315,72 @@ function checkPush(args, repo, root, integration) {
   return null;
 }
 
-function checkGh(words) {
+// `gh pr merge` options (gh 2.x); any other is odd argv and refused
+const MERGE_BOOL = new Set(["-m", "--merge", "-s", "--squash", "-r", "--rebase", "-d", "--delete-branch", "--auto", "--admin", "--disable-auto"]);
+const MERGE_VALUE = new Set(["-R", "--repo", "-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email", "--match-head-commit"]);
+const PR_NUMBER = /^[1-9][0-9]{0,9}$/;
+
+/** [base, head] of PR n from gh, or a string saying why it cannot be told. */
+function prBranches(n, repo, dir) {
+  const args = ["pr", "view", n, "--json", "baseRefName,headRefName", ...(repo ? ["-R", repo] : [])];
+  let r;
+  try {
+    r = spawnSync("gh", args, { cwd: dir.p !== null && existsSync(dir.p) ? dir.p : undefined, encoding: "utf8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"] });
+  } catch (e) {
+    return `gh did not run (${e})`;
+  }
+  if (r.error) return `gh did not run (${r.error.code ?? r.error})`;
+  if (r.status !== 0) return `gh says ${(String(r.stderr ?? "").trim().split("\n")[0] || `exit ${r.status}`).slice(0, 200)}`;
+  try {
+    const d = JSON.parse(r.stdout);
+    if (isStr(d?.baseRefName) && d.baseRefName && isStr(d?.headRefName) && d.headRefName) return [d.baseRefName, d.headRefName];
+  } catch {
+    // below
+  }
+  return "gh gave no base and head";
+}
+
+/** `gh pr merge` (args after `gh`): the refusal text unless gh says the PR's base and head are not away/* branches. */
+function checkMerge(args, dir) {
+  const pos = [];
+  let repo = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    const eq = a.indexOf("=");
+    if (MERGE_BOOL.has(a)) continue;
+    if (MERGE_VALUE.has(a)) {
+      if (i + 1 >= args.length) return `a gh pr merge whose \`${a}\` has no value (it cannot tell)`;
+      if (a === "-R" || a === "--repo") repo = args[i + 1];
+      i++;
+    } else if (a.startsWith("--") && eq > 0 && MERGE_VALUE.has(a.slice(0, eq))) {
+      if (a.slice(0, eq) === "--repo") repo = a.slice(eq + 1);
+    } else if (a.startsWith("-")) return `a gh pr merge with an option it does not know (\`${a}\`)`;
+    else pos.push(a);
+  }
+  if (pos[0] !== "pr" || pos[1] !== "merge") return "a gh command line it cannot read";
+  const sel = pos.slice(2);
+  if (sel.length !== 1 || !PR_NUMBER.test(sel[0])) return "a gh pr merge that does not name the PR by its number";
+  const n = sel[0];
+  if (repo === null && dir.p === null) return "a gh pr merge in a repository it cannot tell (pass -R <owner/repo>)";
+  const got = prBranches(n, repo, dir);
+  if (typeof got === "string") return `a merge of PR #${n} (it cannot tell where it goes: ${got})`;
+  const [base, head] = got;
+  if (base.startsWith("away/")) return `a merge of PR #${n} into ${base}, an away branch (it merges only through away-merge)`;
+  if (head.startsWith("away/")) return `a merge of PR #${n}, the summary PR of ${head} (only the owner merges it)`;
+  return null;
+}
+
+function checkGh(words, dir) {
   const pos = [];
   for (let i = 1; i < words.length; i++) {
     const w = words[i];
     if (w === "-R" || w === "--repo" || w === "--hostname") i++;
     else if (!w.startsWith("-")) pos.push(w);
   }
-  if (pos[0] === "pr" && pos[1] === "merge") return "gh pr merge";
+  if (pos[0] === "pr" && pos[1] === "merge") return checkMerge(words.slice(1), dir);
   if (pos[0] === "api" && words.some((w) => /\/pulls?\/[^/\s]+\/merge\b|mergePullRequest|enablePullRequestAutoMerge/.test(w)))
     return "a gh api call that merges a PR";
+  if (pos[0] === "alias" && words.some((w) => /merge/i.test(w))) return "a gh alias that merges";
   return null;
 }
 
@@ -335,13 +396,14 @@ function checkSegment(words0, dirRef, root, integration, depth) {
   }
   if (!words.length) return null;
   const name = basename(words[0]);
+  if (name.includes("$") && words.some((w) => /merge/i.test(w))) return "a merge run through a command it cannot tell";
   if (name === "cd" || name === "pushd") {
     const args = words.slice(1).filter((a) => !/^-[LPe@]*$/.test(a) || a === "-");
     dirRef.dir = cdTo(dirRef.dir, args[0]);
     return null;
   }
   if (name === "popd") { dirRef.dir = { p: null }; return null; }
-  if (name === "gh") return checkGh(words);
+  if (name === "gh") return checkGh(words, dirRef.dir);
   if (SHELLS.has(name) || name === "eval") {
     const script = name === "eval" ? words.slice(1).join(" ") : (() => {
       const k = words.findIndex((w, i) => i > 0 && /^-[a-z]*c[a-z]*$/.test(w));
@@ -386,16 +448,20 @@ function analyze(text, start, root, integration, depth = 0) {
 }
 
 function refusal(what, integration, project) {
-  return `away-improve mode is on for this project, so ${what} is refused here. Merges into the away branch go only ` +
-    `through away-merge (core/scripts/away-merge --project ${project ?? "<project>"} --pr <n> --item "<title>"), run by ` +
-    `you the coordinator after the review comment; nothing is merged into or pushed to ${integration} by hand while the ` +
-    `owner is away (a docs or tests item reaches it only through away-merge --maintenance, when the owner switched ` +
-    "maintenance merges on). If away-merge refuses, fix what it names; do not go around it.";
+  return `The ratchet is on for this project, so ${what} is refused here. Queued work (lanes running or queued when the ` +
+    `ratchet started, the owner's issues) merges into its own target as usual: \`gh pr merge <number> --merge ` +
+    `--match-head-commit <full head sha>\` as a plain command of its own, in the project's checkout. Ratchet work merges ` +
+    `only through away-merge (core/scripts/away-merge --project ${project ?? "<project>"} --pr <n> --item "<title>"), run ` +
+    `by you the coordinator after the review comment, into the away branch; it never reaches ${integration} by hand (a ` +
+    "docs or tests item only through away-merge --maintenance, when the owner switched maintenance merges on), the " +
+    `summary PR is the owner's to merge, and nothing is pushed to ${integration}. If away-merge refuses, fix what it ` +
+    "names; do not go around it.";
 }
 
 async function guard(event) {
   let what = null;
   let rec = null;
+  let armed = null;
   try {
     if (event?.tool !== "shell" && event?.tool !== "bash") return;
     const command = event?.input?.command;
@@ -408,12 +474,18 @@ async function guard(event) {
         say("a guard record is installed but there is no improve state: failing open (no guard); `lane-improve drained <project>` clears it");
       return;
     }
+    armed = command;
     const wd = event?.input?.workdir;
     const start = { dir: isStr(wd) && wd ? cdTo({ p: root }, wd) : { p: root } };
     what = analyze(command, start, root, rec.integration, 0);
   } catch (e) {
-    say(`internal error (${e}); failing open (no guard)`);
-    return;
+    // an error of its own fails closed for a call that may merge while the mode is on, open for everything else
+    if (armed !== null && /(?<![\w.-])gh(?![\w.-])/.test(armed) && /merge/i.test(armed)) {
+      what = "a merge it could not read (an error of the guard's own)";
+    } else {
+      say(`internal error (${e}); failing open (no guard)`);
+      return;
+    }
   }
   if (what) throw new Error(refusal(what, rec.integration, rec.project));
 }
