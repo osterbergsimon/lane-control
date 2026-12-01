@@ -7,6 +7,8 @@ night and a changed budget never do, and the mode never changes presence. Fields
   started    ISO time the mode was switched on
   end        ISO time, or "until-back" (no end; `lane-improve off` ends it)
   limits     the owner's limits, free text, binding
+  focus      the owner's direction for the scout, free text, a preference and never binding (optional: a file from before
+             it existed reads as no focus; `on --focus ""` or `--focus none` clears it)
   deny_paths globs a merge must not touch (away-merge checks the PR diff)
   projects   list of coordinator names, or "all"
   unmetered  true on a machine with no usage limits: no budget steps for improve work
@@ -110,6 +112,8 @@ def _problem(state, drain: bool = False) -> "str | None":
         return f'end is neither a time nor "{UNTIL_BACK}"'
     if not isinstance(state["limits"], str):
         return "limits is not text"
+    if not isinstance(state.get("focus", ""), str):
+        return "focus is not text"
     if not (isinstance(state["deny_paths"], list) and all(isinstance(x, str) for x in state["deny_paths"])):
         return "deny_paths is not a list of globs"
     p = state["projects"]
@@ -1675,6 +1679,10 @@ def describe(s: dict, how: "dict | None" = None) -> list:
     lines.append("  one away branch per project, ever: it stays until the owner adopts it (merges it to the integration "
                  "branch) or drops it (deletes it); `lane-improve on --continue` carries on with it")
     lines.append(f"  limits: {s['limits'] or '(none given)'}")
+    lines.append(f"  focus: {s.get('focus') or '(none given)'}")
+    if s.get("focus"):
+        lines.append("  (the focus is a preference, never binding: the scout ranks items in these areas first, after the "
+                     "issues you labelled `ratchet`, and says so when nothing fits; the limits stay binding)")
     if s["deny_paths"]:
         lines.append(f"  never touching: {', '.join(s['deny_paths'])}")
     lines.append("  budget: " + ("unmetered (no budget steps for improve work; machine limits still apply)" if s["unmetered"]
@@ -1769,6 +1777,15 @@ def _unfinished_end() -> bool:
     return False
 
 
+def parse_focus(v: "str | None") -> "str | None":
+    """--focus text: None when not given (a re-run keeps the period's), "" to clear it (`--focus ""` or `--focus none`).
+    Free text, a preference for the scout and never binding; the limits are the binding text and are kept apart."""
+    if v is None:
+        return None
+    v = v.strip()
+    return "" if v.lower() == "none" else v
+
+
 def cmd_on(a) -> int:
     try:
         if a.hours is not None and (a.until or a.until_back):
@@ -1790,6 +1807,7 @@ def cmd_on(a) -> int:
         stop_at = parse_cap("--stop-at", a.stop_at, False)
         max_items = parse_cap("--max-items", a.max_items, True)
         max_hours = parse_hours(a.max_hours)
+        focus = parse_focus(a.focus)
     except ValueError as e:
         print(f"lane-improve: {e}", file=sys.stderr)
         return 2
@@ -1894,6 +1912,7 @@ def cmd_on(a) -> int:
             "started": prev["started"],
             "end": end or prev["end"],
             "limits": prev["limits"] if a.limits is None else a.limits,
+            "focus": prev.get("focus", "") if focus is None else focus,
             "deny_paths": prev["deny_paths"] if deny is None else deny,
             "projects": period_projects,
             "unmetered": bool(a.unmetered) or prev["unmetered"],
@@ -1911,6 +1930,7 @@ def cmd_on(a) -> int:
             "started": now().isoformat(timespec="seconds"),
             "end": end or UNTIL_BACK,
             "limits": a.limits or "",
+            "focus": focus or "",
             "deny_paths": deny or [],
             "projects": projects,
             "unmetered": bool(a.unmetered),
@@ -2223,6 +2243,7 @@ def main(argv=None) -> int:
     on.add_argument("--hours", type=float)
     on.add_argument("--until-back", action="store_true")
     on.add_argument("--limits")
+    on.add_argument("--focus")
     on.add_argument("--deny-paths")
     on.add_argument("--project", action="append", default=[])
     on.add_argument("--unmetered", action="store_true")

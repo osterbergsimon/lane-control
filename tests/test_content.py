@@ -2434,6 +2434,47 @@ class AwayImproveContentTests(unittest.TestCase):
                        "research items", "recently closed", "merged away items", "summary PR", "<LIMITS>", "open and recently merged PRs"):
             self.assertIn(needle.lower(), t.lower(), needle)
 
+    def test_owner_directions_tagged_issues_then_focus_then_own_pick(self):  # lc-uxqg
+        rule = "`bd list --label ratchet --status open`"
+        scout = flat(AWAY_TEMPLATES / "away-scout-brief.md")
+        for needle in (rule, "<FOCUS>", "never binding", "a preference", "(none given)", "tagged <issue id>", "`focus`",
+                       "`own pick`", "say so", "before the focus", "within the limits"):
+            self.assertIn(needle, scout, needle)
+        # the limits stay the binding text, apart from the focus
+        self.assertLess(scout.index("<LIMITS>"), scout.index("<FOCUS>"))
+        self.assertIn("binding", scout[scout.index("<LIMITS>") - 160:scout.index("<LIMITS>")])
+        build = flat(AWAY_TEMPLATES / "away-build-brief.md")
+        for needle in ("<FOCUS>", "never binding", "<DIRECTION>", "`tagged <issue id>`", "`focus`", "`own pick`",
+                       "(none given)", "Answers:"):
+            self.assertIn(needle, build, needle)
+        self.assertLess(build.index("<LIMITS>"), build.index("<FOCUS>"))
+        inno = flat(AWAY_TEMPLATES / "away-innovation.md")
+        for needle in (rule, "labelled `ratchet`", "owner's focus", "own judgment", "never binding"):
+            self.assertIn(needle, inno, needle)
+        skill = flat(AWAY_SKILL)
+        for needle in (rule, "`<FOCUS>`", "(none given)", "labelled `ratchet`", "the focus", "never binding",
+                       "`tagged <issue id>`", "`focus`", "`own pick`", "<DIRECTION>", "Answers:", "`--continue --focus"):
+            self.assertIn(needle, skill, needle)
+        for f in (AWAY_TEMPLATES / "away-scout-brief.md", AWAY_TEMPLATES / "away-build-brief.md",
+                  AWAY_TEMPLATES / "away-innovation.md", AWAY_SKILL):
+            self.assertNotIn("owner-filed", f.read_text().lower(), f.name)  # the old rule is replaced, not kept beside
+        entry = (AWAY_TEMPLATES / "away-entry.md").read_text()
+        self.assertIn("Answers: tagged <issue id> | focus | own pick", entry)  # a line in Why, not a new heading
+        self.assertEqual(entry.count("\n## "), 7)
+
+    def test_owner_directions_in_the_guide_and_the_spec(self):  # lc-uxqg
+        guide = flat(ROOT / "docs" / "away-improve.md")
+        for needle in ("`--focus", "never binding", "`ratchet` label", "bd label add <id> ratchet", "`--focus \"\"`",
+                       "`--focus none`", "own pick", "Answers:", "`--limits` is free text the agents treat as binding"):
+            self.assertIn(needle, guide, needle)
+        spec = flat(ROOT / "docs" / "superpowers" / "specs" / "2026-11-23-away-improve-design.md")
+        for needle in ("Amendment 2026-12-01: owner directions for the scout", "--focus", "`ratchet` label", "never binding", "tagged <issue id>"):
+            self.assertIn(needle, spec, needle)
+        mc = flat(PERSONA_DIR / "machine-coordinator.md")
+        self.assertIn("`--focus", mc)
+        self.assertIn("never binding", mc)
+        self.assertIn("--focus", (ROOT / "core" / "scripts" / "lane-improve").read_text())
+
     def test_entry_template_has_the_seven_headings_and_no_log_file_is_left(self):
         t = (AWAY_TEMPLATES / "away-entry.md").read_text()
         self.assertFalse((AWAY_TEMPLATES / "AWAY-LOG.md").exists())

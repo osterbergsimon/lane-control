@@ -36,8 +36,8 @@ improve mode in your own words.
 
 | Command | What it does |
 |---|---|
-| `lane-control ratchet on [--until HH:MM\|--hours N\|--until-back] [--limits "<text>"] [--deny-paths "<glob>,..."] [--project <name>]... [--unmetered] [--stop-at <weekly %>] [--max-items N] [--max-hours H] [--maintenance [docs,tests]\|--no-maintenance] [--continue] [--yes]` |
-Switches the mode on and prints what will run: projects, each branch and its draft PR, the end, your limits and caps.
+| `lane-control ratchet on [--until HH:MM\|--hours N\|--until-back] [--limits "<text>"] [--focus "<text>"] [--deny-paths "<glob>,..."] [--project <name>]... [--unmetered] [--stop-at <weekly %>] [--max-items N] [--max-hours H] [--maintenance [docs,tests]\|--no-maintenance] [--continue] [--yes]` |
+Switches the mode on and prints what will run: projects, each branch and its draft PR, the end, your limits, your focus and caps.
 Without a terminal it refuses unless `--yes`; Claude Code's `!` prefix has no terminal, so there add `--yes` (`!
 lane-control ratchet on --yes ...`). |
 | `lane-control ratchet off` | Ends the mode; what is running drains (below). |
@@ -51,6 +51,8 @@ Options worth knowing:
 
 - `--limits` is free text the agents treat as binding ("nothing that needs database migrations"). `--deny-paths` are
   globs `away-merge` refuses to merge changes to, checked on the PR's diff.
+- `--focus` is free text too, but a direction, never binding ("the command-line experience, then test speed"): see
+  *Steering the ratchet* below.
 - `--project` (repeatable) limits the mode to those coordinators; the default is all of them.
 - `--unmetered` says this machine has no usage limits, so improve work has no budget steps (the machine's own limits,
   `lane-room` and `lane-heavy`, still apply). It does not take the wall clock away: a period with no end time gets
@@ -273,6 +275,24 @@ A branch or summary PR made before the log moved into PRs is not converted. Its 
 before you adopt the branch, or it reaches the integration branch), and its PR body has no markers, so a refresh leaves it
 with a warning until you clear it. No such branch exists today. The installed skill folder loses the old log
 template the next time `lane-control project setup` runs.
+
+## Steering the ratchet
+
+The limits say what it must not do. Two things say what you would like done, and neither is binding:
+
+- **The `ratchet` label.** Tag the issues you want done while you are away: `bd label add <id> ratchet`. The scout takes
+  the open issues with that label first (`bd list --label ratchet --status open`), before the focus, within the limits. A
+  tagged issue that may clash with a limit is listed as a clash and left, not built.
+- **`--focus "<text>"`.** Free text on `lane-control ratchet on` (also on `on --continue` while the mode runs): a
+  preference, never binding. The scout ranks items in these areas next, and when nothing tagged or in the focus fits it
+  falls back to its own judgment and says so. `--focus ""` or `--focus none` clears it; a `--continue` re-run that does not
+  name it keeps it, and a period started before `--focus` existed reads as no focus. `status` shows it
+  (`focus: (none given)` when unset); it is stored in `~/.config/lane-control/improve.json` next to the limits, kept apart.
+
+The scout's shortlist says, for each candidate, which direction it answers (`tagged <issue id>`, `focus` or `own pick`);
+the coordinator carries it into the build brief, and the item's log entry ends its Why with `Answers: tagged <issue id>`,
+`Answers: focus` or `Answers: own pick`. The summary PR shows each entry whole, so you see it per item there. A line in
+Why rather than a new heading: entries from before it stay valid.
 
 ## What keeps it inside its limits
 

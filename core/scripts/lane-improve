@@ -4,9 +4,11 @@
 # branch, cycle after cycle, spending the owner's usage. It is separate from presence: `lane-away` says the owner is away
 # (limits, check-ins); this says what the machine may spend its time on. Neither starts the other.
 #
-#   lane-improve on [--until HH:MM|--hours N|--until-back] [--limits "<text>"] [--deny-paths "<glob>,..."]
+#   lane-improve on [--until HH:MM|--hours N|--until-back] [--limits "<text>"] [--focus "<text>"] [--deny-paths "<glob>,..."]
 #                   [--project <name>]... [--unmetered] [--stop-at <weekly %>] [--max-items N] [--max-hours H]
 #                   [--continue] [--yes]
+#       --limits is binding free text; --focus is free text too, a direction for the scout and never binding (`--focus ""` or
+#       `--focus none` clears it; a --continue re-run keeps what it is not given). Issues labelled `ratchet` in bd come first.
 #       Switches the mode on, and it is the ONLY way it turns on: plain `lane-away on`, night, "goodnight", a changed budget
 #       never do, and an agent runs it only on the owner's own explicit request for the improve (away-improve) mode.
 #       Prints what it turned on, and without a terminal (Claude Code's `!` prefix has none) refuses unless --yes. End: a time, or until you run

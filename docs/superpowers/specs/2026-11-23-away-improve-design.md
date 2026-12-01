@@ -322,3 +322,21 @@ interfering with queued work." This amends "it finishes queued work first", "Per
 - **Still a backstop, not a wall.** The deny rules read text: `git -C <repo> push`, `gh api` and a lane's own shell go
   past them, and nothing stops a coordinator that ignores the persona from writing the merge another way. The real guards
   are `away-merge`, `queued-merge`, the persona rule and branch protection.
+
+## Amendment 2026-12-01: owner directions for the scout (FOC-1; lc-uxqg)
+
+Owner, 2026-12-01: let the owner steer the scout, apart from the binding limits. This adds to "Limits given when turning it
+on" (which stays: free text, binding) and to the scout's "owner-filed issues first":
+- **`--focus "<text>"`** on `on` and `on --continue`, stored in the period state as `focus` next to `limits`, shown by
+  `status` (`focus: ...` or `(none given)`). Free text, a preference, never binding: the scout ranks items in these areas
+  first, and when nothing fits it falls back to its own judgment and says so. `--focus ""` or `--focus none` clears it;
+  a state written before it existed has no `focus` and reads as none (the field is optional in every reader, so nothing
+  migrates). The limits are not merged with it, and stay binding. No text scan: the limits have none either, and the
+  text reaches no PR except as the coordinator's own words.
+- **The `ratchet` label** replaces "owner-filed issues first": the owner tags the issues they want done while away
+  (`bd label add <id> ratchet`), and the scout takes the open ones first (`bd list --label ratchet --status open`),
+  before the focus, within the limits. An agent's issue could not be told from the owner's before; the label can.
+- **The direction each pick answers.** The shortlist says, per candidate, `tagged <issue id>`, `focus` or `own pick`; the
+  coordinator carries it into the build brief (`<DIRECTION>`, with `<FOCUS>` filled as `<LIMITS>` is), and the entry's
+  Why ends with `Answers: ...`. A line in Why, not a new heading, so `away-merge`'s entry check is unchanged and old
+  entries stay valid; the summary PR shows each entry whole, so it lists the direction per item with no change to its builder.

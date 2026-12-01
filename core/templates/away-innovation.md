@@ -5,6 +5,10 @@ are welcome. Bigger changes are allowed when they are clearly better and explain
 the user and why, in the PR body (its log entry). Check what exists first and build on it: read the code, the open and
 recently closed issues, the open and recently merged PRs, the docs and the merged away items before you design anything.
 
+Where to start, within the owner's limits (binding): the open issues the owner labelled `ratchet`
+(`bd list --label ratchet --status open`) first, then the owner's focus (a preference, never binding: items in those
+areas rank first), and when nothing fits either, your own judgment, and say so.
+
 Three things count as failure even when the work runs:
 - a whole area rewritten from scratch (the frontend, say); "it is cleaner" is not a reason, a measured or visible
   gain for the product is;

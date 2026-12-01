@@ -280,7 +280,8 @@ class ImproveOnTests(ImproveTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         st = self.state()
         self.assertEqual(set(st), {"started", "end", "limits", "deny_paths", "projects", "unmetered", "branches", "integration",
-                                   "prs", "stop_at", "max_items", "max_hours", "max_hours_off", "maintenance"})
+                                   "prs", "stop_at", "max_items", "max_hours", "max_hours_off", "maintenance", "focus"})
+        self.assertEqual(st["focus"], "")  # no direction unless the owner gives --focus
         self.assertEqual(st["maintenance"], [])  # maintenance merges are off unless the owner gives --maintenance
         self.assertEqual(st["integration"], {"blog": "main", "shop": "main"})
         self.assertEqual(st["end"], "until-back")
@@ -292,6 +293,68 @@ class ImproveOnTests(ImproveTest):
         for b in st["branches"].values():
             self.assertRegex(b, r"^away/\d{4}-\d{2}-\d{2}$")
         self.assertFalse(self.away().exists())  # presence is lane-away's, not improve's
+
+    def test_focus_is_stored_apart_from_the_binding_limits(self):
+        r = self.on("--project", "shop", "--limits", "no db migrations", "--focus", "the CLI's error messages first")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        st = self.state()
+        self.assertEqual(st["focus"], "the CLI's error messages first")
+        self.assertEqual(st["limits"], "no db migrations")  # one does not leak into the other
+        s = self.run_script("lane-improve", "status").stdout
+        self.assertIn("  limits: no db migrations\n", s)
+        self.assertIn("  focus: the CLI's error messages first\n", s)
+        self.assertIn("a preference, never binding", s)
+        self.assertIn("focus: the CLI's error messages first", r.stdout)  # `on` prints it as `status` does
+
+    def test_status_says_when_no_focus_was_given(self):
+        self.on("--project", "shop")
+        self.assertIn("  focus: (none given)\n", self.run_script("lane-improve", "status").stdout)
+
+    def test_continue_sets_keeps_and_clears_the_focus(self):
+        self.on("--project", "shop", "--limits", "no db migrations")
+        self.assertEqual(self.on("--continue", "--focus", "docs for new users").returncode, 0)
+        self.assertEqual(self.state()["focus"], "docs for new users")
+        self.assertEqual(self.on("--continue", "--hours", "2").returncode, 0)  # not named again: stays
+        self.assertEqual(self.state()["focus"], "docs for new users")
+        self.assertEqual(self.on("--continue", "--focus", "speed of the test suite").returncode, 0)  # replaced, not appended
+        self.assertEqual(self.state()["focus"], "speed of the test suite")
+        for clear in ("", "none"):
+            self.on("--continue", "--focus", "something")
+            r = self.on("--continue", "--focus", clear)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(self.state()["focus"], "", clear)
+            self.assertIn("  focus: (none given)\n", self.run_script("lane-improve", "status").stdout)
+        self.assertEqual(self.state()["limits"], "no db migrations")  # the limits stayed binding through all of it
+
+    def test_changing_the_limits_leaves_the_focus_and_the_other_way_round(self):
+        self.on("--project", "shop", "--limits", "no db migrations", "--focus", "speed")
+        self.on("--continue", "--limits", "no new dependencies")
+        st = self.state()
+        self.assertEqual((st["limits"], st["focus"]), ("no new dependencies", "speed"))
+        self.on("--continue", "--limits", "")
+        st = self.state()
+        self.assertEqual((st["limits"], st["focus"]), ("", "speed"))
+
+    def test_a_state_from_before_focus_still_reads_and_takes_a_focus(self):
+        self.on("--project", "shop", "--limits", "no db migrations")
+        st = self.state()
+        del st["focus"]  # a period started before --focus existed
+        self.improve_file().write_text(json.dumps(st))
+        s = self.run_script("lane-improve", "status")
+        self.assertIn("improve: on", s.stdout)
+        self.assertIn("  focus: (none given)\n", s.stdout)
+        self.assertNotIn("missing", s.stderr)
+        self.assertEqual(self.on("--continue", "--hours", "1").returncode, 0)  # a re-run adds the field, empty
+        self.assertEqual(self.state()["focus"], "")
+        self.improve_file().write_text(json.dumps(st))  # st is still the one without focus
+        self.assertEqual(self.on("--continue", "--focus", "speed").returncode, 0)
+        self.assertEqual(self.state()["focus"], "speed")
+        self.assertEqual(self.state()["limits"], "no db migrations")
+
+    def test_the_drain_state_keeps_the_focus(self):
+        self.on("--project", "shop", "--focus", "speed")
+        self.run_script("lane-improve", "off")
+        self.assertEqual(json.loads(self.drain_file().read_text())["focus"], "speed")
 
     def test_hours_and_until_set_a_time_end(self):
         self.on("--hours", "3")
@@ -1608,6 +1671,11 @@ class ReaderAgreementTests(ImproveTest):
         yield "maintenance a string", json.dumps({**g, "maintenance": "docs"})
         yield "maintenance an unknown kind", json.dumps({**g, "maintenance": ["code"]})
         yield "maintenance null", json.dumps({**g, "maintenance": None})
+        yield "focus good", json.dumps({**g, "focus": "speed first"})
+        yield "focus empty", json.dumps({**g, "focus": ""})
+        yield "focus a number", json.dumps({**g, "focus": 5})
+        yield "focus null", json.dumps({**g, "focus": None})
+        yield "focus a list", json.dumps({**g, "focus": ["speed"]})
         yield "empty", ""
         yield "spaces", "  \n"
         yield "list", "[]"
@@ -1617,7 +1685,7 @@ class ReaderAgreementTests(ImproveTest):
     ON = {"canonical", "one line", "future end", "naive future end", "ended", "branch named end, until back",
           "limits text with end", "extra keys", "projects a list", "project named end",
           "prs good", "stop_at good", "stop_at fraction", "stop_at null", "max_items good", "max_items null",
-          "maintenance docs", "maintenance docs and tests", "maintenance off"}
+          "maintenance docs", "maintenance docs and tests", "maintenance off", "focus good", "focus empty"}
 
     def python_says(self, text: str) -> bool:
         self.improve_file().write_text(text)
