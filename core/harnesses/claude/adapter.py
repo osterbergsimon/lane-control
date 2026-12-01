@@ -123,8 +123,8 @@ def install_beads_hook(checkout: Path) -> list:
 
 
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
-AWAY_GUARD = Path(__file__).resolve().parent / "away-merge-guard.py"
-OLD_MERGE_RULE = "Bash(gh pr merge:*)"  # the blanket rule of periods started before lc-ljsz; taken out on install
+AWAY_GUARD = harnesses.AWAY_GUARD
+GUARD_TIMEOUT_S = 120  # above the guard's own deadline (90 s), so it refuses by itself before Claude Code gives up on it
 
 
 def away_deny_rules(integration: str) -> list:
@@ -137,8 +137,9 @@ def away_deny_rules(integration: str) -> list:
 
 
 def away_guard_command() -> str:
-    """The PreToolUse hook's command line: away-merge-guard.py, shell-quoted (Claude runs hook commands in a shell), and
-    `|| exit 2` so that a guard which cannot start (moved, no python3) blocks the call rather than letting it through."""
+    """The PreToolUse hook's command line: core/harnesses/away-merge-guard.py, shell-quoted (Claude runs hook commands in
+    a shell), and `|| exit 2` so that a guard which cannot start (moved, no python3) blocks the call rather than letting
+    it through."""
     return f"{shlex.quote(str(AWAY_GUARD))} || exit 2"
 
 
@@ -163,7 +164,11 @@ def _read_denies(path: Path):
 
 
 def _guard_entry(command: str) -> dict:
-    return {"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}
+    """The guard's PreToolUse entry. `onFailure: "block"` makes a hook that fails or times out block the call (Claude
+    Code 2.1.332 has it; an older one ignores the field, and then the guard's own deadline under `timeout` is what
+    holds)."""
+    return {"matcher": "Bash", "onFailure": "block",
+            "hooks": [{"type": "command", "command": command, "timeout": GUARD_TIMEOUT_S}]}
 
 
 def _without_guard(pre: list, commands: set) -> list:
@@ -201,10 +206,12 @@ def install_away_denies(checkout: Path, integration: str, project: "str | None" 
     missing = [r for r in rules if r not in deny]
     hooks = data.get("hooks", {})
     pre = hooks.get("PreToolUse", [])
-    stale_hooks = set(h for h in old_hooks if h != command)
-    has_guard = any(isinstance(e, dict) and e.get("matcher") == "Bash" and isinstance(e.get("hooks"), list)
-                    and any(isinstance(h, dict) and h.get("command") == command for h in e["hooks"]) for e in pre)
-    if not missing and not stale and has_guard and not (stale_hooks and _without_guard(pre, stale_hooks) != pre):
+    want = _guard_entry(command)
+    has_guard = want in pre
+    stale_hooks = {h for h in old_hooks if h != command}  # a guard recorded at another path
+    if not has_guard:
+        stale_hooks.add(command)  # our entry in an older shape goes; the new one comes
+    if not missing and not stale and has_guard and _without_guard(pre, stale_hooks) == pre:
         return []
     rec = {"added": [r for r in added if r not in stale] + missing,
            "hooks": [command],
@@ -217,7 +224,7 @@ def install_away_denies(checkout: Path, integration: str, project: "str | None" 
     _write_atomic(rec_path, json.dumps(rec, indent=2) + "\n")  # the record first: nothing is in place unrecorded
     pre = _without_guard(pre, stale_hooks)
     if not has_guard:
-        pre = pre + [_guard_entry(command)]
+        pre = pre + [want]
     data["permissions"] = {**perms, "deny": [r for r in deny if r not in stale] + missing}
     data["hooks"] = {**hooks, "PreToolUse": pre}
     _write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")

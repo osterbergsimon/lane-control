@@ -87,12 +87,14 @@ the tier rules allow for the project (`core/scripts/lane-tier`).
   reads the command text, so other routes past it exist (a script that pushes, a tool reached through MCP whose id is
   not `shell`). The real guards are `away-merge`, the persona rule and branch protection where the repo has it. A
   lane's own session has no guard.
-- 2026-11-30 queued work merges on its own target (lc-ljsz): the plugin no longer refuses every `gh pr merge`. For
-  `gh pr merge <number>` it asks `gh pr view <n> --json baseRefName,headRefName` (in the command's effective
-  directory, or with its `-R`) and refuses only a PR whose base or head is `away/*`; it refuses when it cannot tell (a
-  PR named by branch or URL, an option it does not know, a directory it cannot place, gh failing or giving no base and
-  head, or an error of its own on a command naming gh and a merge). A gh api call that merges and a gh alias naming a
-  merge stay refused, and so do pushes to the integration branch. Same rules as the Claude hook (claude/record.md).
+- 2026-11-30 queued work merges on its own target (lc-ljsz): the plugin no longer reads merges itself. Every shell
+  call that names one (after quotes are taken out) goes to the shared guard, `core/harnesses/away-merge-guard.py`,
+  whose path `install_away_denies` now records beside the project and integration branch, given the call as Claude
+  Code's hook input (claude/record.md has its rules): one reader for both harnesses, so they cannot drift. Exit 0 runs
+  the call, exit 2 refuses it with the guard's reason; a record with no guard (an older install), a guard that fails or
+  takes over 120 s, or an error of the plugin's own on such a call refuses too. `install_away_denies` also refreshes
+  the plugin's copy, so `lane-improve on --continue` brings an older one up to date; a running coordinator loads it
+  after one restart. Pushes are read here as before.
 
 - 2026-11-27 extras (lc-7c6): a folder's extras for OpenCode go in `.opencode/opencode.json` (`mcp`, with
   `{env:NAME}` for each secret; `plugin`, pinned npm packages) and `.opencode/skills/<name>` (links): the coordinator's

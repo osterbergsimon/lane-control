@@ -303,13 +303,15 @@ interfering with queued work." This amends "it finishes queued work first", "Per
   maintenance item through `away-merge --maintenance`.
 - **The ratchet runs alongside queued work,** in free lane slots (`lane-room`); queued work gets a slot first. The coordinator
   no longer waits for the queue to empty before a cycle.
-- **The guards narrow to match.** The blanket `Bash(gh pr merge:*)` deny rule is gone. A Claude coordinator gets a PreToolUse
-  hook on Bash (`core/harnesses/claude/away-merge-guard.py`, installed and removed with the push rules, which stay): it asks
-  gh for the base and head of a `gh pr merge <number>` and refuses it only when either is an `away/*` branch. It fails closed
-  when it cannot tell: a PR named by branch or URL, an option it does not know, a merge it cannot read (a command
-  substitution, `bash -c`, `eval`, `xargs`, a gh alias), a repository it cannot place, gh failing or answering without both
-  branches, or an error of its own; its installed command adds `|| exit 2`, so a guard that cannot start blocks too. A hook,
-  not a rule, because a permission rule matches only the command's text and cannot tell a PR into `main` from one into
-  `away/*`. OpenCode's `lane-away-guard.js` makes the same call. Both stay a backstop, not a wall: away-merge, the persona rule
-  and branch protection are the real guards. One gap is stated, not closed: a maintenance item's PR has the integration
-  branch as its base, so the guards cannot tell it from queued work; the skill's rule (`away-merge --maintenance` only) holds it.
+- **The guards narrow to match.** The blanket `Bash(gh pr merge:*)` deny rule is gone; every `on --continue` brings an
+  older install up to date. One merge guard, `core/harnesses/away-merge-guard.py`, decides for both harnesses (a Claude
+  PreToolUse hook on Bash; OpenCode's `lane-away-guard.js` hands it every call that names a merge). It knows ratchet work
+  by what it is, not only by branch names: a merge goes through only as one plain `gh pr merge <n> --match-head-commit
+  <full sha>`, and only when gh says the base and head are not `away/*`, the head is the pinned commit, the body does not
+  carry the away entry (a ratchet item, maintenance ones included), and the PR's head carries no commit of an away branch
+  that its base lacks (GitHub's compare API: the merge base of the away tip and the head must be on the base; a build
+  lane is cut from the away branch, queued work from main). `--admin` and `--auto` are refused. It fails closed when it
+  cannot read or place a merge (claude/record.md lists the cases), with its own deadline and `onFailure: "block"`. A hook,
+  not a rule, because a permission rule matches only the command's text. The pushes stay denied by rules. Both remain a
+  backstop, not a wall: away-merge, the persona rule and branch protection are the real guards, and what stays open is
+  in claude/record.md.

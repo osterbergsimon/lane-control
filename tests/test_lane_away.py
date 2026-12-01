@@ -581,6 +581,26 @@ class ImproveDenyTests(ImproveTest):
         self.assertEqual(self.denies(self.blog), [])
         self.assertIn("deny rules", r.stdout)
 
+    def test_a_plain_continue_brings_an_older_install_up_to_date(self):  # M3 (lc-ljsz)
+        self.assertEqual(self.on().returncode, 0)
+        # what a period started before lc-ljsz left: the blanket merge rule, no guard hook, a record of only the rules
+        old = ["Bash(gh pr merge:*)", "Bash(git push origin main:*)", "Bash(git push origin HEAD:main:*)",
+               "Bash(git push origin HEAD:refs/heads/main:*)"]
+        code = (f"import sys, json; sys.path.insert(0, {str(ROOT / 'core')!r}); import harnesses; from pathlib import Path; "
+                f"rec = harnesses.away_denies_record(Path({str(self.shop)!r})); "
+                f"rec.write_text(json.dumps({{'added': {old!r}, 'created_file': True, 'created_permissions': True, "
+                f"'created_deny': True}}))")
+        self.assertEqual(subprocess.run([sys.executable, "-c", code], env=self.env).returncode, 0)
+        self.settings(self.shop).write_text(json.dumps({"permissions": {"deny": old}}))
+        r = self.on("--continue")  # names no project
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Bash(gh pr merge:*)", self.denies(self.shop))
+        self.assertIn("Bash(git push origin main:*)", self.denies(self.shop))
+        self.assertIn("away-merge-guard.py", self.settings(self.shop).read_text())
+        self.assertEqual(self.run_script("lane-improve", "off").returncode, 0)
+        self.assertEqual(self.run_script("lane-improve", "drained", "--all").returncode, 0)
+        self.assertFalse(self.settings(self.shop).exists())
+
     def test_off_removes_them_from_every_coordinator(self):
         self.on()
         self.assertTrue(self.denies(self.shop) and self.denies(self.blog))
@@ -678,7 +698,8 @@ class ImproveDenyTests(ImproveTest):
         import re
         key = re.sub(r"[^A-Za-z0-9]", "-", str(self.blog.resolve()))  # the record's name, in this test's HOME
         rec = self.home / ".local" / "state" / "lane-control" / "away-denies" / f"{key}.opencode.json"
-        self.assertEqual(json.loads(rec.read_text()), {"integration": "main", "project": "blog"})
+        self.assertEqual(json.loads(rec.read_text()), {"guard": str(ROOT / "core" / "harnesses" / "away-merge-guard.py"),
+                                                       "integration": "main", "project": "blog"})
         self.assertTrue(self.denies(self.shop))
         self.run_script("lane-improve", "off")
         self.assertTrue(rec.exists())  # still draining
