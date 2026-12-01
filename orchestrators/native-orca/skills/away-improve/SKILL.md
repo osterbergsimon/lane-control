@@ -42,8 +42,8 @@ Run cycles back to back, each starting when the last item is merged: a lane's re
 **Record every step** with `lane-control ratchet cycle <your project> --phase <phase> ...` (in `core/scripts/` of the
 lane-control checkout your persona names), **before** you start its lane and again with `--dispatch <id>` once it has
 one: `--phase queued` for a queued lane (step 1) only while no scout or build lane is out (the record holds one lane; it
-marks the lane queued through its review, merge and parked steps until a new scout or build lane starts, so `queued-merge`
-takes its PR), `--phase scout`, `--phase build --item "<title>" --worktree <path>
+marks the lane queued, tied to the PR it records, until a new scout or build lane starts, so `queued-merge` takes that PR
+after its review, merge or parked steps), `--phase scout`, `--phase build --item "<title>" --worktree <path>
 [--budget-min <minutes>]`, `--pr <n>` once it has a PR, `--phase review --round <n> --worker <reviewer's id>` for each
 review round (a reviewer, or any other worker for this cycle, is `--worker`: never `--dispatch`), `--phase merge` before
 `away-merge`. A new queued, scout or build lane gets its deadline then (default 240 minutes). Run it from your own

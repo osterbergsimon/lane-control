@@ -181,6 +181,8 @@ def file_problem(f: Path, drain: bool) -> "str | None":
         return None
     except OSError as e:
         return f"{f.name} cannot be read ({e.strerror})"
+    except UnicodeDecodeError:
+        return f"{f.name} is not UTF-8 text"
     try:
         why = _problem(json.loads(text), drain)
     except ValueError:
@@ -699,7 +701,10 @@ def set_cycle(state: dict, project: str, changes: dict, budget_min: "int | None"
                                                  ("dispatch" in changes and changes["dispatch"] != rec.get("dispatch")))
         worker = changes.pop("worker", None)
         if new_lane:
-            rec.pop("queued", None)  # a queued lane is marked as one until a new lane starts (queued-merge reads it)
+            # a queued lane is marked as one until a new lane starts; the mark is tied to the lane's PR number
+            # (queued_pr), which queued-merge reads: a later PR in the same record is never taken for queued work
+            rec.pop("queued", None)
+            rec.pop("queued_pr", None)
             if phase == "queued":
                 rec["queued"] = True
             if phase in ("scout", "queued"):
@@ -709,7 +714,11 @@ def set_cycle(state: dict, project: str, changes: dict, budget_min: "int | None"
                 rec["round"] = 0   # a new item; a fresh worker on the same item (a recovery) keeps its rounds
             rec.setdefault("round", 0)
             rec["lane_started"] = _iso(t)
+        elif phase == "build" and ("item" in changes or "worktree" in changes):
+            rec.pop("queued", None)  # a build lane given an item or a worktree is ratchet work (queued_pr stays)
         rec.update(changes)
+        if rec.get("queued") and rec.get("pr") is not None and "queued_pr" not in rec:
+            rec["queued_pr"] = rec["pr"]
         if worker:  # another dispatch working for this cycle (a reviewer, say): watched as live, never a new lane
             rec["workers"] = [w for w in rec.get("workers", []) if w != worker][-(WORKERS_KEPT - 1):] + [worker]
         if new_lane or budget_min is not None:
@@ -737,8 +746,8 @@ def close_cycle(state: dict, project: str, outcome: str, sha: str = "", metric: 
                "item": item if item is not None else rec.get("item", ""), "pr": pr if pr is not None else rec.get("pr"),
                "sha": sha, "metric": metric, "rounds": int(rec.get("round") or 0), "findings": findings,
                "lane_minutes": int((now() - started).total_seconds() // 60) if started else None}
-        if rec.get("queued"):  # a queued lane's row: not ratchet work (queued-merge)
-            row["queued"] = True
+        if outcome == "parked" and rec.get("queued_pr") is not None and row["pr"] == rec["queued_pr"]:
+            row["queued"] = True  # the queued lane's own PR, parked: not ratchet work (queued-merge); never away-merge's
         f = ledger_path()
         f.parent.mkdir(parents=True, exist_ok=True)
         with open(f, "a", encoding="utf-8") as fh:

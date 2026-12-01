@@ -9,8 +9,10 @@ while the ratchet runs; ratchet work never does. The coordinator's session keeps
 merge`, no push to the integration branch: a backstop, not a wall), so this script, which runs gh itself, is how a queued
 lane's PR merges. It works with the ratchet on or off. N is a PR number only, never a branch or a URL; the repository is
 the project's own checkout from machine.conf (an attached repo has no route here: its PRs wait for the owner while the
-ratchet is on), never one named on the command line or in GH_REPO (set, it is a refusal). git's and gh's repository and
-config variables (GIT_DIR, GIT_WORK_TREE, GIT_CONFIG*, GH_HOST and the like) are dropped from its children; the path
+ratchet is on), never one named on the command line or in GH_REPO (set, it is a refusal). The variables that move git's
+or gh's repository (GIT_DIR, GIT_WORK_TREE, GIT_COMMON_DIR, the object, namespace, replace, graft and shallow ones,
+GH_HOST) are dropped from its children; those that pick a login, credentials or config (GH_CONFIG_DIR, GIT_CONFIG*) are
+kept, as away-merge keeps them; the path
 overrides of lane-control's own files (LANE_MACHINE_CONF, XDG_CONFIG_HOME, LANE_IMPROVE_FILE, LANE_IMPROVE_DRAIN_FILE) are
 trusted: they are the same user's own setup, and the tests use them. It refuses, merging nothing, with one line per
 failed check, unless all of these hold:
@@ -25,8 +27,9 @@ failed check, unless all of these hold:
   ratchet  the ratchet's records can be read (improve.json, the drain file, the cycle record, the ledger: one that is
            there but unreadable or malformed refuses, never counts as none), and the PR is not the project's summary PR,
            not the PR the cycle record holds and not in the ledger (a merged or parked ratchet item, any period), unless
-           that record or row is a queued lane's (`lane-improve cycle --phase queued` marks the lane queued until a new
-           lane starts; its review, merge and parked steps keep the mark)
+           that record or row is a queued lane's own PR (`lane-improve cycle --phase queued` marks the lane queued and
+           ties the mark to the PR it records, `queued_pr`, until a new lane starts or a build is given an item or a
+           worktree; a parked row is queued only for that PR, never a row away-merge writes)
   entry    the PR's body has no away log entry: none of the headings only an entry has (Builds on, Existing work checked,
            How to try it, How to drop it), read by away-merge's own parser (core/improve.py entry_problems: any heading
            level, any case, an optional colon, HTML comments taken out, nothing inside a code fence)
@@ -34,11 +37,14 @@ failed check, unless all of these hold:
            and fetched by explicit refspecs, so a narrow fetch config hides none (the away branch the period records must
            be listed); then, against the listed tips, less what the base and the integration branch hold: no commit of the
            head is a commit of an away branch (`git rev-list` over every commit: any number of merge bases); no non-merge
-           commit of the head has the patch of an away commit (`git patch-id --stable`: a rebased or cherry-picked copy);
-           and the head's tree holds no file at a version an away commit wrote (blob ids; the empty file left out), unless
-           the base or the integration branch holds that version too (a squashed copy). Not caught: a copy edited further
-           (a squash with changes, a conflict resolved by hand), and an away branch whose work its base already holds;
-           there the record, ledger and body checks and the review stand
+           commit of the head has the patch of an away commit (`git patch-id --stable`; a commit that only adds empty
+           files is left out); and no file the PR changes (its version at the head differs from every merge base of the
+           head with the base and with the integration branch) is at a version an away commit wrote that the base and the
+           integration branch lack (blob ids; the empty file left out). A copy is recognised only when a commit's patch
+           or a whole file is unchanged: a clean rebase or squash onto a base that changed the same files can pass, as
+           does a copy edited further, and an away branch whose work its base already holds; there the record, ledger
+           and body checks and the review stand. git's output is read as bytes where it is not UTF-8; anything it cannot
+           decode is a refusal
   ci       every check on the PR passed (none reported, one pending or one failing: refused)
   review   a comment by the gh login running this script says `Review: passed <head sha>` for the PR's current head (as
            for away-merge: the coordinator writes it after the reviewer's clean round; the PR body never counts)
@@ -72,18 +78,15 @@ BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 ENTRY_ONLY = ("Builds on", "Existing work checked", "How to try it", "How to drop it")  # a plain PR body has What/Why/Tests
 EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 ZERO = "0" * 40
-# variables that point git or gh at another repository or config: dropped from every child
-DROPPED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-           "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-           "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT",
-           "GIT_CONFIG_PARAMETERS", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE",
-           "GH_HOST", "GH_CONFIG_DIR")
+# variables that move git's or gh's repository: dropped from every child (a login, credentials or config are kept)
+DROPPED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+           "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GH_HOST")
 PR_FIELDS = "baseRefName,headRefName,headRefOid,state,body,comments,statusCheckRollup,isDraft"
 
 
 def clean_env() -> None:
     for k in list(os.environ):
-        if k in DROPPED or k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+        if k in DROPPED:
             del os.environ[k]
 
 
@@ -112,7 +115,9 @@ def lane_bases(checkout: Path) -> "tuple[list | None, str | None]":
 def _run(checkout: Path, args: list, stdin: "str | None" = None) -> str:
     """git's output; RuntimeError says why it failed (or timed out)."""
     try:
-        r = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=True, timeout=300, input=stdin)
+        # surrogateescape: a file that is not UTF-8 (a latin-1 source) passes through as its own bytes, never a crash
+        r = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=True, encoding="utf-8",
+                           errors="surrogateescape", timeout=300, input=stdin)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RuntimeError(f"git {args[0]} failed ({e})") from None
     if r.returncode:
@@ -136,9 +141,23 @@ def remote_tips(checkout: Path, number: int, base: str, integ: str) -> dict:
     return out
 
 
-def patch_ids(checkout: Path, tip: str, nots: list) -> dict:
+def changes(checkout: Path, tip: str, nots: list) -> dict:
+    """{commit: [(status, new blob, path), ...]} of the non-merge commits of `tip` that `nots` lack."""
+    out = {}
+    for c in _git(checkout, "rev-list", "--no-merges", tip, *nots, "--").split():
+        raw = _git(checkout, "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", "--root", c).split("\0")
+        rows = []
+        for i in range(0, len(raw) - 1, 2):
+            f = raw[i].lstrip(":").split()
+            if len(f) == 5:
+                rows.append((f[4][:1], f[3], raw[i + 1]))
+        out[c] = rows
+    return out
+
+
+def patch_ids(checkout: Path, tip: str, nots: list, empty_only: set) -> dict:
     """{patch id: commit} of the non-merge commits of `tip` that `nots` lack (`git patch-id --stable`; an empty commit has
-    none)."""
+    none, and `empty_only`, commits that only add empty files, are left out: two `__init__.py` are not a copy)."""
     log = _git(checkout, "log", "--no-merges", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--format=commit %H",
                tip, *nots, "--")
     if not log.strip():
@@ -146,22 +165,24 @@ def patch_ids(checkout: Path, tip: str, nots: list) -> dict:
     out = {}
     for line in _run(checkout, ["patch-id", "--stable"], stdin=log).splitlines():
         parts = line.split()
-        if len(parts) == 2:
+        if len(parts) == 2 and parts[1] not in empty_only:
             out.setdefault(parts[0], parts[1])
     return out
 
 
-def written_blobs(checkout: Path, tip: str, nots: list) -> dict:
-    """{path: {blob, ...}}: every file version a non-merge commit of `tip` that `nots` lack wrote (added, modified or
-    retyped; the empty file left out)."""
+def empty_only(ch: dict) -> set:
+    """The commits of `changes` that only add empty files (no content at all)."""
+    return {c for c, rows in ch.items() if rows and all(s == "A" and b == EMPTY_BLOB for s, b, _p in rows)}
+
+
+def written_blobs(ch: dict) -> dict:
+    """{path: {blob, ...}}: every file version the commits of `changes` wrote (added, modified or retyped; the empty file
+    left out)."""
     out: dict = {}
-    for c in _git(checkout, "rev-list", "--no-merges", tip, *nots, "--").split():
-        raw = _git(checkout, "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", "--root", c).split("\0")
-        for i in range(0, len(raw) - 1, 2):
-            meta, path = raw[i], raw[i + 1]
-            f = meta.lstrip(":").split()
-            if len(f) == 5 and f[4][:1] in "AMT" and f[3] not in (ZERO, EMPTY_BLOB):
-                out.setdefault(path, set()).add(f[3])
+    for rows in ch.values():
+        for s, b, p in rows:
+            if s in "AMT" and b not in (ZERO, EMPTY_BLOB):
+                out.setdefault(p, set()).add(b)
     return out
 
 
@@ -212,29 +233,36 @@ def git_checks(checkout: Path, number: int, head: str, base: str, integ: str, re
         mine = set(_git(checkout, "rev-list", head, *nots, "--").split())
         if not mine:
             return
-        my_pids = patch_ids(checkout, head, nots)
+        my_pids = patch_ids(checkout, head, nots, empty_only(changes(checkout, head, nots)))
+        bases = {mb for b in dict.fromkeys((base, integ))  # what the PR itself changes is judged against these
+                 for mb in _git(checkout, "merge-base", "--all", head, tips[f"refs/heads/{b}"]).split()}
         for a, tip in sorted(aways.items()):
             hit = mine & set(_git(checkout, "rev-list", tip, *nots, "--").split())
             if hit:
                 refuse("away", f"PR {number}'s head carries {len(hit)} commit(s) of {a} that {lack} (one: "
                                f"{sorted(hit)[0][:12]}): {why}")
                 continue
-            copies = sorted((my_pids[p], c) for p, c in patch_ids(checkout, tip, nots).items() if p in my_pids)
+            theirs = changes(checkout, tip, nots)
+            copies = sorted((my_pids[p], c) for p, c in patch_ids(checkout, tip, nots, empty_only(theirs)).items()
+                            if p in my_pids)
             if copies:
                 refuse("away", f"PR {number}'s head carries {len(copies)} copy(ies) of {a}'s commits that {lack} (the same "
                                f"patch: {copies[0][0][:12]} copies {copies[0][1][:12]}; rebased or cherry-picked): {why}")
                 continue
-            written = written_blobs(checkout, tip, nots)
+            written = written_blobs(theirs)
             if not written:
                 continue
             paths = sorted(written)
             at_head = blobs_at(checkout, head, paths)
             held = [blobs_at(checkout, tips[f"refs/heads/{b}"], paths) for b in dict.fromkeys((base, integ))]
-            same = [p for p in paths if at_head.get(p) in written[p] and all(h.get(p) != at_head[p] for h in held)]
+            unchanged = [blobs_at(checkout, mb, paths) for mb in bases]  # a file the PR did not change is not judged
+            same = [p for p in paths if at_head.get(p) in written[p] and all(h.get(p) != at_head[p] for h in held)
+                    and all(u.get(p) != at_head[p] for u in unchanged)]
             if same:
-                refuse("away", f"PR {number}'s head holds {len(same)} file(s) at the version {a} wrote and {lack} (one: "
-                               f"{same[0]}; a squashed or copied away item): {why}")
-    except RuntimeError as e:
+                refuse("away", f"PR {number}'s head holds {len(same)} file(s) it changed at the version {a} wrote and "
+                               f"{lack} (one: {same[0]}; a squashed or copied away item): {why}. If the PR did not mean "
+                               f"to change them, update the branch from {base} and review it again")
+    except (RuntimeError, UnicodeError) as e:
         refuse("away", f"the PR's commits cannot be checked against the away branches ({e})")
 
 
@@ -254,7 +282,7 @@ def ratchet_records(project: str, n: int, refuse) -> "tuple[dict | None, str]":
         if why:
             refuse("ratchet", f"the ratchet's cycle record cannot be read ({why})")
         rec = cycles.get(project, {})
-        if rec.get("pr") == n and not (rec.get("queued") or rec.get("phase") == "queued"):
+        if rec.get("pr") == n and rec.get("queued_pr") != n:
             refuse("ratchet", f"PR {n} is the ratchet's own lane in {project}'s cycle record (phase {rec.get('phase')}): "
                               "ratchet work merges only through away-merge")
     rows, why = improve.ledger_strict(project)

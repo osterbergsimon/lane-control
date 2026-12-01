@@ -2565,19 +2565,23 @@ class AwayImproveContentTests(unittest.TestCase):
                        "--match-head-commit", "entry_problems",
                        # review round 1 (RAT-3b r1): base re-read, copies, strict records, attached repos, env
                        "GitHub has no way to pin the base", "exit 4: tell the owner", "git patch-id --stable",
-                       "a squashed copy", "Not caught: a copy edited further", "never counts as none",
+                       "A copy is recognised only when a commit's patch\n           or a whole file is unchanged",
+                       "never counts as none", "queued_pr", "only adds empty\n           files is left out",
                        "an attached repo has no route here", "GIT_DIR", "are\ntrusted", "git ls-remote"):
             self.assertIn(needle, doc, needle)
         for needle in ("Exit 4 means it merged", "an attached repo's queued PR has no route",
-                       "marks the lane queued through its review, merge and parked steps"):
+                       "marks the lane queued, tied to the PR it records"):
             self.assertIn(needle, s, needle)
         for needle in ("merged into another base than the one it checked, tell the owner at once",
                        "A PR of an attached repo has no route then"):
             self.assertIn(needle, p, needle)
-        for needle in ("(lc-7y1q)", "rebased or cherry-picked copy of one (`git patch-id`)", "says loudly (exit 4)",
-                       "A copy edited further"):
+        for needle in ("(lc-7y1q)", "no commit with the patch of one (`git patch-id`)", "says loudly (exit 4)",
+                       "A copy is recognised only when a commit's patch or a whole file is unchanged",
+                       "a clean rebase or squash onto a base that changed the same files can pass", "is lc-u7xx",
+                       '"update the branch from <base>"'):
             self.assertIn(needle, guide, needle)
         self.assertIn("Review round 1 (2026-12-01): GitHub's merge pins the head, not the base", spec)
+        self.assertIn("a clean rebase or squash onto a base that changed the same files can pass (review round 2", spec)
 
     def test_skill_and_record_call_the_deny_rules_a_backstop(self):
         t = flat(AWAY_SKILL)

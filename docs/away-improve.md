@@ -302,13 +302,15 @@ Be clear about what is enforced and what is a backstop.
   unreadable refuses), its body has no away log entry (read by away-merge's own parser), its head carries no commit
   of an away branch that its base and the integration branch lack (origin's branches listed with `ls-remote` and
   fetched; git's own `rev-list` over every commit, so a build lane cut from the away branch is caught whatever its
-  base says), no rebased or cherry-picked copy of one (`git patch-id`) and no file at a version an away commit wrote
-  (a squashed copy), CI is green on the head and the coordinator's `Review: passed <head sha>` comment names that
-  head. Right before the merge it reads the PR again (base, head, body, comment, CI): any change refuses. It merges
-  with a merge commit pinned to the head; GitHub cannot pin the base, so it reads the base again after the merge and
-  says loudly (exit 4) when a change in those last seconds sent it elsewhere. A copy edited further (a squash with
-  changes, a conflict resolved by hand) is not caught: the records, the body check and the review stand there.
-  Anything it cannot read or check is a refusal.
+  base says), no commit with the patch of one (`git patch-id`) and no file the PR changes at a version an away commit
+  wrote, CI is green on the head and the coordinator's `Review: passed <head sha>` comment names that head. Right
+  before the merge it reads the PR again (base, head, body, comment, CI): any change refuses. It merges with a merge
+  commit pinned to the head; GitHub cannot pin the base, so it reads the base again after the merge and says loudly
+  (exit 4) when a change in those last seconds sent it elsewhere. A copy is recognised only when a commit's patch or a
+  whole file is unchanged: a clean rebase or squash onto a base that changed the same files can pass, as does a copy
+  edited further; the records, the body check and the review stand there (comparing added lines is lc-u7xx). A file
+  the PR did not change is never judged; a refusal for one it did names "update the branch from <base>". Anything it
+  cannot read or check is a refusal.
 - **Deny rules are a backstop, not a wall.** A Claude coordinator's session gets deny rules (uncommitted, in the
   checkout's `settings.local.json`) for merging a PR and for pushing to the integration branch; an OpenCode coordinator
   gets a guard plugin that refuses the same in its shell tool. They read only the command text, so they cannot tell

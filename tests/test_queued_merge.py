@@ -276,6 +276,7 @@ class QueuedMergeTests(QueuedMergeTest):
         r = self.qmerge()
         self.assertRefused(r, "away")
         self.assertIn("item-12.txt", r.stderr)
+        self.assertIn("update the branch from main", r.stderr)  # R2-M2: a refusal left names the way out
 
     def test_m1_queued_work_beside_away_items_still_merges(self):
         self.away_item()
@@ -394,6 +395,98 @@ class QueuedMergeTests(QueuedMergeTest):
         r = self.qmerge(env={"GH_MERGE_FAIL": "HTTP 502", "GH_STATE_AFTER": "OPEN"})
         self.assertEqual(r.returncode, 1)
         self.assertIn("did not go through", r.stderr)
+
+    # --- review round 2 (RAT-3b r2)
+
+    def write(self, start: str, files: dict, push: "str | None" = None) -> str:
+        """A commit on `start` writing `files` ({path: bytes}); pushed to `push` when given: returns its sha."""
+        git(self.work, "fetch", "-q", "origin")
+        git(self.work, "checkout", "-q", "--detach", start)
+        for name, data in files.items():
+            (self.work / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / name).write_bytes(data)
+            git(self.work, "add", name)
+        git(self.work, "commit", "-qm", "write " + ", ".join(files))
+        sha = git(self.work, "rev-parse", "HEAD").strip()
+        if push:
+            self.push(sha, push)
+        return sha
+
+    def test_r2_m1_a_latin1_file_on_the_away_branch_or_in_the_pr_is_no_crash(self):
+        latin1 = "café = 1\n".encode("latin-1")  # text to git (no NUL), not UTF-8
+        self.write(f"origin/{self.branch}", {"legacy.py": latin1}, push=f"refs/heads/{self.branch}")
+        sha = self.queued()  # an unrelated queued PR
+        r = self.qmerge()
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertMerged(r, sha=sha)
+        sha = self.queued(sha=self.write("origin/main", {"other-legacy.py": latin1}))  # the PR adds one itself
+        r = self.qmerge()
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertMerged(r, sha=sha)
+
+    def test_r2_m2_a_behind_main_pr_after_an_away_revert_merges(self):
+        self.write("origin/main", {"config.txt": b"A\n"}, push="refs/heads/main")
+        old_main = git(self.work, "rev-parse", "HEAD").strip()
+        took = self.merge_into(f"origin/{self.branch}", old_main)  # the away branch has config.txt at A
+        b = self.write(took, {"config.txt": b"B\n"}, push=f"refs/heads/{self.branch}")
+        git(self.work, "checkout", "-q", "--detach", b)
+        git(self.work, "revert", "--no-edit", b)  # the documented drop of an item: config.txt back to A
+        self.push(git(self.work, "rev-parse", "HEAD").strip(), f"refs/heads/{self.branch}")
+        self.write("origin/main", {"config.txt": b"C\n"}, push="refs/heads/main")  # main moves on
+        sha = self.queued(start=old_main)  # cut before; it never touches config.txt
+        self.assertMerged(self.qmerge(), sha=sha)
+
+    def test_r2_m2_the_same_bump_on_away_and_main_then_a_later_one_merges(self):
+        self.write(f"origin/{self.branch}", {"VERSION": b"2\n"}, push=f"refs/heads/{self.branch}")  # an away item bumps
+        two = self.write("origin/main", {"VERSION": b"2\n"}, push="refs/heads/main")  # queued work made the same bump
+        self.write("origin/main", {"VERSION": b"3\n"}, push="refs/heads/main")  # main bumps again
+        sha = self.queued(start=two)
+        self.assertMerged(self.qmerge(), sha=sha)
+
+    def test_r2_m1b_the_queued_mark_never_passes_to_another_pr(self):
+        def cycle(*args):
+            r = self.run_script("lane-improve", "cycle", "shop", *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        findings = self.tmp / "findings.txt"
+        findings.write_text("not clean")
+        sha5 = self.queued(n=5)
+        self.queued(n=9, body=PLAIN_BODY)
+        cycle("--phase", "queued", "--pr", "5")
+        cycle("--close", "parked", "--pr", "9", "--item", "ratchet item", "--findings-file", findings)  # E1
+        self.assertRefused(self.qmerge(pr=9), "ratchet")
+        cycle("--phase", "queued", "--pr", "5")
+        cycle("--phase", "review", "--round", "1")
+        cycle("--phase", "build", "--item", "ratchet item", "--worktree", str(self.tmp / "wt"))  # E2
+        cycle("--pr", "9")
+        self.assertRefused(self.qmerge(pr=9), "ratchet")
+        self.assertMerged(self.qmerge(pr=5), n=5, sha=sha5)
+        cycle("--phase", "queued", "--pr", "5")
+        cycle("--close", "merged", "--pr", "5")  # a merged close (as away-merge's) never marks its row
+        rows = [json.loads(l) for l in (self.conf_dir / "improve-ledger.jsonl").read_text().splitlines()]
+        self.assertEqual([r.get("queued", False) for r in rows if r["pr"] == 5 and r["outcome"] == "merged"], [False])
+
+    def test_r2_m2b_two_commits_that_only_add_the_same_empty_file_are_no_copy(self):
+        self.write(f"origin/{self.branch}", {"pkg/__init__.py": b""}, push=f"refs/heads/{self.branch}")
+        sha = self.queued(sha=self.write("origin/main", {"pkg/__init__.py": b""}))
+        self.assertMerged(self.qmerge(), sha=sha)
+
+    def test_r2_m3_only_the_variables_that_move_the_repository_are_dropped(self):
+        import importlib.machinery
+        import importlib.util
+        from unittest import mock
+        loader = importlib.machinery.SourceFileLoader("queued_merge_mod", str(ROOT / "core" / "scripts" / "queued-merge"))
+        spec = importlib.util.spec_from_loader("queued_merge_mod", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        kept = {"GH_CONFIG_DIR": "x", "GIT_CONFIG_GLOBAL": "x", "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "k",
+                "GIT_CONFIG_VALUE_0": "v", "GIT_CONFIG_PARAMETERS": "'a.b=c'"}
+        dropped = {"GIT_DIR": "x", "GIT_WORK_TREE": "x", "GIT_COMMON_DIR": "x", "GIT_OBJECT_DIRECTORY": "x",
+                   "GIT_NAMESPACE": "x", "GIT_GRAFT_FILE": "x", "GIT_SHALLOW_FILE": "x", "GH_HOST": "x"}
+        with mock.patch.dict("os.environ", {**kept, **dropped}):
+            mod.clean_env()
+            import os
+            self.assertEqual({k: os.environ.get(k) for k in kept}, kept)
+            self.assertEqual([k for k in dropped if k in os.environ], [])
 
 
 if __name__ == "__main__":
