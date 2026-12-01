@@ -54,6 +54,7 @@ function problem(s, drain) {
   if (!timeOk(s.started)) return "started is not a time";
   if (s.end !== "until-back" && !timeOk(s.end)) return 'end is neither a time nor "until-back"';
   if (!isStr(s.limits)) return "limits is not text";
+  if ("focus" in s && !isStr(s.focus)) return "focus is not text";
   if (!strList(s.deny_paths)) return "deny_paths is not a list of globs";
   if (s.projects !== "all" && !strList(s.projects)) return 'projects is neither a list of names nor "all"';
   if (typeof s.unmetered !== "boolean") return "unmetered is not true or false";
