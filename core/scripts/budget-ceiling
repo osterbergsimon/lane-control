@@ -11,6 +11,11 @@ note: `<date> set <pct> (was <old>)` and the --note text. Then it prints `budget
 --project <name>`), so the value you meant is the value the checks now read. A file that is not valid JSON is never
 overwritten.
 
+--project must name a project of this machine (COORDINATORS in ~/.config/lane-control/machine.conf), so a typo is refused
+rather than written. A ceiling at or below the pressure margin is refused too (every step would sit at or under zero):
+lower the margins in the config first. The read-modify-write holds a lock (`<file>.lock`), so runs at once never lose a
+write; the ceiling file's path must be absolute, as lib.sh reads it as given; a sandboxed lane (LANE_SANDBOX=1) never runs it.
+
 --budget <name> picks the budget when the config names more than one ceiling file. Without --project a budget that has
 none is refused rather than guessed.
 
@@ -20,6 +25,7 @@ every check misread on 2026-12-01.
 Exit: 0 written; 1 the file cannot be read as JSON or written; 2 usage or no ceiling file in the config.
 """
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -29,6 +35,8 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import machineconf  # noqa: E402  the machine's own config: which projects there are
 USAGE = "usage: lane-control budget ceiling <pct> [--project <name>] [--note <text>] [--budget <name>]"
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -70,18 +78,30 @@ def parse(argv: list) -> dict:
     return a
 
 
-def ceiling_files() -> dict:
-    """{budget: path} for each budget the config gives a ceiling file (BUDGET_CEILING[b]=file:<path>), by lib.sh's own
-    reading of the config (PLAYBOOK_CONFIG, else ~/.config/rove/playbook.conf.sh)."""
+def ceiling_files() -> "tuple[dict, list]":
+    """({budget: path} for each budget the config gives a ceiling file (BUDGET_CEILING[b]=file:<path>), the margins
+    [pressure, no-new-work, push, stop]) by lib.sh's own reading of the config (PLAYBOOK_CONFIG, else
+    ~/.config/rove/playbook.conf.sh)."""
     script = ('set +u; . "$1"; for b in "${!BUDGET_CEILING[@]}"; do c=${BUDGET_CEILING[$b]}; '
-              'case $c in file:*) printf "%s\\t%s\\n" "$b" "${c#file:}";; esac; done')
+              'case $c in file:*) printf "%s\\t%s\\n" "$b" "${c#file:}";; esac; done; '
+              'printf "\\001margins\\t%s\\t%s\\t%s\\t%s\\n" "$PRESSURE_MARGIN" "$STEP_NO_NEW" "$STEP_WIP_STOP" '
+              '"$STEP_STOP_ALL"')
     r = subprocess.run(["bash", "-c", script, "budget-ceiling", str(HERE / "lib.sh")], capture_output=True, text=True,
                        stdin=subprocess.DEVNULL, timeout=60)
     if r.returncode != 0:
         conf = os.environ.get("PLAYBOOK_CONFIG") or "~/.config/rove/playbook.conf.sh"
         fail(2, f"no config {conf} (core/config.example.sh), so no ceiling file to write" if "no config" in r.stderr
              else (r.stderr.strip().splitlines() or ["the config could not be read"])[-1])
-    return dict(line.split("\t", 1) for line in r.stdout.splitlines() if "\t" in line)
+    if r.stderr.strip():
+        print(r.stderr.strip(), file=sys.stderr)  # e.g. the margins that fell back to the defaults
+    files, margins = {}, [15, 7, 4, 2]
+    for line in r.stdout.splitlines():
+        f = line.split("\t")
+        if f[0] == "\001margins" and len(f) == 5 and all(x.isdigit() for x in f[1:]):
+            margins = [int(x) for x in f[1:]]
+        elif len(f) == 2:
+            files[f[0]] = f[1]
+    return files, margins
 
 
 def choose(files: dict, budget: "str | None") -> "tuple[str, str]":
@@ -101,7 +121,6 @@ def choose(files: dict, budget: "str | None") -> "tuple[str, str]":
 
 def write_atomic(path: Path, text: str) -> None:
     real = Path(os.path.realpath(path))  # a link to the file stays a link
-    real.parent.mkdir(parents=True, exist_ok=True)
     mode = real.stat().st_mode & 0o7777 if real.exists() else 0o644
     fd, tmp = tempfile.mkstemp(prefix=f".{real.name}.", dir=real.parent)
     try:
@@ -119,13 +138,59 @@ def write_atomic(path: Path, text: str) -> None:
         raise
 
 
+def known_projects() -> list:
+    try:
+        return [c.name for c in machineconf.coordinators(machineconf.load())]
+    except machineconf.ConfError as e:
+        fail(2, f"cannot check the project name against the machine's projects: {e}")
+
+
 def main(argv: list) -> int:
     if argv[:1] in (["-h"], ["--help"]):
         print(f"{USAGE}\n\n" + (__doc__ or "").split("\n\n", 1)[1].strip())
         return 0
+    if os.environ.get("LANE_SANDBOX") == "1":
+        fail(2, "a sandboxed lane never changes a ceiling: a coordinator runs this on the owner's word")
     a = parse(argv)
-    budget, file = choose(ceiling_files(), a["budget"])
-    path = Path(os.path.expanduser(file))
+    files, margins = ceiling_files()
+    budget, file = choose(files, a["budget"])
+    if a["project"] is not None:
+        known = known_projects()
+        if a["project"] not in known:
+            fail(2, f"{a['project']!r} is not a project of this machine (COORDINATORS in its machine.conf): "
+                    f"{', '.join(known) or 'none are listed'}; nothing was written")
+    if a["pct"] <= margins[0]:
+        fail(2, f"a ceiling of {a['pct']} is at or below the pressure margin: the margins are "
+                f"{'/'.join(map(str, margins))} (PRESSURE_MARGIN, STEP_NO_NEW, STEP_WIP_STOP, STEP_STOP_ALL in the config), "
+                "so every step would sit at or under zero; raise the ceiling or lower the margins there first")
+    if not os.path.isabs(file):
+        fail(2, f"the ceiling file {file!r} is not an absolute path: the config's BUDGET_CEILING `file:` is read as given "
+                "(no ~ expansion), so name it in full")
+    path = Path(file)
+    real = Path(os.path.realpath(path))  # a link to the file stays a link
+    try:
+        real.parent.mkdir(parents=True, exist_ok=True)
+        lock = open(real.parent / f".{real.name}.lock", "a")
+    except OSError as e:
+        fail(1, f"cannot write beside {path}: {e}")
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)  # from the read to the replace: runs at once never lose a write
+        was, _ = update(path, a)
+    who = f"project {a['project']}" if a["project"] else f"budget {budget}"
+    print(f"ceiling: {who} {was} -> {a['pct']} in {file}")
+    sys.stdout.flush()
+    state = str(HERE / "budget-state")
+    subprocess.run([state], check=False)
+    if a["project"]:
+        print(f"budget-state --project {a['project']}:", flush=True)
+        subprocess.run([state, "--project", a["project"]], check=False)
+    print("thresholds (budget-state --steps" + (f" --project {a['project']}" if a["project"] else "") + "):", flush=True)
+    subprocess.run([state, "--steps"] + (["--project", a["project"]] if a["project"] else []), check=False)
+    return 0
+
+
+def update(path: Path, a: dict) -> "tuple":
+    """Read the file, set the ceiling and its dated note, write it back: the caller holds the lock."""
     try:
         data = json.loads(path.read_text()) if path.exists() else {}
     except (OSError, ValueError) as e:
@@ -148,18 +213,7 @@ def main(argv: list) -> int:
         write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     except OSError as e:
         fail(1, f"cannot write {path}: {e}")
-    who = f"project {a['project']}" if a["project"] else f"budget {budget}"
-    print(f"ceiling: {who} {was} -> {a['pct']} in {file}")
-    sys.stdout.flush()
-    state = str(HERE / "budget-state")
-    steps = [state, "--steps"]
-    subprocess.run([state], check=False)
-    if a["project"]:
-        print(f"budget-state --project {a['project']}:", flush=True)
-        subprocess.run([state, "--project", a["project"]], check=False)
-    print("thresholds (budget-state --steps" + (f" --project {a['project']}" if a["project"] else "") + "):", flush=True)
-    subprocess.run(steps + (["--project", a["project"]] if a["project"] else []), check=False)
-    return 0
+    return was, scope
 
 
 if __name__ == "__main__":

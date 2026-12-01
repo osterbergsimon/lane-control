@@ -35,8 +35,9 @@ NIGHT_START_DIR="${TMPDIR:-/tmp}/night-start"   # per-budget weekly snapshot at 
 
 # --- Thresholds ---
 # The step margins (lc-16m): each weekly step is the ceiling minus its margin, per machine. These defaults are 15/7/4/2; a
-# large plan can run 7/4/2/1 (PRESSURE_MARGIN=7, STEP_NO_NEW=4, STEP_WIP_STOP=2, STEP_STOP_ALL=1). They must fall from
-# PRESSURE_MARGIN to STEP_STOP_ALL, or the defaults apply. `lane-control budget steps` prints the numbers they give.
+# large plan can run 7/4/2/1 (PRESSURE_MARGIN=7, STEP_NO_NEW=4, STEP_WIP_STOP=2, STEP_STOP_ALL=1). They must be whole numbers
+# without a leading zero that fall strictly from PRESSURE_MARGIN to STEP_STOP_ALL (STEP_STOP_ALL may be 0), or the
+# defaults apply, with a note on stderr. A ceiling at or below PRESSURE_MARGIN is refused by `lane-control budget ceiling`. `lane-control budget steps` prints the numbers they give.
 STEP_NO_NEW=7           # weekly >= ceiling minus this: no new work on the budget
 STEP_WIP_STOP=4         # weekly >= ceiling minus this: lanes push WIP and stop; coordinators write their handover
 STEP_STOP_ALL=2         # weekly >= ceiling minus this: everything on the budget stops

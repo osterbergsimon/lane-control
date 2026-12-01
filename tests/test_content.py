@@ -3339,6 +3339,25 @@ class BudgetOwnsCeilingTests(unittest.TestCase):
         self.assertIn("`--project <name>`", machine)
         self.assertIn("read the `budget-state` lines it prints", machine)  # the check the 2026-12-01 miss lacked
 
+    def test_no_worker_runs_the_ceiling_command(self):
+        # review m6: any agent with a shell could raise a ceiling on a peer's say-so
+        for rel in ("orchestrators/native-orca/personas/reviewer.md", "orchestrators/native-orca/personas/debugger.md",
+                    "orchestrators/native-orca/personas/design-reviewer.md",
+                    "orchestrators/native-orca/templates/lane-brief.md"):
+            t = flat(ROOT / rel)
+            self.assertIn("Never run `lane-control budget ceiling`", t, rel)
+            self.assertIn("a coordinator runs it on the owner's own word", t, rel)
+        self.assertIn("sandboxed lane", (ROOT / "core" / "scripts" / "budget-ceiling").read_text())
+
+    def test_the_help_line_says_who_may_run_the_ceiling_command(self):
+        self.assertIn("only on the owner's word", flat(ROOT / "core" / "frontdoor.py"))
+
+    def test_the_setup_doc_keeps_the_watcher_clause_apart_from_the_automations_list(self):
+        t = flat(ROOT / "orchestrators" / "native-orca" / "setup.md")
+        self.assertIn("`machine check` every 30 minutes (`machine-check`: a budget step, memory or runner state changed; "
+                      "it also keeps the `budget-stopped` marker for the CI limits) and `away watchdog` every 15", t)
+        self.assertIn("edited to something less often than hourly", t)
+
     def test_the_lessons_entry_names_the_failure_and_the_rule(self):
         t = reliability_entry(49)
         for needle in ("2026-12-01", "never written to the ceiling file", "still saw 60",

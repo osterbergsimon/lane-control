@@ -84,6 +84,7 @@ ceiling_for() {
     if [ -n "$pc" ]; then ceil=$pc; else ceil=$((ceil + ${COORD_CEILING_ADD[$project]:-0})); fi
   fi
   [[ "$ceil" =~ ^[0-9]+$ ]] || ceil=${DEFAULT_CEILING:-40}
+  ceil=$((10#$ceil))  # 08 is a number, not a bad octal
 }
 
 all_stopped= any_lane= warned=

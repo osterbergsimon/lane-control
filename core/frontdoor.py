@@ -65,7 +65,7 @@ ROUTES = {
     ("sandbox", "check"): ("lane-sandbox", ["check"], "<lane> --sha S -- <cmd>", "rerun a check, sandboxed"),
     ("budget", "state"): ("budget-state", [], "[--project <name>]", "each budget's step now"),
     ("budget", "steps"): ("budget-state", ["--steps"], "[--project <name>]", "the thresholds the margins give"),
-    ("budget", "ceiling"): ("budget-ceiling", [], "<pct> [--project P] [--note T]", "the one way to set a ceiling"),
+    ("budget", "ceiling"): ("budget-ceiling", [], "<pct> [--project P] [--note T]", "only on the owner's word"),
     ("ratchet", "on"): ("lane-improve", ["on"], "[--hours N] [--project <name>]...", "only on the owner's word"),
     ("ratchet", "off"): ("lane-improve", ["off"], "", "end it; what runs drains"),
     ("ratchet", "status"): ("lane-improve", ["status"], "[--json]", "off, on or draining, per project"),

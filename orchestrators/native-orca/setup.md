@@ -259,11 +259,12 @@ automation's record names; `--automation-model <model> --replace-automation-mode
 - Four Orca automations in that folder, each behind a precheck that costs nothing when nothing is due: `night
   manager` hourly (`night-precheck`; the agent follows `night-manager.md`), `lane sweep` every 3 hours
   (`lane-sweep --precheck`, report only, waking its agent only for findings new since the last run) and `machine check` every 30 minutes (`machine-check`: a budget step,
-  memory or runner state changed; it also keeps the `budget-stopped` marker for the CI limits). The machine check is the
-  budget step watcher: it runs at least hourly whenever agents run, whatever the owner's presence, never gated on night or
-  away, and machine setup puts it back enabled when it was switched off and `away watchdog` every 15
+  memory or runner state changed; it also keeps the `budget-stopped` marker for the CI limits) and `away watchdog` every 15
   minutes (`away-watchdog`: while the ratchet (unattended improvement) is on its precheck finds a stalled cycle, and its agent sends the
   messages to that coordinator and the machine coordinator from its own terminal; [the watchdog](../../docs/away-improve.md#the-watchdog)).
+- The `machine check` is the budget step watcher: it runs at least hourly whenever agents run, whatever the owner's
+  presence, never gated on night or away. Machine setup puts it back when it was switched off or its schedule was
+  edited to something less often than hourly.
 - The `ci-presence` user timer: the CI slice's CPU and memory follow presence (`lane-limits.sh`).
 - On a machine set up by hand before: automations named `night-manager` or `lane-sweep` and an older CI timer
   (`ci-cpu`) are reported with the commands to remove them; nothing is doubled or replaced without the owner.
