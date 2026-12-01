@@ -293,14 +293,22 @@ Be clear about what is enforced and what is a backstop.
   of a name are not caught; and your deny paths. It merges pinned to the head it checked.
 - **`queued-merge` is queued work's route** (`core/scripts/queued-merge --project <name> --pr <n>`, ratchet on or off).
   It takes a PR number only, never a branch or a URL, and the repository from the project's checkout, never from its
-  arguments or `GH_REPO`. It refuses, merging nothing, unless the PR's base is the integration branch (or a branch you
+  arguments or `GH_REPO` (git's and gh's repository variables are dropped). An attached repo's queued PRs have no route
+  yet: they wait for you while the ratchet is on (lc-7y1q). It refuses, merging nothing, unless the PR's base is the
+  integration branch (or a branch you
   list as a normal lane base in the project's settings store, `"lane_bases": ["<branch>"]`; never `away/*`), its head
   branch is not `away/*`, origin's `refs/pull/<n>/head` is the head gh names, it is not the summary PR or a PR
-  the ratchet's cycle record or ledger holds, its body has no away log entry (read by away-merge's own parser),
-  after a fetch its head carries no commit of an away branch that its base and the integration branch lack (git's
-  own `rev-list` over every commit, so a build lane cut from the away branch is caught whatever its base says), CI
-  is green on the head and the coordinator's `Review: passed <head sha>` comment names that head. It then merges
-  with a merge commit pinned to the head it checked. Anything it cannot read or check is a refusal.
+  the ratchet's cycle record or ledger holds (unless the record marks a queued lane; a record that is there but
+  unreadable refuses), its body has no away log entry (read by away-merge's own parser), its head carries no commit
+  of an away branch that its base and the integration branch lack (origin's branches listed with `ls-remote` and
+  fetched; git's own `rev-list` over every commit, so a build lane cut from the away branch is caught whatever its
+  base says), no rebased or cherry-picked copy of one (`git patch-id`) and no file at a version an away commit wrote
+  (a squashed copy), CI is green on the head and the coordinator's `Review: passed <head sha>` comment names that
+  head. Right before the merge it reads the PR again (base, head, body, comment, CI): any change refuses. It merges
+  with a merge commit pinned to the head; GitHub cannot pin the base, so it reads the base again after the merge and
+  says loudly (exit 4) when a change in those last seconds sent it elsewhere. A copy edited further (a squash with
+  changes, a conflict resolved by hand) is not caught: the records, the body check and the review stand there.
+  Anything it cannot read or check is a refusal.
 - **Deny rules are a backstop, not a wall.** A Claude coordinator's session gets deny rules (uncommitted, in the
   checkout's `settings.local.json`) for merging a PR and for pushing to the integration branch; an OpenCode coordinator
   gets a guard plugin that refuses the same in its shell tool. They read only the command text, so they cannot tell

@@ -32,14 +32,18 @@ lane-control.
   the after-merge hook), but while the ratchet is on (or draining) the merge itself is `queued-merge --project <your
   project> --pr <n>` (in `core/scripts/` of the lane-control checkout your persona names), never `gh pr merge`, after
   you wrote the `Review: passed <head sha>` comment (step 5). It refuses ratchet work and anything it cannot check; a
-  refusal is a finding, never a reason to merge another way.
+  refusal is a finding, never a reason to merge another way. Exit 4 means it merged, but the PR's base was changed in
+  the last seconds: tell the owner at once. It acts on your project's own repo only: an attached repo's queued PR has no
+  route while the ratchet is on and waits for the owner (tell them; never give its number to `queued-merge`).
 
 ## 1. The cycle
 Run cycles back to back, each starting when the last item is merged: a lane's report wakes you, so you wait for nothing: never polling, never looping on `check` (the watchdog's and the night manager's nudges are only a fallback for a lost wake, section 1a).
 
 **Record every step** with `lane-control ratchet cycle <your project> --phase <phase> ...` (in `core/scripts/` of the
 lane-control checkout your persona names), **before** you start its lane and again with `--dispatch <id>` once it has
-one: `--phase queued` for a queued lane (step 1) only while no scout or build lane is out (the record holds one lane), `--phase scout`, `--phase build --item "<title>" --worktree <path>
+one: `--phase queued` for a queued lane (step 1) only while no scout or build lane is out (the record holds one lane; it
+marks the lane queued through its review, merge and parked steps until a new scout or build lane starts, so `queued-merge`
+takes its PR), `--phase scout`, `--phase build --item "<title>" --worktree <path>
 [--budget-min <minutes>]`, `--pr <n>` once it has a PR, `--phase review --round <n> --worker <reviewer's id>` for each
 review round (a reviewer, or any other worker for this cycle, is `--worker`: never `--dispatch`), `--phase merge` before
 `away-merge`. A new queued, scout or build lane gets its deadline then (default 240 minutes). Run it from your own

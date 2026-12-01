@@ -311,7 +311,12 @@ interfering with queued work." This amends "it finishes queued work first", "Per
   moved into a script that takes only a PR number and decides from facts it reads itself: the base and head from gh,
   origin's `refs/pull/<n>/head`, the body through away-merge's own entry parser, the ratchet's records, and the commits
   from git after a fetch (`rev-list` over every commit of the head and of each away branch, less the base and the
-  integration branch, so any number of merge bases is handled). It fails closed on anything it cannot read.
+  integration branch, so any number of merge bases is handled; `patch-id` for rebased or cherry-picked copies; blob ids
+  for squashed ones). It fails closed on anything it cannot read, the ratchet's records included (one that is there but
+  malformed refuses). Review round 1 (2026-12-01): GitHub's merge pins the head, not the base, so the PR is read again
+  right before the merge and its base once more after it; a base changed in those seconds is reported loudly (exit 4),
+  not prevented. Merging in git and pushing with a lease would pin it, but a branch that requires a PR refuses that
+  push. A copy edited further is not caught, and an attached repo's queued PRs wait for the owner (lc-7y1q).
 - **Still a backstop, not a wall.** The deny rules read text: `git -C <repo> push`, `gh api` and a lane's own shell go
   past them, and nothing stops a coordinator that ignores the persona from writing the merge another way. The real guards
   are `away-merge`, `queued-merge`, the persona rule and branch protection.

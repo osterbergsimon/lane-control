@@ -8,32 +8,50 @@ Queued work (a lane running or queued when the ratchet started, an issue of the 
 while the ratchet runs; ratchet work never does. The coordinator's session keeps the ratchet's deny rules (no `gh pr
 merge`, no push to the integration branch: a backstop, not a wall), so this script, which runs gh itself, is how a queued
 lane's PR merges. It works with the ratchet on or off. N is a PR number only, never a branch or a URL; the repository is
-the project's checkout from machine.conf, never one named on the command line or in GH_REPO (set, it is a refusal). It
-refuses, merging nothing, with one line per failed check, unless all of these hold:
+the project's own checkout from machine.conf (an attached repo has no route here: its PRs wait for the owner while the
+ratchet is on), never one named on the command line or in GH_REPO (set, it is a refusal). git's and gh's repository and
+config variables (GIT_DIR, GIT_WORK_TREE, GIT_CONFIG*, GH_HOST and the like) are dropped from its children; the path
+overrides of lane-control's own files (LANE_MACHINE_CONF, XDG_CONFIG_HOME, LANE_IMPROVE_FILE, LANE_IMPROVE_DRAIN_FILE) are
+trusted: they are the same user's own setup, and the tests use them. It refuses, merging nothing, with one line per
+failed check, unless all of these hold:
   base     the PR's base is exactly the project's integration branch (the period's record while the ratchet is on or
            draining; otherwise the base most of its merged PRs had, else origin's default branch, as `lane-improve on`
-           reads it), or a branch the project's settings store names in `lane_bases` (a list of branch names; one that is
-           not, or names an away/* branch, refuses every merge until it is fixed); never an away/* branch
-  head     the PR's head branch is not away/* (the summary PR's), origin's refs/pull/N/head is the head gh names (gh read
-           the checkout's origin, not another repository), and the head is read again just before the merge (a push
-           since the checks is refused)
+           reads it, but a gh failure there is a refusal), or a branch the project's settings store names in `lane_bases`
+           (a list of branch names; a store or value that is not, or one naming an away/* branch, refuses every merge
+           until it is fixed); never an away/* branch
+  head     the PR's head branch is not away/* (the summary PR's), and origin's refs/pull/N/head is the head gh names (gh
+           read the checkout's origin, not another repository)
   open     the PR is open
-  ratchet  the PR is not the project's summary PR, not the PR the ratchet's cycle record holds (unless the record is a
-           queued lane's, `--phase queued`) and not in the ratchet's ledger (a merged or parked ratchet item, any period)
+  ratchet  the ratchet's records can be read (improve.json, the drain file, the cycle record, the ledger: one that is
+           there but unreadable or malformed refuses, never counts as none), and the PR is not the project's summary PR,
+           not the PR the cycle record holds and not in the ledger (a merged or parked ratchet item, any period), unless
+           that record or row is a queued lane's (`lane-improve cycle --phase queued` marks the lane queued until a new
+           lane starts; its review, merge and parked steps keep the mark)
   entry    the PR's body has no away log entry: none of the headings only an entry has (Builds on, Existing work checked,
            How to try it, How to drop it), read by away-merge's own parser (core/improve.py entry_problems: any heading
            level, any case, an optional colon, HTML comments taken out, nothing inside a code fence)
-  away     after a fetch of origin, no commit of the PR's head is also a commit of an away/* branch on origin unless the
-           base or the integration branch already has it (`git rev-list` over every commit, so a build lane cut from the
-           away branch is caught whatever its base says and however many merge bases it has; queued work cut from main,
-           or after an adoption, is not); the away branch the period records must be on origin
+  away     the checkout is not shallow; origin's base, integration and away/* branches are listed with `git ls-remote`
+           and fetched by explicit refspecs, so a narrow fetch config hides none (the away branch the period records must
+           be listed); then, against the listed tips, less what the base and the integration branch hold: no commit of the
+           head is a commit of an away branch (`git rev-list` over every commit: any number of merge bases); no non-merge
+           commit of the head has the patch of an away commit (`git patch-id --stable`: a rebased or cherry-picked copy);
+           and the head's tree holds no file at a version an away commit wrote (blob ids; the empty file left out), unless
+           the base or the integration branch holds that version too (a squashed copy). Not caught: a copy edited further
+           (a squash with changes, a conflict resolved by hand), and an away branch whose work its base already holds;
+           there the record, ledger and body checks and the review stand
   ci       every check on the PR passed (none reported, one pending or one failing: refused)
   review   a comment by the gh login running this script says `Review: passed <head sha>` for the PR's current head (as
            for away-merge: the coordinator writes it after the reviewer's clean round; the PR body never counts)
-Then a draft is marked ready and the PR merges with a merge commit, pinned to the head it checked (`--match-head-commit`).
-The gate and after-merge hooks are the coordinator's to run around it, as for any merge (the persona). It never merges
-ratchet work: a refusal is a finding, never a reason to merge another way.
-Exit: 0 merged; 1 refused or could not be checked; 2 usage (a PR given as anything but a number, a --repo).
+Then a draft is marked ready, and the PR is read again right before the merge: its base, head branch and head, state,
+body, review comment and CI must be what was checked (any change is a refusal). It merges with a merge commit, pinned to
+the head it checked (`--match-head-commit`). GitHub has no way to pin the base: a base changed in the seconds between
+that last read and the merge goes unseen until after it, so the PR's base is read once more after the merge, and one that
+is not the checked base is said loudly (exit 4: tell the owner; nothing is undone). A merge made in git and pushed with a
+lease would pin the base, but a protected branch that requires a PR refuses such a push, so it is not used. The gate and
+after-merge hooks are the coordinator's to run around it, as for any merge (the persona). It never merges ratchet work: a
+refusal is a finding, never a reason to merge another way.
+Exit: 0 merged; 1 refused or could not be checked; 2 usage (a PR given as anything but a number, a --repo); 4 merged, but
+not into the base it checked, or the base could not be read after the merge (said on stderr).
 """
 import argparse
 import json
@@ -52,6 +70,21 @@ from textscan import Refuse, gh  # noqa: E402
 NUMBER = re.compile(r"[1-9][0-9]{0,8}")
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 ENTRY_ONLY = ("Builds on", "Existing work checked", "How to try it", "How to drop it")  # a plain PR body has What/Why/Tests
+EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+ZERO = "0" * 40
+# variables that point git or gh at another repository or config: dropped from every child
+DROPPED = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+           "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+           "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT",
+           "GIT_CONFIG_PARAMETERS", "GIT_REPLACE_REF_BASE", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE",
+           "GH_HOST", "GH_CONFIG_DIR")
+PR_FIELDS = "baseRefName,headRefName,headRefOid,state,body,comments,statusCheckRollup,isDraft"
+
+
+def clean_env() -> None:
+    for k in list(os.environ):
+        if k in DROPPED or k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")):
+            del os.environ[k]
 
 
 def lane_bases(checkout: Path) -> "tuple[list | None, str | None]":
@@ -64,7 +97,9 @@ def lane_bases(checkout: Path) -> "tuple[list | None, str | None]":
         return [], None
     except (OSError, ValueError) as e:
         return None, f"{f} cannot be read ({e})"
-    v = data.get("lane_bases") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None, f"{f} is not a JSON object"
+    v = data.get("lane_bases")
     if v is None:
         return [], None
     if not isinstance(v, list) or not all(isinstance(b, str) and BRANCH.fullmatch(b) for b in v):
@@ -74,10 +109,10 @@ def lane_bases(checkout: Path) -> "tuple[list | None, str | None]":
     return list(v), None
 
 
-def _git(checkout: Path, *args: str) -> str:
+def _run(checkout: Path, args: list, stdin: "str | None" = None) -> str:
     """git's output; RuntimeError says why it failed (or timed out)."""
     try:
-        r = improve._git(checkout, *args)
+        r = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=True, timeout=300, input=stdin)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RuntimeError(f"git {args[0]} failed ({e})") from None
     if r.returncode:
@@ -85,42 +120,206 @@ def _git(checkout: Path, *args: str) -> str:
     return r.stdout
 
 
+def _git(checkout: Path, *args: str) -> str:
+    return _run(checkout, list(args))
+
+
+def remote_tips(checkout: Path, number: int, base: str, integ: str) -> dict:
+    """{ref: sha} of origin's refs/pull/N/head, base, integration and away/* branches, from `git ls-remote` (exact names
+    only: ls-remote matches patterns by their tail)."""
+    want = {f"refs/pull/{number}/head", f"refs/heads/{base}", f"refs/heads/{integ}"}
+    out = {}
+    for line in _git(checkout, "ls-remote", "origin", *sorted(want), "refs/heads/away/*").splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref in want or (ref.startswith("refs/heads/away/") and "*" not in ref):
+            out[ref] = sha
+    return out
+
+
+def patch_ids(checkout: Path, tip: str, nots: list) -> dict:
+    """{patch id: commit} of the non-merge commits of `tip` that `nots` lack (`git patch-id --stable`; an empty commit has
+    none)."""
+    log = _git(checkout, "log", "--no-merges", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--format=commit %H",
+               tip, *nots, "--")
+    if not log.strip():
+        return {}
+    out = {}
+    for line in _run(checkout, ["patch-id", "--stable"], stdin=log).splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            out.setdefault(parts[0], parts[1])
+    return out
+
+
+def written_blobs(checkout: Path, tip: str, nots: list) -> dict:
+    """{path: {blob, ...}}: every file version a non-merge commit of `tip` that `nots` lack wrote (added, modified or
+    retyped; the empty file left out)."""
+    out: dict = {}
+    for c in _git(checkout, "rev-list", "--no-merges", tip, *nots, "--").split():
+        raw = _git(checkout, "diff-tree", "-r", "-z", "--no-renames", "--no-commit-id", "--root", c).split("\0")
+        for i in range(0, len(raw) - 1, 2):
+            meta, path = raw[i], raw[i + 1]
+            f = meta.lstrip(":").split()
+            if len(f) == 5 and f[4][:1] in "AMT" and f[3] not in (ZERO, EMPTY_BLOB):
+                out.setdefault(path, set()).add(f[3])
+    return out
+
+
+def blobs_at(checkout: Path, tree: str, paths: list) -> dict:
+    """{path: blob} of `paths` in `tree` (a path that is not there, or not a file, is absent)."""
+    out = {}
+    for i in range(0, len(paths), 200):
+        chunk = paths[i:i + 200]
+        for item in _git(checkout, "--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", tree, "--", *chunk).split("\0"):
+            meta, _, path = item.partition("\t")
+            f = meta.split()
+            if len(f) == 3 and f[1] == "blob":
+                out[path] = f[2]
+    return out
+
+
 def git_checks(checkout: Path, number: int, head: str, base: str, integ: str, recorded: str, refuse) -> None:
-    """The head and away checks, from git itself after a fetch of origin (each refusal goes through `refuse`)."""
+    """The head and away checks, from git itself (each refusal goes through `refuse`)."""
     try:
-        remote = _git(checkout, "ls-remote", "origin", f"refs/pull/{number}/head").split()
+        tips = remote_tips(checkout, number, base, integ)
     except RuntimeError as e:
-        refuse("head", f"origin's refs/pull/{number}/head cannot be read ({e})")
+        refuse("head", f"origin's branches and refs/pull/{number}/head cannot be listed ({e})")
         return
-    if not remote or remote[0] != head:
-        refuse("head", f"origin's refs/pull/{number}/head is {(remote or ['nothing'])[0][:12]}, but gh names {head[:12]}: "
-                       "gh read another repository than the checkout's origin, or the PR moved; run again")
+    if tips.get(f"refs/pull/{number}/head") != head:
+        refuse("head", f"origin's refs/pull/{number}/head is {tips.get(f'refs/pull/{number}/head', 'nothing')[:12]}, but gh "
+                       f"names {head[:12]}: gh read another repository than the checkout's origin, or the PR moved; run again")
+        return
+    for b in dict.fromkeys((base, integ)):
+        if f"refs/heads/{b}" not in tips:
+            refuse("away", f"origin has no branch {b}, so the PR's commits cannot be checked against it")
+            return
+    aways = {r[len("refs/heads/"):]: s for r, s in tips.items() if r.startswith("refs/heads/away/")}
+    if recorded and recorded not in aways:
+        refuse("away", f"the away branch the period records, {recorded}, is not on origin, so its commits cannot be checked")
         return
     try:
-        _git(checkout, "fetch", "-q", "--prune", "origin")
-        _git(checkout, "fetch", "-q", "origin", f"refs/pull/{number}/head")
-        _git(checkout, "cat-file", "-e", f"{head}^{{commit}}")
-        refs = {b: f"refs/remotes/origin/{b}" for b in dict.fromkeys((base, integ))}
-        for b, ref in refs.items():
-            _git(checkout, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
-        aways = [l.split("refs/remotes/origin/", 1)[1] for l in
-                 _git(checkout, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/away/").splitlines()]
-        if recorded and recorded not in aways:
-            refuse("away", f"the away branch the period records, {recorded}, is not on origin, so its commits cannot be "
-                           "checked")
+        if _git(checkout, "rev-parse", "--is-shallow-repository").strip() != "false":
+            refuse("away", "the checkout is a shallow clone: the commits of the PR and the away branches cannot all be read "
+                           "(`git fetch --unshallow`)")
             return
-        nots = [f"^{r}" for r in refs.values()]
+        _git(checkout, "fetch", "-q", "--no-tags", "origin", *sorted(tips))  # no destination: no ref of the checkout moves
+        for sha in {head, *tips.values()}:
+            _git(checkout, "cat-file", "-e", f"{sha}^{{commit}}")
+        nots = [f"^{tips[f'refs/heads/{b}']}" for b in dict.fromkeys((base, integ))]
+        lack = f"{base} lacks" if base == integ else f"{base} and {integ} lack"
+        why = (f"it is ratchet work, which reaches {integ} only through the summary PR (the owner's) or away-merge "
+               "--maintenance, and an away branch only through away-merge")
         mine = set(_git(checkout, "rev-list", head, *nots, "--").split())
-        for a in aways:
-            hit = mine & set(_git(checkout, "rev-list", f"refs/remotes/origin/{a}", *nots, "--").split()) if mine else set()
+        if not mine:
+            return
+        my_pids = patch_ids(checkout, head, nots)
+        for a, tip in sorted(aways.items()):
+            hit = mine & set(_git(checkout, "rev-list", tip, *nots, "--").split())
             if hit:
-                refuse("away", f"PR {number}'s head carries {len(hit)} commit(s) of {a} that "
-                               f"{f'{base} lacks' if base == integ else f'{base} and {integ} lack'} (one: "
-                               f"{sorted(hit)[0][:12]}): it is "
-                               f"ratchet work, which reaches {integ} only through the summary PR (the owner's) or "
-                               "away-merge --maintenance, and an away branch only through away-merge")
+                refuse("away", f"PR {number}'s head carries {len(hit)} commit(s) of {a} that {lack} (one: "
+                               f"{sorted(hit)[0][:12]}): {why}")
+                continue
+            copies = sorted((my_pids[p], c) for p, c in patch_ids(checkout, tip, nots).items() if p in my_pids)
+            if copies:
+                refuse("away", f"PR {number}'s head carries {len(copies)} copy(ies) of {a}'s commits that {lack} (the same "
+                               f"patch: {copies[0][0][:12]} copies {copies[0][1][:12]}; rebased or cherry-picked): {why}")
+                continue
+            written = written_blobs(checkout, tip, nots)
+            if not written:
+                continue
+            paths = sorted(written)
+            at_head = blobs_at(checkout, head, paths)
+            held = [blobs_at(checkout, tips[f"refs/heads/{b}"], paths) for b in dict.fromkeys((base, integ))]
+            same = [p for p in paths if at_head.get(p) in written[p] and all(h.get(p) != at_head[p] for h in held)]
+            if same:
+                refuse("away", f"PR {number}'s head holds {len(same)} file(s) at the version {a} wrote and {lack} (one: "
+                               f"{same[0]}; a squashed or copied away item): {why}")
     except RuntimeError as e:
         refuse("away", f"the PR's commits cannot be checked against the away branches ({e})")
+
+
+def ratchet_records(project: str, n: int, refuse) -> "tuple[dict | None, str]":
+    """(the period's state or None, its mode), read strictly: improve.json or the drain file there but unusable refuses;
+    the summary PR, the cycle record and the ledger are checked here (refusals through `refuse`)."""
+    for f, drain in ((improve.path(), False), (improve.drain_path(), True)):
+        why = improve.file_problem(f, drain)
+        if why:
+            refuse("ratchet", f"the ratchet's state cannot be read ({why}): whether PR {n} is ratchet work cannot be told")
+            return None, "unreadable"
+    state, mode = improve.mode_state(project)
+    if state is not None:
+        if n == (state.get("prs") or {}).get(project):
+            refuse("summary", f"PR {n} is {project}'s draft summary PR, which only the owner merges")
+        cycles, why = improve.cycles_strict(state)
+        if why:
+            refuse("ratchet", f"the ratchet's cycle record cannot be read ({why})")
+        rec = cycles.get(project, {})
+        if rec.get("pr") == n and not (rec.get("queued") or rec.get("phase") == "queued"):
+            refuse("ratchet", f"PR {n} is the ratchet's own lane in {project}'s cycle record (phase {rec.get('phase')}): "
+                              "ratchet work merges only through away-merge")
+    rows, why = improve.ledger_strict(project)
+    if why:
+        refuse("ratchet", f"the ratchet's ledger cannot be read ({why})")
+    rows = [r for r in rows if r.get("pr") == n and not r.get("queued")]
+    if rows:
+        refuse("ratchet", f"PR {n} is in the ratchet's ledger ({rows[-1].get('outcome')}, {rows[-1].get('item') or 'no item'}): "
+                          "ratchet work merges only through away-merge")
+    return state, mode
+
+
+def pr_checks(n: int, pr: dict, integ: str, bases, login: str, refuse) -> "tuple[str, str, bool]":
+    """(head, base, base_ok): the checks of gh's answer (refusals through `refuse`); ValueError when it is not shaped as
+    expected."""
+    head = str(pr.get("headRefOid") or "")
+    if not prchecks.SHA.fullmatch(head):
+        raise ValueError("no readable head commit")
+    base, head_ref = str(pr.get("baseRefName") or ""), str(pr.get("headRefName") or "")
+    base_ok = bool(base) and not base.startswith("away/") and (base == integ or (bases is not None and base in bases))
+    if not base_ok:
+        refuse("base", f"PR {n} goes into {base!r}, not the integration branch {integ or '(unknown)'!r} or a lane base the "
+                       "project's settings store names (`lane_bases`): queued-merge never merges into an away branch, and "
+                       "into nothing it cannot place")
+    if head_ref.startswith("away/"):
+        refuse("head", f"PR {n} is from the away branch {head_ref} (the summary PR): only the owner merges it")
+    if str(pr.get("state", "")).upper() != "OPEN":
+        refuse("open", f"PR {n} is {str(pr.get('state')).lower()}, not open")
+    _entry, absent, _empty = improve.entry_problems(pr.get("body"))
+    found = [h for h in ENTRY_ONLY if h not in absent]
+    if found:
+        refuse("entry", f"PR {n}'s body has the away log entry's heading(s) {', '.join(found)}: it is a ratchet item, which "
+                        "merges only through away-merge (a maintenance item through away-merge --maintenance)")
+    rollup = pr.get("statusCheckRollup") or []
+    if not isinstance(rollup, list):
+        raise ValueError("statusCheckRollup is not a list")
+    why = prchecks.ci_green(rollup)
+    if why:
+        refuse("ci", f"{why} (CI must be green on the head)")
+    if not prchecks.reviewed(pr.get("comments"), login, head):
+        refuse("review", prchecks.review_missing(login, n, head))
+    return head, base, base_ok
+
+
+def still_as_checked(checkout: Path, n: int, before: dict, login: str, head: str) -> list:
+    """What changed on the PR since it was checked, read right before the merge: base, head branch, head, state, body,
+    the review comment and CI. [] when nothing did; a PR that cannot be read is a change too."""
+    try:
+        now = json.loads(gh(["pr", "view", str(n), "--json", PR_FIELDS], checkout))
+        out = []
+        for k, what in (("baseRefName", "base"), ("headRefName", "head branch"), ("headRefOid", "head")):
+            if now.get(k) != before.get(k):
+                out.append(f"PR {n}'s {what} changed since the checks ({before.get(k)!r} then {now.get(k)!r})")
+        if str(now.get("state", "")).upper() != "OPEN":
+            out.append(f"PR {n} is {str(now.get('state')).lower()} now, not open")
+        if (now.get("body") or "") != (before.get("body") or ""):
+            out.append(f"PR {n}'s body was edited since the checks")
+        if not prchecks.reviewed(now.get("comments"), login, head):
+            out.append(f"the `Review: passed {head}` comment is gone")
+        why = prchecks.ci_green(now.get("statusCheckRollup") or [])
+        if why:
+            out.append(f"CI is not green any more ({why})")
+        return out
+    except (Refuse, ValueError, AttributeError, TypeError) as e:
+        return [f"PR {n} cannot be read again before the merge ({e})"]
 
 
 def run(a) -> int:
@@ -128,6 +327,7 @@ def run(a) -> int:
         print("queued-merge: refused: GH_REPO is set; the repository is the project's checkout, never one named in the "
               "environment (unset it)", file=sys.stderr)
         return 1
+    clean_env()
     n = int(a.pr)
     failed = []
 
@@ -139,12 +339,12 @@ def run(a) -> int:
     except Refuse as e:
         print(f"queued-merge: refused: {e}", file=sys.stderr)
         return 1
-    state, mode = improve.mode_state(a.project)
+    state, mode = ratchet_records(a.project, n, refuse)
     integ = (state or {}).get("integration", {}).get(a.project) or ""
     recorded = (state or {}).get("branches", {}).get(a.project) or ""
-    if not integ:
+    if not integ and mode != "unreadable":
         try:
-            integ = improve.integration_branch(checkout)
+            integ = improve.integration_branch(checkout, strict=True)
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
             integ = ""
             refuse("base", f"the project's integration branch cannot be read ({e})")
@@ -155,61 +355,19 @@ def run(a) -> int:
     if why:
         refuse("base", f"the project's lane bases cannot be used: {why}")
     try:
-        pr = json.loads(gh(["pr", "view", str(n), "--json",
-                            "baseRefName,headRefName,headRefOid,state,body,comments,statusCheckRollup,isDraft"], checkout))
+        pr = json.loads(gh(["pr", "view", str(n), "--json", PR_FIELDS], checkout))
         if not isinstance(pr, dict):
             raise ValueError("not an object")
-    except (Refuse, ValueError) as e:
-        print("\n".join(failed + [f"queued-merge: refused: PR {n} cannot be read ({e})"]), file=sys.stderr)
+        login = prchecks.gh_login(checkout)
+        head, base, base_ok = pr_checks(n, pr, integ, bases, login, refuse)
+    except (Refuse, ValueError, AttributeError, TypeError, KeyError) as e:
+        print("\n".join(failed + [f"queued-merge: refused: PR {n} cannot be read, or gh's answer is not what was expected "
+                                  f"({e})"]), file=sys.stderr)
         return 1
-    head = str(pr.get("headRefOid") or "")
-    if not prchecks.SHA.fullmatch(head):
-        print("\n".join(failed + [f"queued-merge: refused: PR {n} has no readable head commit"]), file=sys.stderr)
-        return 1
-    base, head_ref = str(pr.get("baseRefName") or ""), str(pr.get("headRefName") or "")
-    base_ok = bool(base) and not base.startswith("away/") and (base == integ or (bases is not None and base in bases))
-    if not base_ok:
-        refuse("base", f"PR {n} goes into {base!r}, not {a.project}'s integration branch {integ or '(unknown)'!r} or a lane "
-                       "base its settings store names (`lane_bases`): queued-merge never merges into an away branch, and "
-                       "into nothing it cannot place")
-    if head_ref.startswith("away/"):
-        refuse("head", f"PR {n} is from the away branch {head_ref} (the summary PR): only the owner merges it")
-    if str(pr.get("state", "")).upper() != "OPEN":
-        refuse("open", f"PR {n} is {str(pr.get('state')).lower()}, not open")
-    if state is not None and n == (state.get("prs") or {}).get(a.project):
-        refuse("summary", f"PR {n} is {a.project}'s draft summary PR, which only the owner merges")
-    rec = improve.read_cycles(state).get(a.project, {}) if state is not None else {}
-    if rec.get("pr") == n and rec.get("phase") != "queued":
-        refuse("ratchet", f"PR {n} is the ratchet's own lane in {a.project}'s cycle record (phase {rec.get('phase')}): "
-                          "ratchet work merges only through away-merge")
-    rows = [r for r in improve.read_ledger(project=a.project) if r.get("pr") == n]
-    if rows:
-        refuse("ratchet", f"PR {n} is in the ratchet's ledger ({rows[-1].get('outcome')}, {rows[-1].get('item') or 'no item'}): "
-                          "ratchet work merges only through away-merge")
-    _entry, absent, _empty = improve.entry_problems(pr.get("body"))
-    found = [h for h in ENTRY_ONLY if h not in absent]
-    if found:
-        refuse("entry", f"PR {n}'s body has the away log entry's heading(s) {', '.join(found)}: it is a ratchet item, which "
-                        "merges only through away-merge (a maintenance item through away-merge --maintenance)")
-    why = prchecks.ci_green(pr.get("statusCheckRollup") or [])
-    if why:
-        refuse("ci", f"{why} (CI must be green on the head)")
-    login = prchecks.gh_login(checkout)
-    if not prchecks.reviewed(pr.get("comments"), login, head):
-        refuse("review", prchecks.review_missing(login, n, head))
     if base_ok and integ:
         git_checks(checkout, n, head, base, integ, recorded, refuse)
     if failed:
         print("\n".join(failed), file=sys.stderr)
-        return 1
-    try:
-        now = json.loads(gh(["pr", "view", str(n), "--json", "headRefOid"], checkout)).get("headRefOid")
-    except (Refuse, ValueError, AttributeError) as e:
-        print(f"queued-merge: refused (head): PR {n}'s head cannot be read again ({e})", file=sys.stderr)
-        return 1
-    if now != head:
-        print(f"queued-merge: refused (head): PR {n} was pushed to while it was being checked ({head[:7]} then "
-              f"{str(now)[:7]}); run again after a review of the new head", file=sys.stderr)
         return 1
     if pr.get("isDraft"):
         try:
@@ -219,6 +377,10 @@ def run(a) -> int:
                   file=sys.stderr)
             return 1
         print(f"queued-merge: PR {n} was a draft: marked it ready to merge")
+    changed = still_as_checked(checkout, n, pr, login, head)
+    if changed:
+        print("\n".join(f"queued-merge: refused (changed): {c}; nothing merged" for c in changed), file=sys.stderr)
+        return 1
     sha, problem, gh_failed = prchecks.merge_pinned(checkout, n, head)
     if sha is None:
         print(f"queued-merge: the merge did not go through: {problem}"
@@ -228,7 +390,18 @@ def run(a) -> int:
         print(f"queued-merge: gh reported a failure ({problem}) but PR {n} is merged on GitHub", file=sys.stderr)
     elif problem:
         print(f"queued-merge: {problem}", file=sys.stderr)
-    print(f"queued-merge: merged PR {n} into {base} at {head} as {sha or '(merge commit unknown)'}"
+    try:  # GitHub cannot pin the base: read the base it merged into
+        merged_into = json.loads(gh(["pr", "view", str(n), "--json", "baseRefName"], checkout)).get("baseRefName")
+    except (Refuse, ValueError, AttributeError) as e:
+        print(f"queued-merge: WARNING: PR {n} is merged, but its base cannot be read after the merge ({e}): check that it "
+              f"went into {base}, and tell the owner if it did not", file=sys.stderr)
+        return 4
+    if merged_into != base:
+        print(f"queued-merge: WARNING: PR {n} was merged into {merged_into!r}, NOT into {base!r}, the base it checked: its "
+              "base was changed in the seconds before the merge. Nothing is undone: tell the owner now (a revert of merge "
+              f"commit {sha or '(unknown)'} on {merged_into} is theirs to decide)", file=sys.stderr)
+        return 4
+    print(f"queued-merge: merged PR {n} into {merged_into} at {head} as {sha or '(merge commit unknown)'}"
           + (f" (the ratchet is {mode} for {a.project})" if state is not None else ""))
     return 0
 

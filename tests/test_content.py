@@ -2562,8 +2562,22 @@ class AwayImproveContentTests(unittest.TestCase):
                       flat(ROOT / "core" / "harnesses" / "opencode" / "record.md"))
         doc = (ROOT / "core" / "scripts" / "queued-merge").read_text()
         for needle in ("a backstop, not a wall", "a PR number only", "GH_REPO", "lane_bases", "rev-list",
-                       "--match-head-commit", "entry_problems"):
+                       "--match-head-commit", "entry_problems",
+                       # review round 1 (RAT-3b r1): base re-read, copies, strict records, attached repos, env
+                       "GitHub has no way to pin the base", "exit 4: tell the owner", "git patch-id --stable",
+                       "a squashed copy", "Not caught: a copy edited further", "never counts as none",
+                       "an attached repo has no route here", "GIT_DIR", "are\ntrusted", "git ls-remote"):
             self.assertIn(needle, doc, needle)
+        for needle in ("Exit 4 means it merged", "an attached repo's queued PR has no route",
+                       "marks the lane queued through its review, merge and parked steps"):
+            self.assertIn(needle, s, needle)
+        for needle in ("merged into another base than the one it checked, tell the owner at once",
+                       "A PR of an attached repo has no route then"):
+            self.assertIn(needle, p, needle)
+        for needle in ("(lc-7y1q)", "rebased or cherry-picked copy of one (`git patch-id`)", "says loudly (exit 4)",
+                       "A copy edited further"):
+            self.assertIn(needle, guide, needle)
+        self.assertIn("Review round 1 (2026-12-01): GitHub's merge pins the head, not the base", spec)
 
     def test_skill_and_record_call_the_deny_rules_a_backstop(self):
         t = flat(AWAY_SKILL)

@@ -206,9 +206,153 @@ class QueuedMergeTests(QueuedMergeTest):
         self.assertRefused(self.qmerge(), "review")
 
     def test_refused_a_head_that_moved_after_the_check(self):
-        self.queued(head_after="e" * 40)
+        self.queued(after={"headRefOid": "e" * 40})
         r = self.qmerge()
-        self.assertRefused(r, "head")
+        self.assertRefused(r, "changed")
+
+    # --- review round 1 (RAT-3b r1)
+
+    def test_b1_a_base_changed_after_the_checks_is_refused_before_the_merge(self):
+        for after in ({"baseRefName": self.branch}, {"body": PLAIN_BODY + "\nmore"}, {"comments": []},
+                      {"statusCheckRollup": [{"name": "unittest", "status": "IN_PROGRESS", "conclusion": None}]},
+                      {"state": "CLOSED"}, {"headRefName": "lane/other"}):
+            self.queued(after=after)
+            r = self.qmerge()
+            self.assertRefused(r, "changed")
+
+    def test_b1_a_lane_base_retargeted_to_main_after_the_checks_is_refused(self):
+        feature = self.commit("origin/main", "feature.txt")
+        self.push(feature, "refs/heads/feature")
+        self.settings({"lane_bases": ["feature"]})
+        self.queued(start="refs/remotes/origin/main", baseRefName="feature", after={"baseRefName": "main"})
+        self.assertRefused(self.qmerge(), "changed")
+
+    def test_b1_a_base_changed_in_the_last_seconds_is_said_loudly_after_the_merge(self):
+        sha = self.queued(after={"baseRefName": self.branch}, after_views=2)  # first read and the re-read see main
+        r = self.qmerge()
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertEqual(self.merged(), [f"pr merge 7 --merge --match-head-commit {sha}"])
+        self.assertIn(f"NOT into 'main'", r.stderr)
+        self.assertIn("tell the owner now", r.stderr)
+        self.assertNotIn("merged PR 7 into main", r.stdout)
+
+    def away_item(self) -> str:
+        """An item merged into the away branch on origin (as away-merge makes it): returns the away tip's sha."""
+        self.merge_item(self.shop, self.branch, "Unapproved thing", pr=12)
+        git(self.work, "fetch", "-q", "origin")
+        return git(self.work, "rev-parse", f"origin/{self.branch}").strip()
+
+    def test_m1_a_rebased_copy_of_away_work_is_refused(self):
+        self.away_item()
+        lane = self.commit(f"origin/{self.branch}", "lane.txt")  # a lane cut from the away branch
+        self.push(self.commit("origin/main", "main-1.txt"), "refs/heads/main")  # main moves on
+        git(self.work, "fetch", "-q", "origin")
+        git(self.work, "checkout", "-q", "--detach", lane)
+        git(self.work, "rebase", "-q", "origin/main")  # "update your branch": every away item replays under new ids
+        head = git(self.work, "rev-parse", "HEAD").strip()
+        self.assertEqual(git(self.work, "rev-list", head, "^origin/main", f"^origin/{self.branch}").split(),
+                         git(self.work, "rev-list", head, "^origin/main").split(), "no away commit id is left")
+        self.assertIn("item-12.txt", git(self.work, "diff", "--name-only", "origin/main", head))
+        self.queued(sha=head)
+        r = self.qmerge()
+        self.assertRefused(r, "away")
+        self.assertIn("same patch", r.stderr)
+
+    def test_m1_a_cherry_picked_away_commit_is_refused(self):
+        self.away_item()
+        item = git(self.work, "rev-list", "--no-merges", "-1", f"origin/{self.branch}", "--", "item-12.txt").strip()
+        git(self.work, "checkout", "-q", "--detach", "origin/main")
+        git(self.work, "cherry-pick", item)
+        self.queued(sha=git(self.work, "rev-parse", "HEAD").strip())
+        self.assertRefused(self.qmerge(), "away")
+
+    def test_m1_a_squashed_copy_of_away_work_is_refused_by_its_files(self):
+        self.away_item()
+        lane = self.commit(f"origin/{self.branch}", "lane.txt")
+        git(self.work, "checkout", "-q", "--detach", "origin/main")
+        git(self.work, "merge", "-q", "--squash", lane)
+        git(self.work, "commit", "-qm", "one squashed commit")
+        self.queued(sha=git(self.work, "rev-parse", "HEAD").strip())
+        r = self.qmerge()
+        self.assertRefused(r, "away")
+        self.assertIn("item-12.txt", r.stderr)
+
+    def test_m1_queued_work_beside_away_items_still_merges(self):
+        self.away_item()
+        sha = self.queued()  # cut from main, its own file
+        self.assertMerged(self.qmerge(), sha=sha)
+
+    def test_m2_an_unreadable_or_malformed_record_refuses(self):
+        self.queued()
+        cases = []
+        good = self.improve_file().read_text()
+        self.improve_file().write_text("{not json")
+        cases.append(("improve.json malformed", self.qmerge()))
+        self.improve_file().write_text(good)
+        cyc = self.conf_dir / "improve-cycle.json"
+        cyc.write_text("[1, 2]")
+        cases.append(("cycle record malformed", self.qmerge()))
+        cyc.write_text(json.dumps({"period": self.state()["started"], "projects": {"shop": "x"}}))
+        cases.append(("cycle record of the project malformed", self.qmerge()))
+        cyc.unlink()
+        ledger = self.conf_dir / "improve-ledger.jsonl"
+        ledger.write_text('{"project": "shop", "pr": 99, "outcome": "parked"}\n{"project": "shop", "pr": 7, "outc\n')
+        cases.append(("ledger line torn", self.qmerge()))
+        ledger.write_text("")
+        ledger.chmod(0)
+        try:
+            cases.append(("ledger unreadable", self.qmerge()))
+        finally:
+            ledger.chmod(0o644)
+        for what, r in cases:
+            with self.subTest(what):
+                self.assertRefused(r, "ratchet")
+
+    def test_m3_a_queued_lane_keeps_its_mark_through_review_and_parking(self):
+        sha = self.queued()
+        for step in (["--phase", "queued", "--pr", "7"], ["--phase", "review", "--round", "1"], ["--phase", "merge"]):
+            cyc = self.run_script("lane-improve", "cycle", "shop", *step)
+            self.assertEqual(cyc.returncode, 0, cyc.stderr)
+            self.assertMerged(self.qmerge(), sha=sha)
+        findings = self.tmp / "findings.txt"
+        findings.write_text("two rounds not clean")
+        cyc = self.run_script("lane-improve", "cycle", "shop", "--close", "parked", "--findings-file", findings)
+        self.assertEqual(cyc.returncode, 0, cyc.stderr)
+        self.assertMerged(self.qmerge(), sha=sha)  # parked, then fixed in a new round: still queued work
+        # a new build lane ends the mark: the same PR number recorded there is ratchet work
+        cyc = self.run_script("lane-improve", "cycle", "shop", "--phase", "build", "--item", "x", "--worktree",
+                              str(self.tmp / "wt"), "--pr", "7")
+        self.assertEqual(cyc.returncode, 0, cyc.stderr)
+        self.assertRefused(self.qmerge(), "ratchet")
+
+    def test_m1b_a_narrow_fetch_config_hides_no_away_branch(self):  # r1 m1
+        git(self.shop, "config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        git(self.shop, "update-ref", "-d", f"refs/remotes/origin/{self.branch}")
+        self.assertEqual(self.run_script("lane-improve", "off").returncode, 0)
+        self.assertEqual(self.run_script("lane-improve", "drained", "--all").returncode, 0)
+        self.queued(start=f"origin/{self.branch}")
+        self.assertRefused(self.qmerge(), "away")
+
+    def test_m2b_git_variables_cannot_point_it_at_another_repository(self):  # r1 m2
+        sha = self.queued()
+        self.assertMerged(self.qmerge(env={"GIT_DIR": str(self.blog / ".git"), "GH_HOST": "example.invalid"}), sha=sha)
+
+    def test_m3b_a_gh_failure_reading_the_integration_branch_refuses(self):  # r1 m3
+        self.queued()
+        self.assertEqual(self.run_script("lane-improve", "off").returncode, 0)
+        self.assertEqual(self.run_script("lane-improve", "drained", "--all").returncode, 0)
+        self.assertRefused(self.qmerge(env={"GH_LIST_FAIL": "HTTP 502"}), "base")
+
+    def test_n1_odd_gh_json_and_a_store_that_is_not_an_object_refuse(self):
+        self.queued(comments=["x"])
+        r = self.qmerge()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("refused", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(self.merged(), [])
+        self.queued()
+        self.settings(["feature"])
+        self.assertRefused(self.qmerge(), "base")
 
     def test_refused_when_origin_does_not_hold_the_head_gh_names(self):
         sha = self.queued()

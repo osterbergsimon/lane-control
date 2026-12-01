@@ -72,6 +72,7 @@ Adapter: `adapter.py`. Orca agent id `claude`; Orca passes `--model` and `--effo
   from gh, git and the ratchet's records whether the PR is queued work; no hook parses the shell line (RAT-3, PR #99,
   tried that and was parked: the spec's 2026-12-01 amendment says why). Every `lane-improve on --continue` re-installs
   the rules of each project still running, so one that went missing is put back. Still **a backstop, not a wall**.
+  The rule covers the whole session: an attached repo's queued PR has no route while the ratchet is on (lc-7y1q).
 
 ## Retest when
 - Claude Code changes its hook events or its transcript folder layout.

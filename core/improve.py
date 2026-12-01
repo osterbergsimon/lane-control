@@ -624,6 +624,49 @@ def read_cycles(state: dict) -> dict:
     return {k: v for k, v in d["projects"].items() if isinstance(k, str) and isinstance(v, dict)}
 
 
+def cycles_strict(state: dict) -> "tuple[dict, str | None]":
+    """read_cycles for a merge check (queued-merge): a cycle file that is there but cannot be read, is not JSON or is not
+    shaped as a record is a problem, never "no record". No file, or another period's: ({}, None)."""
+    f = cycle_path()
+    try:
+        d = json.loads(f.read_text())
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError) as e:
+        return {}, f"{f} cannot be read ({getattr(e, 'strerror', None) or e})"
+    if not isinstance(d, dict) or not isinstance(d.get("projects"), dict) or "period" not in d:
+        return {}, f"{f} is not a cycle record"
+    if d.get("period") != state["started"]:
+        return {}, None
+    bad = [k for k, v in d["projects"].items() if not isinstance(v, dict)]
+    return ({}, f"{f}: the record of {bad[0]!r} is not an object") if bad else (d["projects"], None)
+
+
+def ledger_strict(project: str) -> "tuple[list, str | None]":
+    """read_ledger for a merge check (queued-merge): a ledger that is there but cannot be read, or holds a line that is
+    not a record, is a problem, never skipped. No file: ([], None)."""
+    f = ledger_path()
+    try:
+        lines = f.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return [], None
+    except (OSError, UnicodeDecodeError) as e:
+        return [], f"{f} cannot be read ({getattr(e, 'strerror', None) or e})"
+    out = []
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            r = None
+        if not isinstance(r, dict):
+            return [], f"{f}: line {n} is not a record"
+        if r.get("project") == project:
+            out.append(r)
+    return out, None
+
+
 def cycle(state: dict, project: str) -> dict:
     return read_cycles(state).get(project, {})
 
@@ -656,6 +699,9 @@ def set_cycle(state: dict, project: str, changes: dict, budget_min: "int | None"
                                                  ("dispatch" in changes and changes["dispatch"] != rec.get("dispatch")))
         worker = changes.pop("worker", None)
         if new_lane:
+            rec.pop("queued", None)  # a queued lane is marked as one until a new lane starts (queued-merge reads it)
+            if phase == "queued":
+                rec["queued"] = True
             if phase in ("scout", "queued"):
                 for k in ("item", "pr", "round"):
                     rec.pop(k, None)
@@ -691,6 +737,8 @@ def close_cycle(state: dict, project: str, outcome: str, sha: str = "", metric: 
                "item": item if item is not None else rec.get("item", ""), "pr": pr if pr is not None else rec.get("pr"),
                "sha": sha, "metric": metric, "rounds": int(rec.get("round") or 0), "findings": findings,
                "lane_minutes": int((now() - started).total_seconds() // 60) if started else None}
+        if rec.get("queued"):  # a queued lane's row: not ratchet work (queued-merge)
+            row["queued"] = True
         f = ledger_path()
         f.parent.mkdir(parents=True, exist_ok=True)
         with open(f, "a", encoding="utf-8") as fh:
@@ -927,16 +975,21 @@ def _git_ok(repo: Path, *args: str) -> str:
     return r.stdout
 
 
-def integration_branch(repo: Path) -> str:
+def integration_branch(repo: Path, strict: bool = False) -> str:
     """Where the project's PRs go: the base most of its last 30 merged PRs had (read-only gh), leaving out away/* (an
     away period's own merges), else origin's default branch (develop for a project that works on develop shows up
-    only through the PR bases)."""
+    only through the PR bases). `strict` (queued-merge): gh failing or answering something that is not a list of PRs
+    raises RuntimeError instead of falling back; only a list that holds no usable base falls back."""
     try:
         r = subprocess.run(["gh", "pr", "list", "--state", "merged", "--limit", "30", "--json", "baseRefName"], cwd=repo,
                            capture_output=True, text=True, timeout=60)
+        if r.returncode and strict:
+            raise RuntimeError(f"gh pr list failed ({(r.stderr.strip() or 'no output').splitlines()[-1]})")
         bases = [x["baseRefName"] for x in json.loads(r.stdout)] if r.returncode == 0 else []
         bases = [b for b in bases if isinstance(b, str) and not b.startswith("away/")]
-    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
+        if strict:
+            raise RuntimeError(f"the merged PRs' bases cannot be read ({e})") from None
         bases = []
     if bases:
         return Counter(bases).most_common(1)[0][0]

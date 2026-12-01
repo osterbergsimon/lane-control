@@ -130,7 +130,9 @@ You plan, decide and check; lanes do the work, including the waiting.
   squash or a rebase merge). Then `bd close <id>` and `bd dolt push`. The lane skill has the rest. While the ratchet
   is on or draining for your project (below), that merge line is `{{LANE_CONTROL}}/core/scripts/queued-merge --project
   {{PROJECT}} --pr <n>` instead (your session's deny rules refuse the plain merge then), after a `Review: passed
-  <full head sha>` comment of yours; it checks the PR is queued work, not ratchet work, and merges pinned to that head.
+  <full head sha>` comment of yours; it checks the PR is queued work, not ratchet work, and merges pinned to that head
+  (when it says it merged into another base than the one it checked, tell the owner at once). A PR of an attached repo
+  has no route then: it waits for the owner; never give its number to queued-merge.
 - The owner's lifecycle hooks (their scripts; none is yours to add, change or skip), run in your folder:
   - Right before the merge: `{{LANE_CONTROL}}/scripts/lane-control project gate . <n> --head <full head sha> --lane
     <KEY> --issue <id>` (an attached repo's PR: `--repo <its folder>`). Exit non-zero is not green: do not
