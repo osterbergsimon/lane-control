@@ -289,3 +289,36 @@ On the owner's ask, a period may take maintenance merges (`on --maintenance [doc
 branch through `away-merge --maintenance`, and the away branch then takes the integration branch in. This changes "Nothing
 reaches the integration branch without the owner's word" for those items only, when the owner switched it on; the design is
 `2026-11-27-ratchet-maintenance-merges-design.md`.
+
+## Amendment 2026-12-01: queued work merges through queued-merge (RAT-3b; lc-ljsz)
+
+Owner, 2026-11-30: "if lanes are already running when starting ratchet, or we have other work queued up, that should be
+allowed to merge on its target branch. ratchet is to keep finding things to do while i am away, and building them, not
+interfering with queued work." This amends "it finishes queued work first", "Permission rules back up away-merge" and
+"No merge to the integration branch" above:
+- **Queued work** (lanes running or queued when the ratchet starts, and the owner's issues) merges into its own target
+  branch under the project's usual rules, ratchet on or off. While the ratchet is on (or draining), the merge itself is
+  `core/scripts/queued-merge --project <p> --pr <n>`: the one route for it, as `away-merge` is for ratchet work.
+- **The ratchet runs alongside queued work,** in free lane slots (`lane-room`); queued work gets a slot first. The
+  coordinator no longer waits for the queue to empty before a cycle, and a full machine is not a stop.
+- **The blanket deny rules stay** (the merge command and pushes to the integration branch; Claude's `away_deny_rules`,
+  OpenCode's `lane-away-guard.js`), and there is no merge-guard hook. `lane-improve on --continue` brings a running
+  period's rules up to date for every project still running (an OpenCode plugin copy included).
+- **Why no command parsing.** RAT-3 (PR #99, parked) narrowed the deny rule to a PreToolUse hook that parsed any shell
+  line to tell a ratchet merge from a queued one. Two review rounds found bypasses each time (wrappers such as `timeout`
+  or `env -C`, a line piped into a shell, a value flag before `merge`, quoting that hid a flag, `#` comments) and false
+  refusals of ordinary commands; a shell line cannot be read reliably by anything short of the shell. So the decision
+  moved into a script that takes only a PR number and decides from facts it reads itself: the base and head from gh,
+  origin's `refs/pull/<n>/head`, the body through away-merge's own entry parser, the ratchet's records, and the commits
+  from git after a fetch (`rev-list` over every commit of the head and of each away branch, less the base and the
+  integration branch, so any number of merge bases is handled; `patch-id` and blob ids of the files the PR changes for
+  copies). A copy is recognised only when a commit's patch or a whole file is unchanged: a clean rebase or squash onto a
+  base that changed the same files can pass (review round 2; comparing added lines is the follow-up lc-u7xx). It fails
+  closed on anything it cannot read, the ratchet's records included (one that is there but
+  malformed refuses). Review round 1 (2026-12-01): GitHub's merge pins the head, not the base, so the PR is read again
+  right before the merge and its base once more after it; a base changed in those seconds is reported loudly (exit 4),
+  not prevented. Merging in git and pushing with a lease would pin it, but a branch that requires a PR refuses that
+  push. A copy edited further is not caught either, and an attached repo's queued PRs wait for the owner (lc-7y1q).
+- **Still a backstop, not a wall.** The deny rules read text: `git -C <repo> push`, `gh api` and a lane's own shell go
+  past them, and nothing stops a coordinator that ignores the persona from writing the merge another way. The real guards
+  are `away-merge`, `queued-merge`, the persona rule and branch protection.

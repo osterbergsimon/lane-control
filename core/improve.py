@@ -181,6 +181,8 @@ def file_problem(f: Path, drain: bool) -> "str | None":
         return None
     except OSError as e:
         return f"{f.name} cannot be read ({e.strerror})"
+    except UnicodeDecodeError:
+        return f"{f.name} is not UTF-8 text"
     try:
         why = _problem(json.loads(text), drain)
     except ValueError:
@@ -624,6 +626,49 @@ def read_cycles(state: dict) -> dict:
     return {k: v for k, v in d["projects"].items() if isinstance(k, str) and isinstance(v, dict)}
 
 
+def cycles_strict(state: dict) -> "tuple[dict, str | None]":
+    """read_cycles for a merge check (queued-merge): a cycle file that is there but cannot be read, is not JSON or is not
+    shaped as a record is a problem, never "no record". No file, or another period's: ({}, None)."""
+    f = cycle_path()
+    try:
+        d = json.loads(f.read_text())
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError) as e:
+        return {}, f"{f} cannot be read ({getattr(e, 'strerror', None) or e})"
+    if not isinstance(d, dict) or not isinstance(d.get("projects"), dict) or "period" not in d:
+        return {}, f"{f} is not a cycle record"
+    if d.get("period") != state["started"]:
+        return {}, None
+    bad = [k for k, v in d["projects"].items() if not isinstance(v, dict)]
+    return ({}, f"{f}: the record of {bad[0]!r} is not an object") if bad else (d["projects"], None)
+
+
+def ledger_strict(project: str) -> "tuple[list, str | None]":
+    """read_ledger for a merge check (queued-merge): a ledger that is there but cannot be read, or holds a line that is
+    not a record, is a problem, never skipped. No file: ([], None)."""
+    f = ledger_path()
+    try:
+        lines = f.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return [], None
+    except (OSError, UnicodeDecodeError) as e:
+        return [], f"{f} cannot be read ({getattr(e, 'strerror', None) or e})"
+    out = []
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            r = None
+        if not isinstance(r, dict):
+            return [], f"{f}: line {n} is not a record"
+        if r.get("project") == project:
+            out.append(r)
+    return out, None
+
+
 def cycle(state: dict, project: str) -> dict:
     return read_cycles(state).get(project, {})
 
@@ -656,6 +701,12 @@ def set_cycle(state: dict, project: str, changes: dict, budget_min: "int | None"
                                                  ("dispatch" in changes and changes["dispatch"] != rec.get("dispatch")))
         worker = changes.pop("worker", None)
         if new_lane:
+            # a queued lane is marked as one until a new lane starts; the mark is tied to the lane's PR number
+            # (queued_pr), which queued-merge reads: a later PR in the same record is never taken for queued work
+            rec.pop("queued", None)
+            rec.pop("queued_pr", None)
+            if phase == "queued":
+                rec["queued"] = True
             if phase in ("scout", "queued"):
                 for k in ("item", "pr", "round"):
                     rec.pop(k, None)
@@ -663,7 +714,11 @@ def set_cycle(state: dict, project: str, changes: dict, budget_min: "int | None"
                 rec["round"] = 0   # a new item; a fresh worker on the same item (a recovery) keeps its rounds
             rec.setdefault("round", 0)
             rec["lane_started"] = _iso(t)
+        elif phase == "build" and ("item" in changes or "worktree" in changes):
+            rec.pop("queued", None)  # a build lane given an item or a worktree is ratchet work (queued_pr stays)
         rec.update(changes)
+        if rec.get("queued") and rec.get("pr") is not None and "queued_pr" not in rec:
+            rec["queued_pr"] = rec["pr"]
         if worker:  # another dispatch working for this cycle (a reviewer, say): watched as live, never a new lane
             rec["workers"] = [w for w in rec.get("workers", []) if w != worker][-(WORKERS_KEPT - 1):] + [worker]
         if new_lane or budget_min is not None:
@@ -691,6 +746,8 @@ def close_cycle(state: dict, project: str, outcome: str, sha: str = "", metric: 
                "item": item if item is not None else rec.get("item", ""), "pr": pr if pr is not None else rec.get("pr"),
                "sha": sha, "metric": metric, "rounds": int(rec.get("round") or 0), "findings": findings,
                "lane_minutes": int((now() - started).total_seconds() // 60) if started else None}
+        if outcome == "parked" and rec.get("queued_pr") is not None and row["pr"] == rec["queued_pr"]:
+            row["queued"] = True  # the queued lane's own PR, parked: not ratchet work (queued-merge); never away-merge's
         f = ledger_path()
         f.parent.mkdir(parents=True, exist_ok=True)
         with open(f, "a", encoding="utf-8") as fh:
@@ -927,16 +984,21 @@ def _git_ok(repo: Path, *args: str) -> str:
     return r.stdout
 
 
-def integration_branch(repo: Path) -> str:
+def integration_branch(repo: Path, strict: bool = False) -> str:
     """Where the project's PRs go: the base most of its last 30 merged PRs had (read-only gh), leaving out away/* (an
     away period's own merges), else origin's default branch (develop for a project that works on develop shows up
-    only through the PR bases)."""
+    only through the PR bases). `strict` (queued-merge): gh failing or answering something that is not a list of PRs
+    raises RuntimeError instead of falling back; only a list that holds no usable base falls back."""
     try:
         r = subprocess.run(["gh", "pr", "list", "--state", "merged", "--limit", "30", "--json", "baseRefName"], cwd=repo,
                            capture_output=True, text=True, timeout=60)
+        if r.returncode and strict:
+            raise RuntimeError(f"gh pr list failed ({(r.stderr.strip() or 'no output').splitlines()[-1]})")
         bases = [x["baseRefName"] for x in json.loads(r.stdout)] if r.returncode == 0 else []
         bases = [b for b in bases if isinstance(b, str) and not b.startswith("away/")]
-    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
+        if strict:
+            raise RuntimeError(f"the merged PRs' bases cannot be read ({e})") from None
         bases = []
     if bases:
         return Counter(bases).most_common(1)[0][0]
@@ -1579,7 +1641,7 @@ def install_denies(cos: list, integrations: dict) -> "tuple[list, list]":
         how = "deny rules" if c.harness == "claude" else f"its {c.harness} guard plugin"
         if changes or c.harness != "claude":
             notes.append(f"  {how}: {c.name}: a PR merge and a push to {integrations[c.name]} are refused to its coordinator "
-                         f"(a backstop; away-merge is the route)")
+                         f"(a backstop; away-merge is the route for ratchet work, queued-merge for queued work)")
     return notes, warns
 
 
@@ -1767,7 +1829,8 @@ def cmd_on(a) -> int:
               f"{', '.join(known) or '(none)'}", file=sys.stderr)
         return 1
     if prev and not a.project:
-        # a re-run that names no project keeps the period's own (it never widens it): no branch is cut, no rule installed
+        # a re-run that names no project keeps the period's own (it never widens it): no branch is cut (the rules of the
+        # projects still running are brought up to date below)
         projects, chosen = prev["projects"], []
     else:
         projects = list(dict.fromkeys(a.project)) if a.project else "all"
@@ -1870,6 +1933,11 @@ def cmd_on(a) -> int:
     targets, tinteg = chosen, integs
     if lost:  # nothing is known about who wrapped up: every project the period covers is active again, rules included
         targets = [c for c in cos if covers(state, c.name) and c.name in state["integration"]]
+        tinteg = state["integration"]
+    elif prev:  # every re-run brings the rules of each project still running up to date (an older install migrates)
+        names = [c.name for c in chosen]
+        targets = chosen + [c for c in cos if c.name not in names and covers(state, c.name)
+                            and c.name in state["integration"] and not is_wrapped(state, c.name)]
         tinteg = state["integration"]
     notes, warns = install_denies(targets, tinteg)
     print("lane-improve: improve mode on")

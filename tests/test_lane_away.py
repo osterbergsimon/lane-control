@@ -580,6 +580,24 @@ class ImproveDenyTests(ImproveTest):
         self.assertEqual(self.denies(self.blog), [])
         self.assertIn("deny rules", r.stdout)
 
+    def test_a_plain_continue_puts_back_what_an_older_install_lacks(self):  # RAT-3 r1 M3 (lc-ljsz)
+        self.assertEqual(self.on().returncode, 0)
+        full = self.denies(self.shop)
+        self.assertIn("Bash(gh pr merge:*)", full)  # the ratchet keeps its blanket deny rules (lc-ljsz)
+        code = (f"import sys, json; sys.path.insert(0, {str(ROOT / 'core')!r}); import harnesses; from pathlib import Path; "
+                f"rec = harnesses.away_denies_record(Path({str(self.shop)!r})); "
+                f"rec.write_text(json.dumps({{'added': ['Bash(gh pr merge:*)'], 'created_file': True, "
+                f"'created_permissions': True, 'created_deny': True}}))")
+        self.assertEqual(subprocess.run([sys.executable, "-c", code], env=self.env).returncode, 0)
+        self.settings(self.shop).write_text(json.dumps({"permissions": {"deny": ["Bash(gh pr merge:*)"]}}))
+        r = self.on("--continue")  # names no project
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(self.denies(self.shop)), sorted(full))
+        self.assertIn("queued-merge", r.stdout)
+        self.assertEqual(self.run_script("lane-improve", "off").returncode, 0)
+        self.assertEqual(self.run_script("lane-improve", "drained", "--all").returncode, 0)
+        self.assertFalse(self.settings(self.shop).exists())  # every rule came out, the put-back ones too
+
     def test_off_removes_them_from_every_coordinator(self):
         self.on()
         self.assertTrue(self.denies(self.shop) and self.denies(self.blog))
@@ -679,6 +697,12 @@ class ImproveDenyTests(ImproveTest):
         rec = self.home / ".local" / "state" / "lane-control" / "away-denies" / f"{key}.opencode.json"
         self.assertEqual(json.loads(rec.read_text()), {"integration": "main", "project": "blog"})
         self.assertTrue(self.denies(self.shop))
+        guard = Path(self.env["XDG_CONFIG_HOME"]) / "opencode" / "plugins" / "lane-away-guard.js"
+        self.assertIn("queued-merge", guard.read_text())  # the plugin's copy comes with the record
+        guard.write_text("// an older lane-away-guard.js\n")
+        r = self.on("--continue")  # names no project: an older copy is still brought up to date (RAT-3 r1 M3)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("queued-merge", guard.read_text())
         self.run_script("lane-improve", "off")
         self.assertTrue(rec.exists())  # still draining
         self.run_script("lane-improve", "drained", "--all")

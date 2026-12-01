@@ -31,6 +31,8 @@ if a[:2] == ["api", "user"]:
         print("gh: not logged in", file=sys.stderr); sys.exit(1)
     print(login); sys.exit(0)
 if a[:2] == ["pr", "list"]:
+    if os.environ.get("GH_LIST_FAIL"):
+        print("gh: " + os.environ["GH_LIST_FAIL"], file=sys.stderr); sys.exit(1)
     print("[]"); sys.exit(0)
 if a[:2] == ["api", "graphql"]:
     n = [x.split("=", 1)[1] for x in a if x.startswith("number=")][0]
@@ -80,6 +82,12 @@ if a[:2] == ["pr", "view"] and "mergeCommit" in a:
 if a[:2] == ["pr", "view"] and a[a.index("--json") + 1] == "headRefOid":
     print(json.dumps({"headRefOid": pr.get("head_after", pr["headRefOid"])})); sys.exit(0)
 if a[:2] == ["pr", "view"]:
+    if "after" in pr:  # the PR changes on GitHub after its first `after_views` full reads (queued-merge's re-reads)
+        pr["_views"] = pr.get("_views", 0) + 1
+        prs[a[2]] = pr
+        json.dump(prs, open(os.environ["GH_PRS"], "w"))
+        if pr["_views"] > pr.get("after_views", 1):
+            pr = {**pr, **pr["after"]}
     want = a[a.index("--json") + 1].split(",")
     dflt = {"isDraft": False, "headRefName": "lane/item", "isCrossRepository": False}
     print(json.dumps({k: pr.get(k, dflt.get(k)) for k in want})); sys.exit(0)

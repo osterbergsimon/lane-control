@@ -87,6 +87,10 @@ the tier rules allow for the project (`core/scripts/lane-tier`).
   reads the command text, so other routes past it exist (a script that pushes, a tool reached through MCP whose id is
   not `shell`). The real guards are `away-merge`, the persona rule and branch protection where the repo has it. A
   lane's own session has no guard.
+- 2026-12-01 queued work (lc-ljsz): the refusal also names `core/scripts/queued-merge --project <p> --pr <n>`, the route
+  for queued work while the ratchet is on (it runs gh itself, so the plugin never sees its merge). `install_away_denies`
+  now also refreshes the plugin's copy, so every `lane-improve on --continue` brings an older one up to date; a running
+  coordinator loads it after one restart.
 
 - 2026-11-27 extras (lc-7c6): a folder's extras for OpenCode go in `.opencode/opencode.json` (`mcp`, with
   `{env:NAME}` for each secret; `plugin`, pinned npm packages) and `.opencode/skills/<name>` (links): the coordinator's

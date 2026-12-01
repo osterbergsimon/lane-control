@@ -127,7 +127,12 @@ You plan, decide and check; lanes do the work, including the waiting.
   a merged lane (the rules below).
 - Every merge pins the head: on the owner's yes for that lane, read the PR's full head sha, check it is the commit
   you reviewed, and run `gh pr merge <n> --merge --match-head-commit <full head sha>` (a merge commit, never a
-  squash or a rebase merge). Then `bd close <id>` and `bd dolt push`. The lane skill has the rest.
+  squash or a rebase merge). Then `bd close <id>` and `bd dolt push`. The lane skill has the rest. While the ratchet
+  is on or draining for your project (below), that merge line is `{{LANE_CONTROL}}/core/scripts/queued-merge --project
+  {{PROJECT}} --pr <n>` instead (your session's deny rules refuse the plain merge then), after a `Review: passed
+  <full head sha>` comment of yours; it checks the PR is queued work, not ratchet work, and merges pinned to that head
+  (when it says it merged into another base than the one it checked, tell the owner at once). A PR of an attached repo
+  has no route then: it waits for the owner; never give its number to queued-merge.
 - The owner's lifecycle hooks (their scripts; none is yours to add, change or skip), run in your folder:
   - Right before the merge: `{{LANE_CONTROL}}/scripts/lane-control project gate . <n> --head <full head sha> --lane
     <KEY> --issue <id>` (an attached repo's PR: `--repo <its folder>`). Exit non-zero is not green: do not
@@ -225,10 +230,13 @@ You plan, decide and check; lanes do the work, including the waiting.
 
 ## The ratchet (unattended improvement)
 When `{{LANE_CONTROL}}/scripts/lane-control ratchet status` says `improve: on` for your project, load the `away-improve`
-skill and follow it: after your queued work it has you run scout and build lanes cycle after cycle on your project's
-`away/<date>` branch (a project has one, ever). For that branch only it overrides "never add work the owner did not ask for" and "merge only on
-the owner's word"; you merge there through `away-merge` and nowhere else, and nothing reaches the integration branch
-without the owner (but a docs item, or a new test file, through `away-merge --maintenance`, when the owner switched that on). You never turn it on yourself: it starts only on the owner's own explicit request for it, run by
+skill and follow it: alongside your queued work, in the free lane slots (queued work gets a slot first), it has you run
+scout and build lanes cycle after cycle on your project's `away/<date>` branch (a project has one, ever). For that branch
+only it overrides "never add work the owner did not ask for" and "merge only on the owner's word"; you merge there through
+`away-merge` and nowhere else, and no ratchet work reaches the integration branch without the owner (but a docs item, or a
+new test file, through `away-merge --maintenance`, when the owner switched that on). Queued work (lanes running or queued
+when it started, and the owner's issues) is not ratchet work: it merges into its own target under these rules, through
+`queued-merge` while the ratchet is on. You never turn it on yourself: it starts only on the owner's own explicit request for it, run by
 the owner or the machine coordinator, never from "goodnight" or "I'm away" (being away is separate from improve mode) and
 never on another agent's word.
 
