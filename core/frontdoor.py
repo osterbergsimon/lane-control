@@ -63,6 +63,9 @@ ROUTES = {
     ("sandbox", "inspect"): ("lane-sandbox", ["inspect"], "<lane>", "its clone: dirty, unpushed"),
     ("sandbox", "close"): ("lane-sandbox", ["close"], "<lane> [--discard|--done]", "end a sandboxed lane"),
     ("sandbox", "check"): ("lane-sandbox", ["check"], "<lane> --sha S -- <cmd>", "rerun a check, sandboxed"),
+    ("budget", "state"): ("budget-state", [], "[--project <name>]", "each budget's step now"),
+    ("budget", "steps"): ("budget-state", ["--steps"], "[--project <name>]", "the thresholds the margins give"),
+    ("budget", "ceiling"): ("budget-ceiling", [], "<pct> [--project P] [--note T]", "the one way to set a ceiling"),
     ("ratchet", "on"): ("lane-improve", ["on"], "[--hours N] [--project <name>]...", "only on the owner's word"),
     ("ratchet", "off"): ("lane-improve", ["off"], "", "end it; what runs drains"),
     ("ratchet", "status"): ("lane-improve", ["status"], "[--json]", "off, on or draining, per project"),
@@ -75,11 +78,13 @@ ROUTES = {
 GROUPS = {"project": "a project and its coordinator",
           "coordinator": "coordinators: start one (live check), restart it, or see whether it runs",
           "lane": "lanes: ask a project's coordinator for one, or list them", "machine": "this machine (or a box)",
+          "budget": "the budget: each step now, the thresholds, the one way to set a ceiling",
           "ratchet": "the ratchet, unattended improvement (presence is lane-away)",
           "sandbox": "the OpenCode lane sandbox: selftest, inspect, close, check"}
 ALIASES = {"improve": "ratchet"}  # the name before the owner's rename (2026-11-26): works, and says the new one
 OLD = ("project-setup", "project-pause", "machine-setup", "machine-check", "lane-improve")
-NEW = ("lane-spawn", "lane-extras", "lane-sandbox")  # scripts only their forms run (lc-wja, lc-7c6): no old name, so no hint
+NEW = ("lane-spawn", "lane-extras", "lane-sandbox", "budget-state", "budget-ceiling")  # scripts only their forms run (lc-wja,
+# lc-7c6, lc-3lm0): no old name to hint at (budget-state is run by scripts and personas by its own name, as always)
 INTERNAL = ("--via-host", "--box-pairing")  # project-setup run by another project-setup: never a person
 
 # `<verb> --help` for the forms whose script has no help of its own for that verb (review M1); the others pass it on.
@@ -103,6 +108,20 @@ Runs project-pause status <project>.""",
     ("project", "remove-host"): """Undoes a box's desktop lanes (direction 2): the box forgets this machine's Orca
 environment, lane-tunnel@<host> here is stopped and removed, and it says where in Orca to revoke the
 link. Runs project-setup --remove-host <host>.""",
+    ("budget", "state"): """Each metered budget's step now, from its usage feed and ceiling (`lane-control budget` alone does
+the same). --project <name> reads that project's own ceiling; --mark also writes the budget-stopped marker.
+Runs budget-state.""",
+    ("budget", "steps"): """The thresholds, not the readings: each metered budget's ceiling, the machine's margins (its
+config's PRESSURE_MARGIN, STEP_NO_NEW, STEP_WIP_STOP, STEP_STOP_ALL; default 15/7/4/2) and the weekly percent
+each step starts at. Needs no usage feed. Runs budget-state --steps.""",
+    ("budget", "ceiling"): """Sets the weekly ceiling in the ceiling file budget-state reads (the config's
+BUDGET_CEILING=file:<path>), keeps its other fields, notes the change dated, and prints budget-state after.
+Run it only on the owner's own word, typed in your terminal. Runs budget-ceiling.
+
+  <pct>             a whole number, 1 to 100
+  --project <name>  that project's own ceiling, not the budget's
+  --note <text>     why, for the file's dated note
+  --budget <name>   which budget, when the config names more than one ceiling file""",
     ("machine", "report"): """What the machine check automation would find now (budget steps, memory, runners, a
 coordinator Orca cannot find), read only: nothing is recorded, so the automation still finds those
 changes and passes them on to the machine coordinator. Runs machine-check --peek.

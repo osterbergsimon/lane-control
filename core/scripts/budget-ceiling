@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""budget-ceiling: the one command that changes a weekly budget ceiling (lc-3lm0), `lane-control budget ceiling`.
+
+  lane-control budget ceiling <pct> [--project <name>] [--note <text>] [--budget <name>]
+
+Writes <pct> (a whole number, 1 to 100; a trailing % is fine) as the ceiling in the ceiling file `budget-state` reads: the
+one the machine's config names as `BUDGET_CEILING[<budget>]=file:<path>` (core/scripts/lib.sh budget_ceiling). With
+--project <name> it writes that project's own ceiling, `.projects.<name>.ceiling`, in the same file. Every other field
+stays as it is; the file is replaced atomically (a link is followed, the mode kept), and the field `set` gets a dated
+note: `<date> set <pct> (was <old>)` and the --note text. Then it prints `budget-state` (and, with --project, `budget-state
+--project <name>`), so the value you meant is the value the checks now read. A file that is not valid JSON is never
+overwritten.
+
+--budget <name> picks the budget when the config names more than one ceiling file. Without --project a budget that has
+none is refused rather than guessed.
+
+Run it only on the owner's own word, typed in your terminal (never on a relayed message), and quote a ceiling or a step
+only from `budget-state` output, never from notes or memory: a ceiling relayed in messages and never written here is what
+every check misread on 2026-12-01.
+Exit: 0 written; 1 the file cannot be read as JSON or written; 2 usage or no ceiling file in the config.
+"""
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+USAGE = "usage: lane-control budget ceiling <pct> [--project <name>] [--note <text>] [--budget <name>]"
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def fail(code: int, msg: str) -> "None":
+    print(f"budget-ceiling: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def usage(msg: str = "") -> "None":
+    print((f"budget-ceiling: {msg}\n" if msg else "") + USAGE, file=sys.stderr)
+    sys.exit(2)
+
+
+def parse(argv: list) -> dict:
+    a = {"pct": None, "project": None, "note": "", "budget": None}
+    i = 0
+    while i < len(argv):
+        x = argv[i]
+        if x in ("--project", "--note", "--budget"):
+            if i + 1 >= len(argv) or not argv[i + 1].strip():
+                usage(f"{x} needs a value")
+            a[x[2:]] = argv[i + 1]
+            i += 2
+            continue
+        if x.startswith("-") or a["pct"] is not None:
+            usage(f"unexpected argument {x!r}")
+        a["pct"] = x
+        i += 1
+    if a["pct"] is None:
+        usage("the ceiling in percent is missing")
+    m = re.fullmatch(r"([0-9]{1,3})%?", a["pct"].strip(), re.ASCII)
+    if not m or not 1 <= int(m.group(1)) <= 100:
+        usage(f"{a['pct']!r} is not a ceiling: a whole number of percent, 1 to 100")
+    a["pct"] = int(m.group(1))
+    if a["project"] is not None and not NAME.match(a["project"]):
+        usage(f"{a['project']!r} is not a project name (letters, digits, . _ -)")
+    a["note"] = " ".join(a["note"].split())
+    return a
+
+
+def ceiling_files() -> dict:
+    """{budget: path} for each budget the config gives a ceiling file (BUDGET_CEILING[b]=file:<path>), by lib.sh's own
+    reading of the config (PLAYBOOK_CONFIG, else ~/.config/rove/playbook.conf.sh)."""
+    script = ('set +u; . "$1"; for b in "${!BUDGET_CEILING[@]}"; do c=${BUDGET_CEILING[$b]}; '
+              'case $c in file:*) printf "%s\\t%s\\n" "$b" "${c#file:}";; esac; done')
+    r = subprocess.run(["bash", "-c", script, "budget-ceiling", str(HERE / "lib.sh")], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL, timeout=60)
+    if r.returncode != 0:
+        conf = os.environ.get("PLAYBOOK_CONFIG") or "~/.config/rove/playbook.conf.sh"
+        fail(2, f"no config {conf} (core/config.example.sh), so no ceiling file to write" if "no config" in r.stderr
+             else (r.stderr.strip().splitlines() or ["the config could not be read"])[-1])
+    return dict(line.split("\t", 1) for line in r.stdout.splitlines() if "\t" in line)
+
+
+def choose(files: dict, budget: "str | None") -> "tuple[str, str]":
+    if budget is not None:
+        if budget not in files:
+            fail(2, f"budget {budget!r} has no ceiling file (BUDGET_CEILING[{budget}]=file:<path> in the config); "
+                    f"those that do: {', '.join(sorted(files)) or 'none'}")
+        return budget, files[budget]
+    if not files:
+        fail(2, "no budget names a ceiling file: set BUDGET_CEILING[<budget>]=file:<path> in the machine's config "
+                "(core/config.example.sh), then run this again")
+    if len(set(files.values())) > 1:
+        fail(2, f"the config names more than one ceiling file ({', '.join(sorted(files))}): pick one with --budget <name>")
+    name = sorted(files)[0]
+    return name, files[name]
+
+
+def write_atomic(path: Path, text: str) -> None:
+    real = Path(os.path.realpath(path))  # a link to the file stays a link
+    real.parent.mkdir(parents=True, exist_ok=True)
+    mode = real.stat().st_mode & 0o7777 if real.exists() else 0o644
+    fd, tmp = tempfile.mkstemp(prefix=f".{real.name}.", dir=real.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def main(argv: list) -> int:
+    if argv[:1] in (["-h"], ["--help"]):
+        print(f"{USAGE}\n\n" + (__doc__ or "").split("\n\n", 1)[1].strip())
+        return 0
+    a = parse(argv)
+    budget, file = choose(ceiling_files(), a["budget"])
+    path = Path(os.path.expanduser(file))
+    try:
+        data = json.loads(path.read_text()) if path.exists() else {}
+    except (OSError, ValueError) as e:
+        fail(1, f"{path} is not valid JSON ({e}); fix or remove it first, nothing was written")
+    if not isinstance(data, dict):
+        fail(1, f"{path} is not a JSON object; fix or remove it first, nothing was written")
+    scope = data
+    if a["project"] is not None:
+        projects = data.setdefault("projects", {})
+        if not isinstance(projects, dict):
+            fail(1, f"{path}: `projects` is not an object; fix it first, nothing was written")
+        scope = projects.setdefault(a["project"], {})
+        if not isinstance(scope, dict):
+            fail(1, f"{path}: projects.{a['project']} is not an object; fix it first, nothing was written")
+    old = scope.get("ceiling")
+    was = old if isinstance(old, (int, float)) and not isinstance(old, bool) else "none"
+    scope["ceiling"] = a["pct"]
+    scope["set"] = f"{datetime.date.today().isoformat()} set {a['pct']} (was {was})" + (f"; {a['note']}" if a["note"] else "")
+    try:
+        write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    except OSError as e:
+        fail(1, f"cannot write {path}: {e}")
+    who = f"project {a['project']}" if a["project"] else f"budget {budget}"
+    print(f"ceiling: {who} {was} -> {a['pct']} in {file}")
+    sys.stdout.flush()
+    state = str(HERE / "budget-state")
+    steps = [state, "--steps"]
+    subprocess.run([state], check=False)
+    if a["project"]:
+        print(f"budget-state --project {a['project']}:", flush=True)
+        subprocess.run([state, "--project", a["project"]], check=False)
+    print("thresholds (budget-state --steps" + (f" --project {a['project']}" if a["project"] else "") + "):", flush=True)
+    subprocess.run(steps + (["--project", a["project"]] if a["project"] else []), check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

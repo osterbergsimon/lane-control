@@ -6,8 +6,8 @@
 #   >= WINDOW_WARN_PCT: start nothing new on that budget.
 #   >= WINDOW_STOP_PCT: limit imminent; have lanes commit and push WIP and update Resume notes.
 #   after the reset:    rebuild state from Cotal, Orca and bd, and resume stalled lanes.
-# Weekly ceiling steps, once each per climb: ceiling-15 pressure on (notice only), -STEP_NO_NEW no new
-# work on the budget, -STEP_WIP_STOP lanes push WIP and stop, -STEP_STOP_ALL everything on the budget stops; pressure off when back under -17. Per project: COORD_CEILING_ADD[p] raises p's ceiling.
+# Weekly ceiling steps, once each per climb: ceiling-PRESSURE_MARGIN pressure on (notice only), -STEP_NO_NEW no new
+# work on the budget, -STEP_WIP_STOP lanes push WIP and stop, -STEP_STOP_ALL everything on the budget stops; pressure off when back under -(PRESSURE_MARGIN+2). Per project: COORD_CEILING_ADD[p] raises p's ceiling.
 # Reset times vary: read from BUDGET_RESET (a command printing the window's reset as epoch seconds).
 # State survives restarts: wstage/stage/reset_at/handled are kept in
 # ${GUARD_STATE_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/lane-control/window-guard.state} (persistent

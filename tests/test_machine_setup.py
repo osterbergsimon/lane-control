@@ -116,6 +116,7 @@ if cmd == "automations create":
 if cmd == "automations edit":
     x = [x for x in state["automations"] if x["id"] == a[2]][0]
     if "--prompt" in a: x["prompt"] = opt("--prompt")
+    if "--enabled" in a: x["enabled"] = True
     if "--precheck" in a: x["precheck"] = {"command": opt("--precheck"), "timeoutSeconds": int(opt("--precheck-timeout", "60"))}
     for v in a:
         if v.startswith("--extra-agent-args="): x["extraAgentArgs"] = v.split("=", 1)[1]
@@ -2048,6 +2049,31 @@ class MachineSetupTests(MachineSetupBase):
         self.assertNotIn("lane sweep", self.automations())
         n = len(self.orca_calls())
         self.assertIn("lane sweep: exists", self.setup_from(copy, "--no-start").stdout)
+        self.assertEqual([c for c in self.orca_calls()[n:] if c[1:2] in (["edit"], ["create"])], [])
+
+    def test_a_disabled_machine_check_is_switched_back_on_and_the_others_are_left(self):
+        # lc-0hb: the budget step watcher runs whatever the owner's presence; one switched off when they came back is
+        # put back by machine-setup. A disabled night manager is the owner's own choice and stays as it is.
+        self.assertEqual(self.setup_machine("--no-start").returncode, 0)
+        f = self.tmp / "orca.json"
+        st = json.loads(f.read_text())
+        for x in st["automations"]:
+            x["enabled"] = x["name"] not in ("machine check", "night manager")
+        f.write_text(json.dumps(st))
+        n = len(self.orca_calls())
+        r = self.setup_machine("--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        edits = [c for c in self.orca_calls()[n:] if c[:2] == ["automations", "edit"]]
+        (edit,) = edits
+        check = next(x for x in json.loads(f.read_text())["automations"] if x["name"] == "machine check")
+        self.assertEqual(edit[2], check["id"])
+        self.assertIn("--enabled", edit)
+        self.assertNotIn("--prompt", edit)  # nothing else about it changes
+        self.assertIn("machine check: re-enabled", r.stdout)
+        got = {x["name"]: x["enabled"] for x in json.loads(f.read_text())["automations"]}
+        self.assertEqual(got, {"night manager": False, "lane sweep": True, "machine check": True, "away watchdog": True})
+        n = len(self.orca_calls())
+        self.assertIn("machine check: exists", self.setup_machine("--no-start").stdout)
         self.assertEqual([c for c in self.orca_calls()[n:] if c[1:2] in (["edit"], ["create"])], [])
 
     def test_no_repair_from_a_lane_worktree(self):

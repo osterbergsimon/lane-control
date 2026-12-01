@@ -18,6 +18,17 @@ declare -A COORD_SLOTS=( )         # parallel working lanes a project should kee
 # shellcheck disable=SC1090
 . "$CONF"
 
+# The step margins (lc-16m): each step is the ceiling minus its margin, and the machine sets them in its config
+# (PRESSURE_MARGIN, STEP_NO_NEW, STEP_WIP_STOP, STEP_STOP_ALL; a large plan runs 7/4/2/1). Left out: 15/7/4/2. Four whole
+# numbers that do not rise from the stop margin up to the pressure margin are not a ladder: the defaults apply, said once.
+PRESSURE_MARGIN=${PRESSURE_MARGIN:-15} STEP_NO_NEW=${STEP_NO_NEW:-7} STEP_WIP_STOP=${STEP_WIP_STOP:-4} STEP_STOP_ALL=${STEP_STOP_ALL:-2}
+if ! { [[ "$PRESSURE_MARGIN$STEP_NO_NEW$STEP_WIP_STOP$STEP_STOP_ALL" =~ ^[0-9]+$ ]] &&
+       [ "$PRESSURE_MARGIN" -ge "$STEP_NO_NEW" ] && [ "$STEP_NO_NEW" -ge "$STEP_WIP_STOP" ] &&
+       [ "$STEP_WIP_STOP" -ge "$STEP_STOP_ALL" ]; } 2>/dev/null; then
+  echo "lane-control: the budget margins ($PRESSURE_MARGIN/$STEP_NO_NEW/$STEP_WIP_STOP/$STEP_STOP_ALL) are not whole numbers that fall from PRESSURE_MARGIN to STEP_NO_NEW, STEP_WIP_STOP and STEP_STOP_ALL: using 15/7/4/2" >&2
+  PRESSURE_MARGIN=15 STEP_NO_NEW=7 STEP_WIP_STOP=4 STEP_STOP_ALL=2
+fi
+
 # metered budgets: those with a usage feed
 metered() { local b; for b in "${!BUDGET_USAGE[@]}"; do [ -n "${BUDGET_USAGE[$b]}" ] && echo "$b"; done; }
 # budget_ceiling <budget>: percent

@@ -1,5 +1,5 @@
 {
   "ceiling": 40,
-  "set": "<date> (week to <date>; owner: may be raised, owner authorizes any extra)",
-  "note": "Weekly usage ceiling in percent for one metered budget, set by the owner per week. Derived: pressure notice at ceiling-15 (no restriction), no new work at ceiling-7, push WIP and write handovers at ceiling-4, stop all at ceiling-2, never past ceiling."
+  "set": "<date> set 40: from now on only through `lane-control budget ceiling <pct>`, never by hand",
+  "note": "Weekly usage ceiling in percent for one metered budget, set by the owner. Change it only with `lane-control budget ceiling <pct>` (it writes this file with a dated set note and prints budget-state). The steps are the ceiling minus the machine's configured margins (PRESSURE_MARGIN, STEP_NO_NEW, STEP_WIP_STOP, STEP_STOP_ALL in its config; `lane-control budget steps` prints them): pressure notice (no restriction), no new work, push WIP and write handovers, stop all; never past the ceiling."
 }

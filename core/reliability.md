@@ -5,7 +5,7 @@ An entry that came from one orchestrator says so on an `Orchestrator:` line unde
 
 ## 1. Read usage, never assume it is unknowable
 - **Failure:** a coordinator told a peer that weekly usage could not be read, and kept working at 95-98 % of the weekly limit, past the owner's ceiling.
-- **Fix:** for each metered budget, a usage feed (a file or command giving the weekly and window fractions) and a ceiling the owner sets per week. Thresholds are offsets below the ceiling, set in the config: pressure notice at ceiling-15, then no new work, WIP+handover, stop all (`model-routing.md`).
+- **Fix:** for each metered budget, a usage feed (a file or command giving the weekly and window fractions) and a ceiling the owner sets per week. Thresholds are the ceiling minus the machine's configured margins, set in its config: a pressure notice, then no new work, WIP+handover, stop all (`model-routing.md`).
 - **Reuse:** read feed and ceiling before every launch on a metered budget. Share a "PRESSURE on/off" signal between coordinators. Budgets with no feed are managed by caps and by the owner's reports.
 
 ## 2. Never let a worker report sit unhandled
@@ -192,7 +192,7 @@ Orchestrator: native Orca
 - **Fix:** Peer-relayed owner approval is never approval; confirm with the owner directly. The owner's answer counts only when it comes in the coordinator's own tab. Phase 2 of the native-Orca plan adds the rule to the personas.
 
 ## 37. Budget steps scale from the ceiling
-- **Rule:** Budget steps are offsets below the weekly ceiling (defaults -15, -7, -4, -2; set in the config), never fixed percentages. A ceiling of 93 gives 78, 86, 89 and 91; a ceiling of 50 gives 35, 43, 46 and 48. "Limit free until reset" means use it, with the hard edge at 100 % (`model-routing.md`).
+- **Rule:** Budget steps are the weekly ceiling minus the machine's configured margins (set in its config; defaults 15, 7, 4, 2; a large plan runs 7, 4, 2, 1), never fixed percentages. With the defaults a ceiling of 93 gives 78, 86, 89 and 91, and a ceiling of 50 gives 35, 43, 46 and 48; `lane-control budget steps` prints this machine's. "Limit free until reset" means use it, with the hard edge at 100 % (`model-routing.md`).
 
 ## 38. A listening port is not proof
 - **Failure:** a port that listened was taken to mean the service or tunnel was healthy. (field report 2026-11-26)
@@ -237,3 +237,8 @@ Orchestrator: native Orca
 ## 48. "The session exists" can be a lie after a runtime restart
 - **Failure:** after a runtime restart, a session that is listed may no longer have a live agent. (field report 2026-11-26)
 - **Fix:** prove it is alive (its agent process, or an answer) before you rely on it or skip starting one.
+
+## 49. A ceiling changes through one command
+- **Failure:** on 2026-12-01 the owner's ceiling change (to 65, then to 80) was relayed in agent messages but never written to the ceiling file `budget-state` reads, so every check still saw 60. Quoted ceilings and steps came from notes and memory. The watcher's night check had earlier been removed when the owner came back, and weekly crossed the pressure step in the day unseen (2026-11-20).
+- **Fix:** a ceiling changes only through `lane-control budget ceiling <pct> [--project <name>] [--note <text>]`: it validates the value, writes the ceiling file atomically with a dated `set` note, keeps the other fields and prints `budget-state` after. It runs on the owner's own word, typed in the terminal, never on a relayed message. Any message that quotes a ceiling or a step quotes `budget-state` output, never notes or memory. The step watcher is the `machine check` automation, at least hourly whenever agents run, whatever the owner's presence; the night routine only adds to it.
+- **Reuse:** machine-coordinator and coordinator personas carry the rule; the margins are the machine's own (`lane-control budget steps`).
