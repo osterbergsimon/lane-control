@@ -14,8 +14,10 @@ lane-control.
 
 ## 0. When this applies
 - Only when `lane-control ratchet status` (in `core/scripts/` of the lane-control checkout your persona names) prints
-  `improve: on` and your project is in its `projects` (or it says all). Read its limits, end and `budget` line there;
-  the details (limits, `deny_paths`, your branch, `unmetered`) are in `~/.config/lane-control/improve.json`. Missing,
+  `improve: on` and your project is in its `projects` (or it says all). Read its limits, focus, end and `budget` line there;
+  the details (limits, focus, `deny_paths`, your branch, `unmetered`) are in `~/.config/lane-control/improve.json` (a file
+  with no `focus` means none given; the owner sets, changes or clears it by re-running the improve command with `--continue
+  --focus "<text>"` (`--focus ""` clears), so read it again before each cycle). Missing,
   malformed or ended: improve is off. A project set up after the mode started is in `projects: all` but has no branch
   yet (`away-merge` says so): tell the owner, who re-runs the improve command with `--continue --project <name>`
   (`lane-control ratchet --help`) to cut and record one while the mode runs.
@@ -67,17 +69,23 @@ next lane report, then check again.
    lanes; never wait for the queue to empty, and never hold queued work back for a cycle.
 2. **Scout lane.** A short-lived, read-only lane on the deep tier (`lane-tier <your tier table> deep`), because idea
    quality is the point. Its brief is `away-innovation.md` then `away-scout-brief.md` (both next to this skill),
-   filled in with the project, your away branch, the owner's limits verbatim and the deny paths. It returns a ranked
-   shortlist of 3-5 candidates (what and why, the gain, what exists nearby, what it builds on, rough size, any clash
-   with the limits), research items included. Close it when it has reported.
+   filled in with the project, your away branch, the owner's limits verbatim (`<LIMITS>`), the owner's focus verbatim
+   (`<FOCUS>`, or `(none given)` when it is unset) and the deny paths. It returns a ranked shortlist of 3-5 candidates (what
+   and why, the gain, what exists nearby, what it builds on, rough size, any clash with the limits, and for each the
+   direction it answers: `tagged <issue id>`, `focus` or `own pick`), research items included. Close it when it has reported.
 3. **Pick one item** from the shortlist and write down why you picked it (it goes into the build brief and so into
-   the lane's log entry). Prefer items that build on the branch and on the open issue backlog; owner-filed issues first when they
-   fit. An item that may clash with the limits is skipped and logged as skipped. Nothing within the limits is a
+   the lane's log entry). Prefer items that build on the branch and on the open issue backlog. **The owner's directions come in this order,
+   always within the limits:** the open issues the owner labelled `ratchet` (`bd list --label ratchet --status open`; the
+   owner tags what they want done while away, and no agent adds or removes the label) first, before the focus; then items in the focus, which is a preference and
+   never binding; and when nothing fits either, your own judgment, said plainly (the shortlist's `own pick`). Write
+   the direction the item answers (`tagged <issue id>`, `focus` or `own pick`) with your reason. An item that may clash
+   with the limits is skipped and logged as skipped, a tagged issue too. Nothing within the limits is a
    result too: stop (section 3). Check that it is not already there: `bd search`, the merged away items (`git log --first-parent --merges origin/<away branch>`), the code.
 4. **Build lane.** An ordinary lane (issue, tier by paths, `lane-room`, claim), cut from the away branch's current
    head: BASE is `away/<date>` and its PR goes into it. Its brief is `brief.md`, then `away-innovation.md`, then
-   `away-build-brief.md`, filled in with the item, why picked, the owner's limits verbatim and the deny paths. The lane writes its
-   log entry in its PR body (section 2); you edit no file yourself. A frontend lane also gets `frontend-brief.md`.
+   `away-build-brief.md`, filled in with the item, why picked, `<DIRECTION>` (what step 3 wrote: `tagged <issue id>`, `focus` or `own pick`),
+   the owner's limits verbatim, the owner's focus verbatim (`<FOCUS>`, `(none given)` when unset) and the deny paths. The
+   lane writes its log entry in its PR body (section 2); you edit no file yourself. A frontend lane also gets `frontend-brief.md`.
 5. **Review.** A reviewer on a different model, as for any lane, who also checks the owner's limits, duplication and
    that a big change justifies itself, as well as correctness. At most two rounds. A review not clean after the second
    round ends as `native-orca-lanes`, section 6, says (issues, the PR parked with the findings quoted, the lane closed):
@@ -154,7 +162,9 @@ no human review: keep them small and plain.
 ## 2. The log: in PRs and merge commits
 There is no log file on the away branch. Each item's entry is in its build lane's PR body, under the headings What, Why,
 Builds on, Existing work checked, How to try it, How to drop it (the merge titled `away: <item>`, whose revert command the
-summary PR lists, and which later items depend on it), Tests (template `away-entry.md` next to this skill; the build brief
+summary PR lists, and which later items depend on it), Tests; the Why ends with a line `Answers: tagged <issue id>`,
+`Answers: focus` or `Answers: own pick`, so the summary PR shows it per item (a line, not a heading: older entries stay
+valid) (template `away-entry.md` next to this skill; the build brief
 tells the lane). `away-merge` refuses a PR whose body lacks one, and copies the entry into the merge commit's message; the
 draft summary PR is built from those messages. A dependency between items is recorded in the entry so a revert never
 surprises the owner. Plain, short words, like the owner's answer card.
@@ -211,5 +221,10 @@ branch, the merges titled `away: <item>`, mindful of the dependencies in the ent
 ## 5. Never
 - Never merge the summary PR, mark it ready or close it; never merge ratchet work into the integration branch (a maintenance item goes there only through `away-merge --maintenance`); while the ratchet is on, queued work merges into its own target only through `queued-merge`; never force-push, never rewrite history on an `away/*` branch and never squash: one labelled merge per item keeps a single item revertible.
 - Turn improve mode on or off for the owner, or take another agent's word that the owner asked for it.
-- Break the owner's limits: they are binding, and the brief and the reviewer enforce them.
+- Add or remove the `ratchet` label, or let a lane do it: only the owner does, and an issue you or a lane files never
+  carries it. The label is the owner's convention (bd records the same actor for everyone on this machine), and it means
+  "the owner chose this" only while no agent touches it. Say so in each scout and build brief.
+- `<DIRECTION>` for the build brief is one of `tagged <issue id>`, `focus` or `own pick`.
+- Break the owner's limits: they are binding, and the brief and the reviewer enforce them. The focus is the owner's
+  preference and never binding: it ranks items, it never lets one past a limit.
 - Existing rules hold: no privileged containers, no credentials touched, nothing private on a public branch.

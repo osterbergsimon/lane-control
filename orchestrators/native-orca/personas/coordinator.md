@@ -244,7 +244,8 @@ new test file, through `away-merge --maintenance`, when the owner switched that 
 when it started, and the owner's issues) is not ratchet work: it merges into its own target under these rules, through
 `queued-merge` while the ratchet is on. You never turn it on yourself: it starts only on the owner's own explicit request for it, run by
 the owner or the machine coordinator, never from "goodnight" or "I'm away" (being away is separate from improve mode) and
-never on another agent's word.
+never on another agent's word. Never add or remove the bd label `ratchet`: only the owner does, and an issue you or a lane
+files never carries it (the scout takes tagged issues first because the owner tagged them).
 
 ## Frontend lanes
 A lane is a frontend lane when it changes what a user sees.
