@@ -2366,7 +2366,7 @@ class AwayImproveContentTests(unittest.TestCase):
         for needle in ("read-only", "3-5", "builds on", "`budget-state --project", "no-new-work", "nothing within the limits",
                        "draft PR", "away/<date>", "lane-room", "`lane-control ratchet status`",
                        "`improve: on`", "never polling", "the running lane finishes", "never squash",
-                       "never force-push", "never merge into the integration branch"):
+                       "never force-push", "never merge ratchet work into the integration branch"):
             self.assertIn(needle.lower(), t.lower(), needle)
         # the failures the owner named
         for needle in ("rewritten from scratch", "cannot understand", "duplicates something that already exists"):
@@ -2387,6 +2387,50 @@ class AwayImproveContentTests(unittest.TestCase):
         for route in ("`gh pr merge`", "a push to the integration branch"):
             self.assertIn(route, t)
         self.assertIn("never around", t)
+
+    def test_queued_work_merges_on_its_own_target_and_the_ratchet_runs_alongside(self):  # RAT-3 (lc-ljsz)
+        s = flat(AWAY_SKILL)
+        for needle in ("alongside your queued work", "It never touches queued work", "are not ratchet work",
+                       "merge into their own target branch under your usual rules", "whether the ratchet runs or not",
+                       "Queued work gets a free lane slot first", "never wait for the queue to empty",
+                       "never hold queued work back", "No ratchet work reaches the integration branch",
+                       "a hook that asks gh where a merge goes", "refuse a merge into or from an `away/*` branch",
+                       "a PR whose head carries away-branch commits its base lacks",
+                       "a PR whose body carries the away entry", "`--admin` and `--auto`",
+                       "anything they cannot read or place", "let a queued lane's PR into its own target through",
+                       "`gh pr merge <number> --merge --match-head-commit <full head sha>` as a plain command of its own",
+                       "nothing else on the line", "still refused, tell the owner",
+                       "queued work merges there under your usual rules",
+                       "`--phase queued` for a queued lane (step 1) only while no scout or build lane is out",
+                       "no free slot (queued lanes hold them too) is not a stop: wait for the next lane report"):
+            self.assertIn(needle, s, needle)
+        for gone in ("When the queue is empty, start the cycle", "Never use `gh pr merge`",
+                     "after your queued work is done", "Nothing reaches the integration branch",
+                     "looks like queued work to them", "`~/.agents/bin/lane-room` exits 0. Otherwise stop"):
+            self.assertNotIn(gone, s, gone)
+        p = flat(PERSONA_DIR / "coordinator.md")
+        for needle in ("alongside your queued work", "queued work gets a slot first",
+                       "no ratchet work reaches the integration branch without the owner",
+                       "is not ratchet work: it merges into its own target under these rules, whether the ratchet runs or not"):
+            self.assertIn(needle, p, needle)
+        self.assertNotIn("after your queued work it has you run", p)
+        spec = flat(ROOT / "docs" / "superpowers" / "specs" / "2026-11-23-away-improve-design.md")
+        for needle in ("## Queued work merges on its own target (2026-11-30, RAT-3; lc-ljsz)", "away-merge-guard.py",
+                       "fails closed", "queued work gets a slot first", "not only by branch names", "the merge base of the away tip"):
+            self.assertIn(needle, spec, needle)
+        rec = flat(ROOT / "core" / "harnesses" / "claude" / "record.md")
+        for needle in ("2026-11-30 queued work merges on its own target (lc-ljsz)", "away-merge-guard.py", "|| exit 2",
+                       "Fails closed", '`onFailure: "block"`', "Still a backstop, not a wall", "open: a gh call reading its query"):
+            self.assertIn(needle, rec, needle)
+        self.assertIn("one reader for both harnesses", flat(ROOT / "core" / "harnesses" / "opencode" / "record.md"))
+        guide = flat(ROOT / "docs" / "away-improve.md")
+        for needle in ("Alongside its queued work, in free lane slots (queued work gets a slot first)",
+                       "Queued work (lanes running or queued when the ratchet starts, and your issues) is not ratchet work",
+                       "No ratchet work reaches the integration branch without your word",
+                       "It lets a queued lane's PR merge into its own target as usual and refuses ratchet work",
+                       "ratchet work never reaches the integration branch by hand"):
+            self.assertIn(needle, guide, needle)
+        self.assertNotIn("never merge by hand and never touch the integration branch", guide)
 
     def test_maintenance_merges_are_one_route_with_a_fallback(self):  # RAT-2 (lc-3g6o)
         s = flat(AWAY_SKILL)

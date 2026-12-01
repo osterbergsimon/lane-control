@@ -229,24 +229,29 @@ def install_away_guard(checkout: Path) -> list:
 
 
 def install_away_denies(checkout: Path, integration: str, project: "str | None" = None) -> list:
-    """Away-improve mode's deny rules, for OpenCode: record this checkout's project and integration branch for the
-    lane-away-guard plugin, which refuses `gh pr merge` and pushes to that branch in the coordinator's shell while
-    improve mode is on (live, no restart). Nothing is written in the checkout. Returns change lines (none when the
-    record was already right)."""
+    """The ratchet's guards, for OpenCode: record this checkout's project, integration branch and the shared merge guard
+    (core/harnesses/away-merge-guard.py) for the lane-away-guard plugin, which refuses a merge of ratchet work and pushes
+    to that branch in the coordinator's shell while improve mode is on (live, no restart), and refresh the plugin's
+    copy (install_away_guard), so `lane-improve on --continue` brings an older one up to date (a running coordinator
+    loads a new copy after one restart). Nothing is written in the checkout. Returns change lines (none when both were
+    already right)."""
     if not BRANCH.fullmatch(integration or ""):
         raise ValueError(f"not a branch name: {integration!r}")
+    lines = install_away_guard(checkout)
     rec = harnesses.away_denies_record(checkout, "opencode")
-    want = json.dumps({"integration": integration, "project": project}, sort_keys=True) + "\n"
+    want = json.dumps({"guard": str(harnesses.AWAY_GUARD), "integration": integration, "project": project},
+                      sort_keys=True) + "\n"
     try:
         if rec.read_text() == want:
-            return []
+            return lines
     except OSError:
         pass
     rec.parent.mkdir(parents=True, exist_ok=True)
     tmp = rec.with_name(rec.name + ".tmp")
     tmp.write_text(want)
     tmp.replace(rec)
-    return [f"{rec}: recorded for the lane-away-guard plugin (project {project or '?'}, integration branch {integration})"]
+    return lines + [f"{rec}: recorded for the lane-away-guard plugin (project {project or '?'}, integration branch "
+                    f"{integration})"]
 
 
 def remove_away_denies(checkout: Path) -> list:

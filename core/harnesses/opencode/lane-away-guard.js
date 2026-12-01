@@ -1,9 +1,13 @@
 // lane-away-guard.js: lane-control's OpenCode v2 plugin for away-improve mode (core/harnesses/opencode/). Installed in
 // OpenCode's plugin folder beside lane-persona.js by the opencode harness adapter (install_away_guard). It is the
-// OpenCode half of the deny rules Claude coordinators get: while improve mode is on for the project, the coordinator's
-// shell tool refuses `gh pr merge` (and a gh api call that merges), and a git push to the project's integration
-// branch, and the refusal says to use away-merge. It is a backstop, not a wall: it reads the command text, so a
-// determined agent has other routes; the real guards are away-merge, the persona rule and branch protection.
+// OpenCode half of the guards Claude coordinators get: while improve mode is on for the project, the coordinator's
+// shell tool refuses a merge of ratchet work and a git push to the project's integration branch. Queued work merges
+// into its own target as usual (lc-ljsz). Merges are not read here: every shell call that names one (after quotes are
+// taken out) goes to the shared guard, core/harnesses/away-merge-guard.py, whose path the record holds, given the call
+// as Claude Code's hook input; the same reader decides for both harnesses. It fails closed: no recorded guard (an
+// older install: `lane-control ratchet on --continue` records it), a guard that fails or does not answer, an error of
+// the plugin's own on such a call. It is a backstop, not a wall: it reads the command text, so a determined agent has
+// other routes; the real guards are away-merge, the persona rule and branch protection.
 //
 // OpenCode 2.2.1 plugin API (probed live): a default export { id, setup }; setup(ctx) registers
 // ctx.tool.hook("execute.before", fn); fn(event) runs before every tool call, event = { tool, sessionID, input, ... },
@@ -11,8 +15,8 @@
 // (`bash` in older builds); its input has `command` and an optional `workdir`.
 //
 // It acts only in a session started with LANE_ROLE=coordinator, and only for a checkout that `lane-improve on`
-// recorded (<state>/lane-control/away-denies/<checkout as one folder name>.opencode.json: the project's name and its
-// integration branch). Every call reads ~/.config/lane-control/improve.json (LANE_IMPROVE_FILE) and improve-drain.json
+// recorded (<state>/lane-control/away-denies/<checkout as one folder name>.opencode.json: the project's name, its
+// integration branch and the shared guard's path). Every call reads ~/.config/lane-control/improve.json (LANE_IMPROVE_FILE) and improve-drain.json
 // beside it, so it is live with no restart: it starts with `on`, stays while the mode drains after `off` or the end
 // time, and lifts at `lane-improve drained <project>`. State it cannot read (missing, malformed: the same rules as
 // core/improve.py; tests/test_opencode_guard.py runs both over the same files) means no guard, said once on stderr.
@@ -23,6 +27,7 @@
 // repository and is never blocked. An explicit push to the integration branch is refused in the project's checkout or
 // when the repository cannot be told; a bare push (no refspec, --all, HEAD) only in the project's checkout, where
 // the persona keeps the integration branch checked out. A dry run is never refused.
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -121,7 +126,8 @@ function readRecord(root) {
   try {
     const r = JSON.parse(readFileSync(join(state, "lane-control", "away-denies", `${key}.opencode.json`), "utf8"));
     if (!plain(r) || !isStr(r.integration) || !BRANCH.test(r.integration)) return null;
-    return { integration: r.integration, project: isStr(r.project) ? r.project : null };
+    return { integration: r.integration, project: isStr(r.project) ? r.project : null,
+             guard: isStr(r.guard) && isAbsolute(r.guard) ? r.guard : null };
   } catch {
     return null;
   }
@@ -310,17 +316,31 @@ function checkPush(args, repo, root, integration) {
   return null;
 }
 
-function checkGh(words) {
-  const pos = [];
-  for (let i = 1; i < words.length; i++) {
-    const w = words[i];
-    if (w === "-R" || w === "--repo" || w === "--hostname") i++;
-    else if (!w.startsWith("-")) pos.push(w);
+// ---- merges: one reader for both harnesses ----------------------------------------------------------------------
+// The shared guard (core/harnesses/away-merge-guard.py, its path in the record) decides every shell call that names a
+// merge, given the call as Claude Code's hook input; exit 0 lets it run, exit 2 refuses with the reason on stderr.
+const MERGE_WORD = /(?<![\w-])merges?(?![\w-])|mergebranch|mergepullrequest|enqueuepullrequest|automerge/i;
+const namesMerge = (text) => MERGE_WORD.test(text.replace(/\\\n/g, "").replace(/['"\\]/g, ""));
+
+/** The shared guard's refusal text for a command, or null when it lets the command run. Fails closed. */
+function mergeVerdict(command, dir, rec) {
+  if (!rec.guard || !existsSync(rec.guard))
+    return { text: "The ratchet's merge guard is not recorded for this checkout (an older install): a command that names a " +
+      "merge is refused until `lane-control ratchet on --continue` records it." };
+  let r;
+  try {
+    r = spawnSync(rec.guard, [], {
+      input: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: dir.p }),
+      encoding: "utf8", timeout: 120000, stdio: ["pipe", "pipe", "pipe"], killSignal: "SIGKILL",
+    });
+  } catch (e) {
+    return { text: `The ratchet's merge guard did not run (${e}); a command that names a merge is refused.` };
   }
-  if (pos[0] === "pr" && pos[1] === "merge") return "gh pr merge";
-  if (pos[0] === "api" && words.some((w) => /\/pulls?\/[^/\s]+\/merge\b|mergePullRequest|enablePullRequestAutoMerge/.test(w)))
-    return "a gh api call that merges a PR";
-  return null;
+  if (r.status === 0 && !r.error) return null;
+  const err = String(r.stderr ?? "").trim();
+  if (r.status === 2 && err) return { text: err };
+  return { text: `The ratchet's merge guard failed (${r.error?.code ?? `exit ${r.status}`}); a command that names a merge ` +
+    "is refused." };
 }
 
 function checkSegment(words0, dirRef, root, integration, depth) {
@@ -341,7 +361,6 @@ function checkSegment(words0, dirRef, root, integration, depth) {
     return null;
   }
   if (name === "popd") { dirRef.dir = { p: null }; return null; }
-  if (name === "gh") return checkGh(words);
   if (SHELLS.has(name) || name === "eval") {
     const script = name === "eval" ? words.slice(1).join(" ") : (() => {
       const k = words.findIndex((w, i) => i > 0 && /^-[a-z]*c[a-z]*$/.test(w));
@@ -386,16 +405,16 @@ function analyze(text, start, root, integration, depth = 0) {
 }
 
 function refusal(what, integration, project) {
-  return `away-improve mode is on for this project, so ${what} is refused here. Merges into the away branch go only ` +
-    `through away-merge (core/scripts/away-merge --project ${project ?? "<project>"} --pr <n> --item "<title>"), run by ` +
-    `you the coordinator after the review comment; nothing is merged into or pushed to ${integration} by hand while the ` +
-    `owner is away (a docs or tests item reaches it only through away-merge --maintenance, when the owner switched ` +
-    "maintenance merges on). If away-merge refuses, fix what it names; do not go around it.";
+  return `The ratchet is on for this project, so ${what} is refused here: nothing is pushed to ${integration} while it ` +
+    `runs. Ratchet work merges only through away-merge (core/scripts/away-merge --project ${project ?? "<project>"} --pr ` +
+    `<n> --item "<title>"), queued work through a PR merged as usual. Do not go around this.`;
 }
 
 async function guard(event) {
   let what = null;
   let rec = null;
+  let armed = null;
+  let verdict = null;
   try {
     if (event?.tool !== "shell" && event?.tool !== "bash") return;
     const command = event?.input?.command;
@@ -408,13 +427,24 @@ async function guard(event) {
         say("a guard record is installed but there is no improve state: failing open (no guard); `lane-improve drained <project>` clears it");
       return;
     }
+    armed = command;
     const wd = event?.input?.workdir;
     const start = { dir: isStr(wd) && wd ? cdTo({ p: root }, wd) : { p: root } };
-    what = analyze(command, start, root, rec.integration, 0);
+    if (namesMerge(command)) {
+      const v = mergeVerdict(command, start.dir, rec);
+      if (v) verdict = v.text;
+    }
+    if (!verdict) what = analyze(command, start, root, rec.integration, 0);
   } catch (e) {
-    say(`internal error (${e}); failing open (no guard)`);
-    return;
+    // an error of its own fails closed for a call that names a merge while the mode is on, open for everything else
+    if (armed !== null && namesMerge(armed)) {
+      verdict = `The ratchet is on for this project and a command that names a merge could not be read (${e}); it is refused.`;
+    } else {
+      say(`internal error (${e}); failing open (no guard)`);
+      return;
+    }
   }
+  if (verdict) throw new Error(verdict);
   if (what) throw new Error(refusal(what, rec.integration, rec.project));
 }
 

@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_claude_away_guard import GH_STUB, merge, model  # noqa: E402
 from test_harnesses import HARNESSES, NODE, HomeTest, clean_env  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,6 +62,16 @@ class GuardTests(HomeTest):
         self.copy = self.t / "lane-away-guard.mjs"  # .mjs so node loads it as a module; the shipped bytes
         if GUARD.exists():
             self.copy.write_bytes(GUARD.read_bytes())
+        # gh is a stub (tests/test_claude_away_guard.py): `pr view N --json ...` from prs.json; no PR there by default, so
+        # a merge it is asked about cannot be placed and is refused
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+        (self.bin / "gh").write_text(GH_STUB)
+        (self.bin / "gh").chmod(0o755)
+        self.prs = self.t / "prs.json"
+        self.prs.write_text("{}")
+        self.gh_log = self.t / "gh.log"
+        self.gh_log.write_text("")
 
     GOOD = {"started": "2026-11-23T10:00:00+00:00", "end": "until-back", "limits": "", "deny_paths": [],
             "projects": "all", "unmetered": False, "branches": {"shop": "away/2026-11-23"}, "integration": {"shop": "main"}}
@@ -76,7 +87,8 @@ class GuardTests(HomeTest):
 
     def run_guard(self, events, role="coordinator", cwd=None, **env):
         e = clean_env(**{**testhome.env_for(self.home), "LANE_IMPROVE_FILE": str(self.improve),
-                         "XDG_STATE_HOME": str(self.t / "state"), **env})
+                         "XDG_STATE_HOME": str(self.t / "state"), "PATH": f"{self.bin}:{os.environ['PATH']}",
+                         "GH_FAKE_PRS": str(self.prs), "GH_FAKE_LOG": str(self.gh_log), **env})
         if role:
             e["LANE_ROLE"] = role
         r = subprocess.run([NODE, str(self.driver), str(self.copy), json.dumps(events)], capture_output=True, text=True,
@@ -133,13 +145,63 @@ class GuardTests(HomeTest):
         self.assertEqual([c for c, g in zip(cmds, got) if g != "refused"], [])
         msg = out["results"][0]["message"]
         self.assertIn("away-merge", msg)
-        self.assertIn("away-improve", msg)
+        self.assertIn("ratchet is on", msg)
 
     def test_allowed_commands_while_improve_is_on(self):
         self.on()
         cmds = self.fill(self.ALLOWED)
         got, _, _ = self.verdicts(cmds)
         self.assertEqual([c for c, g in zip(cmds, got) if g != "ok"], [])
+
+    def gh_calls(self):
+        return [json.loads(line) for line in self.gh_log.read_text().splitlines()]
+
+    def test_queued_work_merges_into_its_own_target_and_ratchet_work_is_refused(self):  # lc-ljsz
+        self.on()
+        self.prs.write_text(json.dumps(model()))
+        other = self.t / "code" / "other"
+        other.mkdir()
+        cmds = [merge("7"), merge("11"), merge("7", "2>&1"), f"cd {other} && {merge('7')}", merge("7") + "  # queued lane",
+                merge("8"), merge("9"), merge("13"), merge("14"), merge("404"), merge("10"), merge("15"),
+                f"{merge('7')} && {merge('8')}"]
+        got, out, _ = self.verdicts(cmds)
+        self.assertEqual(got, ["ok"] * 5 + ["refused"] * 8)
+        msgs = [r.get("message", "") for r in out["results"]]
+        self.assertIn("away/2026-11-30, an away branch", msgs[5])
+        self.assertIn("summary PR", msgs[6])
+        self.assertIn("carries commits of away/2026-11-30", msgs[7])
+        self.assertIn("away entry", msgs[8])
+        self.assertIn("cannot tell", msgs[9])
+        self.assertIn("Queued work", msgs[5])
+        calls = self.gh_calls()
+        self.assertEqual(calls[0]["argv"][:3], ["pr", "view", "7"])
+        self.assertEqual(calls[0]["cwd"], str(self.checkout))
+        self.assertIn(str(other), [c["cwd"] for c in calls])
+
+    def test_a_merge_it_cannot_read_is_refused_without_asking_gh(self):  # B2, M1, M2: the shared reader
+        self.on()
+        self.prs.write_text(json.dumps(model()))
+        o = self.t / "code" / "other"
+        cmds = ["gh pr merge user/rat-9", "gh pr merge https://github.com/o/shop/pull/7", "gh pr merge --merge",
+                "gh pr merge 7 8", "gh pr merge 7 --frobnicate", merge("7", "--admin"), merge("7", "--auto"),
+                'gh pr merge "$N"', 'cd "$SOMEWHERE" && gh pr merge 7', "gh pr merge $(cat n)",
+                "gh alias set m 'pr merge'", "gh api -X PUT repos/o/r/pulls/7/merge", "GH=gh; $GH pr merge 7",
+                "$(echo gh) pr merge 7", f"gh pr view 8 --json mergeable  # check it's ok\n{merge('8')}  # that's it",
+                f"gh pr comment 7 --body-file - <<'EOF'\nit's fine\nEOF\n{merge('8')}", f"cd {o} | true; {merge('9')}",
+                f"cd {o} && GH_REPO=o/shop {merge('9')}", "gh api repos/o/shop/merges -f base=main -f head=away/x",
+                "V='pr merge 8'; gh $V", "echo 'pr merge 8' | xargs gh", "gh pr mer''ge 8", "echo 'unterminated gh pr merge 7"]
+        got, _, _ = self.verdicts(cmds)
+        self.assertEqual([c for c, g in zip(cmds, got) if g != "refused"], [])
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_an_older_record_without_the_guard_refuses_merges_until_continue(self):
+        self.on()
+        rec = self.pkg.away_denies_record(self.checkout, "opencode")
+        rec.write_text(json.dumps({"integration": "main", "project": "shop"}))
+        self.prs.write_text(json.dumps(model()))
+        got, out, _ = self.verdicts([merge("7"), "git status", "git push origin main"])
+        self.assertEqual(got, ["refused", "ok", "refused"])
+        self.assertIn("--continue", out["results"][0]["message"])
 
     def test_the_beads_backup_is_allowed_and_a_push_to_the_integration_branch_is_refused(self):
         self.on()
@@ -260,7 +322,9 @@ class GuardTests(HomeTest):
         lines = self.install()
         self.assertTrue(lines and "lane-away-guard" in " ".join(lines))
         rec = self.pkg.away_denies_record(self.checkout, "opencode")
-        self.assertEqual(json.loads(rec.read_text()), {"integration": "main", "project": "shop"})
+        self.assertEqual(json.loads(rec.read_text()), {"guard": str(GUARD.parent.parent / "away-merge-guard.py"),
+                                                       "integration": "main", "project": "shop"})
+        self.assertTrue(self.oc.guard_path(self.checkout).is_file())  # the plugin's copy is refreshed with the record (M3)
         self.assertEqual(self.install(), [])  # again: nothing changed
         self.assertTrue(self.oc.remove_away_denies(self.checkout))
         self.assertFalse(rec.exists())

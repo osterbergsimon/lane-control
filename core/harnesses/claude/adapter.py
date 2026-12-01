@@ -123,20 +123,30 @@ def install_beads_hook(checkout: Path) -> list:
 
 
 BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+AWAY_GUARD = harnesses.AWAY_GUARD
+GUARD_TIMEOUT_S = 120  # above the guard's own deadline (90 s), so it refuses by itself before Claude Code gives up on it
 
 
 def away_deny_rules(integration: str) -> list:
-    """The deny rules of away-improve mode: no `gh pr merge`, no push to the integration branch. away-merge, a script
-    that runs gh itself, is the only merge route, and it only merges into away/* branches."""
+    """The deny rules of the ratchet: no push to the integration branch. A merge is judged by the PreToolUse hook
+    (away_guard_command), which refuses only ratchet work, so queued work still merges into its own target."""
     if not BRANCH.fullmatch(integration or ""):
         raise ValueError(f"not a branch name: {integration!r}")
-    return ["Bash(gh pr merge:*)", f"Bash(git push origin {integration}:*)",
-            f"Bash(git push origin HEAD:{integration}:*)", f"Bash(git push origin HEAD:refs/heads/{integration}:*)"]
+    return [f"Bash(git push origin {integration}:*)", f"Bash(git push origin HEAD:{integration}:*)",
+            f"Bash(git push origin HEAD:refs/heads/{integration}:*)"]
+
+
+def away_guard_command() -> str:
+    """The PreToolUse hook's command line: core/harnesses/away-merge-guard.py, shell-quoted (Claude runs hook commands in
+    a shell), and `|| exit 2` so that a guard which cannot start (moved, no python3) blocks the call rather than letting
+    it through."""
+    return f"{shlex.quote(str(AWAY_GUARD))} || exit 2"
 
 
 def _read_denies(path: Path):
     """(data, permissions dict, deny list) of the uncommitted settings file; ValueError (file left as it is) when it is
-    not JSON or permissions.deny is not shaped as expected. Missing parts come back empty, not created."""
+    not JSON or permissions.deny or hooks.PreToolUse is not shaped as expected. Missing parts come back empty, not
+    created."""
     data = {}
     if path.exists():
         try:
@@ -145,69 +155,132 @@ def _read_denies(path: Path):
             raise ValueError(f"{path}: not valid JSON ({e}); fix it by hand, it was left as it is") from None
     perms = data.get("permissions", {}) if isinstance(data, dict) else None
     deny = perms.get("deny", []) if isinstance(perms, dict) else None
-    if not isinstance(deny, list):
-        raise ValueError(f"{path}: not an object with permissions.deny a list; fix it by hand, it was left as it is")
+    hooks = data.get("hooks", {}) if isinstance(data, dict) else None
+    pre = hooks.get("PreToolUse", []) if isinstance(hooks, dict) else None
+    if not isinstance(deny, list) or not isinstance(pre, list):
+        raise ValueError(f"{path}: not an object with permissions.deny and hooks.PreToolUse lists; fix it by hand, it "
+                         "was left as it is")
     return data, perms, deny
 
 
+def _guard_entry(command: str) -> dict:
+    """The guard's PreToolUse entry. `onFailure: "block"` makes a hook that fails or times out block the call (Claude
+    Code 2.1.332 has it; an older one ignores the field, and then the guard's own deadline under `timeout` is what
+    holds)."""
+    return {"matcher": "Bash", "onFailure": "block",
+            "hooks": [{"type": "command", "command": command, "timeout": GUARD_TIMEOUT_S}]}
+
+
+def _without_guard(pre: list, commands: set) -> list:
+    """PreToolUse entries with our guard hooks (any of `commands`) taken out; an entry left with no hook goes."""
+    out = []
+    for e in pre:
+        if isinstance(e, dict) and isinstance(e.get("hooks"), list):
+            kept = [h for h in e["hooks"] if not (isinstance(h, dict) and h.get("command") in commands)]
+            if len(kept) != len(e["hooks"]):
+                if kept:
+                    out.append({**e, "hooks": kept})
+                continue
+        out.append(e)
+    return out
+
+
 def install_away_denies(checkout: Path, integration: str, project: "str | None" = None) -> list:
-    """Add the away-improve deny rules (away_deny_rules) to permissions.deny of <checkout>/.claude/settings.local.json,
-    skipping any already there. What was added, and which parts of the file did not exist before, is noted in
-    harnesses.away_denies_record, so remove_away_denies takes out only ours. Returns change lines (none when nothing
-    was added)."""
+    """Put the ratchet's guards in <checkout>/.claude/settings.local.json: the push rules (away_deny_rules) in
+    permissions.deny, skipping any already there, and the merge guard as a PreToolUse hook on Bash. A blanket
+    `Bash(gh pr merge:*)` an older period added is taken out, and a guard hook recorded at another path is replaced.
+    What was added, and which parts of the file did not exist before, is noted in harnesses.away_denies_record, so
+    remove_away_denies takes out only ours. Returns change lines (none when nothing changed)."""
     rules = away_deny_rules(integration)
+    command = away_guard_command()
     path = Path(checkout) / ".claude" / "settings.local.json"
     data, perms, deny = _read_denies(path)
-    missing = [r for r in rules if r not in deny]
-    if not missing:
-        return []
     rec_path = harnesses.away_denies_record(checkout)
     try:
         rec = json.loads(rec_path.read_text())
         added = [r for r in rec["added"] if isinstance(r, str)]
-    except (OSError, ValueError, KeyError, TypeError):
-        rec, added = {}, []
-    rec = {"added": added + missing,
+        old_hooks = [h for h in rec.get("hooks", []) if isinstance(h, str)]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        rec, added, old_hooks = {}, [], []
+    stale = [r for r in added if r not in rules and r in deny]
+    missing = [r for r in rules if r not in deny]
+    hooks = data.get("hooks", {})
+    pre = hooks.get("PreToolUse", [])
+    want = _guard_entry(command)
+    has_guard = want in pre
+    stale_hooks = {h for h in old_hooks if h != command}  # a guard recorded at another path
+    if not has_guard:
+        stale_hooks.add(command)  # our entry in an older shape goes; the new one comes
+    if not missing and not stale and has_guard and _without_guard(pre, stale_hooks) == pre:
+        return []
+    rec = {"added": [r for r in added if r not in stale] + missing,
+           "hooks": [command],
            "created_file": rec.get("created_file", not path.exists()),
            "created_permissions": rec.get("created_permissions", "permissions" not in data),
-           "created_deny": rec.get("created_deny", "deny" not in perms)}
+           "created_deny": rec.get("created_deny", "deny" not in perms),
+           "created_hooks": rec.get("created_hooks", "hooks" not in data),
+           "created_pretooluse": rec.get("created_pretooluse", "PreToolUse" not in hooks)}
     rec_path.parent.mkdir(parents=True, exist_ok=True)
-    _write_atomic(rec_path, json.dumps(rec, indent=2) + "\n")  # the record first: a rule is never in place unrecorded
-    data["permissions"] = {**perms, "deny": deny + missing}
+    _write_atomic(rec_path, json.dumps(rec, indent=2) + "\n")  # the record first: nothing is in place unrecorded
+    pre = _without_guard(pre, stale_hooks)
+    if not has_guard:
+        pre = pre + [want]
+    data["permissions"] = {**perms, "deny": [r for r in deny if r not in stale] + missing}
+    data["hooks"] = {**hooks, "PreToolUse": pre}
     _write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    return [f"{path}: added {len(missing)} away-improve deny rule(s): {', '.join(missing)}"]
+    lines = []
+    if missing:
+        lines.append(f"{path}: added {len(missing)} ratchet deny rule(s): {', '.join(missing)}")
+    if stale:
+        lines.append(f"{path}: took out the blanket rule(s) {', '.join(stale)}: queued work merges as usual")
+    if not has_guard:
+        lines.append(f"{path}: added the ratchet merge guard (a PreToolUse hook on Bash: {command})")
+    return lines
 
 
 def remove_away_denies(checkout: Path) -> list:
-    """Take out the deny rules install_away_denies added (and the file or sections it created, if they are empty now);
-    every other rule stays. Nothing recorded, nothing removed. Returns change lines."""
+    """Take out the deny rules and the guard hook install_away_denies added (and the file or sections it created, if
+    they are empty now); every other rule and hook stays. Nothing recorded, nothing removed. Returns change lines."""
     rec_path = harnesses.away_denies_record(checkout)
     try:
         rec = json.loads(rec_path.read_text())
         added = [r for r in rec["added"] if isinstance(r, str)]
+        ours = set(h for h in rec.get("hooks", []) if isinstance(h, str))
     except FileNotFoundError:
         return []
-    except (OSError, ValueError, KeyError, TypeError):
-        raise ValueError(f"{rec_path}: cannot be read; the away-improve deny rules in the checkout's settings must be "
-                         "taken out by hand") from None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise ValueError(f"{rec_path}: cannot be read; the ratchet's deny rules and guard hook in the checkout's settings "
+                         "must be taken out by hand") from None
     path = Path(checkout) / ".claude" / "settings.local.json"
     lines = []
     if path.exists():
         data, perms, deny = _read_denies(path)
+        hooks = data.get("hooks", {})
+        pre = hooks.get("PreToolUse", [])
         gone = [r for r in added if r in deny]
-        rest = [r for r in deny if r not in added]
-        if gone:
-            perms = {k: v for k, v in perms.items() if k != "deny"}
-            if rest or not rec.get("created_deny"):
-                perms["deny"] = rest
-            data = {k: v for k, v in data.items() if k != "permissions"}
-            if perms or not rec.get("created_permissions"):
-                data["permissions"] = perms
+        pre_left = _without_guard(pre, ours)
+        if gone or pre_left != pre:
+            if gone:
+                perms = {k: v for k, v in perms.items() if k != "deny"}
+                rest = [r for r in deny if r not in added]
+                if rest or not rec.get("created_deny"):
+                    perms["deny"] = rest
+                data = {k: v for k, v in data.items() if k != "permissions"}
+                if perms or not rec.get("created_permissions"):
+                    data["permissions"] = perms
+            if pre_left != pre:
+                hooks = {k: v for k, v in hooks.items() if k != "PreToolUse"}
+                if pre_left or not rec.get("created_pretooluse"):
+                    hooks["PreToolUse"] = pre_left
+                data = {k: v for k, v in data.items() if k != "hooks"}
+                if hooks or not rec.get("created_hooks"):
+                    data["hooks"] = hooks
             if not data and rec.get("created_file"):
                 path.unlink()
             else:
                 _write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-            lines.append(f"{path}: removed {len(gone)} away-improve deny rule(s)")
+            lines.append(f"{path}: removed the ratchet's guards ({len(gone)} deny rule(s)"
+                         + (", the merge guard hook)" if pre_left != pre else ")"))
     rec_path.unlink(missing_ok=True)
     return lines
 

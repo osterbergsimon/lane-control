@@ -1576,10 +1576,11 @@ def install_denies(cos: list, integrations: dict) -> "tuple[list, list]":
         except (ValueError, OSError) as e:
             warns.append(f"lane-improve: {c.name}: deny rules NOT installed ({e}); away-merge is the only guard on its merge route")
             continue
-        how = "deny rules" if c.harness == "claude" else f"its {c.harness} guard plugin"
+        how = "deny rules and merge guard" if c.harness == "claude" else f"its {c.harness} guard plugin"
         if changes or c.harness != "claude":
-            notes.append(f"  {how}: {c.name}: a PR merge and a push to {integrations[c.name]} are refused to its coordinator "
-                         f"(a backstop; away-merge is the route)")
+            notes.append(f"  {how}: {c.name}: its coordinator is refused a merge of a PR into or from an away/* branch "
+                         f"(not read: refused too) and a push to {integrations[c.name]}; queued work merges into its own "
+                         f"target as usual (a backstop; away-merge is the route for ratchet work)")
     return notes, warns
 
 
@@ -1767,7 +1768,8 @@ def cmd_on(a) -> int:
               f"{', '.join(known) or '(none)'}", file=sys.stderr)
         return 1
     if prev and not a.project:
-        # a re-run that names no project keeps the period's own (it never widens it): no branch is cut, no rule installed
+        # a re-run that names no project keeps the period's own (it never widens it): no branch is cut (the guards of the
+        # projects still running are refreshed below)
         projects, chosen = prev["projects"], []
     else:
         projects = list(dict.fromkeys(a.project)) if a.project else "all"
@@ -1870,6 +1872,11 @@ def cmd_on(a) -> int:
     targets, tinteg = chosen, integs
     if lost:  # nothing is known about who wrapped up: every project the period covers is active again, rules included
         targets = [c for c in cos if covers(state, c.name) and c.name in state["integration"]]
+        tinteg = state["integration"]
+    elif prev:  # every re-run brings the guards of each project still running up to date (an older install migrates)
+        names = [c.name for c in chosen]
+        targets = chosen + [c for c in cos if c.name not in names and covers(state, c.name)
+                            and c.name in state["integration"] and not is_wrapped(state, c.name)]
         tinteg = state["integration"]
     notes, warns = install_denies(targets, tinteg)
     print("lane-improve: improve mode on")

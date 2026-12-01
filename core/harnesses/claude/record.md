@@ -67,6 +67,27 @@ Adapter: `adapter.py`. Orca agent id `claude`; Orca passes `--model` and `--effo
   own beads backup is never blocked: it runs `git -C <beads-repo> push` (the `-C` form matches none of them), and a
   rule cannot tell the beads repo from the project's. `away-merge` needs no allow rule under `bypassPermissions`;
   under `auto` or `default` a prompt for it may stall a cycle while the owner is away.
+- 2026-11-30 queued work merges on its own target (lc-ljsz): `Bash(gh pr merge:*)` is gone, so a lane running or
+  queued when the ratchet started merges into main as usual; every `lane-improve on --continue` brings an older
+  install up to date (the blanket rule out, the hook in, for each project still running). In its place a PreToolUse
+  hook on Bash runs `core/harnesses/away-merge-guard.py` (OpenCode's plugin runs the same file), installed and removed
+  with the push rules, which stay as above. The entry is `{"matcher": "Bash", "onFailure": "block", "hooks": [{...,
+  "timeout": 120}]}`: `onFailure: "block"` makes a hook that fails or times out block (in 2.1.332; an older Claude Code
+  ignores the field), the guard's own 90 s deadline refuses before the timeout either way, and the command is
+  `<path> || exit 2`, so a guard that cannot start blocks every Bash call, loudly. It reads only commands that name a
+  merge (after quotes are taken out). A merge goes through only as one plain `gh pr merge <n> --match-head-commit
+  <full sha> [known flags]`, optionally after `cd <literal> &&`, and only when `gh pr view` and GitHub's compare API
+  say: base and head are not `away/*`, the head is the pinned commit, the body does not carry the away entry ("Existing
+  work checked", "How to drop it": a ratchet item, maintenance ones included), and for every away branch the merge base
+  of its tip and the PR's head is on the base (a build lane cut from the away branch fails this whatever its base says;
+  after an adoption queued work passes). `--admin` and `--auto` are refused. Fails closed when it cannot tell: a PR by
+  branch or URL, an option it does not know, wrappers or `VAR=` before gh, `$`, braces or globs in a gh call, a merge
+  in a substitution, heredoc, `$'...'`, a runner (shell, eval, xargs, watch, ssh, python...), `gh api`, alias or
+  extension naming a merge, gh failing or giving no answer, an unreadable hook call, an error of its own. A hook, not a
+  rule: a rule matches only text and cannot tell a PR into main from ratchet work. **Still a backstop, not a wall**;
+  open: a gh call reading its query from a file (`-F query=@q.graphql`), another tool's merge (a script, an MCP tool),
+  a deliberate spelling the reader misses, a ratchet item PR with its entry taken out and cut from main, a base changed
+  by someone else between the check and the merge, and a lane's own shell.
 
 ## Retest when
 - Claude Code changes its hook events or its transcript folder layout.
