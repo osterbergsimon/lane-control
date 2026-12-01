@@ -92,14 +92,13 @@ import hooks  # noqa: E402
 import improve  # noqa: E402
 import maintenance  # noqa: E402
 import protection  # noqa: E402
-import machineconf  # noqa: E402
 import privatenames  # noqa: E402
+import prchecks  # noqa: E402
+from prchecks import GREEN, MARKER, ci_green  # noqa: E402,F401  shared with queued-merge
 from textscan import (as_diff, HEADER, PRIVATE, Refuse, _unquote, added_lines, gh, is_public, name_check, names_scan,  # noqa: E402,F401
                       new_paths, scan_added, secret_scan)
 
 AWAY_BRANCH = re.compile(r"away/\d{4}-\d{2}-\d{2}")
-MARKER = re.compile(r"^\s*Review: passed ([0-9a-f]{40})\s*$", re.M)
-GREEN = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 
 
 glob_re = maintenance.glob_re
@@ -138,20 +137,6 @@ def suite_log_end(ref):
     if SUITE_FAIL.search(last) or not SUITE_PASS.search(last):
         return "", f"the log's last line does not show a passing run: {last[:80]}"
     return last[:120], ""
-
-
-def ci_green(rollup: list) -> "str | None":
-    """None when every check passed; else why not."""
-    if not rollup:
-        return "no checks are reported on the PR"
-    if all(str(c.get("conclusion") or c.get("state") or "").upper() == "SKIPPED" for c in rollup):
-        return "every check was skipped, none passed"
-    bad = []
-    for c in rollup:
-        verdict = c.get("conclusion") or c.get("state") or c.get("status") or ""
-        if str(verdict).upper() not in GREEN:
-            bad.append(f"{c.get('name') or c.get('context') or 'a check'}: {str(verdict).lower() or 'not finished'}")
-    return "; ".join(bad) or None
 
 
 def run(a) -> int:
@@ -211,15 +196,10 @@ def run(a) -> int:
         else:
             target = integ
     try:
-        cos = {c.name: c for c in machineconf.coordinators(machineconf.load())}
-    except machineconf.ConfError as e:
+        checkout, cos = prchecks.checkout_of(a.project)
+    except Refuse as e:
         print(f"away-merge: refused: {e}", file=sys.stderr)
         return 1
-    if a.project not in cos:
-        print(f"away-merge: refused: {a.project} is not a coordinator in machine.conf "
-              f"({', '.join(cos) or 'none'})", file=sys.stderr)
-        return 1
-    checkout = cos[a.project].checkout
     if not branch or not target:
         print("\n".join(failed), file=sys.stderr)
         return 1
@@ -255,17 +235,10 @@ def run(a) -> int:
                            "this repository")
     if str(pr.get("state", "")).upper() != "OPEN":
         refuse("open", f"PR {a.pr} is {str(pr.get('state')).lower()}, not open")
-    try:
-        login = gh(["api", "user", "-q", ".login"], checkout).strip()
-    except Refuse:
-        login = ""
-    reviewed = bool(login) and any(
-        (c.get("author") or {}).get("login") == login and head in MARKER.findall(c.get("body") or "")
-        for c in pr.get("comments") or [])
+    login = prchecks.gh_login(checkout)
+    reviewed = prchecks.reviewed(pr.get("comments"), login, head)
     if not reviewed:
-        refuse("review", f"no comment by {login or '(the gh login could not be read)'} says `Review: passed {head}` "
-                         f"for PR {a.pr}'s current head (the coordinator writes it after the reviewer's clean round; "
-                         "the PR body never counts; a push after the review needs a new one)")
+        refuse("review", prchecks.review_missing(login, a.pr, head))
     entry, absent, empty = improve.entry_problems(pr.get("body"))
     if absent or empty:
         refuse("entry", f"PR {a.pr}'s body has no log entry for: "
@@ -356,10 +329,9 @@ def run(a) -> int:
             if changed:
                 print("\n".join(f"away-merge: refused (changed): {c}" for c in changed), file=sys.stderr)
                 return 1
-        sha = None
         if pr.get("isDraft"):
             try:
-                gh(["pr", "ready", str(a.pr)], checkout)
+                prchecks.mark_ready(checkout, a.pr)
             except Refuse as e:
                 print(f"away-merge: refused (ready): PR {a.pr} is a draft and could not be marked ready ({e}); nothing merged",
                       file=sys.stderr)
@@ -371,30 +343,18 @@ def run(a) -> int:
         with tempfile.NamedTemporaryFile("w", prefix="away-merge-msg-", suffix=".txt", delete=False, encoding="utf-8") as fh:
             fh.write(message)
         try:
-            try:
-                subject = f"{maintenance.SUBJECT}{item}" if maint else f"away: {item}"
-                gh(["pr", "merge", str(a.pr), "--merge", "--subject", subject, "--body-file", fh.name, "--match-head-commit", head], checkout)
-            finally:
-                Path(fh.name).unlink(missing_ok=True)
-        except Refuse as e:
-            # gh can fail after GitHub merged (a timeout, a 5xx): look once, and count the merge when it happened
-            try:
-                seen = json.loads(gh(["pr", "view", str(a.pr), "--json", "state,mergeCommit"], checkout))
-                merged = str(seen.get("state", "")).upper() == "MERGED"
-                sha = ((seen.get("mergeCommit") or {}).get("oid") or "") if merged else None
-            except (Refuse, ValueError, AttributeError):
-                sha = None
-            if sha is None:
-                print(f"away-merge: the merge did not go through: {e}" + (
-                    f" (PR {a.pr} was marked ready before and stays ready)" if pr.get("isDraft") else ""), file=sys.stderr)
-                return 1
-            print(f"away-merge: gh reported a failure ({e}) but PR {a.pr} is merged on GitHub; counting it", file=sys.stderr)
+            subject = f"{maintenance.SUBJECT}{item}" if maint else f"away: {item}"
+            sha, problem, gh_failed = prchecks.merge_pinned(checkout, a.pr, head, ["--subject", subject, "--body-file", fh.name])
+        finally:
+            Path(fh.name).unlink(missing_ok=True)
         if sha is None:
-            try:
-                sha = gh(["pr", "view", str(a.pr), "--json", "mergeCommit", "-q", ".mergeCommit.oid"], checkout).strip()
-            except Refuse as e:  # merged, so it is counted; only its commit is unknown
-                sha = ""
-                print(f"away-merge: the merge commit could not be read ({e}); recording the merge without it", file=sys.stderr)
+            print(f"away-merge: the merge did not go through: {problem}" + (
+                f" (PR {a.pr} was marked ready before and stays ready)" if pr.get("isDraft") else ""), file=sys.stderr)
+            return 1
+        if gh_failed:
+            print(f"away-merge: gh reported a failure ({problem}) but PR {a.pr} is merged on GitHub; counting it", file=sys.stderr)
+        elif problem:  # merged, so it is counted; only its commit is unknown
+            print(f"away-merge: {problem}; recording the merge without it", file=sys.stderr)
         print(f"away-merge: merged PR {a.pr} into {target} as {sha or '(commit unknown)'}: "
               f"{maintenance.SUBJECT if maint else 'away: '}{item}", flush=True)
         if name_line:

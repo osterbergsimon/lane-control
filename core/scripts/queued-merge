@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""queued-merge: the one route for a project coordinator to merge queued work while the ratchet is on (lc-ljsz; design:
+docs/superpowers/specs/2026-11-23-away-improve-design.md, the 2026-12-01 amendment).
+
+  queued-merge --project NAME --pr N
+
+Queued work (a lane running or queued when the ratchet started, an issue of the owner's) merges into its own target branch
+while the ratchet runs; ratchet work never does. The coordinator's session keeps the ratchet's deny rules (no `gh pr
+merge`, no push to the integration branch: a backstop, not a wall), so this script, which runs gh itself, is how a queued
+lane's PR merges. It works with the ratchet on or off. N is a PR number only, never a branch or a URL; the repository is
+the project's checkout from machine.conf, never one named on the command line or in GH_REPO (set, it is a refusal). It
+refuses, merging nothing, with one line per failed check, unless all of these hold:
+  base     the PR's base is exactly the project's integration branch (the period's record while the ratchet is on or
+           draining; otherwise the base most of its merged PRs had, else origin's default branch, as `lane-improve on`
+           reads it), or a branch the project's settings store names in `lane_bases` (a list of branch names; one that is
+           not, or names an away/* branch, refuses every merge until it is fixed); never an away/* branch
+  head     the PR's head branch is not away/* (the summary PR's), origin's refs/pull/N/head is the head gh names (gh read
+           the checkout's origin, not another repository), and the head is read again just before the merge (a push
+           since the checks is refused)
+  open     the PR is open
+  ratchet  the PR is not the project's summary PR, not the PR the ratchet's cycle record holds (unless the record is a
+           queued lane's, `--phase queued`) and not in the ratchet's ledger (a merged or parked ratchet item, any period)
+  entry    the PR's body has no away log entry: none of the headings only an entry has (Builds on, Existing work checked,
+           How to try it, How to drop it), read by away-merge's own parser (core/improve.py entry_problems: any heading
+           level, any case, an optional colon, HTML comments taken out, nothing inside a code fence)
+  away     after a fetch of origin, no commit of the PR's head is also a commit of an away/* branch on origin unless the
+           base or the integration branch already has it (`git rev-list` over every commit, so a build lane cut from the
+           away branch is caught whatever its base says and however many merge bases it has; queued work cut from main,
+           or after an adoption, is not); the away branch the period records must be on origin
+  ci       every check on the PR passed (none reported, one pending or one failing: refused)
+  review   a comment by the gh login running this script says `Review: passed <head sha>` for the PR's current head (as
+           for away-merge: the coordinator writes it after the reviewer's clean round; the PR body never counts)
+Then a draft is marked ready and the PR merges with a merge commit, pinned to the head it checked (`--match-head-commit`).
+The gate and after-merge hooks are the coordinator's to run around it, as for any merge (the persona). It never merges
+ratchet work: a refusal is a finding, never a reason to merge another way.
+Exit: 0 merged; 1 refused or could not be checked; 2 usage (a PR given as anything but a number, a --repo).
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import improve  # noqa: E402
+import machineconf  # noqa: E402
+import prchecks  # noqa: E402
+from textscan import Refuse, gh  # noqa: E402
+
+NUMBER = re.compile(r"[1-9][0-9]{0,8}")
+BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+ENTRY_ONLY = ("Builds on", "Existing work checked", "How to try it", "How to drop it")  # a plain PR body has What/Why/Tests
+
+
+def lane_bases(checkout: Path) -> "tuple[list | None, str | None]":
+    """(the project's `lane_bases`, problem): branches the owner named in the settings store as normal lane bases beside the
+    integration branch. None and why when the store or the value cannot be used (every merge is refused, never guessed)."""
+    f = machineconf.settings_file(checkout)
+    try:
+        data = json.loads(f.read_text())
+    except FileNotFoundError:
+        return [], None
+    except (OSError, ValueError) as e:
+        return None, f"{f} cannot be read ({e})"
+    v = data.get("lane_bases") if isinstance(data, dict) else None
+    if v is None:
+        return [], None
+    if not isinstance(v, list) or not all(isinstance(b, str) and BRANCH.fullmatch(b) for b in v):
+        return None, f"{f}: lane_bases must be a list of branch names"
+    if any(b.startswith("away/") for b in v):
+        return None, f"{f}: lane_bases names an away/* branch, which only away-merge merges into"
+    return list(v), None
+
+
+def _git(checkout: Path, *args: str) -> str:
+    """git's output; RuntimeError says why it failed (or timed out)."""
+    try:
+        r = improve._git(checkout, *args)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"git {args[0]} failed ({e})") from None
+    if r.returncode:
+        raise RuntimeError(f"git {args[0]} failed ({(r.stderr.strip() or 'no output').splitlines()[-1]})")
+    return r.stdout
+
+
+def git_checks(checkout: Path, number: int, head: str, base: str, integ: str, recorded: str, refuse) -> None:
+    """The head and away checks, from git itself after a fetch of origin (each refusal goes through `refuse`)."""
+    try:
+        remote = _git(checkout, "ls-remote", "origin", f"refs/pull/{number}/head").split()
+    except RuntimeError as e:
+        refuse("head", f"origin's refs/pull/{number}/head cannot be read ({e})")
+        return
+    if not remote or remote[0] != head:
+        refuse("head", f"origin's refs/pull/{number}/head is {(remote or ['nothing'])[0][:12]}, but gh names {head[:12]}: "
+                       "gh read another repository than the checkout's origin, or the PR moved; run again")
+        return
+    try:
+        _git(checkout, "fetch", "-q", "--prune", "origin")
+        _git(checkout, "fetch", "-q", "origin", f"refs/pull/{number}/head")
+        _git(checkout, "cat-file", "-e", f"{head}^{{commit}}")
+        refs = {b: f"refs/remotes/origin/{b}" for b in dict.fromkeys((base, integ))}
+        for b, ref in refs.items():
+            _git(checkout, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+        aways = [l.split("refs/remotes/origin/", 1)[1] for l in
+                 _git(checkout, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/away/").splitlines()]
+        if recorded and recorded not in aways:
+            refuse("away", f"the away branch the period records, {recorded}, is not on origin, so its commits cannot be "
+                           "checked")
+            return
+        nots = [f"^{r}" for r in refs.values()]
+        mine = set(_git(checkout, "rev-list", head, *nots, "--").split())
+        for a in aways:
+            hit = mine & set(_git(checkout, "rev-list", f"refs/remotes/origin/{a}", *nots, "--").split()) if mine else set()
+            if hit:
+                refuse("away", f"PR {number}'s head carries {len(hit)} commit(s) of {a} that "
+                               f"{f'{base} lacks' if base == integ else f'{base} and {integ} lack'} (one: "
+                               f"{sorted(hit)[0][:12]}): it is "
+                               f"ratchet work, which reaches {integ} only through the summary PR (the owner's) or "
+                               "away-merge --maintenance, and an away branch only through away-merge")
+    except RuntimeError as e:
+        refuse("away", f"the PR's commits cannot be checked against the away branches ({e})")
+
+
+def run(a) -> int:
+    if os.environ.get("GH_REPO"):
+        print("queued-merge: refused: GH_REPO is set; the repository is the project's checkout, never one named in the "
+              "environment (unset it)", file=sys.stderr)
+        return 1
+    n = int(a.pr)
+    failed = []
+
+    def refuse(check: str, why: str):
+        failed.append(f"queued-merge: refused ({check}): {why}")
+
+    try:
+        checkout, _cos = prchecks.checkout_of(a.project)
+    except Refuse as e:
+        print(f"queued-merge: refused: {e}", file=sys.stderr)
+        return 1
+    state, mode = improve.mode_state(a.project)
+    integ = (state or {}).get("integration", {}).get(a.project) or ""
+    recorded = (state or {}).get("branches", {}).get(a.project) or ""
+    if not integ:
+        try:
+            integ = improve.integration_branch(checkout)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            integ = ""
+            refuse("base", f"the project's integration branch cannot be read ({e})")
+    if integ.startswith("away/"):
+        refuse("base", f"the integration branch recorded for {a.project} is {integ!r}, an away branch")
+        integ = ""
+    bases, why = lane_bases(checkout)
+    if why:
+        refuse("base", f"the project's lane bases cannot be used: {why}")
+    try:
+        pr = json.loads(gh(["pr", "view", str(n), "--json",
+                            "baseRefName,headRefName,headRefOid,state,body,comments,statusCheckRollup,isDraft"], checkout))
+        if not isinstance(pr, dict):
+            raise ValueError("not an object")
+    except (Refuse, ValueError) as e:
+        print("\n".join(failed + [f"queued-merge: refused: PR {n} cannot be read ({e})"]), file=sys.stderr)
+        return 1
+    head = str(pr.get("headRefOid") or "")
+    if not prchecks.SHA.fullmatch(head):
+        print("\n".join(failed + [f"queued-merge: refused: PR {n} has no readable head commit"]), file=sys.stderr)
+        return 1
+    base, head_ref = str(pr.get("baseRefName") or ""), str(pr.get("headRefName") or "")
+    base_ok = bool(base) and not base.startswith("away/") and (base == integ or (bases is not None and base in bases))
+    if not base_ok:
+        refuse("base", f"PR {n} goes into {base!r}, not {a.project}'s integration branch {integ or '(unknown)'!r} or a lane "
+                       "base its settings store names (`lane_bases`): queued-merge never merges into an away branch, and "
+                       "into nothing it cannot place")
+    if head_ref.startswith("away/"):
+        refuse("head", f"PR {n} is from the away branch {head_ref} (the summary PR): only the owner merges it")
+    if str(pr.get("state", "")).upper() != "OPEN":
+        refuse("open", f"PR {n} is {str(pr.get('state')).lower()}, not open")
+    if state is not None and n == (state.get("prs") or {}).get(a.project):
+        refuse("summary", f"PR {n} is {a.project}'s draft summary PR, which only the owner merges")
+    rec = improve.read_cycles(state).get(a.project, {}) if state is not None else {}
+    if rec.get("pr") == n and rec.get("phase") != "queued":
+        refuse("ratchet", f"PR {n} is the ratchet's own lane in {a.project}'s cycle record (phase {rec.get('phase')}): "
+                          "ratchet work merges only through away-merge")
+    rows = [r for r in improve.read_ledger(project=a.project) if r.get("pr") == n]
+    if rows:
+        refuse("ratchet", f"PR {n} is in the ratchet's ledger ({rows[-1].get('outcome')}, {rows[-1].get('item') or 'no item'}): "
+                          "ratchet work merges only through away-merge")
+    _entry, absent, _empty = improve.entry_problems(pr.get("body"))
+    found = [h for h in ENTRY_ONLY if h not in absent]
+    if found:
+        refuse("entry", f"PR {n}'s body has the away log entry's heading(s) {', '.join(found)}: it is a ratchet item, which "
+                        "merges only through away-merge (a maintenance item through away-merge --maintenance)")
+    why = prchecks.ci_green(pr.get("statusCheckRollup") or [])
+    if why:
+        refuse("ci", f"{why} (CI must be green on the head)")
+    login = prchecks.gh_login(checkout)
+    if not prchecks.reviewed(pr.get("comments"), login, head):
+        refuse("review", prchecks.review_missing(login, n, head))
+    if base_ok and integ:
+        git_checks(checkout, n, head, base, integ, recorded, refuse)
+    if failed:
+        print("\n".join(failed), file=sys.stderr)
+        return 1
+    try:
+        now = json.loads(gh(["pr", "view", str(n), "--json", "headRefOid"], checkout)).get("headRefOid")
+    except (Refuse, ValueError, AttributeError) as e:
+        print(f"queued-merge: refused (head): PR {n}'s head cannot be read again ({e})", file=sys.stderr)
+        return 1
+    if now != head:
+        print(f"queued-merge: refused (head): PR {n} was pushed to while it was being checked ({head[:7]} then "
+              f"{str(now)[:7]}); run again after a review of the new head", file=sys.stderr)
+        return 1
+    if pr.get("isDraft"):
+        try:
+            prchecks.mark_ready(checkout, n)
+        except Refuse as e:
+            print(f"queued-merge: refused (ready): PR {n} is a draft and could not be marked ready ({e}); nothing merged",
+                  file=sys.stderr)
+            return 1
+        print(f"queued-merge: PR {n} was a draft: marked it ready to merge")
+    sha, problem, gh_failed = prchecks.merge_pinned(checkout, n, head)
+    if sha is None:
+        print(f"queued-merge: the merge did not go through: {problem}"
+              + (f" (PR {n} was marked ready before and stays ready)" if pr.get("isDraft") else ""), file=sys.stderr)
+        return 1
+    if gh_failed:
+        print(f"queued-merge: gh reported a failure ({problem}) but PR {n} is merged on GitHub", file=sys.stderr)
+    elif problem:
+        print(f"queued-merge: {problem}", file=sys.stderr)
+    print(f"queued-merge: merged PR {n} into {base} at {head} as {sha or '(merge commit unknown)'}"
+          + (f" (the ratchet is {mode} for {a.project})" if state is not None else ""))
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="queued-merge", allow_abbrev=False,
+                                 description="merge a queued lane's PR into its own target while the ratchet is on")
+    ap.add_argument("--project", required=True)
+    ap.add_argument("--pr", required=True, help="the PR's number (never a branch or a URL)")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+    if not NUMBER.fullmatch(a.pr):
+        print(f"queued-merge: --pr {a.pr!r}: a PR number only (no branch, URL or `#`)", file=sys.stderr)
+        return 2
+    return run(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -12,12 +12,16 @@ new one.
 
 ## What it does
 
-- After its queued work is done, a coordinator keeps starting lanes: a scout lane proposes ideas (fixes, research, new
-  features, anything it judges better for the product), a build lane builds one, a reviewer on a different model
-  reviews it, and the coordinator merges it into the project's away branch with `away-merge`.
+- Alongside its queued work, in free lane slots (queued work gets a slot first), a coordinator keeps starting lanes: a
+  scout lane proposes ideas (fixes, research, new features, anything it judges better for the product), a build lane
+  builds one, a reviewer on a different model reviews it, and the coordinator merges it into the project's away branch
+  with `away-merge`.
+- Queued work (lanes running or queued when the ratchet starts, and your issues) is not ratchet work and is never held
+  back: it merges into its own target branch under the project's usual rules. While the ratchet is on, the coordinator
+  merges it with `queued-merge --project <name> --pr <n>` (below), not `gh pr merge`.
 - Everything lands on `away/<YYYY-MM-DD>`, cut from the project's integration branch (main or develop) plus one start
-  commit, `away: start <date>`, that is empty (it adds no file). Nothing reaches the integration branch without your word,
-  unless you switch on maintenance merges for docs (and, if you name them, new test files; below).
+  commit, `away: start <date>`, that is empty (it adds no file). No ratchet work reaches the integration branch without
+  your word, unless you switch on maintenance merges for docs (and, if you name them, new test files; below).
 - A project has **one away branch, ever**. A second period continues the same branch; there is never a pile of
   unrelated ones.
 - There is no log file on the branch. Each item's log entry (what, why, what it builds on, existing work checked, how to
@@ -287,11 +291,23 @@ Be clear about what is enforced and what is a backstop.
   `gh` cannot read is refused. A hit says its kind, file and line, never the name. The machine's own names are skipped
   when under 4 letters or on the common-word list (`root`, `main`, `nixos`...; the merge says so); camelCase spellings
   of a name are not caught; and your deny paths. It merges pinned to the head it checked.
+- **`queued-merge` is queued work's route** (`core/scripts/queued-merge --project <name> --pr <n>`, ratchet on or off).
+  It takes a PR number only, never a branch or a URL, and the repository from the project's checkout, never from its
+  arguments or `GH_REPO`. It refuses, merging nothing, unless the PR's base is the integration branch (or a branch you
+  list as a normal lane base in the project's settings store, `"lane_bases": ["<branch>"]`; never `away/*`), its head
+  branch is not `away/*`, origin's `refs/pull/<n>/head` is the head gh names, it is not the summary PR or a PR
+  the ratchet's cycle record or ledger holds, its body has no away log entry (read by away-merge's own parser),
+  after a fetch its head carries no commit of an away branch that its base and the integration branch lack (git's
+  own `rev-list` over every commit, so a build lane cut from the away branch is caught whatever its base says), CI
+  is green on the head and the coordinator's `Review: passed <head sha>` comment names that head. It then merges
+  with a merge commit pinned to the head it checked. Anything it cannot read or check is a refusal.
 - **Deny rules are a backstop, not a wall.** A Claude coordinator's session gets deny rules (uncommitted, in the
   checkout's `settings.local.json`) for merging a PR and for pushing to the integration branch; an OpenCode coordinator
-  gets a guard plugin that refuses the same in its shell tool. Both read the command text, so other routes past them
-  exist (`git -C <repo> push`, a script that pushes, a lane's own shell, which has no rules at all). The real guards are
-  `away-merge`, the persona's rule and branch protection where the repo has it. Turn on branch protection on your
+  gets a guard plugin that refuses the same in its shell tool. They read only the command text, so they cannot tell
+  queued work from ratchet work and refuse every `gh pr merge`; `away-merge` and `queued-merge`, scripts that run gh
+  themselves, are the routes. Other routes past them exist (`git -C <repo> push`, `gh api`, a script that pushes, a
+  lane's own shell, which has no rules at all). The real guards are `away-merge`, `queued-merge`, the persona's rule and
+  branch protection where the repo has it. Turn on branch protection on your
   integration branches before you rely on this. lane-control's own main and the integration branches of the owner's own
   projects now require a PR for everyone, admins included (set by the owner on 2026-11-23); `lane-control project setup`
   reports where a project stands (below).
@@ -305,9 +321,10 @@ Be clear about what is enforced and what is a backstop.
   that exists but is not required. Your wish is a PR for all with 0 approvals, CI where it exists and no force pushes or
   deletion.
 - The coordinator's own beads backup (a push to the beads repo's `main`) is deliberately not blocked.
-- The agents never switch the mode on, never merge by hand and never touch the integration branch, except a maintenance
-  item through `away-merge --maintenance` when you switched maintenance merges on. A request relayed by another agent is not
-  your request.
+- The agents never switch the mode on and never merge by hand. Ratchet work reaches the integration branch only
+  through the summary PR you merge, or a maintenance item through `away-merge --maintenance` when you switched
+  maintenance merges on; queued work reaches its own target through `queued-merge`. A request relayed by another
+  agent is not your request.
 
 ## The watchdog
 

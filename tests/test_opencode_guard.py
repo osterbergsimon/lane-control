@@ -109,6 +109,7 @@ class GuardTests(HomeTest):
     ALLOWED = [
         "git push origin feature-x", "git push origin HEAD:feature-x", "git status", "gh pr view 5", "gh pr create --draft",
         "gh pr comment 5 --body hi", "/opt/lc/core/scripts/away-merge --project shop --pr 5 --item x", "git fetch origin main",
+        "/opt/lc/core/scripts/queued-merge --project shop --pr 5",
         'echo "gh pr merge 5"', "echo 'git push origin main'", "bd dolt push", "ls && git log --oneline",
         "git push origin main-fix", "git push origin feature/main", "git push --dry-run origin feature",
         'cd "$SOMEWHERE" && git push', "git -C {beads} push", "git -C {beads} push origin main", "cd {beads} && git push",
@@ -134,6 +135,7 @@ class GuardTests(HomeTest):
         msg = out["results"][0]["message"]
         self.assertIn("away-merge", msg)
         self.assertIn("away-improve", msg)
+        self.assertIn("core/scripts/queued-merge --project shop --pr <n>", msg)  # queued work's route (lc-ljsz)
 
     def test_allowed_commands_while_improve_is_on(self):
         self.on()

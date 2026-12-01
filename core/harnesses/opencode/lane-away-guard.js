@@ -386,11 +386,14 @@ function analyze(text, start, root, integration, depth = 0) {
 }
 
 function refusal(what, integration, project) {
+  const p = project ?? "<project>";
   return `away-improve mode is on for this project, so ${what} is refused here. Merges into the away branch go only ` +
-    `through away-merge (core/scripts/away-merge --project ${project ?? "<project>"} --pr <n> --item "<title>"), run by ` +
-    `you the coordinator after the review comment; nothing is merged into or pushed to ${integration} by hand while the ` +
-    `owner is away (a docs or tests item reaches it only through away-merge --maintenance, when the owner switched ` +
-    "maintenance merges on). If away-merge refuses, fix what it names; do not go around it.";
+    `through away-merge (core/scripts/away-merge --project ${p} --pr <n> --item "<title>"), run by ` +
+    `you the coordinator after the review comment; ratchet work is never merged into or pushed to ${integration} by hand ` +
+    `(a docs or tests item reaches it only through away-merge --maintenance, when the owner switched ` +
+    `maintenance merges on). Queued work (a lane running or queued when the ratchet started, the owner's issues) merges ` +
+    `into its own target through queued-merge (core/scripts/queued-merge --project ${p} --pr <n>), after the review ` +
+    "comment, on the usual rules. If either refuses, fix what it names; do not go around it.";
 }
 
 async function guard(event) {

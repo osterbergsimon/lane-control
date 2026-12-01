@@ -2366,7 +2366,7 @@ class AwayImproveContentTests(unittest.TestCase):
         for needle in ("read-only", "3-5", "builds on", "`budget-state --project", "no-new-work", "nothing within the limits",
                        "draft PR", "away/<date>", "lane-room", "`lane-control ratchet status`",
                        "`improve: on`", "never polling", "the running lane finishes", "never squash",
-                       "never force-push", "never merge into the integration branch"):
+                       "never force-push", "never merge ratchet work into the integration branch"):
             self.assertIn(needle.lower(), t.lower(), needle)
         # the failures the owner named
         for needle in ("rewritten from scratch", "cannot understand", "duplicates something that already exists"):
@@ -2527,6 +2527,43 @@ class AwayImproveContentTests(unittest.TestCase):
         help_text = (ROOT / "core" / "scripts" / "lane-improve").read_text()
         for needle in ("--stop-at <weekly %>", "--max-items N", "lane-improve pr <project>"):
             self.assertIn(needle, help_text, needle)
+
+    def test_queued_work_merges_through_queued_merge_while_the_ratchet_runs_alongside(self):  # RAT-3b (lc-ljsz)
+        s = flat(AWAY_SKILL)
+        for needle in ("alongside your queued work", "It never holds back queued work",
+                       "`queued-merge --project <your project> --pr <n>`", "never `gh pr merge`",
+                       "only while no scout or build lane is out", "is not a stop: wait for the next lane report",
+                       "Queued work gets a free lane slot first", "never wait for the queue to empty",
+                       "never hold queued work back for a cycle", "queued work only through `queued-merge`",
+                       "they cannot tell queued work from ratchet work", "No ratchet work reaches the integration branch",
+                       "while the ratchet is on, queued work merges into its own target only through `queued-merge`"):
+            self.assertIn(needle, s, needle)
+        for gone in ("When the queue is empty, start the cycle", "after your queued work is done"):
+            self.assertNotIn(gone, s, gone)
+        p = flat(PERSONA_DIR / "coordinator.md")
+        for needle in ("{{LANE_CONTROL}}/core/scripts/queued-merge --project {{PROJECT}} --pr <n>",
+                       "alongside your queued work, in the free lane slots (queued work gets a slot first)",
+                       "through `queued-merge` while the ratchet is on", "no ratchet work reaches the integration branch"):
+            self.assertIn(needle, p, needle)
+        spec = flat(ROOT / "docs" / "superpowers" / "specs" / "2026-11-23-away-improve-design.md")
+        for needle in ("Amendment 2026-12-01: queued work merges through queued-merge", "Why no command parsing",
+                       "The blanket deny rules stay", "Still a backstop, not a wall", "any number of merge bases"):
+            self.assertIn(needle, spec.replace("**", ""), needle)
+        guide = flat(ROOT / "docs" / "away-improve.md")
+        for needle in ("`queued-merge` is queued work's route", '"lane_bases": ["<branch>"]', "never from its arguments or `GH_REPO`",
+                       "they cannot tell queued work from ratchet work", "queued work reaches its own target through `queued-merge`"):
+            self.assertIn(needle, guide.replace("**", ""), needle)
+        self.assertIn("`core/scripts/queued-merge`", flat(ROOT / "core" / "README.md"))
+        rec = flat(ROOT / "core" / "harnesses" / "claude" / "record.md")
+        for needle in ("`core/scripts/queued-merge --project <p> --pr <n>`", "no hook parses the shell line",
+                       "re-installs the rules of each project still running"):
+            self.assertIn(needle, rec, needle)
+        self.assertIn("`core/scripts/queued-merge --project <p> --pr <n>`",
+                      flat(ROOT / "core" / "harnesses" / "opencode" / "record.md"))
+        doc = (ROOT / "core" / "scripts" / "queued-merge").read_text()
+        for needle in ("a backstop, not a wall", "a PR number only", "GH_REPO", "lane_bases", "rev-list",
+                       "--match-head-commit", "entry_problems"):
+            self.assertIn(needle, doc, needle)
 
     def test_skill_and_record_call_the_deny_rules_a_backstop(self):
         t = flat(AWAY_SKILL)

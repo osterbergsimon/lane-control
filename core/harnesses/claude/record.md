@@ -67,6 +67,11 @@ Adapter: `adapter.py`. Orca agent id `claude`; Orca passes `--model` and `--effo
   own beads backup is never blocked: it runs `git -C <beads-repo> push` (the `-C` form matches none of them), and a
   rule cannot tell the beads repo from the project's. `away-merge` needs no allow rule under `bypassPermissions`;
   under `auto` or `default` a prompt for it may stall a cycle while the owner is away.
+- 2026-12-01 queued work (lc-ljsz): the rules stay as above, blanket. A queued lane's PR merges through
+  `core/scripts/queued-merge --project <p> --pr <n>` (a script running gh itself, so no rule matches it), which decides
+  from gh, git and the ratchet's records whether the PR is queued work; no hook parses the shell line (RAT-3, PR #99,
+  tried that and was parked: the spec's 2026-12-01 amendment says why). Every `lane-improve on --continue` re-installs
+  the rules of each project still running, so one that went missing is put back. Still **a backstop, not a wall**.
 
 ## Retest when
 - Claude Code changes its hook events or its transcript folder layout.
