@@ -56,6 +56,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -1681,7 +1682,7 @@ def describe(s: dict, how: "dict | None" = None) -> list:
     lines.append(f"  limits: {s['limits'] or '(none given)'}")
     lines.append(f"  focus: {s.get('focus') or '(none given)'}")
     if s.get("focus"):
-        lines.append("  (the focus is a preference, never binding: the scout ranks items in these areas first, after the "
+        lines.append("  (the focus is a preference, never binding: the scout ranks items in these areas next, after the "
                      "issues you labelled `ratchet`, and says so when nothing fits; the limits stay binding)")
     if s["deny_paths"]:
         lines.append(f"  never touching: {', '.join(s['deny_paths'])}")
@@ -1777,12 +1778,22 @@ def _unfinished_end() -> bool:
     return False
 
 
+FOCUS_MAX = 300  # characters: a direction for the scout is a line, not a brief
+
+
 def parse_focus(v: "str | None") -> "str | None":
     """--focus text: None when not given (a re-run keeps the period's), "" to clear it (`--focus ""` or `--focus none`).
-    Free text, a preference for the scout and never binding; the limits are the binding text and are kept apart."""
+    Free text, a preference for the scout and never binding; the limits are the binding text and are kept apart.
+    It is printed by `status` and pasted into both briefs, so it is one plain line: runs of whitespace (newlines
+    included) become one space, any other control character is refused, and at most FOCUS_MAX characters are kept."""
     if v is None:
         return None
-    v = v.strip()
+    bad = [c for c in v if unicodedata.category(c) == "Cc" and c not in "\t\r\n"]
+    if bad:
+        raise ValueError(f"--focus has a control character ({bad[0]!r}): give plain text")
+    v = " ".join(v.split())
+    if len(v) > FOCUS_MAX:
+        raise ValueError(f"--focus is {len(v)} characters; at most {FOCUS_MAX} (one plain line: a direction, not a brief)")
     return "" if v.lower() == "none" else v
 
 

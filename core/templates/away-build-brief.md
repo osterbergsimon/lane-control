@@ -1,7 +1,7 @@
 ## Improve mode: this lane builds one item on the away branch
 This lane belongs to improve mode: the owner is away and the project improves on its own branch, <AWAY_BRANCH>. The
 item (picked by <PARENT>, who says why): <ITEM>. Why it was picked: <WHY_PICKED>. The owner's direction it answers:
-<DIRECTION> (`tagged <issue id>`, `focus` or `own pick`).
+<DIRECTION>.
 
 - Your base is <AWAY_BRANCH>, not the default branch: fetch and merge `origin/<AWAY_BRANCH>` first, and open your PR
   into <AWAY_BRANCH>. Never merge it, and never push to the default or integration branch. <PARENT> merges it
@@ -17,6 +17,7 @@ item (picked by <PARENT>, who says why): <ITEM>. Why it was picked: <WHY_PICKED>
 - The owner's focus, verbatim; a preference, never binding, here so you know which way the owner wants the project to
   go (`(none given)` means no preference). It never widens what you build past the item, and never overrides the limits:
   <FOCUS>
+- Never add or remove the `ratchet` label: only the owner does; an issue you file never carries it. File a follow-up without it.
 - Duplicate check, before you design: find what already exists for this (code, issues, PRs, docs, the merged away
   items) and build on it. If it already exists, stop and report that, instead of building a second one. Your log entry
   must name what you checked.

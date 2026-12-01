@@ -327,7 +327,8 @@ interfering with queued work." This amends "it finishes queued work first", "Per
 
 Owner, 2026-12-01: let the owner steer the scout, apart from the binding limits. This adds to "Limits given when turning it
 on" (which stays: free text, binding) and to the scout's "owner-filed issues first":
-- **`--focus "<text>"`** on `on` and `on --continue`, stored in the period state as `focus` next to `limits`, shown by
+- **`--focus "<text>"`** (one line of at most 300 characters: whitespace runs, newlines included, become one space and other
+  control characters are refused, since `status` prints it and both briefs paste it) on `on` and `on --continue`, stored in the period state as `focus` next to `limits`, shown by
   `status` (`focus: ...` or `(none given)`). Free text, a preference, never binding: the scout ranks items in these areas
   first, and when nothing fits it falls back to its own judgment and says so. `--focus ""` or `--focus none` clears it;
   a state written before it existed has no `focus` and reads as none (the field is optional in every reader, so nothing
@@ -335,7 +336,11 @@ on" (which stays: free text, binding) and to the scout's "owner-filed issues fir
   text reaches no PR except as the coordinator's own words.
 - **The `ratchet` label** replaces "owner-filed issues first": the owner tags the issues they want done while away
   (`bd label add <id> ratchet`), and the scout takes the open ones first (`bd list --label ratchet --status open`),
-  before the focus, within the limits. An agent's issue could not be told from the owner's before; the label can.
+  before the focus, within the limits. The label is the owner's convention, not proof of authorship: bd records the same
+  actor (`--actor`, default git user.name) for the owner and for every agent on the machine, so it tells the owner's
+  issues from an agent's only while no agent adds or removes it. Review round 1 added the rule: agents never add or
+  remove the `ratchet` label and an issue they file never carries it (scout and build briefs, `away-innovation.md`,
+  SKILL.md, both coordinator personas and the lane brief). No author check is built: bd cannot show cheaply who added a label.
 - **The direction each pick answers.** The shortlist says, per candidate, `tagged <issue id>`, `focus` or `own pick`; the
   coordinator carries it into the build brief (`<DIRECTION>`, with `<FOCUS>` filled as `<LIMITS>` is), and the entry's
   Why ends with `Answers: ...`. A line in Why, not a new heading, so `away-merge`'s entry check is unchanged and old

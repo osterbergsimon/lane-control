@@ -7,7 +7,7 @@ recently closed issues, the open and recently merged PRs, the docs and the merge
 
 Where to start, within the owner's limits (binding): the open issues the owner labelled `ratchet`
 (`bd list --label ratchet --status open`) first, then the owner's focus (a preference, never binding: items in those
-areas rank first), and when nothing fits either, your own judgment, and say so.
+areas rank first), and when nothing fits either, your own judgment, and say so. Never add or remove the `ratchet` label: only the owner does; an issue you file never carries it.
 
 Three things count as failure even when the work runs:
 - a whole area rewritten from scratch (the frontend, say); "it is cleaner" is not a reason, a measured or visible

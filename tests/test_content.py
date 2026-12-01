@@ -2444,9 +2444,9 @@ class AwayImproveContentTests(unittest.TestCase):
         self.assertLess(scout.index("<LIMITS>"), scout.index("<FOCUS>"))
         self.assertIn("binding", scout[scout.index("<LIMITS>") - 160:scout.index("<LIMITS>")])
         build = flat(AWAY_TEMPLATES / "away-build-brief.md")
-        for needle in ("<FOCUS>", "never binding", "<DIRECTION>", "`tagged <issue id>`", "`focus`", "`own pick`",
-                       "(none given)", "Answers:"):
+        for needle in ("<FOCUS>", "never binding", "<DIRECTION>", "(none given)", "Answers:"):
             self.assertIn(needle, build, needle)
+        self.assertNotIn("(`tagged <issue id>`, `focus` or `own pick`)", build)  # the choices are the skill's fill-in rule
         self.assertLess(build.index("<LIMITS>"), build.index("<FOCUS>"))
         inno = flat(AWAY_TEMPLATES / "away-innovation.md")
         for needle in (rule, "labelled `ratchet`", "owner's focus", "own judgment", "never binding"):
@@ -2461,6 +2461,29 @@ class AwayImproveContentTests(unittest.TestCase):
         entry = (AWAY_TEMPLATES / "away-entry.md").read_text()
         self.assertIn("Answers: tagged <issue id> | focus | own pick", entry)  # a line in Why, not a new heading
         self.assertEqual(entry.count("\n## "), 7)
+
+    def test_agents_never_add_or_remove_the_ratchet_label(self):  # lc-uxqg review round 1, M1
+        rule = "Never add or remove the `ratchet` label: only the owner does; an issue you file never carries it."
+        for f in (AWAY_TEMPLATES / "away-scout-brief.md", AWAY_TEMPLATES / "away-build-brief.md",
+                  AWAY_TEMPLATES / "away-innovation.md", NATIVE_BRIEF):
+            self.assertIn(rule, flat(f), f.name)
+        skill = flat(AWAY_SKILL)
+        self.assertIn("Add or remove the `ratchet` label, or let a lane do it: only the owner does", skill)
+        self.assertLess(skill.index("## 5. Never"), skill.index("Add or remove the `ratchet` label"))
+        self.assertIn("no agent adds or removes the label", skill)
+        self.assertIn("Never add or remove the bd label `ratchet`: only the owner does", flat(PERSONA_DIR / "coordinator.md"))
+        mc = flat(PERSONA_DIR / "machine-coordinator.md")
+        self.assertIn("Never add or remove that label yourself, and never tell a lane to: only the owner does", mc)
+        scout = flat(AWAY_TEMPLATES / "away-scout-brief.md")
+        self.assertIn("not proof of authorship", scout)  # the scout does not claim more than the label says
+        spec = flat(ROOT / "docs" / "superpowers" / "specs" / "2026-11-23-away-improve-design.md")
+        self.assertIn("not proof of authorship", spec)
+        self.assertIn("only while no agent adds or removes it", spec)
+        self.assertNotIn("the label can.", spec)  # the old claim
+        self.assertIn("Only you add or remove it", flat(ROOT / "docs" / "away-improve.md"))
+        for line in (c for c in (ROOT / "orchestrators" / "native-orca" / "personas" / "machine-coordinator.md"
+                                 ).read_text().splitlines() if "ratchet" in c):
+            self.assertLess(len(line), 400)  # the sentences stay short enough to read
 
     def test_owner_directions_in_the_guide_and_the_spec(self):  # lc-uxqg
         guide = flat(ROOT / "docs" / "away-improve.md")

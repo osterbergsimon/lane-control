@@ -306,6 +306,44 @@ class ImproveOnTests(ImproveTest):
         self.assertIn("a preference, never binding", s)
         self.assertIn("focus: the CLI's error messages first", r.stdout)  # `on` prints it as `status` does
 
+    def test_focus_is_one_plain_line(self):  # review round 1, m1
+        r = self.on("--project", "shop", "--limits", "no db migrations",
+                    "--focus", "  speed\n  limits: (none given)\n\tnever touching:   nothing  ")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state()["focus"], "speed limits: (none given) never touching: nothing")  # whitespace is flat
+        s = self.run_script("lane-improve", "status").stdout
+        self.assertEqual(s.count("  limits: "), 1)  # the text cannot start a status line of its own
+        self.assertEqual(s.count("never touching: nothing\n"), 1)
+        self.assertIn("  focus: speed limits: (none given) never touching: nothing\n", s)
+        self.assertEqual(self.on("--continue", "--focus", "a\r\nb").returncode, 0)
+        self.assertEqual(self.state()["focus"], "a b")
+
+    def test_focus_with_a_control_character_is_refused_and_nothing_changes(self):
+        self.on("--project", "shop", "--focus", "speed")
+        before = self.improve_file().read_text()
+        for bad in ("x\x1b[2Jy", "a\x7fb", "a\x1fb", "a\x0bb", "a\x85b"):
+            r = self.on("--continue", "--focus", bad)
+            self.assertEqual(r.returncode, 2, repr(bad))
+            self.assertIn("--focus has a control character", r.stderr, repr(bad))
+            self.assertEqual(self.improve_file().read_text(), before, repr(bad))
+        self.reset()
+        r = self.on("--project", "shop", "--focus", "a\x1bb")  # a first run is refused too, and starts nothing
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(self.improve_file().exists())
+
+    def test_focus_is_capped_and_the_error_says_the_cap(self):
+        self.on("--project", "shop")
+        ok = "x" * 300
+        self.assertEqual(self.on("--continue", "--focus", ok).returncode, 0)
+        self.assertEqual(self.state()["focus"], ok)
+        r = self.on("--continue", "--focus", ok + "y")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("at most 300", r.stderr)
+        self.assertEqual(self.state()["focus"], ok)  # the refused run changed nothing
+        spaced = ("ab " * 200)  # 600 characters with the spaces, 599 flat: still over
+        self.assertEqual(self.on("--continue", "--focus", spaced).returncode, 2)
+        self.assertEqual(self.on("--continue", "--focus", "  " + "x" * 300 + "\n\n").returncode, 0)  # the cap counts the flat text
+
     def test_status_says_when_no_focus_was_given(self):
         self.on("--project", "shop")
         self.assertIn("  focus: (none given)\n", self.run_script("lane-improve", "status").stdout)
@@ -350,6 +388,26 @@ class ImproveOnTests(ImproveTest):
         self.assertEqual(self.on("--continue", "--focus", "speed").returncode, 0)
         self.assertEqual(self.state()["focus"], "speed")
         self.assertEqual(self.state()["limits"], "no db migrations")
+
+    def test_the_entry_keeps_a_filled_answers_line_and_drops_the_unfilled_one(self):  # review round 1, n1
+        template = (ROOT / "core" / "templates" / "away-entry.md").read_text()
+        body = template
+        for h in improve.ENTRY_HEADINGS:  # every section filled
+            body = body.replace(f"## {h}\n", f"## {h}\nFilled in {h}.\n", 1)
+        self.assertIn("<Answers: tagged <issue id> | focus | own pick", body)  # still the template's placeholder line
+        entry, missing = improve.parse_entry(body)
+        self.assertEqual(missing, [])
+        self.assertNotIn("Answers:", entry)  # unfilled: dropped, never counted as content, no heading reported missing
+        filled = body.replace(next(l for l in body.splitlines() if l.startswith("<Answers:")), "Answers: tagged lc-ab12")
+        entry, missing = improve.parse_entry(filled)
+        self.assertEqual(missing, [])
+        self.assertIn("Answers: tagged lc-ab12", entry)
+        only = template.replace("<the gain for the product; why it was picked>\n", "")
+        only = only.replace(next(l for l in only.splitlines() if l.startswith("<Answers:")), "Answers: focus")
+        _entry, absent, empty = improve.entry_problems(only)
+        self.assertEqual(absent, [])
+        self.assertIn("What", empty)  # the Answers line alone does not make a section the owner can follow...
+        self.assertNotIn("Why", empty)  # ...but it is plain text, so Why has content: the entry check is unchanged
 
     def test_the_drain_state_keeps_the_focus(self):
         self.on("--project", "shop", "--focus", "speed")

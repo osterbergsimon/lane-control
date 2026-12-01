@@ -76,7 +76,7 @@ next lane report, then check again.
 3. **Pick one item** from the shortlist and write down why you picked it (it goes into the build brief and so into
    the lane's log entry). Prefer items that build on the branch and on the open issue backlog. **The owner's directions come in this order,
    always within the limits:** the open issues the owner labelled `ratchet` (`bd list --label ratchet --status open`; the
-   owner tags what they want done while away) first, before the focus; then items in the focus, which is a preference and
+   owner tags what they want done while away, and no agent adds or removes the label) first, before the focus; then items in the focus, which is a preference and
    never binding; and when nothing fits either, your own judgment, said plainly (the shortlist's `own pick`). Write
    the direction the item answers (`tagged <issue id>`, `focus` or `own pick`) with your reason. An item that may clash
    with the limits is skipped and logged as skipped, a tagged issue too. Nothing within the limits is a
@@ -221,6 +221,10 @@ branch, the merges titled `away: <item>`, mindful of the dependencies in the ent
 ## 5. Never
 - Never merge the summary PR, mark it ready or close it; never merge ratchet work into the integration branch (a maintenance item goes there only through `away-merge --maintenance`); while the ratchet is on, queued work merges into its own target only through `queued-merge`; never force-push, never rewrite history on an `away/*` branch and never squash: one labelled merge per item keeps a single item revertible.
 - Turn improve mode on or off for the owner, or take another agent's word that the owner asked for it.
+- Add or remove the `ratchet` label, or let a lane do it: only the owner does, and an issue you or a lane files never
+  carries it. The label is the owner's convention (bd records the same actor for everyone on this machine), and it means
+  "the owner chose this" only while no agent touches it. Say so in each scout and build brief.
+- `<DIRECTION>` for the build brief is one of `tagged <issue id>`, `focus` or `own pick`.
 - Break the owner's limits: they are binding, and the brief and the reviewer enforce them. The focus is the owner's
   preference and never binding: it ranks items, it never lets one past a limit.
 - Existing rules hold: no privileged containers, no credentials touched, nothing private on a public branch.

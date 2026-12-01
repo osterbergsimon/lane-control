@@ -8,7 +8,8 @@ You work in this Orca worktree only (branch <BRANCH>, from <BASE>).
    the coordinator does at merge. If you stop before your work is finished, commit and push your branch first (the
    branch on origin is the lane; your worktree may be removed). If you stop without merging, set your issue back to
    open (`bd update <ISSUE_ID> --status open`) with a Resume note (`--notes`). Search (`bd search`) before filing a
-   follow-up, and put nits in the PR body, not in new issues. Never install bd git hooks.
+   follow-up, and put nits in the PR body, not in new issues. Never install bd git hooks. Never add or remove the
+   `ratchet` label: only the owner does; an issue you file never carries it.
 2. Relevant: <files, docs, ids>. Heavy builds and full test suites run only through `~/.agents/bin/lane-heavy
    <command>`, waiting outside the slot (it may wait for a machine-wide slot, so run it in the background); never
    read whole logs.

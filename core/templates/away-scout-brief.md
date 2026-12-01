@@ -10,7 +10,9 @@ message holds the item's log entry; and the branch's draft summary PR, `gh pr li
 The owner's directions, in this order, always within the limits: first the open issues labelled `ratchet`
 (`bd list --label ratchet --status open`): the owner tagged them to be done while away, so they are candidates and come
 before the focus (a tagged issue that may clash with the limits is listed as a clash, not proposed); then the focus below;
-and when nothing tagged or in the focus fits, your own judgment: say so in your report, and pick on your own.
+and when nothing tagged or in the focus fits, your own judgment: say so in your report, and pick on your own. Never add or remove the `ratchet` label: only the owner does; an issue you file never carries it.
+The label is the owner's convention, not proof of authorship: bd records the same actor for the owner and for agents, so
+do not claim more than the label says.
 
 The owner's limits, verbatim (binding; an item that may clash is not proposed, or is listed as a clash):
 <LIMITS>

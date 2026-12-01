@@ -280,10 +280,12 @@ template the next time `lane-control project setup` runs.
 
 The limits say what it must not do. Two things say what you would like done, and neither is binding:
 
-- **The `ratchet` label.** Tag the issues you want done while you are away: `bd label add <id> ratchet`. The scout takes
+- **The `ratchet` label.** Tag the issues you want done while you are away: `bd label add <id> ratchet`. Only you add or
+  remove it: agents are told never to, and an issue they file never carries it (bd cannot tell your label from an agent's). The scout takes
   the open issues with that label first (`bd list --label ratchet --status open`), before the focus, within the limits. A
   tagged issue that may clash with a limit is listed as a clash and left, not built.
-- **`--focus "<text>"`.** Free text on `lane-control ratchet on` (also on `on --continue` while the mode runs): a
+- **`--focus "<text>"`.** One line of at most 300 characters (newlines and runs of spaces become one space; control
+  characters are refused), on `lane-control ratchet on` (also on `on --continue` while the mode runs): a
   preference, never binding. The scout ranks items in these areas next, and when nothing tagged or in the focus fits it
   falls back to its own judgment and says so. `--focus ""` or `--focus none` clears it; a `--continue` re-run that does not
   name it keeps it, and a period started before `--focus` existed reads as no focus. `status` shows it
