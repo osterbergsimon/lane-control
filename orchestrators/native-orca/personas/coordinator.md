@@ -62,6 +62,11 @@ You plan, decide and check; lanes do the work, including the waiting.
   measured (`{{LANE_CONTROL}}/orchestrators/native-orca/remote.md`, Reports across hosts). If a wake seems lost, run
   `orca-ide orchestration check`; never loop on it. Before you call a quiet lane lost, run `orca-ide orchestration
   worker-show --dispatch <dispatch>`.
+- Orca's flag "Worker X is waiting on its background task ..." (about every 20 minutes while a lane waits on a suite
+  run or CI; it stops nothing) is not a stall. Run `{{LANE_CONTROL}}/scripts/lane-control lane-wait <dispatch>` (read
+  only): `working`, `queued`, `waiting-ci` or `done` (exit 0): do nothing and end your turn; `stalled` (exit 3): ask
+  the lane where it stands with `orca-ide orchestration send`, then the owner if that settles nothing; exit 2 means it
+  could not look: read its stderr, run `orca-ide orchestration worker-show --dispatch <dispatch>`, then ask the owner.
 - What catches a report that is lost or never sent: the night manager's idle check (while the owner is away or it is
   night), Orca's "Worker stopped without reporting" notice where the build has it, and otherwise the owner.
 - A `Rejected worker_done` in `check` names a code and a dispatch. `missing_task_id` or `missing_dispatch_id`: tell the

@@ -1465,6 +1465,32 @@ class NativeHandsAfterMainTests(unittest.TestCase):
         self.assertIn("If a wake seems lost, run `orca-ide orchestration check`; never loop on it.", t)
 
 
+class WaitingFlagTriageTests(unittest.TestCase):
+    """lc-wyfi: Orca's "waiting on its background task" flag is answered with one read-only command, not by hand."""
+
+    def test_the_coordinator_and_the_skill_run_lane_wait_and_act_only_on_stalled(self):
+        for path in (NATIVE / "coordinator.md", NATIVE_SKILL):
+            t = flat(path)
+            with self.subTest(path=path.relative_to(ROOT)):
+                i = t.index('"Worker X is waiting on its background task')
+                rule = t[i:i + 1100]
+                lane_control = "{{LANE_CONTROL}}" if path.name == "coordinator.md" else "<lane-control>"
+                self.assertIn(f"`{lane_control}/scripts/lane-control lane-wait <dispatch>` (read only", rule)
+                self.assertNotIn("`lane-control lane-wait", t)  # never the bare name: it is not on the coordinator's PATH
+                self.assertIn("`working`, `queued`, `waiting-ci` or `done` (exit 0): do nothing and end your turn", rule)
+                self.assertIn("`stalled` (exit 3): ask the lane where it stands with `orca-ide orchestration send`, "
+                              "then the owner", rule)
+                self.assertIn("xit 2 means it could not look: read its stderr, run `orca-ide orchestration "
+                              "worker-show --dispatch <dispatch>`, then ask the owner", rule)
+                self.assertIn("not a stall", rule)
+
+    def test_lane_wait_is_a_front_door_form_and_a_script(self):
+        self.assertTrue((ROOT / "core" / "scripts" / "lane-wait").is_file())
+        self.assertIn("lane-control lane wait", subprocess.run(
+            [sys.executable, str(ROOT / "core" / "scripts" / "lane-control"), "help"], capture_output=True,
+            text=True, stdin=subprocess.DEVNULL).stdout)
+
+
 class AdaptTemplatesKnowTheGeneratedFileTests(unittest.TestCase):
     """R3-1: the adapting agent and its reviewer are told where the generated section is now."""
 

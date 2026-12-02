@@ -52,6 +52,7 @@ ROUTES = {
                       "send its coordinator a request"),
     ("lane", "list"): ("lane-spawn", ["lane", "list"], "<project>", "lane, issue, PR, CI, idle time"),
     ("lane", "status"): ("lane-spawn", ["lane", "status"], "<project>", "each lane in full"),
+    ("lane", "wait"): ("lane-wait", [], "<dispatch|worktree> [--idle-min N]", "moving, waiting on CI or stalled"),
     ("lane", "prepare"): ("lane-extras", ["prepare"], "<project> <worktree> --role R",
                           "a lane's extras, before it starts"),
     ("lane", "started"): ("lane-sandbox", ["started"], "<worktree> --nonce N --dispatch D", "sandboxed, or stopped"),
@@ -83,7 +84,7 @@ GROUPS = {"project": "a project and its coordinator",
           "sandbox": "the OpenCode lane sandbox: selftest, inspect, close, check"}
 ALIASES = {"improve": "ratchet"}  # the name before the owner's rename (2026-11-26): works, and says the new one
 OLD = ("project-setup", "project-pause", "machine-setup", "machine-check", "lane-improve")
-NEW = ("lane-spawn", "lane-extras", "lane-sandbox", "budget-state", "budget-ceiling")  # scripts only their forms run (lc-wja,
+NEW = ("lane-spawn", "lane-extras", "lane-sandbox", "budget-state", "budget-ceiling", "lane-wait")  # scripts only their forms run (lc-wja,
 # lc-7c6, lc-3lm0): no old name to hint at (budget-state is run by scripts and personas by its own name, as always)
 INTERNAL = ("--via-host", "--box-pairing")  # project-setup run by another project-setup: never a person
 

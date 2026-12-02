@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""lane-wait: is a lane that Orca flags as "waiting on a background task" still moving? (lc-wyfi)
+
+  lane-control lane wait <dispatch id | worktree path> [--idle-min N] [--sample SEC] [--scratch-root DIR]
+  lane-control lane-wait ...   (the same)
+
+Orca tells the coordinator about a worker whose turn ended with a background command still running ("Worker X is
+waiting on its background task ...; check it or stop it. Nothing was stopped."), again every ~20 minutes while it lasts.
+Most are a long suite run or CI. This prints one verdict and the evidence behind it, so the coordinator does not have
+to look by hand (pgrep, the scratchpad log's mtime, `gh pr checks`).
+
+The first line is `lane-wait: <verdict>`, the second says why, then the evidence:
+  working     a process with its cwd in the worktree used cpu between two samples (SEC apart, default 3), or the
+              newest file change in the worktree or in the lane's agent scratch is younger than --idle-min
+  waiting-ci  nothing moves locally, and the PR's checks are pending
+  stalled     nothing moves, no check is pending, and the newest change is older than --idle-min (default 15)
+  queued      nothing else moves, and a lane-heavy of the worktree is waiting for a slot (no job child under it)
+  done        the worker reported (a finished state) or its terminal was released (Orca's worker-list)
+A worker whose agent exited without reporting (liveness exited, state unfinished), and a worktree that is gone under an
+unfinished worker, are stalled whatever else moves: nobody will report. When gh or the checks cannot be read, the
+reason says "checks could not be read", not that no check is pending.
+Exit: 0 working, queued, waiting-ci or done; 3 stalled; 2 it could not look or bad input (stderr says why). It refuses
+/, $HOME and anything above $HOME as the target.
+
+Evidence: the worker (`orca-ide orchestration worker-list --json`: a dispatch id gives the worktree, a worktree path
+gives its workers); the processes whose cwd is in the worktree (pid, name, age, cpu moving or idle: at least 2% of one
+core over the sample); the newest changed file in the worktree (not .git or node_modules; .git's HEAD, index and
+logs/HEAD count) and under the lane's Claude scratch (<scratch root>/<worktree path with / as ->/*/scratchpad and
+*/tasks; default root: claude-<uid> in the temp folder), as a name relative to that folder, an age and a size; the PR of the branch
+(core/prlookup.py) and its checks (`gh pr checks`). Without Orca, gh or a PR it says so and decides on what it has.
+
+Read only: it sends nothing to a worker, stops nothing, writes nothing, and never prints a file's contents, a command
+line or the environment (only names, times and sizes)."""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True  # read only, even of its own tree
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import machineconf  # noqa: E402
+import prlookup  # noqa: E402
+
+DONE_STATES = {"succeeded", "failed", "cancelled", "canceled", "completed", "abandoned", "stopped", "released"}
+SHELLS = {"bash", "sh", "dash"}  # comm of a script run by its #! line; lane-heavy is a bash script
+HEAVY = "lane-heavy"
+POLL_CHILDREN = {"sleep", "flock"}  # what lane-heavy's wait loop starts; any other child is its job
+SKIP_DIRS = {".git", "node_modules"}
+SCAN_CAP = 200_000  # files looked at per tree; a bigger tree says so
+FUTURE_SLACK = 5  # seconds a file's mtime may be ahead of the clock (a coarse or lagging filesystem)
+CPU_SHARE = 0.02  # of one core, over the sample, for "moving": an idle node process ticks now and then
+
+
+def die(msg: str, code: int = 2):
+    print(f"lane-wait: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        die(message)
+
+
+def minutes(text: str) -> float:
+    """A number that is not negative (minutes for --idle-min, seconds for --sample)."""
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}") from None
+    if not v >= 0:
+        raise argparse.ArgumentTypeError(f"cannot be negative: {text!r}")
+    return v
+
+
+# -- Orca's workers
+
+def worker_rows() -> list:
+    """Every worker row of `worker-list --json`, all pages. Raises RuntimeError with Orca's own message."""
+    rows, cursor = [], None
+    for _ in range(20):
+        cmd = [machineconf.orca_cli(), "orchestration", "worker-list", "--json"] + (["--cursor", cursor] if cursor else [])
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+            data = json.loads(r.stdout or "{}")
+        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+            raise RuntimeError(f"orca-ide orchestration worker-list: {type(e).__name__}") from None
+        if r.returncode != 0 or not data.get("ok", False):
+            msg = (data.get("error") or {}).get("message") or r.stderr.strip().splitlines()[-1:] or f"exit {r.returncode}"
+            raise RuntimeError(f"orca-ide orchestration worker-list: {msg if isinstance(msg, str) else msg[0]}")
+        res = data.get("result") or {}
+        rows += [w for w in res.get("workers") or [] if isinstance(w, dict)]
+        cursor = res.get("nextCursor")
+        if not cursor:
+            break
+    return rows
+
+
+def row_path(w: dict) -> str:
+    ws = str(w.get("workspace") or "")
+    return ws.split("::", 1)[1] if "::" in ws else ""
+
+
+def is_done(w: dict) -> bool:
+    """A finished state or a released terminal. An exited agent with an unfinished state is not done: it died without
+    reporting."""
+    return str(w.get("state") or "").lower() in DONE_STATES or w.get("terminalState") == "released"
+
+
+def exited_unfinished(w: "dict | None") -> bool:
+    return bool(w) and w.get("liveness") == "exited" and not is_done(w)
+
+
+def describe(w: dict) -> str:
+    bits = [str(w.get("state") or "?")] + [str(w[k]) for k in ("liveness",) if w.get(k)]
+    if w.get("terminalState"):
+        bits.append(f"terminal {w['terminalState']}")
+    return f"{w.get('dispatchId', '?')} {', '.join(bits)}"
+
+
+# -- processes
+
+def _stat(pid) -> "tuple | None":
+    """(name, state, ppid, cpu ticks, starttime ticks) from /proc/<pid>/stat, or None."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    head, _, tail = raw.rpartition(")")
+    name = head.partition("(")[2]
+    f = tail.split()
+    try:
+        return name, f[0], int(f[1]), int(f[11]) + int(f[12]), int(f[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def ancestors() -> set:
+    seen, pid = {os.getpid()}, os.getppid()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        st = _stat(pid)
+        pid = st[2] if st else 0
+    return seen
+
+
+def is_heavy(pid, name: str) -> bool:
+    """A shell running a script named lane-heavy: argv[1]'s basename, compared and never printed."""
+    if name not in SHELLS:
+        return False
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return len(argv) > 1 and os.path.basename(argv[1].decode(errors="replace")) == HEAVY
+
+
+def child_names(pid: int) -> list:
+    """comm of every process whose parent is pid (any cwd)."""
+    out = []
+    for p in Path("/proc").iterdir():
+        if p.name.isdigit():
+            st = _stat(p.name)
+            if st and st[1] not in ("Z", "X") and st[2] == pid:
+                out.append(st[0])
+    return out
+
+
+def queued_heavy(procs: dict) -> "int | None":
+    """The pid of a lane-heavy among procs that has no job under it (only its poll's sleep), or None."""
+    for pid, (name, _, _, heavy) in procs.items():
+        if heavy and all(c in POLL_CHILDREN for c in child_names(pid)):
+            return pid
+    return None
+
+
+def procs_in(wt: str) -> dict:
+    """{pid: (name, ticks, starttime, is a lane-heavy)} of this machine's live processes whose cwd is wt or below it."""
+    skip, out = ancestors(), {}
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit() or int(p.name) in skip:
+            continue
+        try:
+            cwd = os.readlink(p / "cwd")
+        except OSError:
+            continue
+        if cwd != wt and not cwd.startswith(wt.rstrip("/") + "/"):
+            continue
+        st = _stat(p.name)
+        if st and st[1] not in ("Z", "X"):
+            out[int(p.name)] = (st[0], st[3], st[4], is_heavy(p.name, st[0]))
+    return out
+
+
+def sample_procs(wt: str, wait: float) -> "tuple[list, int | None]":
+    """([(pid, name, age s, moved ticks or None, cpu moving)] over two samples `wait` seconds apart, the pid of a
+    queued lane-heavy or None)."""
+    first = procs_in(wt)
+    t0 = time.monotonic()
+    if first and wait > 0:
+        time.sleep(wait)
+    elapsed = max(time.monotonic() - t0, 0.001)
+    hz = os.sysconf("SC_CLK_TCK")
+    try:
+        up = float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        up = 0.0
+    out = []
+    now_procs = procs_in(wt)
+    for pid, (name, ticks, start, _) in sorted(now_procs.items()):
+        before = first.get(pid)
+        moved = ticks - before[1] if before and before[2] == start else None
+        moving = moved is not None and moved >= max(1, round(CPU_SHARE * hz * elapsed))
+        out.append((pid, name, max(0.0, up - start / hz), moved, moving))
+    return out, queued_heavy(now_procs)
+
+
+# -- files
+
+def newest(top: Path, skip_dirs=SKIP_DIRS, limit: "float | None" = None) -> "tuple[float, str, int, bool] | None":
+    """(mtime, name relative to top, size, capped) of the newest file under top; names only, never contents."""
+    best, seen = None, 0
+    limit = time.time() + FUTURE_SLACK if limit is None else limit  # a file dated ahead of now says nothing
+    for dirpath, dirs, files in os.walk(top):  # symlinks are not followed
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for n in files:
+            seen += 1
+            if seen > SCAN_CAP:
+                return (best[0], best[1], best[2], True) if best else None
+            full = os.path.join(dirpath, n)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if st.st_mtime <= limit and (best is None or st.st_mtime > best[0]):
+                best = (st.st_mtime, os.path.relpath(full, top), st.st_size)
+    return (*best, False) if best else None
+
+
+def git_dir_files(wt: str) -> "tuple[float, str, int] | None":
+    r = subprocess.run(["git", "-C", wt, "rev-parse", "--absolute-git-dir"], capture_output=True, text=True,
+                       stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return None
+    best = None
+    for n in ("HEAD", "index", "logs/HEAD", "FETCH_HEAD"):
+        try:
+            st = os.stat(os.path.join(r.stdout.strip(), n))
+        except OSError:
+            continue
+        if st.st_mtime <= time.time() + FUTURE_SLACK and (best is None or st.st_mtime > best[0]):
+            best = (st.st_mtime, f".git/{n}", st.st_size)
+    return best
+
+
+def worktree_newest(wt: str) -> "tuple[float, str, int, bool] | None":
+    a, g = newest(Path(wt)), git_dir_files(wt)
+    if g and (a is None or g[0] > a[0]):
+        return (*g, a[3] if a else False)
+    return a
+
+
+def scratch_newest(wt: str, root: Path) -> "tuple[float, str, int, bool] | None":
+    slugs = {"-" + wt.strip("/").replace("/", "-"), re.sub(r"[^A-Za-z0-9]", "-", wt)}
+    best = None
+    for slug in sorted(slugs):
+        base = root / slug
+        for sub in ("scratchpad", "tasks"):
+            for d in sorted(base.glob(f"*/{sub}")) if base.is_dir() else []:
+                found = newest(d, skip_dirs=())
+                if found and (best is None or found[0] > best[0]):
+                    best = (found[0], f"{d.parent.name}/{sub}/{found[1]}", found[2], found[3])
+    return best
+
+
+# -- the PR
+
+def run_gh(wt: str, *args) -> "subprocess.CompletedProcess":
+    return subprocess.run(["gh", *args], cwd=wt, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+
+
+def pr_line(wt: str) -> "tuple[str, int, bool]":
+    """(the PR line, number of pending checks, whether the checks could be read: False says nothing about CI)."""
+    if shutil.which("gh") is None:
+        return "PR: could not check (gh is not installed or not on the PATH)", 0, False
+    branch = prlookup._git(wt, "symbolic-ref", "--short", "-q", "HEAD")
+    branch = branch.stdout.strip() if branch and branch.returncode == 0 else ""
+    if not branch:
+        return "PR: none found (no git branch here)", 0, True
+    try:
+        found = prlookup.find(wt, wt, branch, prlookup.head_of(wt), timeout=60)
+    except prlookup.CouldNotCheck as e:
+        return f"PR: could not check ({e})", 0, False
+    if not found:
+        return f"PR: no PR found for {branch}", 0, True
+    head = f"PR: #{found['number']} {found['state']} {found.get('url') or ''}".rstrip()
+    if found["state"] != "open":
+        return head, 0, True
+    try:
+        r = run_gh(wt, "pr", "checks", str(found["number"]), "--json", "name,bucket,state")
+        rows = json.loads(r.stdout)  # gh exits 8 while checks are pending and 1 when one failed, JSON printed all the same
+        if not isinstance(rows, list):
+            raise ValueError
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return f"{head}; checks: could not read", 0, False
+    count = {"pending": 0, "pass": 0, "fail": 0, "other": 0}
+    for x in rows:
+        b = str((x or {}).get("bucket") or "").lower() if isinstance(x, dict) else ""
+        count[b if b in count else "fail" if b == "cancel" else "other"] += 1
+    if not rows:
+        return f"{head}; checks: none reported", 0, True
+    text = f"{count['pending']} pending, {count['pass']} passed, {count['fail']} failed"
+    return f"{head}; checks: {text}" + (f", {count['other']} skipped" if count["other"] else ""), count["pending"], True
+
+
+# -- the report
+
+def span(s: float) -> str:
+    s = int(max(s, 0))
+    return f"{s}s" if s < 60 else f"{s // 60}m" if s < 3600 else f"{s // 3600}h" if s < 86400 else f"{s // 86400}d"
+
+
+def size(n: int) -> str:
+    return f"{n} B" if n < 1024 else f"{n / 1024:.1f} KB" if n < 1048576 else f"{n / 1048576:.1f} MB"
+
+
+def change_line(label: str, found, now: float, none: str) -> str:
+    if not found:
+        return f"{label}: {none}"
+    mtime, name, sz, capped = found
+    return f"{label}: newest change {span(now - mtime)} ago, {name} ({size(sz)})" + (" (scan stopped early)" if capped else "")
+
+
+def refuse_wide(path: str):
+    """/ , $HOME and anything above $HOME are no worktree: a scan of them would read the whole machine's files."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    if path == "/" or home == path or home.startswith(path.rstrip("/") + "/"):
+        die(f"refuses {path}: it is the root, $HOME or above it, not a worktree")
+
+
+def resolve(target: str) -> "tuple[str, dict | None, str, bool]":
+    """(worktree path, the governing worker row or None, a note on the worker, finished). Exits 2 on bad input."""
+    if target.startswith("ctx_"):
+        try:
+            rows = worker_rows()
+        except RuntimeError as e:
+            die(f"cannot look up dispatch {target}: {e}")
+        row = next((w for w in rows if w.get("dispatchId") == target), None)
+        if row is None:
+            die(f"no worker has dispatch {target} (orca-ide orchestration worker-list --json lists them)")
+        path = row_path(row)
+        if not path:
+            die(f"dispatch {target} has no worktree in worker-list")
+        path = os.path.realpath(path)
+        refuse_wide(path)
+        return path, row, describe(row), is_done(row)
+    if not os.path.isdir(target):
+        die(f"{target!r} is neither a worktree folder nor a dispatch id (ctx_...)")
+    path = os.path.realpath(target)
+    refuse_wide(path)
+    try:
+        mine = [w for w in worker_rows() if row_path(w) and os.path.realpath(row_path(w)) == path]
+    except RuntimeError as e:
+        return path, None, f"not known ({e})", False
+    live = sorted((w for w in mine if not is_done(w)), key=exited_unfinished)  # an exited one only when no other
+    if live:
+        return path, live[0], describe(live[0]) + (f" (and {len(live) - 1} more)" if len(live) > 1 else ""), False
+    if mine:
+        return path, mine[0], describe(mine[0]) + " (every worker here is finished)", True
+    return path, None, "not known (no worker of Orca has this worktree)", False
+
+
+def main(argv=None) -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    ap = Parser(prog="lane-wait", description=__doc__.split("\n\n")[0], epilog=__doc__,
+                formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("target", help="a dispatch id (ctx_...) or a worktree path")
+    ap.add_argument("--idle-min", type=minutes, default=15.0, metavar="N",
+                    help="minutes without a change before nothing moving is a stall (default 15)")
+    ap.add_argument("--sample", type=minutes, default=3.0, metavar="SEC", help="seconds between the cpu samples (3)")
+    ap.add_argument("--scratch-root", default=os.path.join(tempfile.gettempdir(), f"claude-{os.getuid()}"), metavar="DIR",
+                    help="where Claude keeps its per-folder scratch (default: claude-<uid> in the temp folder)")
+    a = ap.parse_args(argv)
+
+    wt, row, worker_note, finished = resolve(a.target)
+    now = time.time()
+    lines = [f"worktree: {wt}", f"worker: {worker_note}"]
+    if finished:
+        print("lane-wait: done")
+        print("why: the worker reported (a finished state) or its terminal was released; nothing is waiting")
+        print("\n".join(lines))
+        return 0
+    if not os.path.isdir(wt):
+        print("lane-wait: stalled")
+        print("why: the worktree is gone and the worker is not finished: nothing can be moving there")
+        print("\n".join(lines))
+        return 3
+
+    procs, queued = sample_procs(wt, a.sample)
+    wfound, sfound = worktree_newest(wt), scratch_newest(wt, Path(a.scratch_root))
+    pr, pending, checks_known = pr_line(wt)
+    branch = prlookup._git(wt, "symbolic-ref", "--short", "-q", "HEAD")
+    branch = branch.stdout.strip() if branch and branch.returncode == 0 else ""
+    lines[0] += f" ({'branch ' + branch if branch else 'no git branch'})"
+
+    moving = [p for p in procs if p[4]]
+    ages = [now - f[0] for f in (wfound, sfound) if f]
+    youngest = min(ages) if ages else None
+    recent = youngest is not None and youngest < a.idle_min * 60
+    if exited_unfinished(row):
+        verdict, why = "stalled", "the worker's agent exited without reporting; nobody will report for this lane"
+    elif moving:
+        verdict, why = "working", f"{moving[0][1]} (pid {moving[0][0]}) used cpu during the {a.sample:g}s sample"
+    elif recent:
+        verdict, why = "working", f"a file changed {span(youngest)} ago (the limit is {a.idle_min:g} min)"
+    elif queued:
+        verdict, why = "queued", f"a lane-heavy (pid {queued}) waits for a slot and nothing else moves"
+    elif pending:
+        verdict, why = "waiting-ci", f"nothing moves locally; {pending} check(s) of the PR are pending"
+    else:
+        verdict = "stalled"
+        why = ("nothing moves, " + ("no check is pending" if checks_known else "the checks could not be read (see PR)")
+               + " and " +
+               (f"the newest change is {span(youngest)} old (the limit is {a.idle_min:g} min)" if ages
+                else "no changed file was found"))
+    print(f"lane-wait: {verdict}")
+    print(f"why: {why}")
+    print("\n".join(lines))
+    print(f"processes: {len(procs)} with their cwd in the worktree")
+    for pid, name, age, moved, mv in procs:
+        cpu = f"cpu moving (+{moved} ticks in {a.sample:g}s)" if mv else "cpu idle" if moved is not None else "cpu unknown"
+        print(f"  pid {pid} {name} age {span(age)} {cpu}")
+    print(change_line("files", wfound, now, "no changed file found"))
+    print(change_line("scratch", sfound, now, f"no agent scratch under {a.scratch_root}"))
+    print(pr)
+    return 3 if verdict == "stalled" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
