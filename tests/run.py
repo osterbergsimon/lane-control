@@ -11,7 +11,8 @@ no machine installs it, so there is no link or install check to keep in step.
 
 One line per file when it ends (ok or FAIL, seconds, tests run), and for a failing file the last lines of its output
 only (`--tail N`, default 40; `--log-dir` keeps the rest). The exit code is 1 when any file failed, timed out or ran
-no tests, or when the real-home guard fails; 2 for a bad argument. The slowest files start first, so the run ends
+no tests, or when the real-home guard fails; 2 for a bad argument. The last line is `OK (N files, M tests passed)` or
+`FAILED (what failed)`, the kind of line `away-merge --local-suite-ok` wants at the end of a log. The slowest files start first, so the run ends
 about when the longest one does.
 
 A file runs as `python3 -m unittest discover -s tests -p <file>`: the same loading as the serial
@@ -221,9 +222,13 @@ def run(files, jobs: int, tests: Path = TESTS, tail: int = DEFAULT_TAIL, timeout
     print(f"run.py: {len(results) - len(bad)}/{len(results)} files ok, {total} tests, wall {fmt_time(wall)}, "
           f"files added up {fmt_time(sum(r.seconds for r in results))}", file=out, flush=True)
     print(guard_text, file=out, flush=True)
-    if bad:
-        print("run.py: FAILED: " + ", ".join(r.name for r in sorted(bad, key=lambda r: r.name)), file=out, flush=True)
-    return 1 if bad or guard_failed else 0
+    # The last line of the log is what `away-merge --local-suite-ok` reads (a pass: OK or "passed"; a failure: FAILED).
+    if bad or guard_failed:
+        what = [r.name for r in sorted(bad, key=lambda r: r.name)] + (["the real-home guard"] if guard_failed else [])
+        print("FAILED (" + ", ".join(what) + ")", file=out, flush=True)
+        return 1
+    print(f"OK ({len(results)} files, {total} tests passed)", file=out, flush=True)
+    return 0
 
 
 def main(argv=None) -> int:

@@ -15,6 +15,17 @@ TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
 import run  # noqa: E402
 
+
+def away_merge():
+    import importlib.machinery
+    import importlib.util
+    root = TESTS.parent
+    sys.path.insert(0, str(root / "core"))
+    loader = importlib.machinery.SourceFileLoader("away_merge_for_run_test", str(root / "core" / "scripts" / "away-merge"))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
 PASS = """import testhome  # noqa
 import unittest
 
@@ -138,8 +149,24 @@ class RunnerTests(Fixture):
         self.assertNotIn("noise line 0", r.stdout)  # the beginning is not
         self.assertIn("earlier lines not shown", r.stdout)
         self.assertEqual(len([x for x in r.stdout.splitlines() if x.startswith("    | ")]), 8)
-        self.assertIn("run.py: FAILED: test_bad.py", r.stdout)
-        self.assertNotIn("test_good.py", r.stdout.split("FAILED:")[1])  # the passing file's output never appears
+        self.assertEqual(r.stdout.splitlines()[-1], "FAILED (test_bad.py)")
+
+    def test_the_last_line_is_one_away_merge_takes_for_a_pass_or_a_fail(self):  # --local-suite-ok reads a log's end
+        am = away_merge()
+        self.make(test_one=PASS)
+        ok = self.run_it()
+        self.assertEqual(ok.stdout.splitlines()[-1], "OK (1 files, 2 tests passed)")
+        log = self.top / "ok.log"
+        log.write_text(ok.stdout)
+        self.assertEqual(am.suite_log_end(str(log))[1], "")
+        self.make(test_one=PASS, test_bad=FAIL)
+        bad = self.run_it()
+        self.assertEqual(bad.stdout.splitlines()[-1], "FAILED (test_bad.py)")
+        log.write_text(bad.stdout)
+        self.assertNotEqual(am.suite_log_end(str(log))[1], "")
+        self.make(test_leaky=LEAK)  # a guard failure also ends in FAILED
+        leak = self.run_it()
+        self.assertEqual(leak.stdout.splitlines()[-1], "FAILED (the real-home guard)")
 
     def test_a_file_that_runs_no_tests_fails(self):
         self.make(test_none=EMPTY)
