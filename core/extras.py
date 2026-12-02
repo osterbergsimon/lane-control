@@ -1619,8 +1619,9 @@ def old_layout_rows(repo: Path) -> list:
         rows.append({"id": "opencode-mcp", "origin": "project", "for": rec.get("scopes") or [], "folder": str(folder),
                      "state": "not applied" if ours else "changed", "what": str(folder / OPENCODE_CONFIG),
                      "detail": f"{folder / OPENCODE_CONFIG} has MCP servers in the 1.x layout "
-                               f"({', '.join('mcp.' + n for n in names)}); OpenCode 2 reads mcp.servers.<name>" +
-                               ("" if ours else "; it changed since lane-control wrote it"),
+                               f"({', '.join('mcp.' + n for n in names)}); OpenCode 2.2.1 still reads it (deprecated "
+                               "layout); " + ("refresh moves it to mcp.servers" if ours else
+                                              "it changed since lane-control wrote it"),
                      "fix": f"{fix}; then `opencode mcp list` in that folder shows each server connected"})
     return rows
 
@@ -1628,7 +1629,8 @@ def old_layout_rows(repo: Path) -> list:
 def check(store: "Path | None", folder: "Path | None" = None) -> list:
     """Every extra of a project (or the machine, store None), with its roles and state; and, with the main checkout,
     whether the coordinator has what refresh would give it, and any file lane-control wrote in OpenCode's 1.x MCP
-    layout (old_layout_rows; such a row names its folder). [{id, origin, for, state, detail, what}]."""
+    layout (old_layout_rows; such a row names its folder; none for a file the coordinator row already names).
+    [{id, origin, for, state, detail, what}]."""
     rows = []
     entries = effective(store)
     for e in entries:
@@ -1650,7 +1652,9 @@ def check(store: "Path | None", folder: "Path | None" = None) -> list:
         elif lines or more:
             rows.append({"id": "coordinator", "origin": "project", "for": ["coordinator"], "state": "not applied",
                          "detail": "; ".join(lines + more), "what": str(folder)})
-        rows += old_layout_rows(folder)
+        named = any(r["id"] == "coordinator" and OPENCODE_CONFIG in r["detail"] for r in rows)
+        rows += [r for r in old_layout_rows(folder)  # one row a file: the coordinator's may name the main checkout's
+                 if not (named and r["folder"] == str(Path(folder).resolve()))]
     return rows
 
 

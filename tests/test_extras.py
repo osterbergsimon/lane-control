@@ -704,16 +704,37 @@ class OpenCodeLayoutTests(Scratch):
         self.assertEqual(self.flagged(), [])
         old = {f: self.as_1x(f) for f in (self.repo, self.wt)}
         records = {f: X.record_file(f).read_text() for f in old}
-        rows = self.flagged()
-        self.assertEqual([r["state"] for r in rows], ["not applied", "not applied"])
-        for folder, name in ((self.repo, "coordmcp"), (self.wt, "lanemcp")):
-            [row] = [r for r in rows if r["what"] == str(folder / self.REL)]
-            self.assertIn(f"mcp.{name}", row["detail"])
-            self.assertIn("mcp.servers", row["detail"])
-            self.assertIn("lane-control project refresh {root}", row["fix"])
-            self.assertIn("opencode mcp list", row["fix"])
+        [row] = self.flagged()  # the lane's worktree; the main checkout's file is the coordinator row's
+        self.assertEqual((row["state"], row["what"]), ("not applied", str(self.wt / self.REL)))
+        self.assertIn("mcp.lanemcp", row["detail"])
+        self.assertIn("2.2.1 still reads it (deprecated layout)", row["detail"])
+        self.assertIn("refresh moves it to mcp.servers", row["detail"])
+        self.assertIn("lane-control project refresh {root}", row["fix"])
+        self.assertIn("opencode mcp list", row["fix"])
         self.assertEqual({f: (f / self.REL).read_text() for f in old}, old)
         self.assertEqual({f: X.record_file(f).read_text() for f in old}, records)
+
+    def naming(self, folder):
+        """The check rows that name folder's OpenCode file."""
+        return [(r["id"], r["state"]) for r in X.check(self.store, self.repo) if str(folder / self.REL) in r["detail"]]
+
+    def test_a_1x_main_checkout_is_flagged_once(self):
+        self.both()
+        self.as_1x(self.repo)
+        self.assertEqual(self.naming(self.repo), [("coordinator", "not applied")])
+        self.assertEqual(self.flagged(), [])
+        f = self.repo / self.REL
+        f.write_text(f.read_text().replace('"srv"', '"mine"'))  # changed since written
+        self.assertEqual(self.naming(self.repo), [("coordinator", "failing")])
+        self.assertEqual(self.flagged(), [])
+
+    def test_a_coordinator_row_that_does_not_name_the_file_leaves_the_1x_row(self):
+        self.both()
+        self.as_1x(self.repo)
+        with mock.patch.object(X.shutil, "which", lambda cmd: None):  # the coordinator cannot get its extras
+            rows = {r["id"]: r for r in X.check(self.store, self.repo)}
+        self.assertNotIn(self.REL, rows["coordinator"]["detail"])
+        self.assertEqual(rows["opencode-mcp"]["what"], str(self.repo / self.REL))
 
     def test_the_next_refresh_rewrites_a_1x_file(self):
         self.both()
@@ -739,6 +760,8 @@ class OpenCodeLayoutTests(Scratch):
         [row] = self.flagged()
         self.assertEqual(row["state"], "changed")
         self.assertIn("mcp.lanemcp", row["detail"])
+        self.assertIn("2.2.1 still reads it (deprecated layout)", row["detail"])
+        self.assertNotIn("refresh moves it", row["detail"])  # it is left alone
         self.assertIn("by hand", row["fix"])
 
     def test_only_files_lane_control_wrote_are_looked_at(self):
@@ -758,6 +781,7 @@ class OpenCodeLayoutTests(Scratch):
 
     def test_the_help_says_to_look_with_opencode_mcp_list(self):
         self.assertIn("opencode mcp list", LE.__doc__)
+        self.assertIn("2.2.1 still reads it", " ".join(LE.__doc__.split()))
 
 
 class PersonaTests(Scratch):
@@ -986,29 +1010,40 @@ class RefreshTests(unittest.TestCase):
         self.assertIn("extras: failed", r.stdout)
 
     def test_check_flags_a_1x_opencode_file_and_refresh_rewrites_it(self):
-        """lc-wcfm: a machine set up before is fixed by its next refresh; check names it until then."""
+        """lc-wcfm: a machine set up before is fixed by its next refresh; check names each file once until then."""
         self.add("--mcp", "coordmcp", "--for", "coordinator", "--", "sh")
+        self.add("--mcp", "lanemcp", "--for", "lanes", "--", "sh")
         r = self.e.run(str(self.repo), "--refresh", adapt=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        f = self.repo / ".opencode" / "opencode.json"
-        cfg = json.loads(f.read_text())
-        f.write_text(X.json_text({**cfg, "mcp": cfg["mcp"]["servers"]}))  # as lane-control wrote it before
-        rec = json.loads(X.record_file(self.repo).read_text())
-        rec["files"][".opencode/opencode.json"] = X.digest(f.read_text())
-        X.record_file(self.repo).write_text(json.dumps(rec))
+        wt = self.e.home / "lane-wt"
+        git("worktree", "add", "-q", wt, "-b", "lane-wt", cwd=self.repo)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(LE.main(["prepare", str(self.repo), str(wt), "--role", "lanes"]), 0)
+        files = [d / ".opencode" / "opencode.json" for d in (self.repo, wt)]
+        for d, f in zip((self.repo, wt), files):  # as lane-control wrote them before
+            cfg = json.loads(f.read_text())
+            f.write_text(X.json_text({**cfg, "mcp": cfg["mcp"]["servers"]}))
+            rec = json.loads(X.record_file(d).read_text())
+            rec["files"][".opencode/opencode.json"] = X.digest(f.read_text())
+            X.record_file(d).write_text(json.dumps(rec))
         r = self.e.run("--check", str(self.repo), adapt=True)
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("check extra opencode-mcp: not applied", r.stdout)
-        self.assertIn("mcp.coordmcp", r.stdout)
+        for f, row in zip(files, ("coordinator", "opencode-mcp")):
+            [line] = [x for x in r.stdout.splitlines() if str(f) in x]
+            self.assertIn(f"check extra {row}: not applied", line)
+        self.assertIn("mcp.lanemcp", r.stdout)
         self.assertIn("opencode mcp list", r.stdout)
         lc = load("lc_lane_control_ext_t", LC)
         out = {"extras": {}, "todo": []}
         lc.extras(str(self.repo), out)  # doctor's part
-        self.assertTrue(any("extra opencode-mcp not applied" in t and f"refresh {self.repo}" in t for t in out["todo"]),
-                        out["todo"])
+        for f, row in zip(files, ("coordinator", "opencode-mcp")):
+            [todo] = [t for t in out["todo"] if str(f) in t]
+            self.assertIn(f"extra {row} not applied", todo)
+            self.assertIn(f"refresh {self.repo}", todo)
         r = self.e.run(str(self.repo), "--refresh", adapt=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertEqual(list(json.loads(f.read_text())["mcp"]), ["servers"])
+        for f in files:
+            self.assertEqual(list(json.loads(f.read_text())["mcp"]), ["servers"])
         r = self.e.run("--check", str(self.repo), adapt=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertNotIn("opencode-mcp", r.stdout)

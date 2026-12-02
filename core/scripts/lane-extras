@@ -45,8 +45,8 @@ gives the coordinator its extras, renders the personas, and applies every worktr
 removed extra is taken out there too).
 
 OpenCode's MCP servers go under mcp.servers in <folder>/.opencode/opencode.json. A file lane-control wrote in the 1.x
-layout (mcp.<name>) is rewritten by refresh, and project check and doctor flag it until then. After setup, and after an
-OpenCode upgrade, run `opencode mcp list` in the folder and see each server connected (right after OpenCode's server
+layout (mcp.<name>; OpenCode 2.2.1 still reads it, but it is deprecated) is moved to mcp.servers by refresh, and
+project check and doctor flag it until then. After setup, and after an OpenCode upgrade, run `opencode mcp list` in the folder and see each server connected (right after OpenCode's server
 starts, the first run may say "No MCP servers configured": run it again)."""
 import argparse
 import importlib.machinery
