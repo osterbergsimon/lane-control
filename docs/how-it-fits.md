@@ -198,8 +198,9 @@ Claude        files in the settings store given at launch:  .mcp.json; .claude/s
               --mcp-config, --settings (enabledPlugins),     only the servers lane-control wrote there; enabledPlugins;
               --plugin-dir (its skills)                      .claude/settings.local.json when the project commits it);
                                                              .claude/skills/<name>
-OpenCode      the main checkout's .opencode/opencode.json    .opencode/opencode.json (mcp, plugin) and
-              (mcp, plugin) and .opencode/skills/<name>      .opencode/skills/<name>
+OpenCode      the main checkout's .opencode/opencode.json    .opencode/opencode.json (mcp.servers, plugin) and
+              (mcp.servers, plugin) and                      .opencode/skills/<name>
+              .opencode/skills/<name>
 ```
 
   Nothing goes in the main checkout's `.claude/` or `.mcp.json`: Claude reads the main checkout's
@@ -227,6 +228,11 @@ OpenCode      the main checkout's .opencode/opencode.json    .opencode/opencode.
   `missing` (not fetched, not installed), `changed` (a pinned checkout, file or plugin version differs), `failing` (an
   MCP command not found, or the coordinator cannot get its extras now, with why) or `not applied` (refresh has not
   run yet), each with what to run.
+- **OpenCode's MCP layout** is OpenCode 2's, `mcp.servers.<name>`. A file lane-control wrote in the 1.x layout
+  (`mcp.<name>`; 2.2.1 still reads it, but it is deprecated) is moved to `mcp.servers` by the next refresh, and
+  check and doctor flag it until then. After setup, and after an OpenCode upgrade, run `opencode mcp list` in the
+  checkout or worktree and see each server connected (right after OpenCode's server starts, the first run may say
+  "No MCP servers configured": run it again).
 - Setup's onboarding agents run with no MCP server and no settings files, so they get no extras.
 - Checked without starting an agent: Claude's rules above are read from its code (2.1.332) and documentation;
   OpenCode 2.2.1's `debug config` and skill list show a worktree reading only its own `.opencode/opencode.json` and

@@ -98,8 +98,20 @@ the tier rules allow for the project (`core/scripts/lane-tier`).
   (lc-yw1g). **Not verified against a real OpenCode 2, and the first live check to run (lc-hat1):** that it reads
   `<folder>/.opencode/opencode.json` and `.opencode/skills/`.
 
+- 2026-12-02 MCP layout (lc-wcfm): extras now write `mcp.servers.<name>`: `type: local`, `command` (an array),
+  `environment`, and no `enabled` (2.x's field is `disabled`; absent means on). 2.2.1 and 1.19.3 both read
+  `mcp.servers.<name>` (1.19.3 converts it to `mcp.<name>`, `enabled` true); older 1.x not tried. `$schema` stays
+  `https://opencode.ai/config.json`. `lane-control project refresh` rewrites a file lane-control wrote in the 1.x
+  layout (`mcp.<name>`); `project check` and `doctor` flag it until then. Confirmed on 2.2.1 in scratch HOME and XDG
+  folders: `opencode mcp add` (project and `--global`) writes this layout; the binary's own schema has it;
+  `opencode mcp list` against a private server showed a stdio server from `<folder>/.opencode/opencode.json`
+  connected, with `{env:NAME}` filled in both `command` and `environment`. 2.2.1 also still read the 1.x layout (it
+  converts it in memory; those fields are deprecated). The first `mcp list` right after a server starts printed "No
+  MCP servers configured" for either layout: run it again before reading it as dropped.
+
 ## Retest when
 - OpenCode changes its plugin API, its `--standalone` flag or its session store: run the live check.
+- OpenCode is upgraded: `opencode mcp list` in a folder with MCP extras shows each server connected.
 
 ## Trials
 
