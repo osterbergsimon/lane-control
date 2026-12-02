@@ -7,7 +7,17 @@ setup, notes, adapter, docs, scripts, personas, skills, templates). `scripts/orc
 `scripts/` is a link kept at an old path (`core/README.md`). Scripts find the repo root by `.lane-control-root`.
 
 ## Checks
-- `python3 -m unittest discover -s tests`: must pass before any commit. Fast; stubs Orca and Cotal (`tests/stubs/`).
+- The suite (about 3000 tests in 48 files, stubs for Orca and Cotal in `tests/stubs/`) is not fast: about 20 minutes
+  one file after another, so run it through `~/.agents/bin/lane-heavy` in the background and read only the summary.
+  `python3 tests/run.py` is the way: each `tests/test_*.py` file in its own process, `-j N` at a time (default: the
+  cpu count, at most 8), one line per file and the tail of a failing one, exit 1 on any failure; `--files test_a
+  test_b` runs only those; `--log-dir DIR` keeps each file's whole output. The serial `python3 -m unittest discover -s
+  tests` runs the same tests and is the reference (the runner must agree with it). While you work, run the files you
+  touch; the whole suite must pass before your first report, after the last merge of main (a review-fix round is below).
+- A review-fix round runs only the test files the fix touches and `tests/test_content.py`
+  (`python3 tests/run.py --files test_x test_content`); CI on the PR runs everything and is the full gate before merge.
+- The real-home guard (`tests/testhome.py`, below) runs once around a `tests/run.py` run, and in the serial run as
+  `tests/test_zz_real_home.py`; a file run alone checks at its own exit.
 - `sh -n` / `bash -n` on every shell script you change.
 - Where pipefail is set, never pipe into a reader that stops early, such as `head` (it can exit 141 by timing): use
   one that consumes all its input (`sed -n 1p`, `awk 'NR==1'`) or a limit on a command that is not reading a pipe

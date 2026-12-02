@@ -76,7 +76,7 @@ Keep attribution if you prefer it; then drop the Identity line from your AGENTS.
 | `core/` | shared doctrine (`roles.md`, `model-routing.md`, `issues.md`, `reliability.md`, `machine.md`), the config and limits examples, the ledger, the machine caps and watch scripts; `core/README.md` lists the old paths kept as links for live machines |
 | `orchestrators/` | one folder per orchestrator: `record.md`, `setup.md`, `notes.md` (how it carries out the shared doctrine), its adapter, docs, scripts and templates; plus the status table, the trial checklist and the switch guide |
 | `scripts/` | `orch` (the command) and links to every script at its old path |
-| `tests/` | `python3 -m unittest discover -s tests`; `test-orca-host-install.sh` runs against a real host |
+| `tests/` | `python3 tests/run.py` (each test file in its own process, in parallel; AGENTS.md, Checks) or the serial `python3 -m unittest discover -s tests`; `test-orca-host-install.sh` runs against a real host |
 
 ## Doctrines
 - **Truth lives in files**, not sessions: `AGENTS.md`, beads issues and memories. A crashed coordinator rebuilds from them (`core/roles.md`, context protocol in `core/model-routing.md`).

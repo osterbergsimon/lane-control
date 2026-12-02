@@ -31,8 +31,10 @@ def load():
 
 
 def git(*a, cwd):
-    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=cwd, check=True,
-                          capture_output=True, text=True).stdout.strip()
+    # maintenance.auto=false: a commit otherwise starts `git maintenance run --auto --detach`, whose lock file
+    # (.git/objects/maintenance.lock) came and went under a test that hashes every file of a repo (lc-at19)
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "maintenance.auto=false",
+                           "-c", "gc.auto=0", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
 def store_key(repo):
@@ -146,6 +148,28 @@ def in_order(calls, needles):
         if i < len(needles) and needles[i] in c:
             i += 1
     return i == len(needles)
+
+
+class GitHelperTests(unittest.TestCase):
+    def test_a_commit_made_by_the_helper_starts_no_background_maintenance(self):
+        # lc-at19: a plain `git commit` starts `git maintenance run --auto --detach`; its lock file in .git/objects came
+        # and went under test_remote_native's snapshot (CI, four files at a time) and failed the run once
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            repo, trace = Path(t) / "r", Path(t) / "trace.json"
+            repo.mkdir()
+            git("init", "-q", "-b", "main", cwd=repo)
+            old = os.environ.get("GIT_TRACE2_EVENT")
+            os.environ["GIT_TRACE2_EVENT"] = str(trace)
+            try:
+                git("commit", "-q", "--allow-empty", "-m", "x", cwd=repo)
+            finally:
+                os.environ.pop("GIT_TRACE2_EVENT")
+                if old is not None:
+                    os.environ["GIT_TRACE2_EVENT"] = old
+            events = [json.loads(line) for line in trace.read_text().splitlines()]
+            started = [e["argv"] for e in events if e.get("event") == "start" and "maintenance" in e.get("argv", [])]
+            self.assertEqual(started, [])
 
 
 class PureTests(unittest.TestCase):

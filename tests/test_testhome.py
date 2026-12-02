@@ -34,6 +34,7 @@ class DefaultHomeTests(unittest.TestCase):
             self.assertIn(k, testhome.FILE_OVERRIDES)
         self.assertNotIn("LANE_TEST_WATCH_HOMES", os.environ)  # WholeRunTests' child only; never handed on
         self.assertNotIn("LANE_TEST_HOME_GUARD", os.environ)  # read once; a child run is strict unless told
+        self.assertNotIn(testhome.BY_RUNNER, os.environ)  # tests/run.py's word to its own files only, never handed on
 
     def test_real_home_is_the_opt_out_and_is_undone(self):
         before = dict(os.environ)
@@ -44,11 +45,13 @@ class DefaultHomeTests(unittest.TestCase):
 
     def test_every_test_module_imports_it_before_anything_that_could_read_home(self):
         late = []
-        for f in sorted(TESTS.glob("test_*.py")):
+        for f in sorted(TESTS.glob("test*.py")):  # discover's own pattern
+            if f.name == "testhome.py":
+                continue
             imports = [x for x in f.read_text().splitlines() if x.startswith(("import ", "from "))]
             if not imports or not imports[0].startswith("import testhome"):
                 late.append(f.name)
-        self.assertEqual(late, [], "each tests/test_*.py has `import testhome` as its first import")
+        self.assertEqual(late, [], "each tests/test*.py has `import testhome` as its first import")
 
 
 class WatchTests(unittest.TestCase):

@@ -11,6 +11,9 @@ On import, once per run:
 The watch compares the folders on disk, so it sees a write by any program (sh, node, git), not only by Python.
 test_zz_real_home.py, last in `discover` order, fails with every changed path; the same check runs again as the
 interpreter ends, for a run of one module and for a write that comes after the last test, and makes the exit code 1.
+tests/run.py (one process per file) imports this first, checks once after the last file and tells each file's process
+(LANE_TEST_GUARD_BY_RUNNER=1) to skip the check at its own exit, so one leaking file does not fail every file that ran
+beside it.
 
 ~/.cache, by what a test or a child it runs could reach:
 - lane-control/ (night-precheck, away-watchdog, machine-check, lane-sweep): the whole tree.
@@ -43,6 +46,7 @@ FILE_OVERRIDES = (
     "PLAYBOOK_CONFIG", "OPENCODE_CONFIG", "CLAUDE_CONFIG_DIR", "ORCA_CLAUDE_CONFIG_DIR", "CLAUDE_PROJECT_DIR")
 SHALLOW_CACHES = ("uv", "pypoetry", "pnpm", "yarn", "go-build", "fish")  # why these and no others: above
 OPT_OUT = "LANE_TEST_HOME_GUARD"  # =warn: report, do not fail (a local run on a busy machine; never in CI)
+BY_RUNNER = "LANE_TEST_GUARD_BY_RUNNER"  # =1: tests/run.py runs the check once for all files; this process skips its own
 
 
 def env_for(home) -> dict:
@@ -116,6 +120,7 @@ def _real_homes() -> list:
 
 _asked = os.environ.pop(OPT_OUT, None)  # popped: a child run is strict unless it is told otherwise
 WARN_ONLY = _asked == "warn" and os.environ.get("CI", "").lower() in ("", "0", "false")
+GUARDED_BY_RUNNER = os.environ.pop(BY_RUNNER, None) == "1"  # popped: what a test runs in turn checks for itself
 REAL_HOMES = _real_homes()
 ROOTS = watch_roots(REAL_HOMES, ORIGINAL_ENV)
 BEFORE = snapshot(ROOTS)
@@ -177,6 +182,8 @@ def _at_exit():
     if os.getpid() != _owner:  # a fork of the run
         return
     shutil.rmtree(DEFAULT, ignore_errors=True)
+    if GUARDED_BY_RUNNER:  # tests/run.py checks after its last file; a check here would blame every file running at once
+        return
     changed = check()
     if not set(changed) - reported:
         return

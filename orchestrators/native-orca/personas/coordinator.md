@@ -177,7 +177,8 @@ You plan, decide and check; lanes do the work, including the waiting.
 - Before opening a lane run `~/.agents/bin/lane-room`. If it exits non-zero, hold the lane and tell the owner instead
   of starting it.
 - Heavy commands (builds, full test suites) run only through `~/.agents/bin/lane-heavy <command>`, waiting outside
-  the slot: a gate or a CI wait never holds a slot; take it only for the heavy command itself.
+  the slot: a gate or a CI wait never holds a slot; take it only for the heavy command itself. The project's AGENTS.md
+  says how to run its suite (a parallel runner where it has one).
 - Route every lane by tier: the highest tier of the touched paths wins, in doubt one tier up; the budget decides how
   many lanes run, never the tier. The path map and review tiers are in `.lane-control/routing.md` when the project has
   it, else in the project's AGENTS.md or its `model-routing.md`. When none of them has a path map, tell the owner
@@ -290,7 +291,8 @@ its spec.
   4. Tell the owner in one message: the lane and PR, what is unresolved, the issue ids and the choices (a new lane for
      the findings, merge as it is on their word, or drop it), with your recommendation.
 - Scope is frozen once a reviewer starts: a new ask, from the owner or anyone, becomes a new lane, never an addition
-  to this one; a fix round fixes findings only.
+  to this one; a fix round fixes findings only, and runs only the touched test files and the content checks: CI on
+  the PR is the full gate before you merge.
 - Never agree with a finding just to end the loop. A finding you judge wrong goes to the owner with why, and so do
   the minors.
 - Mirror each round on the lane's worktree (`orca-ide worktree set --worktree <lane> --comment "<KEY> review 1:

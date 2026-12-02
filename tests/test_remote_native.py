@@ -167,6 +167,11 @@ def stop(u):
 def start(u):
     if os.environ.get("STUB_TUNNEL_FAILS"):
         return
+    try:  # systemd: starting a unit that runs does nothing (a second stub would fail to bind, die, and leave its pid here)
+        os.kill(int(open(pidfile(u)).read()), 0)
+        return
+    except (OSError, ValueError):
+        pass
     impostor = os.environ.get("STUB_TUNNEL_IMPOSTOR")  # the unit dies, another program holds the port
     name = u[len("lane-tunnel@"):-len(".service")]
     env = dict(l.split("=", 1) for l in open(os.path.join(conf, "lane-control", "tunnels", name + ".env")).read().splitlines() if "=" in l)
@@ -1437,6 +1442,17 @@ class LaneTunnelTests(unittest.TestCase):
         self.assertIn("SSH_HOST=user@box.example", env)
         self.assertIn(f"SSH_CONFIG={self.e.home}/trial/ssh_config", env)
         self.assertIn("--user enable --now lane-tunnel@user-box.example.service", self.e.lines(".systemctl"))
+
+    def test_a_second_start_of_a_running_tunnel_keeps_its_process(self):
+        # the stub unit, like systemd's, does not start a running unit again: its second process would fail to bind the
+        # port, die, and its pid in the pid file looks like a ssh from before ControlPath=none to lane-tunnel (CI flake)
+        port = str(free_port())  # a fixed one may be taken on the machine running the tests
+        self.tunnel("start", "box", port)
+        pidfile = self.e.home / "tunnel-lane-tunnel@box.service.pid"
+        first = pidfile.read_text()
+        self.assertEqual(self.tunnel("start", "box", port).returncode, 0)
+        self.assertEqual(pidfile.read_text(), first)
+        self.assertNotIn("--user restart lane-tunnel@box.service", self.e.lines(".systemctl"))
 
     def test_a_changed_port_restarts_a_running_tunnel(self):
         self.tunnel("start", "box", "6768")
