@@ -48,7 +48,11 @@ GUARD_FILE = "test_zz_real_home.py"  # replaced by this runner's own check; see 
 SERIAL: tuple = ()  # files that must not share the machine with another file, with the reason beside each name
 # Files that took the longest in measured runs, started first. A file not named here goes by its size: the bigger
 # first. Only the order depends on this list, never what runs.
-SLOW_FIRST: tuple = ()
+SLOW_FIRST = (
+    "test_remote_native.py", "test_project_setup.py", "test_project_setup_native.py", "test_sandbox_escapes.py",
+    "test_away_merge.py", "test_away_maintenance.py", "test_queued_merge.py", "test_coordinator_liveness.py",
+    "test_spawn.py", "test_away_watchdog.py", "test_sandbox_shim.py", "test_machine_setup.py",
+    "test_orca_host_install.py", "test_lane_away.py")
 MAX_JOBS = 8  # what the default never goes over: the files spawn many children of their own
 DEFAULT_TAIL = 40
 DEFAULT_TIMEOUT = 1800  # seconds a single file may take before it counts as failed
