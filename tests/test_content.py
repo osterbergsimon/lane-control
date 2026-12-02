@@ -3545,8 +3545,8 @@ class LessonsStoreContentTests(unittest.TestCase):
                  "## 6. Check and close", "## The machine coordinator")):
             with self.subTest(path=path.relative_to(ROOT)):
                 opening = self.part(path, brief, after_brief)
-                for needle in ("lessons search <words>", "lessons read <path>", "paste the few notes that apply",
-                               "exit 3", "no store"):
+                for needle in ("search the lessons store", "lessons search <words>", "lessons read <path>",
+                               "paste the few notes that apply", "exit 3", "no store"):
                     self.assertIn(needle, opening, needle)
                 closing = self.part(path, close, after_close)
                 for needle in ("at every lane's close", "lanes never write notes", "lessons add --topic <folder",
@@ -3556,6 +3556,28 @@ class LessonsStoreContentTests(unittest.TestCase):
                                "send the lesson to the machine coordinator"):
                     self.assertIn(needle, closing, needle)
                 self.assertNotIn("\n## Lessons", path.read_text())
+
+    def test_no_text_says_the_search_reaches_beyond_the_store(self):
+        # review B1: the owner's other Basic Memory projects never reach a brief
+        wide = re.compile(r"every (?:Basic Memory )?project\b(?!'s)|all(?:[ -]your)?[ -]projects", re.I)
+        raw = (ROOT / "docs" / "getting-started.md").read_text()
+        texts = {"getting-started": raw[raw.index("## A lessons store (optional)"):raw.index("## Updating an existing")],
+                 "core/README.md": next(l for l in (ROOT / "core" / "README.md").read_text().splitlines()
+                                        if l.startswith("| `core/scripts/lane-lessons`")),
+                 "frontdoor": "\n".join(l for l in (ROOT / "core" / "frontdoor.py").read_text().splitlines()
+                                        if '("lessons",' in l),
+                 "machine.conf": (ROOT / "core" / "templates" / "machine.conf.example").read_text().split(
+                     "# The private lessons store")[1].split("LESSONS_STORE=\"\"")[0]}
+        for path in (ROOT / "core" / "scripts" / "lane-lessons", *coordinator_personas(), *HANDS_TEMPLATES,
+                     self.NATIVE_DIR / "skills" / "native-orca-lanes" / "SKILL.md",
+                     self.COTAL / "skills" / "orca-cotal-lanes" / "SKILL.md"):
+            whole = " ".join(path.read_text().split())
+            texts[str(path.relative_to(ROOT))] = "\n".join(  # the words around each mention, wrapped lines joined
+                whole[max(m.start() - 160, 0):m.end() + 160] for m in re.finditer("lessons search", whole))
+        for name, text in texts.items():
+            with self.subTest(name):
+                self.assertTrue(text, name)
+                self.assertIsNone(wide.search(text), (name, wide.search(text)))
 
     def test_the_ratchet_cycle_points_at_the_same_two_steps(self):
         t = flat(AWAY_SKILL)
@@ -3583,7 +3605,8 @@ class LessonsStoreContentTests(unittest.TestCase):
         for path in (NATIVE_BRIEF, BRIEF, self.ROVE / "worker-brief.md"):
             t = flat(path)
             with self.subTest(path=path.relative_to(ROOT)):
-                self.assertIn("Lessons that apply", t)
+                # one placeholder, none inside it: a "fill in every <...>" pass cannot half fill it
+                self.assertRegex(t, r"Lessons that apply \(<[^<>]*>\)")
                 self.assertIn("never write a lesson note", t)
 
     def test_getting_started_installs_it_pinned_for_both_harnesses(self):
@@ -3591,11 +3614,16 @@ class LessonsStoreContentTests(unittest.TestCase):
         sec = flat_text(raw[raw.index("## A lessons store (optional)"):raw.index("## Updating an existing host")])
         for needle in (f"uvx {self.PIN} tool project create --name lessons --path <notes folder>",
                        'LESSONS_STORE="basic-memory:lessons"',
-                       f"lane-control machine extras add --mcp basic-memory -- <absolute path to uvx> {self.PIN} mcp",
-                       "`claude mcp list`", "`opencode mcp list`", "lifecycle hooks stay off", "no OpenCode parity",
+                       "lane-control machine extras add --mcp basic-memory --for coordinator -- <absolute path to uvx> "
+                       f"{self.PIN} mcp",
+                       "Lanes and reviewers get no Basic Memory tools", "coordinator's Claude session", "`/mcp`",
+                       "`opencode mcp list` in the project's checkout", "lifecycle hooks stay off", "no OpenCode parity",
                        "private", "`project:` tag", "tooling/opencode", "no hosts, IPs, usernames or private paths",
                        "lanes never write", "`bd remember`"):
             self.assertIn(needle, sec, needle)
+        self.assertEqual(sec.count("extras add --mcp"), 1)
+        for gone in ("prepared worktree", "add `--for coordinator`"):  # not an aside, and no lane to check it in
+            self.assertNotIn(gone, sec)
         script = (ROOT / "core" / "scripts" / "lane-lessons").read_text()
         self.assertIn(f'PIN = "{self.PIN}"', script)
         self.assertIn("(getting-started.md#a-lessons-store-optional)", flat(ROOT / "docs" / "how-it-fits.md"))

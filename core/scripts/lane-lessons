@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
 """lane-lessons: the private cross-project lessons store (Basic Memory), `lane-control lessons` (BM-1, lc-vlt6).
 
-  lane-control lessons search <words...>   the notes that match, in every Basic Memory project (5 hits)
+  lane-control lessons search <words...>   the notes in the lessons store that match (5 hits)
   lane-control lessons read <path>         one note in full; <path> as search prints it, <project>/<folder>/<file>
   lane-control lessons add --topic <folder> --title <text> --project <name> --rule <one line> --why <text>
                            --apply <text> [--link <PR url>]
                                            one new note; --project is the project the lesson came from, its tag
 
 The store is this machine's own: LESSONS_STORE="basic-memory:<project>" in ~/.config/lane-control/machine.conf. Empty:
-off, exit 3, and a lesson goes to the machine coordinator as before. Search and read cover every project; add writes
-only into the configured one, so no caller picks it. Coordinators write; lanes never do.
+off, exit 3, and a lesson goes to the machine coordinator as before. Search, read and add reach that one project only
+and no caller picks another: the machine's other Basic Memory projects may be personal, and a brief ends up in public
+text. read refuses a path outside it. Coordinators write; lanes never do: add refuses a sandboxed lane
+(LANE_SANDBOX=1) and a linked git worktree, since a coordinator works in the main checkout.
 
-add refuses a note that holds private data: a secret, an IP address, a user@host, a private host name, a home or mount
-path, or this machine's hostname, user name or a name in the private-names file (core/privatenames.py). It names the
-kind and the option, never the value. A scan is no proof: read your own note first. An existing note is refused by the
-Basic Memory CLI, never replaced. The CLI is run pinned, `uvx basic-memory@1.0.0 tool ...`.
+add refuses a note that holds private data: a secret, a secret-named key with a value (password=..., *_TOKEN=...), an
+IP address, a user@host, a private host name, a path under a home folder (~/code/<name>), a mount or /srv, or this
+machine's hostname, user name or a name in the private-names file (core/privatenames.py). Placeholders, variables and
+the tools' own folders (~/.agents, ~/.config) pass. It names the kind and the option, never the value.
+A scan is no proof: read your own note first. An existing note is refused, never replaced, whatever the Basic Memory
+config says. The CLI is run pinned, `uvx basic-memory@1.0.0 tool ...`.
 
 Exit: 0 done; 1 refused, or the setting or the CLI failed; 2 usage; 3 this machine has no lessons store.
 """
 import datetime
 import ipaddress
 import json
+import os
 import re
 import subprocess
 import sys
@@ -54,8 +59,19 @@ NOT_A_HOST = re.compile(r"v\d[\w.-]*|latest|next|main|master|sha\d+|[0-9a-f]{7,4
 PLAIN_AT = ("user@host", "git@github.com", "git@gitlab.com")  # the placeholder, and the public forges
 HOST = re.compile(r"(?<![\w-])[A-Za-z0-9][A-Za-z0-9-]*\.(?:local|lan|internal|home\.arpa|ts\.net)(?![\w-]|\.\w)")
 # written in pieces so this file does not match the repo's own public-path test
-PATHS = re.compile("/(?:ho" + "me|Us" + "ers|mnt|media)/[A-Za-z0-9_][A-Za-z0-9._-]*|/ro" + "ot(?![\\w-])|/ru"
-                   + "n/user/[0-9]|/tmp/" + "claude-")
+PATHS = re.compile("/(?:ho" + "me|Us" + "ers|mnt|media|Volumes)/[A-Za-z0-9_][A-Za-z0-9._-]*|/ro" + "ot(?![\\w-])|/ru"
+                   + "n/user/[0-9]|/tmp/" + "claude-"
+                   # only where a path starts: a URL's /data/ or <repo>/srv/ is no path of this machine
+                   + "|(?:(?<![\\w.>/-])|(?<=file://))/(?:srv|data)/[A-Za-z0-9_]"
+                   # ~/code/shop and ~/notes name the owner's own; ~/.config and ~/code/<project> do not
+                   + "|~/(?!code(?![\\w.-]))[A-Za-z0-9_]|~/code/[A-Za-z0-9_]")
+# key=value whose key names a secret. The value counts unless it is a placeholder, a reference or a mask.
+# `=` takes a space after only with one before ("TOKEN= is left empty" is prose); `:` takes them as it likes
+KEY_VALUE = re.compile(r"""(?<![\w-])(?:--)?(?P<key>[A-Za-z][\w.-]*)["']?(?P<sep>[ \t]+=[ \t]*|=|[ \t]*:[ \t]*)"""
+                       r"""(?P<value>[^\s,;)\]}]+)""")
+SECRET_KEY = re.compile(r"(?:password|passwd|secret|token|credential|api[_.-]?key|(?:^|[_.-])(?:pass|pwd|key))$", re.I)
+NO_VALUE = re.compile(r"""["']*(?:[<$*{\[%]|\.\.\.|…|redacted|value\b|["']*$)""", re.I)
+BEARER = re.compile(r"\b(?:Bearer|Authorization:[ \t]*Basic)[ \t]+(?=[A-Za-z0-9._~+/-]*\d)[A-Za-z0-9._~+/-]{8,}")
 
 
 class Fail(Exception):
@@ -86,9 +102,12 @@ def store() -> str:
     return m.group(1)
 
 
-def cli(args: list, text: str = "") -> None:
+def cli(project: str, args: list, text: str = "") -> None:
+    """Run one `tool` verb held to `project`, whatever the owner's Basic Memory settings and environment say."""
+    env = {**os.environ, "BASIC_MEMORY_MCP_PROJECT": project,  # the CLI's own one-project limit
+           "BASIC_MEMORY_WRITE_NOTE_OVERWRITE_DEFAULT": "false"}  # a same-titled note is refused, not replaced
     try:
-        r = subprocess.run(["uvx", PIN, "tool", *args], input=text, text=True, timeout=TIMEOUT)
+        r = subprocess.run(["uvx", PIN, "tool", *args], input=text, text=True, timeout=TIMEOUT, env=env)
     except FileNotFoundError:
         raise Fail(1, f"uvx is not on PATH: it runs {PIN}") from None
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -109,11 +128,23 @@ def addresses(text: str) -> bool:
     return False
 
 
+def secret_value(text: str) -> bool:
+    """A secret-named key given a value, or an Authorization scheme with one."""
+    for m in KEY_VALUE.finditer(text):
+        if SECRET_KEY.search(m["key"]) and not NO_VALUE.match(m["value"]):
+            # "the token: never print it" is prose; after a colon a value has a digit or a quote
+            if "=" in m["sep"] or re.search(r"""\d|^["']""", m["value"]):
+                return True
+    return bool(BEARER.search(text))
+
+
 def private_kinds(text: str, names: "privatenames.Names") -> list:
     """What of `text` must not be written, by kind, never the value."""
     found = [what for rx, what in textscan.PRIVATE if what in SECRETS and rx.search(text)]
     if hooks.SECRET_SHAPE.search(text) or extras.USERINFO.search(text):
         found.append("a token, key or password")
+    if secret_value(text):
+        found.append("a secret value")
     if addresses(text):
         found.append("an IP address")
     if any(f"{u}@{h}" not in PLAIN_AT and not NOT_A_HOST.fullmatch(h) for u, h in AT.findall(text)):
@@ -148,8 +179,26 @@ def parse_add(argv: list) -> dict:
     return a
 
 
+def in_a_lane() -> bool:
+    """A sandboxed lane, or a folder in a linked git worktree: lanes work in those, coordinators in main checkouts."""
+    if os.environ.get("LANE_SANDBOX") == "1":
+        return True
+    try:
+        r = subprocess.run(["git", "rev-parse", "--git-dir", "--git-common-dir"], capture_output=True, text=True,
+                           timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Fail(1, "not written: git did not say whether this folder is a lane's worktree") from None
+    if r.returncode:
+        return False  # no repository here
+    own, common = (os.path.realpath(p) for p in r.stdout.splitlines()[:2])
+    return own != common
+
+
 def add(argv: list) -> None:
     project = store()
+    if in_a_lane():
+        raise Fail(1, "not written: lanes never write a lesson note (a sandboxed lane, or a linked git worktree). Put "
+                      "the lesson in your report; the coordinator records it from the main checkout")
     a = parse_add(argv)
     try:
         names = privatenames.load()
@@ -162,8 +211,24 @@ def add(argv: list) -> None:
     if "--link" in a:
         body += f"\nPR: {a['--link']}\n"
     meta = json.dumps({"date": datetime.date.today().isoformat()})
-    cli(["write", f"--project={project}", f"--title={a['--title']}", f"--directory={a['--topic']}",
-         "--note-type=lesson", f"--tags=project:{a['--project']}", f"--metadata={meta}"], body)
+    cli(project, ["write", f"--project={project}", f"--title={a['--title']}", f"--directory={a['--topic']}",
+                  "--note-type=lesson", f"--tags=project:{a['--project']}", f"--metadata={meta}"], body)
+
+
+def spellings(project: str) -> set:
+    """The configured project as a path may start: its name, and Basic Memory's permalink of it (as search prints)."""
+    slug = re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", project).lower().replace("_", "-")
+    return {project, re.sub(r"-+", "-", slug).strip("-")}
+
+
+def read(path: str) -> None:
+    project = store()
+    parts = path.split("/")
+    # "::" is Basic Memory's own way to name another project inside a reference
+    if len(parts) < 2 or parts[0] not in spellings(project) or "::" in path or {"", ".", ".."} & set(parts):
+        raise Fail(1, "read reaches only the lessons store: give the path as search prints it, "
+                      f"{project}/<folder>/<file>")
+    cli(project, ["read", f"--project={project}", "--", path])
 
 
 def run(argv: list) -> None:
@@ -171,11 +236,11 @@ def run(argv: list) -> None:
     if verb in ("-h", "--help") or rest[:1] in (["-h"], ["--help"]):
         print(__doc__)
     elif verb == "search" and " ".join(rest).strip():
-        store()
-        cli(["search", "--all-projects", "--page-size", PAGE_SIZE, "--", " ".join(rest)])
-    elif verb == "read" and len(rest) == 1 and "/" in rest[0].strip("/"):
-        store()
-        cli(["read", "--project", rest[0].strip("/").split("/", 1)[0], "--", rest[0]])
+        project = store()
+        # --projects with the one project, not --project: its hits come back as <project>/<path>, which read checks
+        cli(project, ["search", f"--projects={project}", "--page-size", PAGE_SIZE, "--", " ".join(rest)])
+    elif verb == "read" and len(rest) == 1:
+        read(rest[0])
     elif verb == "add":
         add(rest)
     else:

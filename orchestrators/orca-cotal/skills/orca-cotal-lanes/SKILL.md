@@ -75,7 +75,7 @@ worktree may refuse the spawn and strand the agent's name. Do these in order:
    - OpenCode: `events: false`. Claude: `launchOptions: {"permission-mode": "<the project's mode>", "allow-dangerously-skip-permissions": ""}` (the second puts bypass in the Shift+Tab mode cycle for the owner, without starting in it)
    - `persona`: inline, `{ "prompt": "You are a lane worker for <PROJECT>, started by <you>. Work only in your Orca worktree. Report once by cotal_dm to <you>.", "subscribe": [] }`
    - `prompt`: the lane brief (`brief.md` next to this skill, filled in). Before you fill it in, search the lessons
-     store for the lane's area (`<lane-control>/scripts/lane-control lessons search <words>`: every project) and paste
+     store for the lane's area (`<lane-control>/scripts/lane-control lessons search <words>`) and paste
      the few notes that apply where it asks for lessons (`lessons read <path>` shows a hit in full); exit 3 means this
      machine has no store: write `none`. `<lane-control>` is the checkout or install your persona's paths are in.
 

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Stand-in for `uvx` in the lessons tests: the real Basic Memory CLI never runs in a test.
 
-Appends {"argv": [...], "stdin": "..."} as a JSON line to $STUB_LOG, prints $STUB_OUT and exits $STUB_EXIT (default 0).
+Appends {"argv": [...], "stdin": "...", "env": {its BASIC_MEMORY_* variables}} as a JSON line to $STUB_LOG, prints
+$STUB_OUT and exits $STUB_EXIT (default 0).
 """
 import json
 import os
 import sys
 
 with open(os.environ["STUB_LOG"], "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read()}) + "\n")
+    env = {k: v for k, v in os.environ.items() if k.startswith("BASIC_MEMORY_")}
+    f.write(json.dumps({"argv": sys.argv[1:], "stdin": sys.stdin.read(), "env": env}) + "\n")
 if os.environ.get("STUB_OUT"):
     print(os.environ["STUB_OUT"])
 sys.exit(int(os.environ.get("STUB_EXIT") or 0))

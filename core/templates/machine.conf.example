@@ -31,8 +31,8 @@ MACHINE_COORDINATOR=""
 AUTOMATION_MODEL=""
 
 # The private lessons store shared by every project's coordinator: basic-memory:<project>, e.g. basic-memory:lessons
-# (docs/getting-started.md, "A lessons store"). `lane-control lessons` reads it. Empty: off, no coordinator keeps notes,
-# and lessons go to the machine coordinator.
+# (docs/getting-started.md, "A lessons store"). `lane-control lessons` searches, reads and writes that Basic Memory
+# project only. Empty: off, no coordinator keeps notes, and lessons go to the machine coordinator.
 LESSONS_STORE=""
 
 # Night, in local hours: from NIGHT_START to NIGHT_END (23-07 wraps past midnight).

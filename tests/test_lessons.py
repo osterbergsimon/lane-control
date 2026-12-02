@@ -43,7 +43,10 @@ class LessonsCase(unittest.TestCase):
         self.log = self.tmp / "uvx.log"
         self.names = self.tmp / "private-names.txt"
         self.names.write_text("secretbox\n")
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("LANE_", "LESSONS_", "STUB_"))}
+        self.cwd = self.tmp / "checkout"  # not this repo's: a lane's worktree is refused (below)
+        self.cwd.mkdir()
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("LANE_", "LESSONS_", "STUB_", "GIT_", "BASIC_MEMORY_"))}
         self.env.update(testhome.env_for(self.home), PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                         STUB_LOG=str(self.log), LANE_PRIVATE_NAMES=str(self.names), USER="madeupowner",
                         LOGNAME="madeupowner")
@@ -57,9 +60,13 @@ class LessonsCase(unittest.TestCase):
     def conf(self):
         return self.home / ".config" / "lane-control" / "machine.conf"
 
-    def run_(self, *argv, tool="lane-lessons"):
+    def run_(self, *argv, tool="lane-lessons", cwd=None):
         return subprocess.run([sys.executable, str(SCRIPTS / tool), *argv], capture_output=True, text=True,
-                              env=self.env, stdin=subprocess.DEVNULL, timeout=60)
+                              cwd=cwd or self.cwd, env=self.env, stdin=subprocess.DEVNULL, timeout=60)
+
+    def git(self, *argv, cwd):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *argv], cwd=cwd, env=self.env,
+                       check=True, capture_output=True, timeout=60)
 
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -106,26 +113,50 @@ class StoreOff(LessonsCase):
 
 
 class SearchAndRead(LessonsCase):
-    def test_search_runs_across_all_projects_with_the_pinned_cli(self):
+    def test_search_covers_the_configured_project_only_with_the_pinned_cli(self):
         self.env["STUB_OUT"] = "- lessons/tooling/orca/x.md | X"
         r = self.run_("search", "orca", "worktree cleanup")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout, "- lessons/tooling/orca/x.md | X\n")
+        # --projects with the one project: its hits come back as <project>/<path>, which read can check
         self.assertEqual([c["argv"] for c in self.calls()],
-                         [[PIN, "tool", "search", "--all-projects", "--page-size", "5", "--", "orca worktree cleanup"]])
+                         [[PIN, "tool", "search", "--projects=lessons", "--page-size", "5", "--",
+                           "orca worktree cleanup"]])
+        self.assertNotIn("--all-projects", self.calls()[0]["argv"])
 
     def test_search_words_that_look_like_options_stay_words(self):
-        self.run_("search", "--no-parent")
-        self.assertEqual(self.calls()[0]["argv"][-2:], ["--", "--no-parent"])
+        self.run_("search", "--all-projects")
+        self.assertEqual(self.calls()[0]["argv"][-2:], ["--", "--all-projects"])
 
     def test_read_takes_a_path_as_search_prints_it(self):
-        r = self.run_("read", "other/tooling/orca/x.md")
+        r = self.run_("read", "lessons/tooling/orca/x.md")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.calls()[0]["argv"],
-                         [PIN, "tool", "read", "--project", "other", "--", "other/tooling/orca/x.md"])
+                         [PIN, "tool", "read", "--project=lessons", "--", "lessons/tooling/orca/x.md"])
+
+    def test_read_knows_the_project_as_search_spells_it(self):
+        self.store("basic-memory:My_Lessons.v2")
+        r = self.run_("read", "my-lessons.v2/ci/A note.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls()[0]["argv"][3], "--project=My_Lessons.v2")
+
+    def test_read_outside_the_store_is_refused(self):
+        for path in ("personal/journal/2026.md", "tooling/orca/x.md", "x.md", "lessons", "lessons/",
+                     "lessons/../personal/x.md", "lessons//x.md", "/lessons/ci/x.md", "memory://personal/x.md",
+                     "memory://lessons/ci/x.md", "lessons/personal::x.md", "--json/x.md"):
+            r = self.run_("read", path)
+            self.assertEqual(r.returncode, 1, (path, r.stderr))
+            self.assertIn("only the lessons store", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_every_call_pins_the_cli_to_the_configured_project(self):
+        self.env["BASIC_MEMORY_MCP_PROJECT"] = "personal"  # the constraint outranks --project: ours replaces it
+        for argv in (("search", "orca"), ("read", "lessons/ci/x.md"), NOTE):
+            self.assertEqual(self.run_(*argv).returncode, 0, argv)
+        self.assertEqual([c["env"].get("BASIC_MEMORY_MCP_PROJECT") for c in self.calls()], ["lessons"] * 3)
 
     def test_usage(self):
-        for argv in ((), ("search",), ("read",), ("read", "x.md"), ("read", "a/b.md", "c/d.md"), ("delete", "x")):
+        for argv in ((), ("search",), ("read",), ("read", "lessons/a.md", "lessons/b.md"), ("delete", "x")):
             r = self.run_(*argv)
             self.assertEqual(r.returncode, 2, (argv, r.stderr))
             self.assertIn("usage: lane-control lessons", r.stderr)
@@ -240,7 +271,7 @@ class Add(LessonsCase):
                      "never copy auth.json by hand: name it, never open it"):
             r = self.note(why=text)
             self.assertEqual(r.returncode, 0, (text, r.stderr))
-        self.assertEqual(len(self.calls()), 9)
+        self.assertEqual(len(self.calls()), 9)  # every one of them
 
     def test_a_name_list_that_cannot_be_read_stops_the_write(self):
         self.env["LANE_PRIVATE_NAMES"] = str(self.tmp / "missing.txt")
@@ -248,6 +279,77 @@ class Add(LessonsCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("not written", r.stderr)
         self.assertEqual(self.calls(), [])
+
+
+class NeverReplacedNeverFromALane(LessonsCase):
+    def test_the_owners_overwrite_setting_cannot_replace_a_note(self):
+        self.env["BASIC_MEMORY_WRITE_NOTE_OVERWRITE_DEFAULT"] = "true"
+        r = self.run_(*NOTE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls()[0]["env"].get("BASIC_MEMORY_WRITE_NOTE_OVERWRITE_DEFAULT"), "false")
+
+    def test_a_sandboxed_lane_never_adds(self):
+        self.env["LANE_SANDBOX"] = "1"
+        r = self.run_(*NOTE)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("lanes never write", r.stderr)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.run_("search", "orca").returncode, 0)  # reading is no write
+
+    def test_a_linked_worktree_never_adds_and_the_main_checkout_does(self):
+        main, lane = self.tmp / "main", self.tmp / "lane"
+        main.mkdir()
+        self.git("init", "-q", cwd=main)
+        self.git("commit", "-q", "--allow-empty", "-m", "start", cwd=main)
+        self.git("worktree", "add", "-q", "-b", "lane", str(lane), cwd=main)
+        (lane / "sub").mkdir()
+        (main / "sub").mkdir()
+        for where in (lane, lane / "sub"):
+            r = self.run_(*NOTE, cwd=where)
+            self.assertEqual(r.returncode, 1, (where, r.stderr))
+            self.assertIn("lanes never write", r.stderr)
+        self.assertEqual(self.calls(), [])
+        for where in (main, main / "sub", self.cwd):  # the coordinator's checkout, and a folder that is no repo
+            r = self.run_(*NOTE, cwd=where)
+            self.assertEqual(r.returncode, 0, (where, r.stderr))
+        self.assertEqual(len(self.calls()), 3)
+
+
+class SecretsAndPaths(LessonsCase):
+    def refused(self, kind, texts):
+        for text in texts:
+            r = self.note(why=f"see {text} now")
+            self.assertEqual(r.returncode, 1, (text, r.stderr))
+            self.assertIn(f"{kind} in --why", r.stderr, text)
+            self.assertNotIn(text, r.stderr + r.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_secret_named_key_with_a_value(self):
+        value = "Tr0ub4dor" + "-and-3"
+        self.refused("a secret value", (f"password={value}", f"export DB_PASSWORD={value}", f"DB_PASS={value}",
+                                        "GITHUB_TOKEN=" + "abcdefgh", "SIGNING_KEY='abc def'", f"--api-key={value}",
+                                        f"passwd = {value}", f"client_secret: {value}", f'"apiKey": "{value}"',
+                                        "Authorization: Bearer " + "abc123def456"))
+
+    def test_private_paths(self):
+        self.refused("a private path", ("~/code/shop", "~/code/shop/src/a.py", "~/code/shop-beads", "~/notes/plan.md",
+                                        "/srv/data/shop", "/data/shop/db", "/mnt/tank", "file:///mnt/tank/x",
+                                        "/Volumes/Backup/x", "/media/usb", "/var/ho" + "me/somebody/x"))
+
+    def test_placeholders_references_and_tool_folders_are_written(self):
+        texts = ("PASSWORD=<password> and TOKEN=${GITHUB_TOKEN}", "GITHUB_TOKEN=$GITHUB_TOKEN or API_KEY={env:API_KEY}",
+                 "pass key=value pairs, max_tokens=4000", "the token: never print it, the Authorization header",
+                 "TOKEN= is left empty, password=*** in the log", "under ~/code and ~/code/<project>-beads",
+                 "~/code/<project>/src and ~/<folder>", "~/.config/lane-control/limits.sh",
+                 "a Basic Python3.12-slim image", "Authorization: Basic <base64 of user and password>",
+                 "https://github.com/o/r/blob/main/data/x.json and <repo>/srv/x", "/etc/nixos, /nix/store, /usr/bin")
+        for text in texts:
+            r = self.note(why=text)
+            self.assertEqual(r.returncode, 0, (text, r.stderr))
+        self.assertEqual(len(self.calls()), len(texts))
+
+    def test_the_help_still_says_a_scan_is_no_proof(self):
+        self.assertIn("A scan is no proof", self.run_("--help").stdout)
 
 
 class Settings(unittest.TestCase):

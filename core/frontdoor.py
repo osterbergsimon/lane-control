@@ -64,7 +64,7 @@ ROUTES = {
     ("sandbox", "inspect"): ("lane-sandbox", ["inspect"], "<lane>", "its clone: dirty, unpushed"),
     ("sandbox", "close"): ("lane-sandbox", ["close"], "<lane> [--discard|--done]", "end a sandboxed lane"),
     ("sandbox", "check"): ("lane-sandbox", ["check"], "<lane> --sha S -- <cmd>", "rerun a check, sandboxed"),
-    ("lessons", "search"): ("lane-lessons", ["search"], "<words...>", "notes from every project"),
+    ("lessons", "search"): ("lane-lessons", ["search"], "<words...>", "notes in the lessons store"),
     ("lessons", "read"): ("lane-lessons", ["read"], "<path>", "one note a search found"),
     ("lessons", "add"): ("lane-lessons", ["add"], "--topic F --title T ...", "a coordinator: one new note"),
     ("budget", "state"): ("budget-state", [], "[--project <name>]", "each budget's step now"),

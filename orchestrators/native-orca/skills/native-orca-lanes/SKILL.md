@@ -41,7 +41,7 @@ Do these in order; any that fails holds the lane, and you tell the owner what it
 Write the brief from `brief.md` next to this skill (the project's copy of lane-control's native lane brief): fill in
 every `<...>`, add what the lane needs from AGENTS.md and `.lane-control/project.md`, and save it outside the repo
 (your scratch folder). Before you fill it in, search the lessons store for the lane's area
-(`<lane-control>/scripts/lane-control lessons search <words>`: every project) and paste the few notes that apply where
+(`<lane-control>/scripts/lane-control lessons search <words>`) and paste the few notes that apply where
 the brief asks for lessons (`lessons read <path>` shows a hit in full); exit 3 means this machine has no store: write
 `none`. `<PARENT>`, the name the lane reports and asks to, is your own live session name, read from your session when
 you launch the lane (your session's own name, as your terminal's title shows it; take the Run's objective only as a
