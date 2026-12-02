@@ -405,6 +405,18 @@ class OldNames(unittest.TestCase):
                            capture_output=True, text=True, env=self.env, timeout=60)
         self.assertEqual(r.stderr, "")
 
+    def test_a_reader_that_is_gone_before_the_help_is_written_ends_it_quietly(self):
+        # the check above races (`head -1` may read first); here the read end is closed before the script can write.
+        # CI under load showed the race (lc-at19): the help was printed with SIGPIPE still ignored
+        for argv in (["ratchet", "--help"], ["--help"]):
+            p = subprocess.Popen([str(SCRIPTS / "lane-control"), *argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, env=self.env)
+            p.stdout.close()
+            err = p.stderr.read()
+            p.wait(timeout=60)
+            p.stderr.close()
+            self.assertEqual(err, "", argv)
+
 
 if __name__ == "__main__":
     unittest.main()

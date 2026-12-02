@@ -419,13 +419,15 @@ def front_door(argv: list) -> int:
     script, args = r
     path = Path(__file__).resolve().parent / script  # this tree's own script, as its old name would run it
     sys.stdout.flush()
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # Python ignores it; the script gets the default, as when run itself
     os.execve(str(path), [str(path), *args], {**os.environ, F.ENV: "1"})
     return 127  # not reached
 
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    # Python ignores SIGPIPE; the front door gets the default, as a script run by its own name does, so `| head -1` on
+    # its own help ends quietly (it used to print a BrokenPipeError when the reader was gone first), and so does what it execs.
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     if argv[:1] in ([], ["-h"], ["--help"], ["help"]):
         if argv[1:2] and F.canonical(argv[1]) in F.GROUPS:
             return front_door([argv[1], "--help"])
