@@ -3613,3 +3613,50 @@ class SpawnDocTests(unittest.TestCase):
             t = flat(ROOT / rel).replace("\\|", "|")
             for needle in needles:
                 self.assertIn(needle, t, f"{rel}: {needle}")
+
+
+class ParallelRunnerTextTests(unittest.TestCase):
+    """lc-at19 (owner, 2026-12-01): the suite runs per file in parallel through tests/run.py; the texts that say how to
+    run it, and the CI job, agree with it."""
+
+    def test_agents_md_says_how_to_run_the_suite_and_no_longer_calls_it_fast(self):
+        t = flat(ROOT / "AGENTS.md")
+        for needle in ("python3 tests/run.py", "`-j N`", "--files test_a test_b", "python3 -m unittest discover -s tests",
+                       "~/.agents/bin/lane-heavy", "in its own process", "tests/test_zz_real_home.py"):
+            self.assertIn(needle, t, needle)
+        self.assertNotIn("Fast;", t)
+        fix = t.split("A review-fix round", 1)[1].split("- The real-home", 1)[0]
+        for needle in ("only the test files the fix touches", "tests/test_content.py", "CI on the PR runs everything",
+                       "full gate before merge"):
+            self.assertIn(needle, fix, needle)
+
+    def test_the_lane_brief_and_the_coordinator_let_a_fix_round_run_the_touched_files(self):
+        brief = flat(NATIVE_BRIEF)
+        self.assertIn("In a fix round run only the test files your fix touches and the project's content checks", brief)
+        self.assertIn("CI on the PR is the full gate before merge", brief)
+        self.assertIn("Run the suite the way the project's AGENTS.md says (its parallel runner, if it has one)", brief)
+        coord = flat(NATIVE_DIR / "personas" / "coordinator.md")
+        self.assertIn("a fix round fixes findings only, and runs only the touched test files and the content checks: "
+                      "CI on the PR is the full gate before you merge", coord)
+        self.assertIn("says how to run its suite (a parallel runner where it has one)", coord)
+
+    def test_ci_runs_the_runner_and_keeps_every_check_the_serial_run_had(self):
+        wf = (ROOT / ".github" / "workflows" / "test.yml").read_text()
+        self.assertIn("run: python3 tests/run.py ", wf)
+        self.assertNotIn("unittest discover", wf)  # the runner is the CI run; the serial one is the reference
+        self.assertIn("python3 tests/test_sandbox_escapes.py --availability", wf)  # the sandbox availability step
+        self.assertRegex(wf, r"actions/setup-node@[0-9a-f]{40}")  # node for the OpenCode plugin tests
+        self.assertIn("node-version:", wf)
+        self.assertEqual(wf.count("persist-credentials: false"), 1)
+        for use in re.findall(r"uses: (\S+)", wf):
+            self.assertRegex(use, r"^[\w./-]+@[0-9a-f]{40}$", use)  # every action pinned by sha
+        self.assertIn("permissions:\n  contents: read\n", wf)
+        self.assertNotRegex(wf, r"(?m)^\s+(contents|pull-requests|id-token|actions): write")
+        self.assertNotIn("secrets.", wf)
+        self.assertNotIn("LANE_TEST_HOME_GUARD", wf)  # strict: CI never opts out of the real-home guard
+
+    def test_the_runner_is_what_the_texts_say_it_is(self):
+        src = (ROOT / "tests" / "run.py").read_text()
+        for needle in ('"-j", "--jobs"', '"--files"', '"--tail"', '"--log-dir"', '"--timeout"', "import testhome"):
+            self.assertIn(needle, src, needle)
+        self.assertTrue(src.index("import testhome") < src.index("import argparse"))  # the listing comes first
