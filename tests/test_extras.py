@@ -412,8 +412,8 @@ class RoleTests(Scratch):
         # OpenCode: the coordinator's in the main checkout's .opencode, a lane's in its worktree's
         oc_main = json.loads((self.repo / ".opencode" / "opencode.json").read_text())
         oc_lane = json.loads((self.wt / ".opencode" / "opencode.json").read_text())
-        self.assertEqual(sorted(oc_main["mcp"]), ["coordmcp"])
-        self.assertEqual(sorted(oc_lane["mcp"]), ["lanemcp"])
+        self.assertEqual(sorted(oc_main["mcp"]["servers"]), ["coordmcp"])
+        self.assertEqual(sorted(oc_lane["mcp"]["servers"]), ["lanemcp"])
         self.assertEqual(oc_lane["plugin"], ["laneplug@1.0.0"])
         self.assertTrue((self.wt / ".opencode" / "skills" / "lanesk" / "SKILL.md").is_file())
         self.assertTrue((self.repo / ".opencode" / "skills" / "coord" / "SKILL.md").is_file())
@@ -653,6 +653,113 @@ class CheckTests(Scratch):
         self.assertIn("extras", self.lc("doctor", "--no-ssh").stdout)
 
 
+class OpenCodeLayoutTests(Scratch):
+    """lc-wcfm: OpenCode 2 reads MCP servers from mcp.servers.<name>, as `opencode mcp add` writes them; lane-control
+    wrote the 1.x layout, mcp.<name>. A file it wrote that way is rewritten by refresh and flagged by check."""
+
+    REL = ".opencode/opencode.json"
+
+    def setUp(self):
+        super().setUp()
+        self.add("--mcp", "lanemcp", "--env", "API_TOKEN", "--for", "lanes", "--", "srv", "--token", "${API_TOKEN}")
+        self.add("--mcp", "coordmcp", "--for", "coordinator", "--", "srv")
+        patch = mock.patch.object(X.shutil, "which", lambda cmd: f"/bin/{cmd}")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def servers(self, folder):
+        return json.loads((folder / self.REL).read_text())["mcp"]
+
+    def as_1x(self, folder):
+        """The folder's file as lane-control wrote it before: mcp.<name>, `enabled`, recorded as its own."""
+        f = folder / self.REL
+        cfg = json.loads(f.read_text())
+        cfg["mcp"] = {n: {**s, "enabled": True} for n, s in cfg["mcp"].get("servers", cfg["mcp"]).items()}
+        f.write_text(X.json_text(cfg))
+        rec = json.loads(X.record_file(folder).read_text())
+        rec["files"][self.REL] = X.digest(f.read_text())
+        X.record_file(folder).write_text(json.dumps(rec))
+        return f.read_text()
+
+    def both(self):
+        self.assertEqual(self.coordinator()[1], [])
+        code, out, err = self.prepare()
+        self.assertEqual(code, 0, out + err)
+
+    def flagged(self):
+        return [r for r in X.check(self.store, self.repo) if r["id"] == "opencode-mcp"]
+
+    def test_servers_are_written_under_mcp_servers_as_opencode_mcp_add_writes_them(self):
+        self.both()
+        cfg = json.loads((self.wt / self.REL).read_text())
+        self.assertEqual(cfg["$schema"], "https://opencode.ai/config.json")
+        self.assertEqual(cfg["mcp"], {"servers": {"lanemcp": {
+            "type": "local", "command": ["srv", "--token", "{env:API_TOKEN}"],
+            "environment": {"API_TOKEN": "{env:API_TOKEN}"}}}})
+        self.assertEqual(self.servers(self.repo), {"servers": {"coordmcp": {"type": "local", "command": ["srv"]}}})
+        self.assertEqual(self.flagged(), [])
+
+    def test_check_flags_every_1x_file_lane_control_wrote_and_changes_nothing(self):
+        self.both()
+        self.assertEqual(self.flagged(), [])
+        old = {f: self.as_1x(f) for f in (self.repo, self.wt)}
+        records = {f: X.record_file(f).read_text() for f in old}
+        rows = self.flagged()
+        self.assertEqual([r["state"] for r in rows], ["not applied", "not applied"])
+        for folder, name in ((self.repo, "coordmcp"), (self.wt, "lanemcp")):
+            [row] = [r for r in rows if r["what"] == str(folder / self.REL)]
+            self.assertIn(f"mcp.{name}", row["detail"])
+            self.assertIn("mcp.servers", row["detail"])
+            self.assertIn("lane-control project refresh {root}", row["fix"])
+            self.assertIn("opencode mcp list", row["fix"])
+        self.assertEqual({f: (f / self.REL).read_text() for f in old}, old)
+        self.assertEqual({f: X.record_file(f).read_text() for f in old}, records)
+
+    def test_the_next_refresh_rewrites_a_1x_file(self):
+        self.both()
+        for f in (self.repo, self.wt):
+            self.as_1x(f)
+        lines, problems = self.coordinator()
+        self.assertEqual(problems, [])
+        self.assertIn(f"{self.repo / self.REL}: wrote", lines)
+        [(wt, rec)] = X.recorded_worktrees(self.repo)  # refresh's own loop over the lanes' worktrees
+        lines, problems = X.apply_folder(wt, X.prepare_entries(X.effective(self.store), rec["scopes"]),
+                                         rec["scopes"], project=self.repo)
+        self.assertEqual(problems, [])
+        self.assertEqual(list(self.servers(self.repo)), ["servers"])
+        self.assertEqual(list(self.servers(self.wt)), ["servers"])
+        self.assertEqual(self.flagged(), [])
+        self.clean(self.wt)
+
+    def test_a_1x_file_changed_since_lane_control_wrote_it_is_flagged_for_the_owner(self):
+        self.both()
+        self.as_1x(self.wt)
+        f = self.wt / self.REL
+        f.write_text(f.read_text().replace('"srv"', '"mine"'))
+        [row] = self.flagged()
+        self.assertEqual(row["state"], "changed")
+        self.assertIn("mcp.lanemcp", row["detail"])
+        self.assertIn("by hand", row["fix"])
+
+    def test_only_files_lane_control_wrote_are_looked_at(self):
+        (self.wt / ".opencode").mkdir()
+        (self.wt / self.REL).write_text(json.dumps({"mcp": {"mine": {"type": "local", "command": ["x"]}}}))
+        self.assertEqual(self.flagged(), [])
+
+    def test_what_counts_as_the_1x_layout(self):
+        server = {"type": "local", "command": ["x"]}
+        for mcp, names in (({"a": server, "b": {"enabled": False}}, ["a", "b"]),
+                           ({"servers": server, "timeout": server}, ["servers", "timeout"]),  # 1.x, so named
+                           ({"servers": {"type": server}, "timeout": {"startup": 1000}}, []),
+                           ({}, [])):
+            self.assertEqual(X.old_mcp_names(json.dumps({"mcp": mcp})), names, mcp)
+        for text in ("", "not json", "[]", '{"mcp": []}', "{}", None):
+            self.assertEqual(X.old_mcp_names(text), [], text)
+
+    def test_the_help_says_to_look_with_opencode_mcp_list(self):
+        self.assertIn("opencode mcp list", LE.__doc__)
+
+
 class PersonaTests(Scratch):
     def test_custom_personas_render_with_additions_and_the_coordinator_is_told(self):
         prompt = self.owner / "migrations.md"
@@ -877,6 +984,34 @@ class RefreshTests(unittest.TestCase):
         r = self.e.run(str(self.repo), "--refresh", adapt=True)
         self.assertEqual(r.returncode, 1, r.stdout)  # what it could not do makes refresh fail, after the rest
         self.assertIn("extras: failed", r.stdout)
+
+    def test_check_flags_a_1x_opencode_file_and_refresh_rewrites_it(self):
+        """lc-wcfm: a machine set up before is fixed by its next refresh; check names it until then."""
+        self.add("--mcp", "coordmcp", "--for", "coordinator", "--", "sh")
+        r = self.e.run(str(self.repo), "--refresh", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        f = self.repo / ".opencode" / "opencode.json"
+        cfg = json.loads(f.read_text())
+        f.write_text(X.json_text({**cfg, "mcp": cfg["mcp"]["servers"]}))  # as lane-control wrote it before
+        rec = json.loads(X.record_file(self.repo).read_text())
+        rec["files"][".opencode/opencode.json"] = X.digest(f.read_text())
+        X.record_file(self.repo).write_text(json.dumps(rec))
+        r = self.e.run("--check", str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("check extra opencode-mcp: not applied", r.stdout)
+        self.assertIn("mcp.coordmcp", r.stdout)
+        self.assertIn("opencode mcp list", r.stdout)
+        lc = load("lc_lane_control_ext_t", LC)
+        out = {"extras": {}, "todo": []}
+        lc.extras(str(self.repo), out)  # doctor's part
+        self.assertTrue(any("extra opencode-mcp not applied" in t and f"refresh {self.repo}" in t for t in out["todo"]),
+                        out["todo"])
+        r = self.e.run(str(self.repo), "--refresh", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(list(json.loads(f.read_text())["mcp"]), ["servers"])
+        r = self.e.run("--check", str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertNotIn("opencode-mcp", r.stdout)
 
     def test_no_extras_changes_nothing_for_an_existing_project(self):
         exclude = self.repo / ".git" / "info" / "exclude"

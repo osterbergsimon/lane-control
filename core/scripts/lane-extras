@@ -42,7 +42,12 @@ MCP command or argument, a prompt file, a hook script) must be an absolute path 
 --allow-repo-path is given; it is pinned by its hash (a git hook by its commit and hash, fetched at add). The same id again replaces the extra (and accepts a changed
 file). A project's extras add to the machine's. After a change, run `lane-control project refresh <project>`: it
 gives the coordinator its extras, renders the personas, and applies every worktree lane prepare wrote in again (a
-removed extra is taken out there too)."""
+removed extra is taken out there too).
+
+OpenCode's MCP servers go under mcp.servers in <folder>/.opencode/opencode.json. A file lane-control wrote in the 1.x
+layout (mcp.<name>) is rewritten by refresh, and project check and doctor flag it until then. After setup, and after an
+OpenCode upgrade, run `opencode mcp list` in the folder and see each server connected (right after OpenCode's server
+starts, the first run may say "No MCP servers configured": run it again)."""
 import argparse
 import importlib.machinery
 import re

@@ -309,7 +309,7 @@ def cmd_doctor(a) -> int:
         rows = d["extras"].get(p["root"]) or []
         if rows:
             for s in X.SCOPES:
-                ids = [r["id"] for r in rows if s in r["for"] and r["id"] != "coordinator"]
+                ids = [r["id"] for r in rows if s in r["for"] and r["id"] != "coordinator" and not r.get("folder")]
                 print(f"  extras for {s}: {', '.join(ids) or 'none'}")
             hooks = [f"{ev} {', '.join(r['id'] for r in rows if r.get('event') == ev)}" for ev in X.EVENTS
                      if any(r.get("event") == ev for r in rows)]
