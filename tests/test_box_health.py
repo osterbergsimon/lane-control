@@ -383,6 +383,17 @@ class DoctorTests(Env):
         d = json.loads(self.doctor("--json")[0].stdout)
         self.assertEqual(d["tunnels"][0]["state"], "ok")
 
+    def test_the_automation_check_does_not_depend_on_the_temp_dirs_name(self):
+        # the lines are picked by "(a1)"/"(a2)"; picking by "a1"/"a2" failed whenever mkdtemp's random name held them
+        with tempfile.TemporaryDirectory() as t:
+            odd = Path(t) / "a1a2"
+            odd.mkdir()
+            r = subprocess.run([sys.executable, "-m", "unittest", "test_box_health.DoctorTests."
+                                "test_automations_naming_an_old_or_flat_path_are_named_and_nothing_is_edited"],
+                               cwd=Path(__file__).resolve().parent, env={**os.environ, "TMPDIR": str(odd)},
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+
     def test_automations_naming_an_old_or_flat_path_are_named_and_nothing_is_edited(self):
         self.ostate.write_text(json.dumps({"automations": [
             {"id": "a1", "name": "night manager", "prompt": f"Follow {self.root}/current/core/README.md",
@@ -392,9 +403,9 @@ class DoctorTests(Env):
             {"id": "a3", "name": "fine", "prompt": "nothing", "precheck": {"command": "true"}}]}))
         r, todo = self.doctor()
         self.assertEqual(r.returncode, 1, r.stdout)
-        a1 = [t for t in todo if "a1" in t]
+        a1 = [t for t in todo if "(a1)" in t]  # not "a1": the temp dir's random name can hold it (lc-at19, CI)
         self.assertTrue(a1 and "flat copy" in a1[0] and "machine-setup" in a1[0], todo)
-        a2 = [t for t in todo if "a2" in t]
+        a2 = [t for t in todo if "(a2)" in t]
         self.assertTrue(a2 and "itself, not current" in a2[0] and "orca-ide automations edit a2" in a2[0], todo)
         self.assertFalse(any("(a3)" in t for t in todo))
         calls = [json.loads(x) for x in self.olog.read_text().splitlines()]
