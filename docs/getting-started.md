@@ -501,6 +501,10 @@ all). A secret is never stored: name it with `--env` and keep its value in the a
 theirs when the coordinator starts them; `lane-control project check` says what is missing or changed. More: [how the
 parts fit](how-it-fits.md#extras).
 
+With OpenCode, after setup and after every OpenCode upgrade, run `opencode mcp list` in the checkout (or a lane's
+worktree) and see each MCP server connected. Right after OpenCode's server starts, the first run may say "No MCP
+servers configured": run it again.
+
 Hooks are your own scripts that lane-control runs at a moment of a lane's life, not an agent's extras:
 
 ```sh

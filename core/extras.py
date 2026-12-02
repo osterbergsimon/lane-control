@@ -1092,7 +1092,7 @@ def claude_mcp(e: dict) -> dict:
 
 def opencode_mcp(e: dict) -> dict:
     cmd = [REF.sub(lambda m: "{env:%s}" % m[1], a) for a in [e["command"], *e.get("args", [])]]
-    return {"type": "local", "command": cmd, "enabled": True,
+    return {"type": "local", "command": cmd,
             **({"environment": {n: "{env:%s}" % n for n in e["env"]}} if e.get("env") else {})}
 
 
@@ -1112,16 +1112,31 @@ def json_text(data: dict) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
+OPENCODE_CONFIG = ".opencode/opencode.json"
+
+
+def old_mcp_names(content) -> list:
+    """The MCP servers an OpenCode config's text holds in the 1.x layout, mcp.<name> instead of OpenCode 2's
+    mcp.servers.<name>; [] for none, or for what is not such a text. `servers` and `timeout` are 2.x's own keys under
+    `mcp`: either with a `type` string of its own is a 1.x server of that name."""
+    try:
+        items = json.loads(content)["mcp"].items()
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return []
+    return sorted(n for n, v in items
+                  if isinstance(v, dict) and (n not in ("servers", "timeout") or isinstance(v.get("type"), str)))
+
+
 def opencode_files(kinds: dict) -> dict:
     files = {}
     cfg = {}
-    if kinds["mcp"]:
-        cfg["mcp"] = {e["name"]: opencode_mcp(e) for e in kinds["mcp"]}
+    if kinds["mcp"]:  # OpenCode 2's layout, as `opencode mcp add` writes it (lc-wcfm)
+        cfg["mcp"] = {"servers": {e["name"]: opencode_mcp(e) for e in kinds["mcp"]}}
     plugins = [f"{e['source']}@{e['pin']}" for e in kinds["plugin"] if e["harness"] == "opencode"]
     if plugins:
         cfg["plugin"] = plugins
     if cfg:
-        files[".opencode/opencode.json"] = json_text({"$schema": "https://opencode.ai/config.json", **cfg})
+        files[OPENCODE_CONFIG] = json_text({"$schema": "https://opencode.ai/config.json", **cfg})
     for e in kinds["skill"]:
         files[f".opencode/skills/{e['name']}"] = skill_dir(e)
     return files
@@ -1578,9 +1593,44 @@ def check_entry(e: dict) -> tuple:
     return "ok", f"installed at {e['pin']}"
 
 
+def old_layout_rows(repo: Path) -> list:
+    """A row for each OpenCode config lane-control wrote for the project (the main checkout's, each prepared
+    worktree's) that still holds MCP servers in the 1.x layout. Read only."""
+    rows = []
+    for f in sorted(records_dir().glob("*.json")) if records_dir().is_dir() else []:
+        try:
+            rec = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or rec.get("project") != str(Path(repo).resolve()):
+            continue
+        folder = Path(rec.get("folder", ""))
+        if not folder.is_dir() or rec.get("identity") != identity(folder) or unsafe(folder, OPENCODE_CONFIG):
+            continue
+        marks = {rec[k].get(OPENCODE_CONFIG) for k in ("files", "pending") if isinstance(rec.get(k), dict)} - {None}
+        now = current(folder, OPENCODE_CONFIG)
+        names = old_mcp_names(now) if marks else []
+        if not names:
+            continue
+        ours = mark(now) in marks
+        fix = "lane-control project refresh {root}"
+        if not ours:
+            fix = f"move them under mcp.servers by hand, or delete the file and run {fix}"
+        rows.append({"id": "opencode-mcp", "origin": "project", "for": rec.get("scopes") or [], "folder": str(folder),
+                     "state": "not applied" if ours else "changed", "what": str(folder / OPENCODE_CONFIG),
+                     "detail": f"{folder / OPENCODE_CONFIG} has MCP servers in the 1.x layout "
+                               f"({', '.join('mcp.' + n for n in names)}); OpenCode 2.2.1 still reads it (deprecated "
+                               "layout); " + ("refresh moves it to mcp.servers" if ours else
+                                              "it changed since lane-control wrote it"),
+                     "fix": f"{fix}; then `opencode mcp list` in that folder shows each server connected"})
+    return rows
+
+
 def check(store: "Path | None", folder: "Path | None" = None) -> list:
     """Every extra of a project (or the machine, store None), with its roles and state; and, with the main checkout,
-    whether the coordinator has what refresh would give it. [{id, origin, for, state, detail, what}]."""
+    whether the coordinator has what refresh would give it, and any file lane-control wrote in OpenCode's 1.x MCP
+    layout (old_layout_rows; such a row names its folder; none for a file the coordinator row already names).
+    [{id, origin, for, state, detail, what}]."""
     rows = []
     entries = effective(store)
     for e in entries:
@@ -1602,6 +1652,9 @@ def check(store: "Path | None", folder: "Path | None" = None) -> list:
         elif lines or more:
             rows.append({"id": "coordinator", "origin": "project", "for": ["coordinator"], "state": "not applied",
                          "detail": "; ".join(lines + more), "what": str(folder)})
+        named = any(r["id"] == "coordinator" and OPENCODE_CONFIG in r["detail"] for r in rows)
+        rows += [r for r in old_layout_rows(folder)  # one row a file: the coordinator's may name the main checkout's
+                 if not (named and r["folder"] == str(Path(folder).resolve()))]
     return rows
 
 
