@@ -5,9 +5,11 @@ import testhome  # noqa: I001  first: temp HOME and XDG_*, and the watch on the 
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -122,6 +124,150 @@ class Fixture(unittest.TestCase):
                               capture_output=True, text=True, timeout=120)
 
 
+# a file that says it started (its own pid in HOME's stand-in, by name) and then waits; NAME is replaced
+HOLD = """import testhome  # noqa
+import os, time, unittest
+from pathlib import Path
+
+
+class T(unittest.TestCase):
+    def test_hold(self):
+        Path(testhome.ORIGINAL_ENV["HOME"], "started-NAME").write_text(str(os.getpid()))
+        time.sleep(120)
+"""
+# passes at once, leaving a child that holds the output pipe (stdout inherited) for a long time
+LEFTOVER = """import testhome  # noqa
+import subprocess, unittest
+from pathlib import Path
+
+
+class T(unittest.TestCase):
+    def test_leaves_a_child(self):
+        p = subprocess.Popen(["sleep", "60"])
+        Path(testhome.ORIGINAL_ENV["HOME"], "leftover").write_text(str(p.pid))
+"""
+# a stub in its own session that holds the pipe and outlives a group kill, then the file hangs
+STUB = """import testhome  # noqa
+import subprocess, time, unittest
+from pathlib import Path
+
+
+class T(unittest.TestCase):
+    def test_hangs_beside_a_stub(self):
+        p = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        Path(testhome.ORIGINAL_ENV["HOME"], "stub").write_text(str(p.pid))
+        time.sleep(120)
+"""
+
+
+def alive(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+class InterruptTests(Fixture):
+    def start(self, *args):
+        self.make(test_a=HOLD.replace("NAME", "a"), test_b=HOLD.replace("NAME", "b"))
+        env = dict(os.environ, HOME=str(self.top / "real"), PYTHONDONTWRITEBYTECODE="1")
+        for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CI"):
+            env.pop(k, None)
+        env["LANE_TEST_WATCH_HOMES"] = str(self.top / "real")
+        proc = subprocess.Popen([sys.executable, str(self.top / "tests" / "run.py"), "-j", "2", *args], cwd=self.top,
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        marks = [self.top / "real" / f"started-{n}" for n in "ab"]
+        deadline = time.monotonic() + 60
+        while not all(m.is_file() and m.read_text() for m in marks):
+            self.assertLess(time.monotonic(), deadline, "the files did not start")
+            time.sleep(0.1)
+        pids = [int(m.read_text()) for m in marks]
+        self.addCleanup(lambda: [os.kill(p, signal.SIGKILL) for p in pids if alive(p)])
+        return proc, pids
+
+    def interrupt(self, sig, code):
+        proc, pids = self.start()
+        t = time.monotonic()
+        os.kill(proc.pid, sig)
+        out = proc.communicate(timeout=30)[0]
+        self.assertLess(time.monotonic() - t, 15, "the run waited for its files")
+        self.assertEqual(proc.returncode, code, out)
+        self.assertIn("run.py: interrupted", out)
+        self.assertNotIn("ok  ", out)  # a killed file is not reported as a pass
+        deadline = time.monotonic() + 5
+        while any(alive(p) for p in pids) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual([p for p in pids if alive(p)], [], "a file's process is still running")
+
+    def test_sigint_kills_every_running_file_and_returns_at_once(self):
+        self.interrupt(signal.SIGINT, 130)
+
+    def test_sigint_also_when_the_run_was_started_with_it_ignored(self):  # a background job, lane-heavy, a CI step
+        self.make(test_a=HOLD.replace("NAME", "a"), test_b=HOLD.replace("NAME", "b"))
+        top = self.top
+        code = ("import signal, subprocess, sys; signal.signal(signal.SIGINT, signal.SIG_IGN); "
+                "sys.exit(subprocess.call([sys.executable, sys.argv[1], '-j', '2']))")
+        env = dict(os.environ, HOME=str(top / "real"), LANE_TEST_WATCH_HOMES=str(top / "real"))
+        for k in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "CI"):
+            env.pop(k, None)
+        # the launcher ignores SIGINT, so the runner it starts inherits that
+        proc = subprocess.Popen([sys.executable, "-c", code, str(top / "tests" / "run.py")], cwd=top, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        self.addCleanup(lambda: proc.poll() is None and os.killpg(proc.pid, signal.SIGKILL))
+        marks = [top / "real" / f"started-{n}" for n in "ab"]
+        deadline = time.monotonic() + 60
+        while not all(m.is_file() and m.read_text() for m in marks):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.1)
+        pids = [int(m.read_text()) for m in marks]
+        self.addCleanup(lambda: [os.kill(p, signal.SIGKILL) for p in pids if alive(p)])
+        t = time.monotonic()
+        os.killpg(proc.pid, signal.SIGINT)  # what Ctrl-C does: the launcher and the runner both get it
+        out = proc.communicate(timeout=30)[0]
+        self.assertLess(time.monotonic() - t, 15)
+        self.assertEqual(proc.returncode, 130, out)
+        deadline = time.monotonic() + 5
+        while any(alive(p) for p in pids) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual([p for p in pids if alive(p)], [])
+
+    def test_sigterm_does_the_same(self):
+        self.interrupt(signal.SIGTERM, 143)
+
+    def test_sighup_does_the_same(self):  # the terminal closing
+        self.interrupt(signal.SIGHUP, 129)
+
+
+class FileEndTests(Fixture):
+    def test_a_file_that_passes_and_leaves_a_child_is_judged_by_its_exit(self):
+        self.make(test_left=LEFTOVER)
+        t = time.monotonic()
+        r = self.run_it("--timeout", "20")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertLess(time.monotonic() - t, 15, "waited for the child holding the output")
+        self.assertRegex(r.stdout, r"ok .*test_left\.py")
+        pid = int((self.top / "real" / "leftover").read_text())
+        deadline = time.monotonic() + 5
+        while alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertFalse(alive(pid), "the file's leftover child keeps running")
+
+    def test_a_timeout_returns_even_when_a_stub_in_another_session_holds_the_output(self):
+        self.make(test_stub=STUB)
+        t = time.monotonic()
+        try:
+            r = self.run_it("--timeout", "2")
+        finally:
+            stub = self.top / "real" / "stub"
+            if stub.is_file() and alive(int(stub.read_text())):
+                os.kill(int(stub.read_text()), signal.SIGKILL)
+        self.assertLess(time.monotonic() - t, 30, "waited for the stub")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertRegex(r.stdout, r"FAIL .*test_stub\.py .*timed out")
+        self.assertEqual(r.stdout.splitlines()[-1], "FAILED (test_stub.py)")
+
+
 class RunnerTests(Fixture):
     def test_a_clean_run_is_one_line_per_file_and_exits_0(self):
         self.make(test_one=PASS, test_two=SKIP)
@@ -137,6 +283,20 @@ class RunnerTests(Fixture):
     def test_the_guard_file_is_not_in_the_default_list(self):
         self.make(test_one=PASS)
         self.assertEqual(run.all_files(self.top / "tests"), ["test_one.py"])
+        self.assertNotIn("test_zz_real_home.py", self.run_it().stdout)
+
+    def test_every_file_serial_discover_finds_is_found(self):  # discover's pattern is test*.py, not test_*.py
+        self.make(test_one=PASS, testnounderscore=PASS)
+        self.assertEqual(run.all_files(self.top / "tests"), ["test_one.py", "testnounderscore.py"])
+        r = self.run_it()
+        self.assertRegex(r.stdout, r"ok .*testnounderscore\.py")
+        self.assertIn("2/2 files ok", r.stdout)
+        self.assertEqual(run.pick_files(["testnounderscore"], self.top / "tests"), ["testnounderscore.py"])
+        with self.assertRaises(SystemExit):  # testhome.py is the helper, not a test file
+            run.pick_files(["testhome"], self.top / "tests")
+
+    def test_the_guard_file_is_still_left_out(self):
+        self.make(test_one=PASS)
         self.assertNotIn("test_zz_real_home.py", self.run_it().stdout)
 
     def test_a_failing_file_fails_the_run_and_shows_only_its_tail(self):

@@ -13,7 +13,7 @@ setup, notes, adapter, docs, scripts, personas, skills, templates). `scripts/orc
   cpu count, at most 8), one line per file and the tail of a failing one, exit 1 on any failure; `--files test_a
   test_b` runs only those; `--log-dir DIR` keeps each file's whole output. The serial `python3 -m unittest discover -s
   tests` runs the same tests and is the reference (the runner must agree with it). While you work, run the files you
-  touch; the whole suite must pass before you report, after the last merge of main.
+  touch; the whole suite must pass before your first report, after the last merge of main (a review-fix round is below).
 - A review-fix round runs only the test files the fix touches and `tests/test_content.py`
   (`python3 tests/run.py --files test_x test_content`); CI on the PR runs everything and is the full gate before merge.
 - The real-home guard (`tests/testhome.py`, below) runs once around a `tests/run.py` run, and in the serial run as

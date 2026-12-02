@@ -3629,6 +3629,7 @@ class ParallelRunnerTextTests(unittest.TestCase):
         for needle in ("only the test files the fix touches", "tests/test_content.py", "CI on the PR runs everything",
                        "full gate before merge"):
             self.assertIn(needle, fix, needle)
+        self.assertIn("before your first report", t)
 
     def test_the_lane_brief_and_the_coordinator_let_a_fix_round_run_the_touched_files(self):
         brief = flat(NATIVE_BRIEF)

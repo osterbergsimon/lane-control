@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The parallel test runner (lc-at19): each tests/test_*.py file in its own process, N at a time.
+"""The parallel test runner (lc-at19): each tests/test*.py file (discover's pattern; testhome.py is the helper) in its own
+process, N at a time.
 
     python3 tests/run.py                     every file, -j from the cpu count (at most 8)
     python3 tests/run.py -j 4                four at a time; -j 1 is one file after another, still one process each
@@ -14,6 +15,10 @@ only (`--tail N`, default 40; `--log-dir` keeps the rest). The exit code is 1 wh
 no tests, or when the real-home guard fails; 2 for a bad argument. The last line is `OK (N files, M tests passed)` or
 `FAILED (what failed)`, the kind of line `away-merge --local-suite-ok` wants at the end of a log. The slowest files start first, so the run ends
 about when the longest one does.
+
+Ctrl-C, SIGTERM and SIGHUP kill every running file (each is in its own session, so the terminal's signal does not reach
+it) and return at once with 130, 143 or 129. A file is judged by its process ending, not by its output pipe: a child it
+leaves is killed with it, and a timeout never waits for a stub in another session.
 
 A file runs as `python3 -m unittest discover -s tests -p <file>`: the same loading as the serial
 `python3 -m unittest discover -s tests`, one file at a time. Serial stays the way to run a single file by hand
@@ -39,12 +44,14 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
+HELPER = "testhome.py"  # matches discover's pattern, holds no tests
 GUARD_FILE = "test_zz_real_home.py"  # replaced by this runner's own check; see the docstring
 SERIAL: tuple = ()  # files that must not share the machine with another file, with the reason beside each name
 # Files that took the longest in measured runs, started first. A file not named here goes by its size: the bigger
@@ -59,6 +66,8 @@ DEFAULT_TAIL = 40
 DEFAULT_TIMEOUT = 1800  # seconds a single file may take before it counts as failed
 CHILD_MARK = "LANE_TEST_GUARD_BY_RUNNER"  # read and removed by testhome.py
 LIVE: set = set()  # the files' processes now running, for an interrupt
+STOP = threading.Event()  # set on an interrupt: no file starts or reports after it
+DRAIN = 10  # seconds to wait for a killed file's process to be gone
 
 
 def default_jobs() -> int:
@@ -66,7 +75,8 @@ def default_jobs() -> int:
 
 
 def all_files(tests: Path = TESTS) -> list:
-    return sorted(p.name for p in tests.glob("test_*.py") if p.name != GUARD_FILE)
+    """What `unittest discover -s tests` finds (its pattern is test*.py), minus testhome.py (the helper) and the guard."""
+    return sorted(p.name for p in tests.glob("test*.py") if p.name not in (GUARD_FILE, HELPER))
 
 
 def pick_files(names, tests: Path = TESTS) -> list:
@@ -76,7 +86,7 @@ def pick_files(names, tests: Path = TESTS) -> list:
         name = Path(n).name
         if not name.endswith(".py"):
             name += ".py"
-        if not (name.startswith("test_") and (tests / name).is_file()):
+        if not (name.startswith("test") and name != HELPER and (tests / name).is_file()):
             bad.append(n)
         elif name not in out:
             out.append(name)
@@ -121,23 +131,36 @@ def count_tests(output: str):
 
 
 def run_file(name: str, tests: Path, timeout: float, log_dir=None) -> Result:
+    """One file in its own process and session. The output goes to a temp file, not a pipe: the file is judged by its
+    process ending, never by who else still holds its output (a child it left, a stub in another session)."""
     res = Result(name)
     # the environment the run started with (testhome reads HOME); unbuffered, so a file's print and unittest's report
-    # reach the pipe in the order they happened and the tail ends with the report
+    # reach the output in the order they happened and the tail ends with the report
     env = dict(testhome.ORIGINAL_ENV, PYTHONUNBUFFERED="1", **{CHILD_MARK: "1"})
     start = time.monotonic()
-    proc = subprocess.Popen([sys.executable, "-m", "unittest", "discover", "-s", str(tests), "-p", name],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
-                            text=True, errors="replace", start_new_session=True)
-    LIVE.add(proc)
-    try:
-        res.output, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        res.timed_out = True
-        kill_group(proc)
-        res.output = (proc.communicate()[0] or "") + f"\nrun.py: {name} still running after {timeout:g}s: killed\n"
-    finally:
-        LIVE.discard(proc)
+    with tempfile.TemporaryFile("w+b") as sink:
+        proc = subprocess.Popen([sys.executable, "-m", "unittest", "discover", "-s", str(tests), "-p", name],
+                                stdout=sink, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
+                                start_new_session=True)
+        LIVE.add(proc)
+        try:
+            if STOP.is_set():  # an interrupt came between the file's turn and its start
+                kill_group(proc)
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            res.timed_out = True
+            kill_group(proc)
+            try:
+                proc.wait(timeout=DRAIN)
+            except subprocess.TimeoutExpired:  # not reachable: SIGKILL; never block the run on it
+                pass
+        finally:
+            LIVE.discard(proc)
+        kill_group(proc)  # what the file left running in its session goes with it, as an end of the serial run would
+        sink.seek(0)
+        res.output = sink.read().decode(errors="replace")
+    if res.timed_out:
+        res.output += f"\nrun.py: {name} still running after {timeout:g}s: killed\n"
     res.seconds = time.monotonic() - start
     res.code = proc.returncode
     res.tests, res.skipped = count_tests(res.output)
@@ -153,7 +176,22 @@ def kill_group(proc):
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
-        proc.kill()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+class Interrupted(BaseException):
+    """SIGTERM or SIGHUP (the terminal closing) reaching the runner: handled as Ctrl-C is, with the signal's exit code."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _raise_interrupted(signum, frame):
+    raise Interrupted(128 + signum)
 
 
 def line_for(res: Result) -> str:
@@ -194,6 +232,8 @@ def run(files, jobs: int, tests: Path = TESTS, tail: int = DEFAULT_TAIL, timeout
     def one(name):
         res = run_file(name, tests, timeout, log_dir)
         with lock:
+            if STOP.is_set():  # killed by an interrupt: not a result
+                return res
             results.append(res)
             print(line_for(res), file=out, flush=True)
             if not res.ok:
@@ -205,16 +245,31 @@ def run(files, jobs: int, tests: Path = TESTS, tail: int = DEFAULT_TAIL, timeout
     start = time.monotonic()
     print(f"run.py: {len(files)} files, {jobs} at a time" + (f", {len(serial)} alone at the end" if serial else ""),
           file=out, flush=True)
+    STOP.clear()
+    old = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            old[sig] = signal.signal(sig, _raise_interrupted)
+        # a run started in the background (`&`, lane-heavy, a CI step) inherits SIGINT ignored: Ctrl-C must still stop it
+        old[signal.SIGINT] = signal.signal(signal.SIGINT, signal.default_int_handler)
+    pool = ThreadPoolExecutor(max_workers=jobs)
     try:
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            list(pool.map(one, parallel))
+        list(pool.map(one, parallel))
         for name in serial:
             one(name)
-    except KeyboardInterrupt:
-        for proc in list(LIVE):
+        pool.shutdown()
+    except (KeyboardInterrupt, Interrupted) as e:
+        STOP.set()
+        for proc in list(LIVE):  # before anything waits for the pool: its threads end when their files are killed
+            kill_group(proc)
+        pool.shutdown(wait=False, cancel_futures=True)
+        for proc in list(LIVE):  # a file started between the two
             kill_group(proc)
         print("run.py: interrupted", file=out, flush=True)
-        return 130
+        return e.code if isinstance(e, Interrupted) else 130
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
     wall = time.monotonic() - start
     bad = [r for r in results if not r.ok]
     total = sum(r.tests or 0 for r in results)
