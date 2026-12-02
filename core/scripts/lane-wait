@@ -14,8 +14,13 @@ The first line is `lane-wait: <verdict>`, the second says why, then the evidence
               newest file change in the worktree or in the lane's agent scratch is younger than --idle-min
   waiting-ci  nothing moves locally, and the PR's checks are pending
   stalled     nothing moves, no check is pending, and the newest change is older than --idle-min (default 15)
-  done        the worker reported or was released (Orca's worker-list): nothing to wait for
-Exit: 0 working, waiting-ci or done; 3 stalled; 2 bad input (stderr says what).
+  queued      nothing else moves, and a lane-heavy of the worktree is waiting for a slot (no job child under it)
+  done        the worker reported (a finished state) or its terminal was released (Orca's worker-list)
+A worker whose agent exited without reporting (liveness exited, state unfinished), and a worktree that is gone under an
+unfinished worker, are stalled whatever else moves: nobody will report. When gh or the checks cannot be read, the
+reason says "checks could not be read", not that no check is pending.
+Exit: 0 working, queued, waiting-ci or done; 3 stalled; 2 it could not look or bad input (stderr says why). It refuses
+/, $HOME and anything above $HOME as the target.
 
 Evidence: the worker (`orca-ide orchestration worker-list --json`: a dispatch id gives the worktree, a worktree path
 gives its workers); the processes whose cwd is in the worktree (pid, name, age, cpu moving or idle: at least 2% of one
@@ -44,8 +49,12 @@ import machineconf  # noqa: E402
 import prlookup  # noqa: E402
 
 DONE_STATES = {"succeeded", "failed", "cancelled", "canceled", "completed", "abandoned", "stopped", "released"}
+SHELLS = {"bash", "sh", "dash"}  # comm of a script run by its #! line; lane-heavy is a bash script
+HEAVY = "lane-heavy"
+POLL_CHILDREN = {"sleep", "flock"}  # what lane-heavy's wait loop starts; any other child is its job
 SKIP_DIRS = {".git", "node_modules"}
 SCAN_CAP = 200_000  # files looked at per tree; a bigger tree says so
+FUTURE_SLACK = 5  # seconds a file's mtime may be ahead of the clock (a coarse or lagging filesystem)
 CPU_SHARE = 0.02  # of one core, over the sample, for "moving": an idle node process ticks now and then
 
 
@@ -99,8 +108,13 @@ def row_path(w: dict) -> str:
 
 
 def is_done(w: dict) -> bool:
-    return (str(w.get("state") or "").lower() in DONE_STATES or w.get("terminalState") == "released"
-            or w.get("liveness") == "exited")
+    """A finished state or a released terminal. An exited agent with an unfinished state is not done: it died without
+    reporting."""
+    return str(w.get("state") or "").lower() in DONE_STATES or w.get("terminalState") == "released"
+
+
+def exited_unfinished(w: "dict | None") -> bool:
+    return bool(w) and w.get("liveness") == "exited" and not is_done(w)
 
 
 def describe(w: dict) -> str:
@@ -136,8 +150,38 @@ def ancestors() -> set:
     return seen
 
 
+def is_heavy(pid, name: str) -> bool:
+    """A shell running a script named lane-heavy: argv[1]'s basename, compared and never printed."""
+    if name not in SHELLS:
+        return False
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    return len(argv) > 1 and os.path.basename(argv[1].decode(errors="replace")) == HEAVY
+
+
+def child_names(pid: int) -> list:
+    """comm of every process whose parent is pid (any cwd)."""
+    out = []
+    for p in Path("/proc").iterdir():
+        if p.name.isdigit():
+            st = _stat(p.name)
+            if st and st[1] not in ("Z", "X") and st[2] == pid:
+                out.append(st[0])
+    return out
+
+
+def queued_heavy(procs: dict) -> "int | None":
+    """The pid of a lane-heavy among procs that has no job under it (only its poll's sleep), or None."""
+    for pid, (name, _, _, heavy) in procs.items():
+        if heavy and all(c in POLL_CHILDREN for c in child_names(pid)):
+            return pid
+    return None
+
+
 def procs_in(wt: str) -> dict:
-    """{pid: (name, ticks, starttime)} of this machine's live processes whose cwd is wt or below it."""
+    """{pid: (name, ticks, starttime, is a lane-heavy)} of this machine's live processes whose cwd is wt or below it."""
     skip, out = ancestors(), {}
     for p in Path("/proc").iterdir():
         if not p.name.isdigit() or int(p.name) in skip:
@@ -150,12 +194,13 @@ def procs_in(wt: str) -> dict:
             continue
         st = _stat(p.name)
         if st and st[1] not in ("Z", "X"):
-            out[int(p.name)] = (st[0], st[3], st[4])
+            out[int(p.name)] = (st[0], st[3], st[4], is_heavy(p.name, st[0]))
     return out
 
 
-def sample_procs(wt: str, wait: float) -> list:
-    """[(pid, name, age s, moved ticks or None, cpu moving)] over two samples `wait` seconds apart."""
+def sample_procs(wt: str, wait: float) -> "tuple[list, int | None]":
+    """([(pid, name, age s, moved ticks or None, cpu moving)] over two samples `wait` seconds apart, the pid of a
+    queued lane-heavy or None)."""
     first = procs_in(wt)
     t0 = time.monotonic()
     if first and wait > 0:
@@ -167,19 +212,21 @@ def sample_procs(wt: str, wait: float) -> list:
     except (OSError, ValueError, IndexError):
         up = 0.0
     out = []
-    for pid, (name, ticks, start) in sorted(procs_in(wt).items()):
+    now_procs = procs_in(wt)
+    for pid, (name, ticks, start, _) in sorted(now_procs.items()):
         before = first.get(pid)
         moved = ticks - before[1] if before and before[2] == start else None
         moving = moved is not None and moved >= max(1, round(CPU_SHARE * hz * elapsed))
         out.append((pid, name, max(0.0, up - start / hz), moved, moving))
-    return out
+    return out, queued_heavy(now_procs)
 
 
 # -- files
 
-def newest(top: Path, skip_dirs=SKIP_DIRS) -> "tuple[float, str, int, bool] | None":
+def newest(top: Path, skip_dirs=SKIP_DIRS, limit: "float | None" = None) -> "tuple[float, str, int, bool] | None":
     """(mtime, name relative to top, size, capped) of the newest file under top; names only, never contents."""
     best, seen = None, 0
+    limit = time.time() + FUTURE_SLACK if limit is None else limit  # a file dated ahead of now says nothing
     for dirpath, dirs, files in os.walk(top):  # symlinks are not followed
         dirs[:] = [d for d in dirs if d not in skip_dirs]
         for n in files:
@@ -191,7 +238,7 @@ def newest(top: Path, skip_dirs=SKIP_DIRS) -> "tuple[float, str, int, bool] | No
                 st = os.lstat(full)
             except OSError:
                 continue
-            if best is None or st.st_mtime > best[0]:
+            if st.st_mtime <= limit and (best is None or st.st_mtime > best[0]):
                 best = (st.st_mtime, os.path.relpath(full, top), st.st_size)
     return (*best, False) if best else None
 
@@ -207,7 +254,7 @@ def git_dir_files(wt: str) -> "tuple[float, str, int] | None":
             st = os.stat(os.path.join(r.stdout.strip(), n))
         except OSError:
             continue
-        if best is None or st.st_mtime > best[0]:
+        if st.st_mtime <= time.time() + FUTURE_SLACK and (best is None or st.st_mtime > best[0]):
             best = (st.st_mtime, f".git/{n}", st.st_size)
     return best
 
@@ -238,38 +285,38 @@ def run_gh(wt: str, *args) -> "subprocess.CompletedProcess":
     return subprocess.run(["gh", *args], cwd=wt, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
 
 
-def pr_line(wt: str) -> "tuple[str, int]":
-    """(the PR line, number of pending checks)."""
+def pr_line(wt: str) -> "tuple[str, int, bool]":
+    """(the PR line, number of pending checks, whether the checks could be read: False says nothing about CI)."""
     if shutil.which("gh") is None:
-        return "PR: could not check (gh is not installed or not on the PATH)", 0
+        return "PR: could not check (gh is not installed or not on the PATH)", 0, False
     branch = prlookup._git(wt, "symbolic-ref", "--short", "-q", "HEAD")
     branch = branch.stdout.strip() if branch and branch.returncode == 0 else ""
     if not branch:
-        return "PR: none found (no git branch here)", 0
+        return "PR: none found (no git branch here)", 0, True
     try:
         found = prlookup.find(wt, wt, branch, prlookup.head_of(wt), timeout=60)
     except prlookup.CouldNotCheck as e:
-        return f"PR: could not check ({e})", 0
+        return f"PR: could not check ({e})", 0, False
     if not found:
-        return f"PR: no PR found for {branch}", 0
+        return f"PR: no PR found for {branch}", 0, True
     head = f"PR: #{found['number']} {found['state']} {found.get('url') or ''}".rstrip()
     if found["state"] != "open":
-        return head, 0
+        return head, 0, True
     try:
         r = run_gh(wt, "pr", "checks", str(found["number"]), "--json", "name,bucket,state")
         rows = json.loads(r.stdout)  # gh exits 8 while checks are pending and 1 when one failed, JSON printed all the same
         if not isinstance(rows, list):
             raise ValueError
     except (OSError, subprocess.TimeoutExpired, ValueError):
-        return f"{head}; checks: could not read", 0
+        return f"{head}; checks: could not read", 0, False
     count = {"pending": 0, "pass": 0, "fail": 0, "other": 0}
     for x in rows:
         b = str((x or {}).get("bucket") or "").lower() if isinstance(x, dict) else ""
         count[b if b in count else "fail" if b == "cancel" else "other"] += 1
     if not rows:
-        return f"{head}; checks: none reported", 0
+        return f"{head}; checks: none reported", 0, True
     text = f"{count['pending']} pending, {count['pass']} passed, {count['fail']} failed"
-    return f"{head}; checks: {text}" + (f", {count['other']} skipped" if count["other"] else ""), count["pending"]
+    return f"{head}; checks: {text}" + (f", {count['other']} skipped" if count["other"] else ""), count["pending"], True
 
 
 # -- the report
@@ -290,6 +337,13 @@ def change_line(label: str, found, now: float, none: str) -> str:
     return f"{label}: newest change {span(now - mtime)} ago, {name} ({size(sz)})" + (" (scan stopped early)" if capped else "")
 
 
+def refuse_wide(path: str):
+    """/ , $HOME and anything above $HOME are no worktree: a scan of them would read the whole machine's files."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    if path == "/" or home == path or home.startswith(path.rstrip("/") + "/"):
+        die(f"refuses {path}: it is the root, $HOME or above it, not a worktree")
+
+
 def resolve(target: str) -> "tuple[str, dict | None, str, bool]":
     """(worktree path, the governing worker row or None, a note on the worker, finished). Exits 2 on bad input."""
     if target.startswith("ctx_"):
@@ -303,15 +357,18 @@ def resolve(target: str) -> "tuple[str, dict | None, str, bool]":
         path = row_path(row)
         if not path:
             die(f"dispatch {target} has no worktree in worker-list")
+        path = os.path.realpath(path)
+        refuse_wide(path)
         return path, row, describe(row), is_done(row)
     if not os.path.isdir(target):
         die(f"{target!r} is neither a worktree folder nor a dispatch id (ctx_...)")
     path = os.path.realpath(target)
+    refuse_wide(path)
     try:
         mine = [w for w in worker_rows() if row_path(w) and os.path.realpath(row_path(w)) == path]
     except RuntimeError as e:
         return path, None, f"not known ({e})", False
-    live = [w for w in mine if not is_done(w)]
+    live = sorted((w for w in mine if not is_done(w)), key=exited_unfinished)  # an exited one only when no other
     if live:
         return path, live[0], describe(live[0]) + (f" (and {len(live) - 1} more)" if len(live) > 1 else ""), False
     if mine:
@@ -336,15 +393,18 @@ def main(argv=None) -> int:
     lines = [f"worktree: {wt}", f"worker: {worker_note}"]
     if finished:
         print("lane-wait: done")
-        print("why: the worker reported or was released; nothing is waiting")
+        print("why: the worker reported (a finished state) or its terminal was released; nothing is waiting")
         print("\n".join(lines))
         return 0
     if not os.path.isdir(wt):
-        die(f"the worktree {wt} is gone, and its worker is not finished: nothing to look at")
+        print("lane-wait: stalled")
+        print("why: the worktree is gone and the worker is not finished: nothing can be moving there")
+        print("\n".join(lines))
+        return 3
 
-    procs = sample_procs(wt, a.sample)
+    procs, queued = sample_procs(wt, a.sample)
     wfound, sfound = worktree_newest(wt), scratch_newest(wt, Path(a.scratch_root))
-    pr, pending = pr_line(wt)
+    pr, pending, checks_known = pr_line(wt)
     branch = prlookup._git(wt, "symbolic-ref", "--short", "-q", "HEAD")
     branch = branch.stdout.strip() if branch and branch.returncode == 0 else ""
     lines[0] += f" ({'branch ' + branch if branch else 'no git branch'})"
@@ -353,15 +413,20 @@ def main(argv=None) -> int:
     ages = [now - f[0] for f in (wfound, sfound) if f]
     youngest = min(ages) if ages else None
     recent = youngest is not None and youngest < a.idle_min * 60
-    if moving:
+    if exited_unfinished(row):
+        verdict, why = "stalled", "the worker's agent exited without reporting; nobody will report for this lane"
+    elif moving:
         verdict, why = "working", f"{moving[0][1]} (pid {moving[0][0]}) used cpu during the {a.sample:g}s sample"
     elif recent:
         verdict, why = "working", f"a file changed {span(youngest)} ago (the limit is {a.idle_min:g} min)"
+    elif queued:
+        verdict, why = "queued", f"a lane-heavy (pid {queued}) waits for a slot and nothing else moves"
     elif pending:
         verdict, why = "waiting-ci", f"nothing moves locally; {pending} check(s) of the PR are pending"
     else:
         verdict = "stalled"
-        why = ("nothing moves, no check is pending and " +
+        why = ("nothing moves, " + ("no check is pending" if checks_known else "the checks could not be read (see PR)")
+               + " and " +
                (f"the newest change is {span(youngest)} old (the limit is {a.idle_min:g} min)" if ages
                 else "no changed file was found"))
     print(f"lane-wait: {verdict}")

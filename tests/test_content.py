@@ -1473,11 +1473,15 @@ class WaitingFlagTriageTests(unittest.TestCase):
             t = flat(path)
             with self.subTest(path=path.relative_to(ROOT)):
                 i = t.index('"Worker X is waiting on its background task')
-                rule = t[i:i + 700]
-                self.assertIn("`lane-control lane-wait <dispatch>` (read only", rule)
-                self.assertIn("`working`, `waiting-ci` or `done` (exit 0): do nothing and end your turn", rule)
+                rule = t[i:i + 1100]
+                lane_control = "{{LANE_CONTROL}}" if path.name == "coordinator.md" else "<lane-control>"
+                self.assertIn(f"`{lane_control}/scripts/lane-control lane-wait <dispatch>` (read only", rule)
+                self.assertNotIn("`lane-control lane-wait", t)  # never the bare name: it is not on the coordinator's PATH
+                self.assertIn("`working`, `queued`, `waiting-ci` or `done` (exit 0): do nothing and end your turn", rule)
                 self.assertIn("`stalled` (exit 3): ask the lane where it stands with `orca-ide orchestration send`, "
                               "then the owner", rule)
+                self.assertIn("xit 2 means it could not look: read its stderr, run `orca-ide orchestration "
+                              "worker-show --dispatch <dispatch>`, then ask the owner", rule)
                 self.assertIn("not a stall", rule)
 
     def test_lane_wait_is_a_front_door_form_and_a_script(self):

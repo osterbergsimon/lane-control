@@ -122,7 +122,38 @@ class LaneWaitTests(unittest.TestCase):
         code = "while True: pass" if busy else "import time; time.sleep(600)"
         c = subprocess.Popen([sys.executable, "-c", code], cwd=self.wt, stdin=subprocess.DEVNULL)
         self.children.append(c)
-        time.sleep(0.3)
+        self.settle(c, busy)
+        return c
+
+    def settle(self, c, busy: bool):
+        """Wait until the child has started: busy, its cpu ticks move; asleep, it is in state S with stable ticks."""
+        def read():
+            raw = Path(f"/proc/{c.pid}/stat").read_text().rpartition(")")[2].split()
+            return raw[0], int(raw[11]) + int(raw[12])
+        deadline, prev = time.time() + 20, None
+        while time.time() < deadline:
+            now = read()
+            if busy and prev and now[1] > prev[1]:
+                return
+            if not busy and prev and now[0] == "S" and now[1] == prev[1]:
+                return
+            prev = now
+            time.sleep(0.2)
+        self.fail("the child did not settle")
+
+    def heavy_waiter(self, queued: bool):
+        """A stand-in for lane-heavy in the worktree: bash running a script named lane-heavy, which polls with sleep
+        (queued) or has a job child running (a held slot)."""
+        d = self.t / "tools"
+        d.mkdir(exist_ok=True)
+        script = d / "lane-heavy"
+        job = "" if queued else f"{sys.executable} -c 'import time; time.sleep(600)' &\n"
+        script.write_text("#!/usr/bin/env bash\necho 'waiting for a turn' >&2\n" + job + "while :; do sleep 1; done\n")
+        script.chmod(0o755)
+        c = subprocess.Popen(["bash", str(script), "python3", "tests/run.py"], cwd=self.wt,
+                             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.children.append(c)
+        time.sleep(1.5)  # bash, its sleep and (when running) the job child are up
         return c
 
     def checks(self, *buckets):
@@ -328,6 +359,96 @@ class LaneWaitTests(unittest.TestCase):
         self.child(busy=False)
         r = self.run_wait(DISPATCH)
         self.assertRegex(r.stdout, r"pid \d+ python\S* +age \d+(s|m|h)")
+
+    # -- review round 1 (PR #104 @4dc0b9b)
+    def test_a_lane_queued_for_a_lane_heavy_slot_is_queued_not_stalled(self):
+        self.heavy_waiter(queued=True)
+        r = self.run_wait(DISPATCH)
+        self.assertEqual((r.returncode, self.verdict(r)), (0, "lane-wait: queued"), r.stdout + r.stderr)
+        self.assertIn("lane-heavy", r.stdout)
+        self.assertNotIn(str(self.t / "tools"), r.stdout)  # never its argv
+
+    def test_a_lane_heavy_that_runs_its_job_and_is_quiet_is_not_queued(self):
+        self.heavy_waiter(queued=False)
+        r = self.run_wait(DISPATCH)
+        self.assertEqual((r.returncode, self.verdict(r)), (3, "lane-wait: stalled"), r.stdout + r.stderr)
+
+    def test_queued_does_not_hide_pending_ci_or_working(self):
+        self.heavy_waiter(queued=True)
+        (self.wt / "src" / "out.log").write_text("x\n")
+        r = self.run_wait(DISPATCH)
+        self.assertEqual(self.verdict(r), "lane-wait: working", r.stdout)
+
+    def test_an_agent_that_exited_without_reporting_is_stalled_not_done(self):
+        self.set_workers(self.worker(state="ready", terminal="retained", liveness="exited"))
+        r = self.run_wait(DISPATCH)
+        self.assertEqual((r.returncode, self.verdict(r)), (3, "lane-wait: stalled"), r.stdout)
+        self.assertIn("the worker's agent exited without reporting", r.stdout)
+
+    def test_an_exited_agent_is_stalled_even_with_a_recent_file(self):
+        self.set_workers(self.worker(state="running", terminal="retained", liveness="exited"))
+        (self.wt / "src" / "out.log").write_text("x\n")
+        r = self.run_wait(DISPATCH)
+        self.assertEqual((r.returncode, self.verdict(r)), (3, "lane-wait: stalled"), r.stdout)
+
+    def test_a_finished_state_with_an_exited_agent_is_done(self):
+        self.set_workers(self.worker(state="succeeded", terminal="retained", liveness="exited"))
+        r = self.run_wait(DISPATCH)
+        self.assertEqual((r.returncode, self.verdict(r)), (0, "lane-wait: done"), r.stdout)
+
+    def test_checks_that_could_not_be_read_are_not_called_no_check_pending(self):
+        r = self.run_wait(DISPATCH, env={**self.env, "GH_FAIL": "not logged in"})
+        self.assertEqual((r.returncode, self.verdict(r)), (3, "lane-wait: stalled"), r.stdout)
+        self.assertIn("checks could not be read", r.stdout)
+        self.assertNotIn("no check is pending", r.stdout)
+
+    def test_checks_that_were_read_say_none_is_pending(self):
+        self.pr()
+        self.checks("pass")
+        r = self.run_wait(DISPATCH)
+        self.assertIn("no check is pending", r.stdout)
+
+    def test_a_gone_worktree_under_an_unfinished_worker_is_stalled_with_its_reason(self):
+        gone = self.t / "orca" / "app" / "lane-9"
+        self.set_workers(self.worker(wt=gone))
+        r = self.run_wait(DISPATCH)
+        self.assertEqual((r.returncode, self.verdict(r)), (3, "lane-wait: stalled"), r.stdout + r.stderr)
+        self.assertIn("worktree is gone", r.stdout)
+
+    def test_the_root_the_home_and_what_is_above_it_are_refused(self):
+        for target in ("/", str(self.home), str(self.t)):
+            r = self.run_wait(target)
+            self.assertEqual(r.returncode, 2, (target, r.stdout))
+            self.assertIn("refuses", r.stderr)
+        self.set_workers(self.worker(wt=self.home))
+        r = self.run_wait(DISPATCH)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("refuses", r.stderr)
+
+    def test_a_folder_below_home_is_accepted(self):
+        below = self.home / "proj"
+        below.mkdir()
+        (below / "f").write_text("x")
+        r = self.run_wait(str(below), "--idle-min", "1")
+        self.assertIn(r.returncode, (0, 3), r.stderr)
+
+    def test_a_symlinked_workspace_path_still_finds_its_processes(self):
+        link = self.t / "link"
+        link.symlink_to(self.wt)
+        self.set_workers(self.worker(wt=link))
+        self.child(busy=True)
+        r = self.run_wait(DISPATCH)
+        self.assertEqual(self.verdict(r), "lane-wait: working", r.stdout)
+        self.assertIn("cpu moving", r.stdout)
+
+    def test_a_file_dated_in_the_future_does_not_keep_a_lane_working(self):
+        f = self.wt / "src" / "future.log"
+        f.write_text("x\n")
+        future = time.time() + 7 * 86400
+        os.utime(f, (future, future))
+        r = self.run_wait(DISPATCH)
+        self.assertEqual((r.returncode, self.verdict(r)), (3, "lane-wait: stalled"), r.stdout)
+        self.assertNotIn("future.log", r.stdout)
 
     def test_the_front_door_forms_run_the_script(self):
         self.child(busy=True)
