@@ -435,6 +435,8 @@ def main(argv=None) -> int:
             return main([argv[1], "--help"]) if argv[1] in INSTALL_CMDS else unknown(argv[1])
         print(help_screen(), file=sys.stdout if argv else sys.stderr)
         return 0 if argv else 2
+    if argv[0] == "lane-wait":  # the owner's name for `lane wait` (lc-wyfi)
+        return front_door(["lane", "wait", *argv[1:]])
     if F.canonical(argv[0]) in F.GROUPS:
         return front_door(argv)
     if argv[0] not in INSTALL_CMDS and not argv[0].startswith("-"):

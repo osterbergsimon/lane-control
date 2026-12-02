@@ -163,6 +163,11 @@ The one copy: the coordinator and machine coordinator personas link here.
 After starting every independent lane, tell the owner in one line which lanes run, and end your turn. Do not poll,
 never `check --wait`, never `sleep`: the lane's report wakes you. The lane waits on its own CI; you never do.
 
+Orca's flag "Worker X is waiting on its background task ..." comes about every 20 minutes while a lane waits on a
+suite run or CI; it stops nothing and is not a stall. Run `lane-control lane-wait <dispatch>` (read only; it prints a
+verdict and the evidence). `working`, `waiting-ci` or `done` (exit 0): do nothing and end your turn. `stalled` (exit 3):
+ask the lane where it stands with `orca-ide orchestration send`, then the owner if that settles nothing.
+
 ## 5. The report a lane sends
 One message at the end (mid-lane only for a blocker), `send --type worker_done --outcome succeeded|failed`, at most 6
 lines:
