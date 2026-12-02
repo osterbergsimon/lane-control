@@ -552,8 +552,13 @@ coordinator.
 
    The server is pinned to the lessons store: `--project` (the name from step 2) limits its tools to that one Basic
    Memory project, and with a name Basic Memory does not know it does not start. Lanes and reviewers get no Basic Memory
-   tools: `--for coordinator` keeps the server, with its write and delete tools, from them. Both settings cover this
-   server only: one you added in your own user settings of Claude Code or OpenCode keeps its reach.
+   tools from it: `--for coordinator` keeps the server, with its write and delete tools, from them.
+
+   **Take Basic Memory out of your user settings.** A Basic Memory server in your own user settings of Claude Code or
+   OpenCode reaches every lane and reviewer, with write and delete tools over all your Basic Memory projects, whatever
+   the command above says: remove it there and let the coordinator-only extra carry it. If you keep one, pin it there
+   with `mcp --project lessons`; lanes then still get its write and delete tools, over the lessons store. To check, run
+   `claude mcp list` and `opencode mcp list` in a lane's worktree: with it removed, neither shows a Basic Memory server.
 
 4. Restart each coordinator and check that the server shows connected: `/mcp` in the coordinator's Claude session (it
    is given to that session at launch), or `opencode mcp list` in the project's checkout, where an OpenCode coordinator

@@ -13,10 +13,11 @@ and no caller picks another: the machine's other Basic Memory projects may be pe
 text. read refuses a path outside it. Coordinators write; lanes never do: add refuses a sandboxed lane
 (LANE_SANDBOX=1) and a linked git worktree, since a coordinator works in the main checkout.
 
-add refuses a note that holds private data: a secret, a secret-named key with a value (password=..., *_TOKEN=...), an
-IP address, a user@host, a private host name, a path under a home folder (~/code/<name>), a mount or /srv, or this
-machine's hostname, user name or a name in the private-names file (core/privatenames.py). Placeholders, variables and
-the tools' own folders (~/.agents, ~/.config) pass. It names the kind and the option, never the value.
+add refuses a note that holds private data: a secret, a secret-named key with a value (password=..., *_TOKEN=...; after
+a bare key, pass or pwd only a value that looks like key material), an IP address, a user@host, a private host name, a
+path under a home folder (~/code/<name>), a mount, or two deep under /srv or /data, or this machine's hostname, user
+name or a name in the private-names file (core/privatenames.py). Placeholders, variables, references in code and the
+tools' own folders (~/.agents, ~/.config) pass. It names the kind and the option, never the value.
 A scan is no proof: read your own note first. An existing note is refused, never replaced, whatever the Basic Memory
 config says. The CLI is run pinned, `uvx basic-memory@1.0.0 tool ...`.
 
@@ -62,14 +63,20 @@ HOST = re.compile(r"(?<![\w-])[A-Za-z0-9][A-Za-z0-9-]*\.(?:local|lan|internal|ho
 PATHS = re.compile("/(?:ho" + "me|Us" + "ers|mnt|media|Volumes)/[A-Za-z0-9_][A-Za-z0-9._-]*|/ro" + "ot(?![\\w-])|/ru"
                    + "n/user/[0-9]|/tmp/" + "claude-"
                    # only where a path starts: a URL's /data/ or <repo>/srv/ is no path of this machine
-                   + "|(?:(?<![\\w.>/-])|(?<=file://))/(?:srv|data)/[A-Za-z0-9_]"
+                   # two deep: /srv/www and /data/db are anyone's, /srv/data/shop is somebody's
+                   + "|(?:(?<![\\w.>/-])|(?<=file://))/(?:srv|data)/[\\w.-]+/\\w"
                    # ~/code/shop and ~/notes name the owner's own; ~/.config and ~/code/<project> do not
                    + "|~/(?!code(?![\\w.-]))[A-Za-z0-9_]|~/code/[A-Za-z0-9_]")
 # key=value whose key names a secret. The value counts unless it is a placeholder, a reference or a mask.
 # `=` takes a space after only with one before ("TOKEN= is left empty" is prose); `:` takes them as it likes
 KEY_VALUE = re.compile(r"""(?<![\w-])(?:--)?(?P<key>[A-Za-z][\w.-]*)["']?(?P<sep>[ \t]+=[ \t]*|=|[ \t]*:[ \t]*)"""
                        r"""(?P<value>[^\s,;)\]}]+)""")
-SECRET_KEY = re.compile(r"(?:password|passwd|secret|token|credential|api[_.-]?key|(?:^|[_.-])(?:pass|pwd|key))$", re.I)
+# a key that names a secret outright, and one that only may (a cache key, sort_key, pass=3 retries)
+SECRET_KEY = re.compile(r"(?:password|passwd|secret|token|credential"
+                        r"|(?:api|secret|private|access|auth|signing)[_.-]?key)$", re.I)
+WEAK_KEY = re.compile(r"(?:^|[_.-])(?:pass|pwd|key)$", re.I)
+CODE = re.compile(r"os\.environ|process\.env\b|[A-Za-z_][\w.:]*[(\[]")  # a reference in code: a call, an index
+NAME = re.compile(r"(?:[a-z]+\d*|[A-Z]+\d*|\d+)(?:[_.-](?:[a-z]+\d*|[A-Z]+\d*|\d+))+")  # user_id2, id_ed25519
 NO_VALUE = re.compile(r"""["']*(?:[<$*{\[%]|\.\.\.|…|redacted|value\b|["']*$)""", re.I)
 BEARER = re.compile(r"\b(?:Bearer|Authorization:[ \t]*Basic)[ \t]+(?=[A-Za-z0-9._~+/-]*\d)[A-Za-z0-9._~+/-]{8,}")
 
@@ -128,14 +135,24 @@ def addresses(text: str) -> bool:
     return False
 
 
+def is_secret(key: str, sep: str, value: str) -> bool:
+    """Whether `key sep value` writes a secret down."""
+    value = value.strip("`").rstrip(".:!?`")
+    strong = bool(SECRET_KEY.search(key))
+    if not (strong or WEAK_KEY.search(key)) or not value or NO_VALUE.match(value) or CODE.match(value):
+        return False
+    if value[0] in "\"'" or strong and "=" in sep:
+        return True
+    digit = bool(re.search(r"\d", value))
+    if strong:  # "the token: never print it", "token: 2 hours" are prose
+        return digit and len(value) >= 6
+    # a bare key, pass or pwd: only what looks like key material, long with letters and digits and no plain name
+    return digit and len(value) >= 8 and bool(re.search(r"[A-Za-z]", value)) and not NAME.fullmatch(value)
+
+
 def secret_value(text: str) -> bool:
     """A secret-named key given a value, or an Authorization scheme with one."""
-    for m in KEY_VALUE.finditer(text):
-        if SECRET_KEY.search(m["key"]) and not NO_VALUE.match(m["value"]):
-            # "the token: never print it" is prose; after a colon a value has a digit or a quote
-            if "=" in m["sep"] or re.search(r"""\d|^["']""", m["value"]):
-                return True
-    return bool(BEARER.search(text))
+    return any(is_secret(m["key"], m["sep"], m["value"]) for m in KEY_VALUE.finditer(text)) or bool(BEARER.search(text))
 
 
 def private_kinds(text: str, names: "privatenames.Names") -> list:

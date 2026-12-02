@@ -331,6 +331,13 @@ class SecretsAndPaths(LessonsCase):
                                         f"passwd = {value}", f"client_secret: {value}", f'"apiKey": "{value}"',
                                         "Authorization: Bearer " + "abc123def456"))
 
+    def test_a_bare_key_or_pass_with_a_value_that_looks_like_a_secret(self):
+        value = "Tr0ub4dor" + "-and-3"
+        self.refused("a secret value", (f"key={value}", f"the deploy_key: {value}", "STRIPE_KEY=" + "abcdefgh" + "1234",
+                                        "DB_PWD=" + "x9k2m4q8z1", "key='abc def'", 'ssh_key: "' + 'id_ed25519"',
+                                        "PASSWORD=" + "hunter", "password: " + "hunter2", f"access_key={value}",
+                                        "secret_key=" + "abc", "the token=" + "`abcdefgh`"))
+
     def test_private_paths(self):
         self.refused("a private path", ("~/code/shop", "~/code/shop/src/a.py", "~/code/shop-beads", "~/notes/plan.md",
                                         "/srv/data/shop", "/data/shop/db", "/mnt/tank", "file:///mnt/tank/x",
@@ -342,7 +349,15 @@ class SecretsAndPaths(LessonsCase):
                  "TOKEN= is left empty, password=*** in the log", "under ~/code and ~/code/<project>-beads",
                  "~/code/<project>/src and ~/<folder>", "~/.config/lane-control/limits.sh",
                  "a Basic Python3.12-slim image", "Authorization: Basic <base64 of user and password>",
-                 "https://github.com/o/r/blob/main/data/x.json and <repo>/srv/x", "/etc/nixos, /nix/store, /usr/bin")
+                 "https://github.com/o/r/blob/main/data/x.json and <repo>/srv/x", "/etc/nixos, /nix/store, /usr/bin",
+                 # review round 2: ordinary lesson sentences are no secret and no private path
+                 "the cache key=sha256 of the lockfile", "Set sort_key=created_at to order rows",
+                 "key=1 means enabled in the feature flag", "pass=3 retries before failing", "run pytest -k test_key=1",
+                 "partition key: user_id2 for sharding", "the key: 3 is the shard", "token: 2 hours is the TTL",
+                 "the ssh key: id_ed25519 must not be in the repo", "the ssh key: `id_ed25519`.",
+                 'api_key = os.environ["X"]', "token = getenv('X') and password=process.env.DB_PASSWORD",
+                 "secret = load_secret() then token=$TOKEN", "set `password=<password>`",
+                 "/srv/www is nginx's root", "mount the volume at /data/db in the container")
         for text in texts:
             r = self.note(why=text)
             self.assertEqual(r.returncode, 0, (text, r.stderr))

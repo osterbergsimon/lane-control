@@ -3557,6 +3557,13 @@ class LessonsStoreContentTests(unittest.TestCase):
                     self.assertIn(needle, closing, needle)
                 self.assertNotIn("\n## Lessons", path.read_text())
 
+    def test_the_machine_checklist_keeps_basic_memory_out_of_user_settings(self):
+        lines = [l for l in (ROOT / "core" / "machine.md").read_text().splitlines() if "Basic Memory" in l]
+        self.assertEqual(len(lines), 1, lines)
+        for needle in ("coordinator-only extra", "never in user settings", "every lane and reviewer",
+                       "(../docs/getting-started.md#a-lessons-store-optional)"):
+            self.assertIn(needle, lines[0])
+
     def test_no_text_says_the_search_reaches_beyond_the_store(self):
         # review B1: the owner's other Basic Memory projects never reach a brief
         wide = re.compile(r"every (?:Basic Memory )?project\b(?!'s)|all(?:[ -]your)?[ -]projects", re.I)
@@ -3617,7 +3624,10 @@ class LessonsStoreContentTests(unittest.TestCase):
                        "lane-control machine extras add --mcp basic-memory --for coordinator -- <absolute path to uvx> "
                        f"{self.PIN} mcp --project lessons",
                        "The server is pinned to the lessons store", "the name from step 2",
-                       "does not start", "your own user settings",
+                       "does not start",
+                       "A Basic Memory server in your own user settings of Claude Code or OpenCode reaches every lane "
+                       "and reviewer", "remove it there", "pin it there with `mcp --project lessons`",
+                       "`claude mcp list` and `opencode mcp list` in a lane's worktree",
                        "Lanes and reviewers get no Basic Memory tools", "coordinator's Claude session", "`/mcp`",
                        "`opencode mcp list` in the project's checkout", "lifecycle hooks stay off", "no OpenCode parity",
                        "private", "`project:` tag", "tooling/opencode", "no hosts, IPs, usernames or private paths",
