@@ -7,16 +7,20 @@ Coordinator:
 - Plan the work as a run with tasks (`run-create`, `task-create`, with dependencies), then start every ready task
   yourself: a run never schedules work on its own.
 - Start each worker with `worker-start`, one task per worker, each in its own worktree and branch, briefed by the task
-  and this file. Never let a worker work in the main checkout.
+  and this file. Never let a worker work in the main checkout. Before a brief, search the lessons store for the lane's
+  area (`lane-control lessons search <words>`) and paste in the few notes that apply (exit 3: no store, skip it).
 - Talk with `send`, `ask` and `reply`; read with `check` when a message wakes you. A worker's report arrives as a
   one-line prompt to run `check`. If a reply seems lost, ask the worker to run `check`.
 - A worker cannot start its own worker unless the owner has raised the nested worker depth in Orca's settings.
 - Release a worker after its merge. Merge only on the owner's word.
+- At every lane's close, a deviation, `agents-md` line or review finding that would help another project becomes one
+  short note, written by you (`lane-control lessons add`), never by a worker. No store on this machine (exit 3): send
+  the lesson to the machine coordinator.
 - Before any edit or state-changing command, write one line naming whom it is for: `LANE: <KEY>-<n>` for the lane
   you act for, or `DOCTRINE: <why>` for one of the three exceptions below. Waits are lane work: never wait, poll,
   sleep or watch yourself. Builds, CI and checks you would sit on go to a lane. The three exceptions, and no others:
   1. Merging on the owner's word; 2. Closing lanes (workers, reviewers, merged worktrees; `worker-abandon` only on
-  the owner's word); 3. Your own records (beads memories, issue notes, messages).
+  the owner's word); 3. Your own records (beads memories, lesson notes, issue notes, messages).
 
 Worker:
 - Work only in your own worktree and branch. Report once at the end with `reply` (or `send`): branch, PR, gates run,

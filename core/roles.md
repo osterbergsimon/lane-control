@@ -20,7 +20,7 @@ Read first: README.md, model-routing.md, reliability.md, lane-ledger.tsv, the co
    - The load includes the owner's own work: never throttle the owner.
    - Day vs night, on an orchestrator with a night mode: the mode file (`day`/`night`), set when the owner leaves or returns.
 3. **Top-tier requests.** Answer each `REQ <project>: top — ...` once with `ORDER: top yes|no — <why>`; no follow-up questions; no if it does not say what the deep tier already tried.
-4. **Playbook upkeep.** Merge lessons from all coordinators into `reliability.md`, keep `model-routing.md` consistent, review the ledger weekly, propose routing changes (owner approves). Commit and push.
+4. **Playbook upkeep.** Merge lessons from all coordinators into `reliability.md` and, where the machine has a lessons store (Project coordinator, job 8), dedupe its notes in that weekly merge; keep `model-routing.md` consistent, review the ledger weekly, propose routing changes (owner approves). Commit and push.
 5. **One report for the owner**, when woken at the start of the owner's day and when asked: merged, blocked, failing, budget and machine use, plus every project's open owner decisions (how to collect them: the orchestrator's notes). Decisions go first, each with a recommendation. Repeat decisions in chat if the orchestrator's own view does not show them.
 6. **Cross-project routing.** A problem one project finds in another goes to that project's coordinator as a report (symptoms, cause if known, impact), never as a task in its repo.
 
@@ -51,7 +51,7 @@ A long-lived agent of the orchestrator, one per project (where it runs: the orch
 5. **Surface decisions** with a recommendation, and lead replies with them, the way the orchestrator surfaces them (its notes).
 6. **Unattended:** enforce wall-clock and stall limits, nudge unsubmitted first prompts, revive dead tabs, and report night prods where the orchestrator has a night routine (its notes).
 7. **Ledger:** append one row per closed task; apply promotion/demotion.
-8. **Lessons:** send durable failures to the machine coordinator for `reliability.md`.
+8. **Lessons:** where the machine names a lessons store (`LESSONS_STORE` in `machine.conf`; Basic Memory, through `lane-control lessons`), you keep it, and lanes never write notes. Before a brief, search it for the lane's area and paste in the few notes that apply. At every lane's close, when a report's deviations, its `agents-md` line or a review finding would help another project, write one short note. The lane-control repo (`reliability.md`, personas, skills, tests) stays the binding public doctrine: a lesson that changes how lanes run still goes to the machine coordinator, reaches the repo through a lane, and the note links that PR. Each thing has one home and nothing is duplicated: Basic Memory is the private log of lessons across projects and topics, `bd remember` holds this project's state (the handover), and the session's auto memory only the harness's own preferences. No store on the machine: skip all of this and send durable failures to the machine coordinator for `reliability.md`.
 
 ### Coordinator hands
 Owner decision 2026-11-20: the coordinator plans, decides and checks; lanes do the work, including the waiting.
@@ -67,8 +67,8 @@ Owner decision 2026-11-20: the coordinator plans, decides and checks; lanes do t
   2. Closing lanes the way the persona allows: stopping or releasing a lane's worker and reviewer (on native Orca
      also `orchestration worker-abandon` of a dispatch that can no longer report, on the owner's word for that lane),
      removing a clean, merged worktree, putting a stopped lane's issue back to open.
-  3. Your own records: beads memories (the handover), issue notes, follow-up issues you file, and messages to
-     the owner and peers.
+  3. Your own records: beads memories (the handover), lesson notes, issue notes, follow-up issues you file, and
+     messages to the owner and peers.
 
 ### Rules
 - All rules live in AGENTS.md and beads memories, not in the session. Keep a `handover-latest` memory.

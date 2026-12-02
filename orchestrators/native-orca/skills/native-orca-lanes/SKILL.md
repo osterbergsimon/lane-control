@@ -40,13 +40,15 @@ Do these in order; any that fails holds the lane, and you tell the owner what it
 ## 2. Brief and open the lane
 Write the brief from `brief.md` next to this skill (the project's copy of lane-control's native lane brief): fill in
 every `<...>`, add what the lane needs from AGENTS.md and `.lane-control/project.md`, and save it outside the repo
-(your scratch folder). `<PARENT>`, the name the lane reports and asks to, is your own live session name, read from
-your session when you launch the lane (your session's own name, as your terminal's title shows it; take the Run's
-objective only as a cross-check, since a Run may have been made by an earlier session): never hard-coded, never
-copied from an earlier brief. A lane on a failing test, a CI run or a bug report starts its brief
-with the debugger persona (`.lane-control/debugger.md`). A lane that changes what a user sees gets `frontend-brief.md`
-next to this skill appended to its brief, and the design reviewer beside its code reviewer (your persona, Frontend
-lanes).
+(your scratch folder). Before you fill it in, search the lessons store for the lane's area
+(`<lane-control>/scripts/lane-control lessons search <words>`: every project) and paste the few notes that apply where
+the brief asks for lessons (`lessons read <path>` shows a hit in full); exit 3 means this machine has no store: write
+`none`. `<PARENT>`, the name the lane reports and asks to, is your own live session name, read from your session when
+you launch the lane (your session's own name, as your terminal's title shows it; take the Run's objective only as a
+cross-check, since a Run may have been made by an earlier session): never hard-coded, never copied from an earlier
+brief. A lane on a failing test, a CI run or a bug report starts its brief with the debugger persona
+(`.lane-control/debugger.md`). A lane that changes what a user sees gets `frontend-brief.md` next to this skill
+appended to its brief, and the design reviewer beside its code reviewer (your persona, Frontend lanes).
 
 Your own Run is your lanes' Run and your Orca address: if `orca-ide orchestration run-current` shows none, create it
 from your own terminal with `orca-ide orchestration run-create --objective "<your session name>"`.
@@ -242,6 +244,20 @@ rebase merge, never `--admin`). If the head moved, gh refuses: review the new co
 `<lane-control>/scripts/lane-control project hook . after-merge --pr <n> --head <sha> --merge-sha <merge commit>
 --lane <KEY> --issue <id>` (an attached repo's PR: `--repo <its folder>`; it only warns: pass a warning to the
 owner). Then `bd close <id>`, then `bd dolt push`.
+
+Then the lesson, at every lane's close (merged, parked or dropped; a sandboxed lane too). When its report's deviations,
+its `agents-md` line or a review finding would help another project, write one short note yourself; lanes never write
+notes:
+```
+<lane-control>/scripts/lane-control lessons add --topic <folder, e.g. tooling/orca> --title "<title>" \
+  --project <project> --rule "<one line>" --why "<why>" --apply "<how to apply>" [--link <PR url>]
+```
+No hosts, IPs, usernames or private paths in it (the command refuses what it recognises; read it yourself too).
+`lessons search` first: a note that already says it needs no second one. A lesson that changes how lanes run is not done
+with a note: send it to the machine coordinator too, so it reaches lane-control's repo through a lane, and the note
+links that PR (add it once the PR exists). Exit 3 (no store on this machine): send the lesson to the machine
+coordinator instead. Your beads memories hold this project's state and your session's auto memory the harness's own
+preferences; neither repeats a note.
 
 A sandboxed lane closes differently: its Orca worktree is always at the base, so Orca's cleanup rules and the
 fallback's checks below always pass and prove nothing. Never use them for it. After the merge (or the owner's word

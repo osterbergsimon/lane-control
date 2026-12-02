@@ -228,6 +228,9 @@ OpenCode      the main checkout's .opencode/opencode.json    .opencode/opencode.
   MCP command not found, or the coordinator cannot get its extras now, with why) or `not applied` (refresh has not
   run yet), each with what to run.
 - Setup's onboarding agents run with no MCP server and no settings files, so they get no extras.
+- **A lessons store** (optional): where `machine.conf` sets `LESSONS_STORE`, coordinators keep a private log of lessons
+  in Basic Memory through `lane-control lessons search|read|add`, with its MCP server added as an extra
+  ([getting started](getting-started.md#a-lessons-store-optional)).
 - Checked without starting an agent: Claude's rules above are read from its code (2.1.332) and documentation;
   OpenCode 2.2.1's `debug config` and skill list show a worktree reading only its own `.opencode/opencode.json` and
   `.opencode/skills/`, and the main checkout only its own. A live session check is lc-hat1.

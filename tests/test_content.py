@@ -3498,6 +3498,109 @@ class BudgetOwnsCeilingTests(unittest.TestCase):
             self.assertIn("whatever the owner's presence", flat(ROOT / rel), rel)
 
 
+class LessonsStoreContentTests(unittest.TestCase):
+    """BM-1 (lc-vlt6): Basic Memory is the private lessons store where a machine names one. A project coordinator
+    searches it inside the brief step and records inside the close step; lanes never write; without a store a lesson
+    goes to the machine coordinator."""
+    NATIVE_DIR = ROOT / "orchestrators" / "native-orca"
+    COTAL = ROOT / "orchestrators" / "orca-cotal"
+    ROVE = ROOT / "orchestrators" / "rove" / "templates"
+    PIN = "basic-memory@1.0.0"
+
+    @staticmethod
+    def part(path, start, end):
+        raw = path.read_text()
+        a = raw.index(start)
+        return flat_text(raw[a:raw.index(end, a)])
+
+    def test_roles_say_who_writes_and_where_each_thing_lives(self):
+        roles = flat(ROOT / "core" / "roles.md")
+        machine = roles[:roles.index("## Project coordinator")]
+        self.assertIn("dedupe", machine[machine.index("**Playbook upkeep.**"):machine.index("**One report")])
+        job = roles[roles.index("8. **Lessons:**"):roles.index("### Coordinator hands")]
+        for needle in ("LESSONS_STORE", "lanes never write notes", "Before a brief", "paste in the few notes that apply",
+                       "At every lane's close", "would help another project", "stays the binding public doctrine",
+                       "the note links that PR", "No store on the machine", "to the machine coordinator",
+                       "`bd remember`", "auto memory", "nothing is duplicated"):
+            self.assertIn(needle, job, needle)
+
+    def test_every_coordinator_persona_searches_before_a_brief_and_records_at_close(self):
+        for path in coordinator_personas():
+            t = flat(path)
+            with self.subTest(path=path.relative_to(ROOT)):
+                for needle in ("{{LANE_CONTROL}}/scripts/lane-control lessons search <words>",
+                               "paste in the few notes that apply",
+                               "At every lane's close", "{{LANE_CONTROL}}/scripts/lane-control lessons add",
+                               "lanes never write notes", "Exit 3 (no store on this machine)",
+                               "send the lesson to the machine coordinator", "auto memory"):
+                    self.assertIn(needle, t, needle)
+                self.assertIn("lesson notes", t[t.index("3. Your own records"):][:200])
+                self.assertNotIn("\n## Lessons", path.read_text())  # a step where it is done, not a section apart
+
+    def test_the_skills_put_the_search_in_the_brief_step_and_the_record_in_the_close_step(self):
+        for path, brief, after_brief, close, after_close in (
+                (self.NATIVE_DIR / "skills" / "native-orca-lanes" / "SKILL.md", "## 2. Brief and open the lane",
+                 "\nStart the lane:", "## 7. Close", "### Parking a lane"),
+                (self.COTAL / "skills" / "orca-cotal-lanes" / "SKILL.md", "## 2. Open the lane", "## 3. ",
+                 "## 6. Check and close", "## The machine coordinator")):
+            with self.subTest(path=path.relative_to(ROOT)):
+                opening = self.part(path, brief, after_brief)
+                for needle in ("lessons search <words>", "lessons read <path>", "paste the few notes that apply",
+                               "exit 3", "no store"):
+                    self.assertIn(needle, opening, needle)
+                closing = self.part(path, close, after_close)
+                for needle in ("at every lane's close", "lanes never write notes", "lessons add --topic <folder",
+                               "--title", "--project", "--rule", "--why", "--apply", "--link <PR url>",
+                               "No hosts, IPs, usernames or private paths", "changes how lanes run",
+                               "the note links that PR", "Exit 3 (no store on this machine)",
+                               "send the lesson to the machine coordinator"):
+                    self.assertIn(needle, closing, needle)
+                self.assertNotIn("\n## Lessons", path.read_text())
+
+    def test_the_ratchet_cycle_points_at_the_same_two_steps(self):
+        t = flat(AWAY_SKILL)
+        self.assertIn("its lessons filled in as for any lane (`native-orca-lanes`, section 2)", t)
+        self.assertIn("its lesson as for any lane (`native-orca-lanes`, section 7)", t)
+
+    def test_the_machine_coordinators_dedupe_in_the_weekly_merge(self):
+        for path in sorted((ROOT / "orchestrators").glob("*/personas/machine-coordinator.md")):
+            t = flat(path)
+            with self.subTest(path=path.relative_to(ROOT)):
+                for needle in ("weekly lessons merge", "dedupe", "LESSONS_STORE", "lane-control lessons search",
+                               f"uvx {self.PIN} tool edit", "tool delete", "that project only", "as before"):
+                    self.assertIn(needle, t, needle)
+
+    def test_the_templates_a_project_gets_carry_both_steps(self):
+        for path in HANDS_TEMPLATES:
+            t = flat(path)
+            with self.subTest(path=path.relative_to(ROOT)):
+                for needle in ("lane-control lessons search", "paste in the few notes that apply",
+                               "lane-control lessons add", "exit 3", "send the lesson to the machine coordinator",
+                               "lesson notes"):
+                    self.assertIn(needle, t, needle)
+
+    def test_every_lane_brief_takes_the_notes_and_says_lanes_never_write(self):
+        for path in (NATIVE_BRIEF, BRIEF, self.ROVE / "worker-brief.md"):
+            t = flat(path)
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertIn("Lessons that apply", t)
+                self.assertIn("never write a lesson note", t)
+
+    def test_getting_started_installs_it_pinned_for_both_harnesses(self):
+        raw = (ROOT / "docs" / "getting-started.md").read_text()
+        sec = flat_text(raw[raw.index("## A lessons store (optional)"):raw.index("## Updating an existing host")])
+        for needle in (f"uvx {self.PIN} tool project create --name lessons --path <notes folder>",
+                       'LESSONS_STORE="basic-memory:lessons"',
+                       f"lane-control machine extras add --mcp basic-memory -- <absolute path to uvx> {self.PIN} mcp",
+                       "`claude mcp list`", "`opencode mcp list`", "lifecycle hooks stay off", "no OpenCode parity",
+                       "private", "`project:` tag", "tooling/opencode", "no hosts, IPs, usernames or private paths",
+                       "lanes never write", "`bd remember`"):
+            self.assertIn(needle, sec, needle)
+        script = (ROOT / "core" / "scripts" / "lane-lessons").read_text()
+        self.assertIn(f'PIN = "{self.PIN}"', script)
+        self.assertIn("(getting-started.md#a-lessons-store-optional)", flat(ROOT / "docs" / "how-it-fits.md"))
+
+
 if __name__ == "__main__":
     unittest.main()
 

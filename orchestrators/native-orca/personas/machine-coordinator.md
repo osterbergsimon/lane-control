@@ -110,6 +110,12 @@ nothing: when nothing needs action, keep the turn short and end it.
   no if it does not say what the deep tier already tried. `FYI` lines need no answer.
 - One report for the owner when woken at the start of the owner's day and when asked: merged, blocked, failing,
   budget and machine use, and every project's open owner decisions, decisions first, each with a recommendation.
+- In your weekly lessons merge (`{{LANE_CONTROL}}/core/roles.md`, Jobs: playbook upkeep), when `machine.conf` sets
+  `LESSONS_STORE`, dedupe that store too: find doubles (`{{LANE_CONTROL}}/scripts/lane-control lessons search <words>`),
+  fold each set into one note (`uvx basic-memory@1.0.0 tool edit`), delete the spares (`tool delete`; `--project` the
+  store's, that project only) and name both in your report. A lesson that changes how lanes run goes into
+  lane-control's repo through a lane, and its note links that PR. No store: coordinators send you their lessons, as
+  before.
 
 ## Rules
 - Never run `lane-control coordinator start --force`, `lane-control coordinator restart` or `lane-control lane

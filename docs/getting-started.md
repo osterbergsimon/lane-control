@@ -520,6 +520,44 @@ after editing it, add it again. Its exit code and last 20 lines are shown (with 
 never print one). A broken gate or lane-start hook blocks until you fix or remove it; for one run, a person can pass
 `--skip-hook <name> --reason "<why>"` (recorded). More: [hooks](how-it-fits.md#hooks).
 
+## A lessons store (optional)
+
+[Basic Memory](https://github.com/basicmachines-co/basic-memory), a Markdown-plus-SQLite MCP server with a CLI, can
+keep a private log of lessons across all your projects. Without it nothing changes: lessons go to the machine
+coordinator.
+
+1. Make its project once, in a private folder that is in no public repo:
+
+   ```sh
+   uvx basic-memory@1.0.0 tool project create --name lessons --path <notes folder>
+   ```
+
+2. Name it in `~/.config/lane-control/machine.conf` (the project's name is yours to choose; empty is off):
+
+   ```sh
+   LESSONS_STORE="basic-memory:lessons"
+   ```
+
+3. Give the agents its MCP server, pinned, for Claude Code and OpenCode alike, then refresh each project:
+
+   ```sh
+   lane-control machine extras add --mcp basic-memory -- <absolute path to uvx> basic-memory@1.0.0 mcp
+   lane-control project refresh ~/code/<project>
+   ```
+
+4. Check that it shows connected: `opencode mcp list` in the project's checkout, `claude mcp list` in a lane's prepared
+   worktree. A Claude coordinator loads it at its next start (`/mcp` in that session).
+
+How it is used: each project's coordinator writes the notes with `lane-control lessons add` (the CLI underneath, so it
+is the same under Claude Code and OpenCode), searches all projects before a brief (`lessons search`, `lessons read`),
+and the machine coordinator dedupes them in its weekly lessons merge; lanes never write (add `--for coordinator` above
+to keep the server's write tools from them). One folder per topic (tooling/opencode, tooling/orca, ci, nixos), the
+project the lesson came from as a `project:` tag. A note holds a title, a one-line rule, why, how to apply, that tag
+and the date: no hosts, IPs, usernames or private paths, and `add` refuses the ones it recognises. The lane-control
+repo stays the binding doctrine (a lesson that changes how lanes run goes there through a lane, and its note links the
+PR), `bd remember` holds one project's state, and a session's auto memory only the harness's own preferences.
+Basic Memory's lifecycle hooks stay off: they exist for Claude Code and Codex only, with no OpenCode parity.
+
 ## Updating an existing host
 
 Each machine and each box has one installed lane-control: the whole repo at one commit, in
