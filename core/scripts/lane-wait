@@ -21,7 +21,7 @@ Evidence: the worker (`orca-ide orchestration worker-list --json`: a dispatch id
 gives its workers); the processes whose cwd is in the worktree (pid, name, age, cpu moving or idle: at least 2% of one
 core over the sample); the newest changed file in the worktree (not .git or node_modules; .git's HEAD, index and
 logs/HEAD count) and under the lane's Claude scratch (<scratch root>/<worktree path with / as ->/*/scratchpad and
-*/tasks; default root /tmp/claude-<uid>), as a name relative to that folder, an age and a size; the PR of the branch
+*/tasks; default root: claude-<uid> in the temp folder), as a name relative to that folder, an age and a size; the PR of the branch
 (core/prlookup.py) and its checks (`gh pr checks`). Without Orca, gh or a PR it says so and decides on what it has.
 
 Read only: it sends nothing to a worker, stops nothing, writes nothing, and never prints a file's contents, a command
@@ -34,6 +34,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -326,8 +327,8 @@ def main(argv=None) -> int:
     ap.add_argument("--idle-min", type=minutes, default=15.0, metavar="N",
                     help="minutes without a change before nothing moving is a stall (default 15)")
     ap.add_argument("--sample", type=minutes, default=3.0, metavar="SEC", help="seconds between the cpu samples (3)")
-    ap.add_argument("--scratch-root", default=f"/tmp/claude-{os.getuid()}", metavar="DIR",
-                    help="where Claude keeps its per-folder scratch (default /tmp/claude-<uid>)")
+    ap.add_argument("--scratch-root", default=os.path.join(tempfile.gettempdir(), f"claude-{os.getuid()}"), metavar="DIR",
+                    help="where Claude keeps its per-folder scratch (default: claude-<uid> in the temp folder)")
     a = ap.parse_args(argv)
 
     wt, row, worker_note, finished = resolve(a.target)
