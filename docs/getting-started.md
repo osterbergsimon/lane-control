@@ -546,12 +546,14 @@ coordinator.
    project:
 
    ```sh
-   lane-control machine extras add --mcp basic-memory --for coordinator -- <absolute path to uvx> basic-memory@1.0.0 mcp
+   lane-control machine extras add --mcp basic-memory --for coordinator -- <absolute path to uvx> basic-memory@1.0.0 mcp --project lessons
    lane-control project refresh ~/code/<project>
    ```
 
-   Lanes and reviewers get no Basic Memory tools: `--for coordinator` keeps the server, with its write and delete
-   tools, from them.
+   The server is pinned to the lessons store: `--project` (the name from step 2) limits its tools to that one Basic
+   Memory project, and with a name Basic Memory does not know it does not start. Lanes and reviewers get no Basic Memory
+   tools: `--for coordinator` keeps the server, with its write and delete tools, from them. Both settings cover this
+   server only: one you added in your own user settings of Claude Code or OpenCode keeps its reach.
 
 4. Restart each coordinator and check that the server shows connected: `/mcp` in the coordinator's Claude session (it
    is given to that session at launch), or `opencode mcp list` in the project's checkout, where an OpenCode coordinator

@@ -3615,13 +3615,17 @@ class LessonsStoreContentTests(unittest.TestCase):
         for needle in (f"uvx {self.PIN} tool project create --name lessons --path <notes folder>",
                        'LESSONS_STORE="basic-memory:lessons"',
                        "lane-control machine extras add --mcp basic-memory --for coordinator -- <absolute path to uvx> "
-                       f"{self.PIN} mcp",
+                       f"{self.PIN} mcp --project lessons",
+                       "The server is pinned to the lessons store", "the name from step 2",
+                       "does not start", "your own user settings",
                        "Lanes and reviewers get no Basic Memory tools", "coordinator's Claude session", "`/mcp`",
                        "`opencode mcp list` in the project's checkout", "lifecycle hooks stay off", "no OpenCode parity",
                        "private", "`project:` tag", "tooling/opencode", "no hosts, IPs, usernames or private paths",
                        "lanes never write", "`bd remember`"):
             self.assertIn(needle, sec, needle)
         self.assertEqual(sec.count("extras add --mcp"), 1)
+        # the coordinator's server reaches the store alone: no command here starts it over every project
+        self.assertIsNone(re.search(re.escape(f"{self.PIN} mcp") + r"(?! --project )", sec))
         for gone in ("prepared worktree", "add `--for coordinator`"):  # not an aside, and no lane to check it in
             self.assertNotIn(gone, sec)
         script = (ROOT / "core" / "scripts" / "lane-lessons").read_text()
