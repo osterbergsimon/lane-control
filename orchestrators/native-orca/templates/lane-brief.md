@@ -12,7 +12,7 @@ You work in this Orca worktree only (branch <BRANCH>, from <BASE>).
    `ratchet` label: only the owner does; an issue you file never carries it.
 2. Relevant: <files, docs, ids>. Heavy builds and full test suites run only through `~/.agents/bin/lane-heavy
    <command>`, waiting outside the slot (it may wait for a machine-wide slot, so run it in the background); never
-   read whole logs.
+   read whole logs. Run the suite the way the project's AGENTS.md says (its parallel runner, if it has one).
 3. Fetch and merge origin/<BASE> first. No `git stash`, no branch switching, no force-push. Commit by explicit
    path, with the owner's git identity and no AI attribution. Push and open a PR to <BASE> titled
    "<KEY> <title> (<ISSUE_ID>)"; never merge. Before you report, merge origin/<BASE> into your branch (never rebase)
@@ -41,7 +41,9 @@ You work in this Orca worktree only (branch <BRANCH>, from <BASE>).
    `worker_identity_changed`: this dispatch can no longer take your report (for example Orca's runtime restarted);
    a report is accepted from this terminal only, so never send it from another one. Push your branch, write the
    report in your terminal, and end your turn: your coordinator reads the branch.
-7. Review findings <PARENT> sends you: fix every one, commit, push, and report again in the same shape. A finding
+7. Review findings <PARENT> sends you: fix every one, commit, push, and report again in the same shape. In a fix
+   round run only the test files your fix touches and the project's content checks (AGENTS.md names them), not the
+   full suite: CI on the PR is the full gate before merge. A finding
    you judge wrong: say why in one line instead of complying; never agree just to end the round. Scope is frozen
    once a reviewer starts: do only what the findings say; anything else you are asked or notice is a new lane, so
    say it in "Also noticed" and do not do it.
