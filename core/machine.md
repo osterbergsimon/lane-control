@@ -27,6 +27,7 @@ The limit on heavy work is per machine, across every project and lane, not per p
 - [ ] Shebangs: use `#!/usr/bin/env bash`; some systems (NixOS) have no `/bin/bash`.
 - [ ] Dynamic binaries downloaded by tools (browser builds, language runtimes) may need a compatibility layer on non-FHS systems.
 - [ ] Browser-automation MCP: if the default browser channel is absent, set its executable path env var (e.g. `PLAYWRIGHT_MCP_EXECUTABLE_PATH`) to an installed browser, plus headless and isolated-profile settings, in the harness env settings; restart sessions. Test once from a fresh session.
+- [ ] Basic Memory (the lessons store, where this machine has one): its MCP server only through the coordinator-only extra, never in user settings of Claude Code or OpenCode, where it reaches every lane and reviewer with write and delete tools over every Basic Memory project ([getting started](../docs/getting-started.md#a-lessons-store-optional)).
 - [ ] Claude Code `/config`: turn off "← opens agents" on each machine that runs Claude lanes (machine-wide; the built-in agent switcher can drop a spawned lane off the orchestrator's messages, seen with Cotal; cause not proven).
 - [ ] Tools: `jq`, `awk`, `gh`, `bd`, the orchestrator's own tools (its notes), the engine CLIs for every configured tier. `bd` DB location and remote; off-machine backup of issues and memories.
 - [ ] Containers: run as the invoking user, or caches become root-owned and block worktree deletion.

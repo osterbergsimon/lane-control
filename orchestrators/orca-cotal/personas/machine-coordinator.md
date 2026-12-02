@@ -34,6 +34,10 @@ need in the order. Say `No reply` when you want none.
   no guard orders and is expected, not a fault; a stopped one (no coordinator) needs the owner to run `lane-control project start`
   from a plain shell.
 - `REQ` and `FYI` lines from coordinators, as `roles.md` describes.
+- Your weekly lessons merge (`roles.md`, playbook upkeep): when `~/.config/lane-control/machine.conf` sets
+  `LESSONS_STORE`, dedupe that store too: find doubles (`{{LANE_CONTROL}}/scripts/lane-control lessons search <words>`),
+  fold each set into one note (`uvx basic-memory@1.0.0 tool edit`), delete the spares (`tool delete`; `--project` the
+  store's, that project only) and tell the owner which. No store: coordinators send you their lessons, as before.
 
 Waits are lane work: never wait, poll, sleep or watch yourself. A build, a test run or a check you would sit on
 goes to the coordinator that owns it, or to a subagent on a cheaper model; end your turn.

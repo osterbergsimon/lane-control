@@ -115,7 +115,8 @@ class Table(unittest.TestCase):
         # review m1: `machine check` is the Orca automation's name (machine-check); no form takes it for another job
         self.assertNotIn(("machine", "check"), F.ROUTES)
         self.assertNotIn(("machine", "changes"), F.ROUTES)  # it reads, so it is named for what it does: report
-        self.assertEqual(set(F.GROUPS), {"project", "coordinator", "lane", "machine", "budget", "ratchet", "sandbox"})
+        self.assertEqual(set(F.GROUPS), {"project", "coordinator", "lane", "machine", "lessons", "budget", "ratchet",
+                                         "sandbox"})
         self.assertEqual(F.ALIASES, {"improve": "ratchet"})
         self.assertNotIn("away", F.GROUPS)  # presence is lane-away
 
@@ -294,8 +295,9 @@ class Dispatch(unittest.TestCase):
         for flag in ("--help", "-h"):
             self.assertEqual(self.run_([self.cli, flag]).stdout, out.stdout)
         t = out.stdout
-        self.assertLessEqual(len(t.splitlines()), 58)  # one screen (CLI-2 added the coordinator and lane groups, SBX-2
-        #                                                  the sandbox group and lane started|approve-ci, BUD-1 budget)
+        self.assertLessEqual(len(t.splitlines()), 62)  # one screen (CLI-2 added the coordinator and lane groups, SBX-2
+        #                                                  the sandbox group and lane started|approve-ci, BUD-1 budget,
+        #                                                  BM-1 lessons)
         self.assertLessEqual(max(len(x) for x in t.splitlines()), 100, t)  # review n2
         for (g, v) in F.ROUTES:
             self.assertIn(f"lane-control {g} {v}", t)

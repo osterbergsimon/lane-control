@@ -74,7 +74,10 @@ worktree may refuse the spawn and strand the agent's name. Do these in order:
    - `role`: `lane` (your persona holds `role:lane`, which is what allows handing it on)
    - OpenCode: `events: false`. Claude: `launchOptions: {"permission-mode": "<the project's mode>", "allow-dangerously-skip-permissions": ""}` (the second puts bypass in the Shift+Tab mode cycle for the owner, without starting in it)
    - `persona`: inline, `{ "prompt": "You are a lane worker for <PROJECT>, started by <you>. Work only in your Orca worktree. Report once by cotal_dm to <you>.", "subscribe": [] }`
-   - `prompt`: the lane brief (`brief.md` next to this skill, filled in)
+   - `prompt`: the lane brief (`brief.md` next to this skill, filled in). Before you fill it in, search the lessons
+     store for the lane's area (`<lane-control>/scripts/lane-control lessons search <words>`) and paste
+     the few notes that apply where it asks for lessons (`lessons read <path>` shows a hit in full); exit 3 means this
+     machine has no store: write `none`. `<lane-control>` is the checkout or install your persona's paths are in.
 
    The agent opens as a `cotal-<name>` tab inside that worktree. Confirm with `cotal_roster` that it joined; if the
    spawn is refused, report the refusal to the owner rather than working around it.
@@ -152,6 +155,17 @@ Never automatic, ask the owner instead: a lane whose work did not merge, uncommi
 check above that fails. Closing a lane never deletes its branch: merged branches stay unless the owner says to
 delete them. If `worktree rm` prints a warning about an older host's branch policy, check the branch and tell
 the owner. A reviewer is stopped after its last round (section 5), not left to idle.
+
+Then the lesson, at every lane's close (merged, parked or dropped). When its report's deviations, its `agents-md` line
+or a review finding would help another project, write one short note yourself; lanes never write notes:
+```
+<lane-control>/scripts/lane-control lessons add --topic <folder, e.g. tooling/orca> --title "<title>" \
+  --project <project> --rule "<one line>" --why "<why>" --apply "<how to apply>" [--link <PR url>]
+```
+No hosts, IPs, usernames or private paths in it (the command refuses what it recognises; read it yourself too). A lesson
+that changes how lanes run is not done with a note: send it to the machine coordinator too, so it reaches lane-control's
+repo through a lane, and the note links that PR. Exit 3 (no store on this machine): send the lesson to the machine
+coordinator instead.
 
 ## The machine coordinator
 Each project is its own Cotal space, and one agent per machine, `machine-coordinator` in the space `machine`, works

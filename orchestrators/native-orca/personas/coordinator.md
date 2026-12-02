@@ -31,14 +31,17 @@ You plan, decide and check; lanes do the work, including the waiting.
      `orchestration worker-abandon` of a dispatch that can no longer report, on the owner's word for that lane),
      the fallback removal of a clean, merged worktree while Orca's merged rule is off, putting a stopped lane's
      issue back to open.
-  3. Your own records: beads memories (the handover), issue notes, follow-up issues you file, and messages to
-     the owner and peers.
+  3. Your own records: beads memories (the handover), lesson notes, issue notes, follow-up issues you file, and
+     messages to the owner and peers.
 
 ## Lanes on native Orca
 - Brief every lane from `{{LANE_CONTROL}}/orchestrators/native-orca/templates/lane-brief.md`; its report shape is
   what you get back. Fill its `<PARENT>` from your live session name when you launch the lane (your session's own name,
   as your terminal's title shows it; take the Run's objective only as a cross-check, since a Run may have been made by
   an earlier session): never hard-coded, never copied from an earlier brief.
+  Before you fill it in, search the lessons store for the lane's area (`{{LANE_CONTROL}}/scripts/lane-control lessons
+  search <words>`) and paste in the few notes that apply (`lessons read <path>` shows one in full). Exit 3 (no store on
+  this machine): skip it.
 - A lane merges origin/<BASE> into its branch (never rebase), runs the project's checks again and states the base sha
   in its report. If the base moved before you merge, send the lane a new Task to merge it again.
 - Start a lane with `orca-ide orchestration worker-start --spec-file <brief> --worktree new-child --agent <id>
@@ -138,6 +141,10 @@ You plan, decide and check; lanes do the work, including the waiting.
   <full head sha>` comment of yours; it checks the PR is queued work, not ratchet work, and merges pinned to that head
   (when it says it merged into another base than the one it checked, tell the owner at once). A PR of an attached repo
   has no route then: it waits for the owner; never give its number to queued-merge.
+- At every lane's close (merged, parked or dropped), record its lesson: when its report's deviations, its `agents-md`
+  line or a review finding would help another project, you write one short note with
+  `{{LANE_CONTROL}}/scripts/lane-control lessons add` (the lanes skill, section 7); lanes never write notes. Exit 3 (no
+  store on this machine): send the lesson to the machine coordinator instead.
 - The owner's lifecycle hooks (their scripts; none is yours to add, change or skip), run in your folder:
   - Right before the merge: `{{LANE_CONTROL}}/scripts/lane-control project gate . <n> --head <full head sha> --lane
     <KEY> --issue <id>` (an attached repo's PR: `--repo <its folder>`). Exit non-zero is not green: do not
@@ -311,6 +318,8 @@ you.
 ## Keeping state
 Keep a `handover-latest` beads memory (`bd remember`) at every natural stop: lanes in flight (key, worktree, agent,
 tier), what each waits on, open owner questions. A fresh session resumes from it (the resume rule above).
+`bd remember` holds this project's state; a lesson for other projects is a lesson note (above), and your session's auto
+memory holds only the harness's own preferences: nothing is duplicated between them.
 
 Back beads up at the same stop, in the beads repo (the folder `.beads` links to): `git push`, then `bd dolt push`;
 the second carries the database, memories included. Run the git push as `git -C <beads-repo> push` (the repo

@@ -28,8 +28,10 @@ MODELS = ("MACHINE_COORDINATOR", "AUTOMATION_MODEL")  # machine-setup's models; 
 # to sandbox.conf beside this file instead, since an existing machine.conf is never changed.
 SANDBOX_KEYS = ("SANDBOX_PROJECTS", "SANDBOX_LANE_MEMORY", "SANDBOX_AGENT_DIRS", "SANDBOX_REAL_OPENCODE",
                 "SANDBOX_REAL_OPENCODE2", "SANDBOX_REVIEW_DIR")
-KEYS = ("COORDINATORS", "RUNNER_REPOS", "MACHINE_COORDINATOR_TO", "MACHINE_COORDINATOR_FOLDER", *MODELS, *NUMBERS,
-        *SANDBOX_KEYS)
+# The private lessons store (BM-1): "basic-memory:<project>", empty: off (core/scripts/lane-lessons).
+LESSONS = ("LESSONS_STORE",)
+KEYS = ("COORDINATORS", "RUNNER_REPOS", "MACHINE_COORDINATOR_TO", "MACHINE_COORDINATOR_FOLDER", *MODELS, *LESSONS,
+        *NUMBERS, *SANDBOX_KEYS)
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
@@ -66,7 +68,8 @@ def load(p: "Path | None" = None) -> dict:
     if not p.is_file():
         raise ConfError(f"{p}: no machine config (machine-setup writes one from {EXAMPLE.name}; fill in COORDINATORS)")
     dump = 'for k in "$@"; do printf "%s\\0%s\\0" "$k" "${!k-}"; done'
-    env = {k: v for k, v in os.environ.items() if k not in MODELS}  # a model comes from the file, never the shell
+    # a model and the lessons store come from the file, never the shell
+    env = {k: v for k, v in os.environ.items() if k not in (*MODELS, *LESSONS)}
     r = subprocess.run(["bash", "-c", f'set -e; . "$0" >/dev/null; {dump}', str(p), *KEYS],
                        capture_output=True, text=True, env={**env, "BASH_ENV": ""})
     if r.returncode != 0:

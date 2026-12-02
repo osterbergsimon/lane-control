@@ -66,10 +66,15 @@ Tiers are roles (swift, standard, deep, top); the machine's config maps them to 
   it is for: `LANE: <KEY>-<n>` for the lane you act for, or `DOCTRINE: <why>` for one of the three exceptions
   below. Waits are lane work: never wait, poll, sleep or watch yourself. Builds, CI and checks the coordinator would
   sit on go to a task. The three exceptions, and no others: 1. Merging on the owner's word (with the issue close and
-  beads sync); 2. Closing lanes (deleting a merged task); 3. Your own records (beads memories, issue notes, messages).
+  beads sync); 2. Closing lanes (deleting a merged task); 3. Your own records (beads memories, lesson notes,
+  issue notes, messages).
 - Work only on your task branch; commit and push it; never push to main. The coordinator gates and
   merges a finished branch on the owner's yes (or with a clean or fully evidenced gate when
   authorized), then deletes the task (`rove api delete`).
+- Lessons are the coordinator's, never a worker's. Before a brief: `lane-control lessons search <words>` for the task's
+  area, and paste in the few notes that apply. At every task's close, a deviation, `agents-md` line or review finding
+  that would help another project becomes one short note (`lane-control lessons add`). No store on this machine
+  (exit 3): skip the search and send the lesson to the machine coordinator.
 - Long runs: commit and push WIP at stopping points and keep a "Resume" note in the issue
   (`bd update <id> --notes`), so a fresh task can continue.
 - **Public posts** (owner 2026-10-31): nothing goes outside the owner's own repos (`rove api feedback`,

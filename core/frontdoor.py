@@ -64,6 +64,9 @@ ROUTES = {
     ("sandbox", "inspect"): ("lane-sandbox", ["inspect"], "<lane>", "its clone: dirty, unpushed"),
     ("sandbox", "close"): ("lane-sandbox", ["close"], "<lane> [--discard|--done]", "end a sandboxed lane"),
     ("sandbox", "check"): ("lane-sandbox", ["check"], "<lane> --sha S -- <cmd>", "rerun a check, sandboxed"),
+    ("lessons", "search"): ("lane-lessons", ["search"], "<words...>", "notes in the lessons store"),
+    ("lessons", "read"): ("lane-lessons", ["read"], "<path>", "one note a search found"),
+    ("lessons", "add"): ("lane-lessons", ["add"], "--topic F --title T ...", "a coordinator: one new note"),
     ("budget", "state"): ("budget-state", [], "[--project <name>]", "each budget's step now"),
     ("budget", "steps"): ("budget-state", ["--steps"], "[--project <name>]", "the thresholds the margins give"),
     ("budget", "ceiling"): ("budget-ceiling", [], "<pct> [--project P] [--note T]", "only on the owner's word"),
@@ -79,13 +82,15 @@ ROUTES = {
 GROUPS = {"project": "a project and its coordinator",
           "coordinator": "coordinators: start one (live check), restart it, or see whether it runs",
           "lane": "lanes: ask a project's coordinator for one, or list them", "machine": "this machine (or a box)",
+          "lessons": "the lessons store, where this machine names one (LESSONS_STORE)",
           "budget": "the budget: each step now, the thresholds, the one way to set a ceiling",
           "ratchet": "the ratchet, unattended improvement (presence is lane-away)",
           "sandbox": "the OpenCode lane sandbox: selftest, inspect, close, check"}
 ALIASES = {"improve": "ratchet"}  # the name before the owner's rename (2026-11-26): works, and says the new one
 OLD = ("project-setup", "project-pause", "machine-setup", "machine-check", "lane-improve")
-NEW = ("lane-spawn", "lane-extras", "lane-sandbox", "budget-state", "budget-ceiling", "lane-wait")  # scripts only their forms run (lc-wja,
-# lc-7c6, lc-3lm0): no old name to hint at (budget-state is run by scripts and personas by its own name, as always)
+# scripts only their forms run (lc-wja, lc-7c6, lc-3lm0, lc-vlt6): no old name to hint at (budget-state is run by
+# scripts and personas by its own name, as always)
+NEW = ("lane-spawn", "lane-extras", "lane-sandbox", "budget-state", "budget-ceiling", "lane-wait", "lane-lessons")
 INTERNAL = ("--via-host", "--box-pairing")  # project-setup run by another project-setup: never a person
 
 # `<verb> --help` for the forms whose script has no help of its own for that verb (review M1); the others pass it on.

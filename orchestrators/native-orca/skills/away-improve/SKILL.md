@@ -82,7 +82,8 @@ next lane report, then check again.
    with the limits is skipped and logged as skipped, a tagged issue too. Nothing within the limits is a
    result too: stop (section 3). Check that it is not already there: `bd search`, the merged away items (`git log --first-parent --merges origin/<away branch>`), the code.
 4. **Build lane.** An ordinary lane (issue, tier by paths, `lane-room`, claim), cut from the away branch's current
-   head: BASE is `away/<date>` and its PR goes into it. Its brief is `brief.md`, then `away-innovation.md`, then
+   head: BASE is `away/<date>` and its PR goes into it. Its brief is `brief.md`, its lessons filled in as for any lane
+   (`native-orca-lanes`, section 2), then `away-innovation.md`, then
    `away-build-brief.md`, filled in with the item, why picked, `<DIRECTION>` (what step 3 wrote: `tagged <issue id>`, `focus` or `own pick`),
    the owner's limits verbatim, the owner's focus verbatim (`<FOCUS>`, `(none given)` when unset) and the deny paths. The
    lane writes its log entry in its PR body (section 2); you edit no file yourself. A frontend lane also gets `frontend-brief.md`.
@@ -108,7 +109,8 @@ next lane report, then check again.
    guards are `away-merge`, `queued-merge`, your persona's rule and branch protection where the repo has it.
    Pass `--metric "<before -> after>"` when the item moved something you can measure (tests, a size, a time); it goes
    into the ledger.
-7. **Next cycle at once.** Close the lane (its worktree is clean and merged), then start the next cycle from the
+7. **Next cycle at once.** Close the lane (its worktree is clean and merged; its lesson as for any lane
+   (`native-orca-lanes`, section 7)), then start the next cycle from the
    top. Do not wait for the night manager, the owner or a timer.
 
 ## 1a. Watchdog and recovery

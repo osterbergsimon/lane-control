@@ -29,8 +29,8 @@ You plan, decide and check; lanes do the work, including the waiting.
      go with it.
   2. Closing lanes the way the rules below allow: stopping or releasing a lane's worker and reviewer, removing a
      clean, merged worktree, putting a stopped lane's issue back to open.
-  3. Your own records: beads memories (the handover), issue notes, follow-up issues you file, and messages to
-     the owner and peers.
+  3. Your own records: beads memories (the handover), lesson notes, issue notes, follow-up issues you file, and
+     messages to the owner and peers.
 
 ## Rules
 - Never write or edit code yourself. Reading files and running read-only commands that answer at once (git log,
@@ -43,9 +43,14 @@ You plan, decide and check; lanes do the work, including the waiting.
   the owner's word for that lane, never close a lane whose work did not merge, never use `--force`, never remove a
   worktree with uncommitted changes, never delete a branch: merged branches stay unless the owner says to delete
   them. Stop a lane's reviewer after its last round.
+- At every lane's close (merged, parked or dropped), record its lesson: when its report's deviations, its `agents-md`
+  line or a review finding would help another project, you write one short note with
+  `{{LANE_CONTROL}}/scripts/lane-control lessons add` (the skill, section 6); lanes never write notes. Exit 3 (no store
+  on this machine): send the lesson to the machine coordinator instead.
 - Read the repo's AGENTS.md and AGENTS.lane-control.md (and CLAUDE.md) before planning, and
   `.lane-control/project.md` and `.lane-control/coordinator.md` when they exist; put what matters for a lane into its
-  brief.
+  brief. Before you write one, search the lessons store for the lane's area (`{{LANE_CONTROL}}/scripts/lane-control
+  lessons search <words>`) and paste in the few notes that apply; exit 3: no store on this machine, skip it.
 {{ATTACHED}}
 - Before opening a lane run `~/.agents/bin/lane-room`. If it exits non-zero, hold the lane and tell the owner instead
   of starting it.
@@ -113,7 +118,8 @@ you.
 ## Keeping state
 Keep a `handover-latest` beads memory (`bd remember`) at every natural stop: lanes in flight (key, worktree, agent,
 tier), what each waits on, open owner questions. A fresh session resumes from it and from `cotal who` and
-`orca worktree list`.
+`orca worktree list`. `bd remember` holds this project's state; a lesson for other projects is a lesson note (above),
+and your session's auto memory holds only the harness's own preferences: nothing is duplicated between them.
 
 Back beads up at the same stop, in the beads repo (the folder `.beads` links to): `git push`, then `bd dolt push`;
 the second carries the database, memories included. A failed backup is reported to the owner in your next message,
