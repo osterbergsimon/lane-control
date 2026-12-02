@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""lane-lessons: the private cross-project lessons store (Basic Memory), `lane-control lessons` (BM-1, lc-vlt6).
+
+  lane-control lessons search <words...>   the notes that match, in every Basic Memory project (5 hits)
+  lane-control lessons read <path>         one note in full; <path> as search prints it, <project>/<folder>/<file>
+  lane-control lessons add --topic <folder> --title <text> --project <name> --rule <one line> --why <text>
+                           --apply <text> [--link <PR url>]
+                                           one new note; --project is the project the lesson came from, its tag
+
+The store is this machine's own: LESSONS_STORE="basic-memory:<project>" in ~/.config/lane-control/machine.conf. Empty:
+off, exit 3, and a lesson goes to the machine coordinator as before. Search and read cover every project; add writes
+only into the configured one, so no caller picks it. Coordinators write; lanes never do.
+
+add refuses a note that holds private data: a secret, an IP address, a user@host, a private host name, a home or mount
+path, or this machine's hostname, user name or a name in the private-names file (core/privatenames.py). It names the
+kind and the option, never the value. A scan is no proof: read your own note first. An existing note is refused by the
+Basic Memory CLI, never replaced. The CLI is run pinned, `uvx basic-memory@1.0.0 tool ...`.
+
+Exit: 0 done; 1 refused, or the setting or the CLI failed; 2 usage; 3 this machine has no lessons store.
+"""
+import datetime
+import ipaddress
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import extras  # noqa: E402
+import hooks  # noqa: E402  the shapes of a real token or key
+import machineconf  # noqa: E402  the machine's own config: LESSONS_STORE
+import privatenames  # noqa: E402  this machine's names
+import textscan  # noqa: E402  the scans every public text goes through
+
+PIN = "basic-memory@1.0.0"
+PAGE_SIZE = "5"  # a brief takes a few notes, not a listing
+TIMEOUT = 900  # seconds: a first run downloads the package and its models
+USAGE = ("usage: lane-control lessons search <words...> | read <project>/<folder>/<file> | add --topic <folder> "
+         "--title <text> --project <name> --rule <one line> --why <text> --apply <text> [--link <PR url>]")
+STORE = re.compile(r"basic-memory:([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+TOPIC = re.compile(r"[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*")
+LINK = re.compile(r"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/[0-9]+")
+REQUIRED = ("--topic", "--title", "--project", "--rule", "--why", "--apply")
+SCANNED = ("--topic", "--title", "--rule", "--why", "--apply")  # --project and --link have a shape of their own
+
+# textscan's secrets; its addresses and home paths are wider here, and naming a credentials file is a lesson, not a leak
+SECRETS = ("a private key", "a GitHub token", "an API key or token")
+IPV4 = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\d)")
+IPV6 = re.compile(r"(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?![\w:])")
+AT = re.compile(r"(?<![\w.+-])([A-Za-z_][\w.+-]*)@([A-Za-z][\w-]*(?:\.[\w-]+)*)")
+NOT_A_HOST = re.compile(r"v\d[\w.-]*|latest|next|main|master|sha\d+|[0-9a-f]{7,40}")  # package@v4, image@sha256
+PLAIN_AT = ("user@host", "git@github.com", "git@gitlab.com")  # the placeholder, and the public forges
+HOST = re.compile(r"(?<![\w-])[A-Za-z0-9][A-Za-z0-9-]*\.(?:local|lan|internal|home\.arpa|ts\.net)(?![\w-]|\.\w)")
+# written in pieces so this file does not match the repo's own public-path test
+PATHS = re.compile("/(?:ho" + "me|Us" + "ers|mnt|media)/[A-Za-z0-9_][A-Za-z0-9._-]*|/ro" + "ot(?![\\w-])|/ru"
+                   + "n/user/[0-9]|/tmp/" + "claude-")
+
+
+class Fail(Exception):
+    def __init__(self, code: int, msg: str):
+        super().__init__(msg)
+        self.code = code
+
+
+def usage(msg: str = "") -> "Fail":
+    return Fail(2, (f"{msg}\n" if msg else "") + USAGE)
+
+
+def store() -> str:
+    """The configured Basic Memory project. No machine config or an empty setting is off (exit 3)."""
+    off = Fail(3, "this machine has no lessons store (LESSONS_STORE in machine.conf is empty): nothing to search; "
+                  "send a lesson to the machine coordinator, as before")
+    if not machineconf.path().is_file():
+        raise off
+    try:
+        value = machineconf.load().get("LESSONS_STORE", "").strip()
+    except machineconf.ConfError as e:
+        raise Fail(1, str(e)) from None
+    if not value:
+        raise off
+    m = STORE.fullmatch(value)
+    if not m:
+        raise Fail(1, 'LESSONS_STORE in machine.conf is not "basic-memory:<project>" (letters, digits, . _ -)')
+    return m.group(1)
+
+
+def cli(args: list, text: str = "") -> None:
+    try:
+        r = subprocess.run(["uvx", PIN, "tool", *args], input=text, text=True, timeout=TIMEOUT)
+    except FileNotFoundError:
+        raise Fail(1, f"uvx is not on PATH: it runs {PIN}") from None
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Fail(1, f"the Basic Memory CLI did not finish ({e.__class__.__name__})") from None
+    if r.returncode:
+        raise Fail(1, f"the Basic Memory CLI failed (exit {r.returncode}); its own message is above")
+
+
+def addresses(text: str) -> bool:
+    for rx in (IPV4, IPV6):
+        for m in rx.finditer(text):
+            try:
+                ip = ipaddress.ip_address(m.group(0))
+            except ValueError:
+                continue
+            if not (ip.is_loopback or ip.is_unspecified):
+                return True
+    return False
+
+
+def private_kinds(text: str, names: "privatenames.Names") -> list:
+    """What of `text` must not be written, by kind, never the value."""
+    found = [what for rx, what in textscan.PRIVATE if what in SECRETS and rx.search(text)]
+    if hooks.SECRET_SHAPE.search(text) or extras.USERINFO.search(text):
+        found.append("a token, key or password")
+    if addresses(text):
+        found.append("an IP address")
+    if any(f"{u}@{h}" not in PLAIN_AT and not NOT_A_HOST.fullmatch(h) for u, h in AT.findall(text)):
+        found.append("a user@host")
+    if HOST.search(text):
+        found.append("a host name")
+    if PATHS.search(text):
+        found.append("a private path")
+    return list(dict.fromkeys([*found, *(h[0] for h in names.hits(text))]))
+
+
+def parse_add(argv: list) -> dict:
+    a, i = {}, 0
+    while i < len(argv):
+        flag = argv[i]
+        if flag not in (*REQUIRED, "--link") or i + 1 >= len(argv):
+            raise usage(f"{flag} needs a value" if flag in (*REQUIRED, "--link") else f"unexpected argument {flag!r}")
+        a[flag] = argv[i + 1].strip()
+        i += 2
+    missing = [f for f in REQUIRED if not a.get(f)]
+    if missing:
+        raise usage(f"missing: {', '.join(missing)}")
+    for flag in ("--title", "--rule"):
+        if len(a[flag].splitlines()) > 1:
+            raise usage(f"{flag} is one line")
+    if not TOPIC.fullmatch(a["--topic"]):
+        raise usage("--topic is a folder such as tooling/orca (small letters, digits, . _ -)")
+    if not machineconf.NAME.fullmatch(a["--project"]):
+        raise usage("--project is a project's name (letters, digits, . _ -)")
+    if "--link" in a and not LINK.fullmatch(a["--link"]):
+        raise usage("--link is a pull request: https://github.com/<owner>/<repo>/pull/<n>")
+    return a
+
+
+def add(argv: list) -> None:
+    project = store()
+    a = parse_add(argv)
+    try:
+        names = privatenames.load()
+    except privatenames.NamesError as e:
+        raise Fail(1, f"not written: {e}") from None
+    hits = [f"{kind} in {flag}" for flag in SCANNED for kind in private_kinds(a[flag], names)]
+    if hits:
+        raise Fail(1, f"not written: the note holds {'; '.join(hits)} (not shown). Say it without the value")
+    body = f"{a['--rule']}\n\n## Why\n\n{a['--why']}\n\n## How to apply\n\n{a['--apply']}\n"
+    if "--link" in a:
+        body += f"\nPR: {a['--link']}\n"
+    meta = json.dumps({"date": datetime.date.today().isoformat()})
+    cli(["write", f"--project={project}", f"--title={a['--title']}", f"--directory={a['--topic']}",
+         "--note-type=lesson", f"--tags=project:{a['--project']}", f"--metadata={meta}"], body)
+
+
+def run(argv: list) -> None:
+    verb, rest = (argv[0], argv[1:]) if argv else ("", [])
+    if verb in ("-h", "--help") or rest[:1] in (["-h"], ["--help"]):
+        print(__doc__)
+    elif verb == "search" and " ".join(rest).strip():
+        store()
+        cli(["search", "--all-projects", "--page-size", PAGE_SIZE, "--", " ".join(rest)])
+    elif verb == "read" and len(rest) == 1 and "/" in rest[0].strip("/"):
+        store()
+        cli(["read", "--project", rest[0].strip("/").split("/", 1)[0], "--", rest[0]])
+    elif verb == "add":
+        add(rest)
+    else:
+        raise usage()
+
+
+def main(argv: list) -> int:
+    try:
+        run(argv)
+    except Fail as e:
+        print(f"lane-lessons: {e}", file=sys.stderr)
+        return e.code
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

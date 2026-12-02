@@ -1,0 +1,261 @@
+"""BM-1 (lc-vlt6): `lane-control lessons search|read|add` (core/scripts/lane-lessons) wraps the pinned Basic Memory CLI
+for a machine whose machine.conf names a lessons store, and scans a note for private data before it is written. A
+scratch HOME and a stubbed uvx only: never the real CLI, never real notes."""
+import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS = ROOT / "core" / "scripts"
+STUB = ROOT / "tests" / "stubs" / "uvx"
+PIN = "basic-memory@1.0.0"
+NOTE = ("add", "--topic", "tooling/orca", "--title", "Release a worker after its merge", "--project", "app",
+        "--rule", "Release the worker before the worktree cleanup.", "--why", "A running agent keeps the worktree.",
+        "--apply", "Run worker-release right after the merge.")
+# Private shapes, built in pieces so this file stays clean for the repo's own public-text checks.
+HOME_PATH = "/ho" + "me/somebody/code/shop"
+BARE_HOME = "/Us" + "ers/somebody"
+PRIVATE_IP = ".".join(("192", "168", "7", "20"))
+PUBLIC_IP = ".".join(("203", "0", "113", "9"))
+IPV6 = "2001:db8" + "::17"
+TOKEN = "gh" + "p_" + "a1" * 18
+KEY_BLOCK = "-----BEGIN " + "OPENSSH PRIVATE KEY-----"
+
+
+class LessonsCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        shutil.copy(STUB, self.bin / "uvx")
+        (self.bin / "uvx").chmod(0o755)
+        self.log = self.tmp / "uvx.log"
+        self.names = self.tmp / "private-names.txt"
+        self.names.write_text("secretbox\n")
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("LANE_", "LESSONS_", "STUB_"))}
+        self.env.update(testhome.env_for(self.home), PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                        STUB_LOG=str(self.log), LANE_PRIVATE_NAMES=str(self.names), USER="madeupowner",
+                        LOGNAME="madeupowner")
+        self.store("basic-memory:lessons")
+
+    def store(self, value):
+        conf = self.home / ".config" / "lane-control" / "machine.conf"
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        conf.write_text(f'COORDINATORS=""\nLESSONS_STORE="{value}"\n')
+
+    def conf(self):
+        return self.home / ".config" / "lane-control" / "machine.conf"
+
+    def run_(self, *argv, tool="lane-lessons"):
+        return subprocess.run([sys.executable, str(SCRIPTS / tool), *argv], capture_output=True, text=True,
+                              env=self.env, stdin=subprocess.DEVNULL, timeout=60)
+
+    def calls(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def note(self, **change):
+        argv = list(NOTE)
+        for flag, value in change.items():
+            if f"--{flag}" in argv:
+                argv[argv.index(f"--{flag}") + 1] = value
+            else:
+                argv += [f"--{flag}", value]
+        return self.run_(*argv)
+
+
+class StoreOff(LessonsCase):
+    def assert_off(self):
+        for argv in (("search", "orca"), ("read", "lessons/ci/x.md"), NOTE):
+            r = self.run_(*argv)
+            self.assertEqual(r.returncode, 3, (argv, r.stderr))
+            self.assertIn("no lessons store", r.stderr)
+            self.assertIn("machine coordinator", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_an_empty_setting_is_off(self):
+        self.store("")
+        self.assert_off()
+
+    def test_no_machine_config_is_off(self):
+        self.conf().unlink()
+        self.assert_off()
+
+    def test_the_file_decides_never_the_shell(self):
+        self.conf().write_text('COORDINATORS=""\n')
+        self.env["LESSONS_STORE"] = "basic-memory:lessons"
+        self.assert_off()
+
+    def test_a_setting_it_cannot_read_is_an_error_not_off(self):
+        for value in ("lessons", "other:lessons", "basic-memory:", "basic-memory:a b"):
+            self.store(value)
+            r = self.run_("search", "orca")
+            self.assertEqual(r.returncode, 1, (value, r.stderr))
+            self.assertIn("basic-memory:<project>", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+
+class SearchAndRead(LessonsCase):
+    def test_search_runs_across_all_projects_with_the_pinned_cli(self):
+        self.env["STUB_OUT"] = "- lessons/tooling/orca/x.md | X"
+        r = self.run_("search", "orca", "worktree cleanup")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "- lessons/tooling/orca/x.md | X\n")
+        self.assertEqual([c["argv"] for c in self.calls()],
+                         [[PIN, "tool", "search", "--all-projects", "--page-size", "5", "--", "orca worktree cleanup"]])
+
+    def test_search_words_that_look_like_options_stay_words(self):
+        self.run_("search", "--no-parent")
+        self.assertEqual(self.calls()[0]["argv"][-2:], ["--", "--no-parent"])
+
+    def test_read_takes_a_path_as_search_prints_it(self):
+        r = self.run_("read", "other/tooling/orca/x.md")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls()[0]["argv"],
+                         [PIN, "tool", "read", "--project", "other", "--", "other/tooling/orca/x.md"])
+
+    def test_usage(self):
+        for argv in ((), ("search",), ("read",), ("read", "x.md"), ("read", "a/b.md", "c/d.md"), ("delete", "x")):
+            r = self.run_(*argv)
+            self.assertEqual(r.returncode, 2, (argv, r.stderr))
+            self.assertIn("usage: lane-control lessons", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_help(self):
+        for argv in (("--help",), ("search", "--help"), ("read", "-h"), ("add", "--help")):
+            r = self.run_(*argv)
+            self.assertEqual(r.returncode, 0, (argv, r.stderr))
+            self.assertIn("lane-control lessons add", r.stdout)
+        self.assertEqual(self.calls(), [])
+
+    def test_a_failing_cli_is_exit_1_never_the_off_code(self):
+        self.env["STUB_EXIT"] = "3"
+        r = self.run_("search", "orca")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the Basic Memory CLI failed (exit 3)", r.stderr)
+
+    def test_no_uvx_says_so(self):
+        (self.bin / "uvx").unlink()
+        (self.bin / "bash").symlink_to(shutil.which("bash"))  # machine.conf is read by sourcing it
+        self.env["PATH"] = str(self.bin)
+        r = self.run_("search", "orca")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("uvx", r.stderr)
+
+    def test_the_front_door_runs_it(self):
+        r = self.run_("lessons", "search", "orca", tool="lane-control")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.calls()[0]["argv"][-1], "orca")
+
+
+class Add(LessonsCase):
+    def test_it_writes_one_note_into_the_configured_project(self):
+        self.store("basic-memory:my-lessons")
+        r = self.run_(*NOTE)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argv = self.calls()[0]["argv"]
+        self.assertEqual(argv[:-1], [PIN, "tool", "write", "--project=my-lessons",
+                                     "--title=Release a worker after its merge", "--directory=tooling/orca",
+                                     "--note-type=lesson", "--tags=project:app"])
+        self.assertRegex(argv[-1], r'^--metadata=\{"date": "\d{4}-\d\d-\d\d"\}$')
+        self.assertNotIn("--overwrite", argv)  # an existing note is refused by the CLI, never replaced
+        self.assertEqual(self.calls()[0]["stdin"],
+                         "Release the worker before the worktree cleanup.\n\n## Why\n\nA running agent keeps the "
+                         "worktree.\n\n## How to apply\n\nRun worker-release right after the merge.\n")
+
+    def test_a_pr_link_goes_into_the_note(self):
+        r = self.note(link="https://github.com/madeupowner/lane-control/pull/7")  # the owner's name in a PR link is fine
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(self.calls()[0]["stdin"].endswith("\n\nPR: https://github.com/madeupowner/lane-control/pull/7\n"))
+
+    def test_only_a_pr_link_is_taken(self):
+        for bad in ("http://buildbox/pr/1", "https://github.com/o/r", "https://github.com/o/r/pull/7?x=1"):
+            r = self.note(link=bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+        self.assertEqual(self.calls(), [])
+
+    def test_every_part_is_required(self):
+        for flag in ("--topic", "--title", "--project", "--rule", "--why", "--apply"):
+            i = NOTE.index(flag)
+            r = self.run_(*NOTE[:i], *NOTE[i + 2:])
+            self.assertEqual(r.returncode, 2, (flag, r.stderr))
+            self.assertIn(flag, r.stderr)
+            r = self.note(**{flag[2:]: "  "})
+            self.assertEqual(r.returncode, 2, (flag, r.stderr))
+        self.assertEqual(self.calls(), [])
+
+    def test_the_title_and_the_rule_are_one_line(self):
+        for flag in ("title", "rule"):
+            r = self.note(**{flag: "one\ntwo"})
+            self.assertEqual(r.returncode, 2, (flag, r.stderr))
+            self.assertIn("one line", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_the_topic_is_a_folder_and_the_project_a_name(self):
+        for topic in ("../x", "/abs", "tooling//orca", "Tooling", "tooling/..", "a b"):
+            r = self.note(topic=topic)
+            self.assertEqual(r.returncode, 2, (topic, r.stderr))
+        for project in ("a b", "x/y", "-x"):
+            r = self.note(project=project)
+            self.assertEqual(r.returncode, 2, (project, r.stderr))
+        self.assertEqual(self.calls(), [])
+        for topic in ("ci", "nixos", "tooling/opencode"):
+            self.assertEqual(self.note(topic=topic).returncode, 0, topic)
+
+    def test_private_data_stops_the_write_and_is_never_shown(self):
+        cases = ((PRIVATE_IP, "an IP address"), (PUBLIC_IP, "an IP address"), (IPV6, "an IP address"),
+                 ("ssh deploy@buildbox first", "a user@host"), ("mail some.one@example.org", "a user@host"),
+                 ("ssh://deploy@trial-vps", "a user@host"), (HOME_PATH, "a private path"),
+                 (BARE_HOME, "a private path"), ("copy it from /mnt/tank/notes", "a private path"),
+                 ("reach nas.lan first", "a host name"), ("the box.tail1234.ts.net node", "a host name"),
+                 (TOKEN, "a GitHub token"), (KEY_BLOCK, "a private key"),
+                 ("it only fails on SecretBox", "a listed name"), ("run as madeupowner", "a username"))
+        for text, kind in cases:
+            for flag in ("title", "rule", "why", "apply"):
+                r = self.note(**{flag: f"see {text} now"})
+                self.assertEqual(r.returncode, 1, (text, flag, r.stderr))
+                self.assertIn(f"{kind} in --{flag}", r.stderr)
+                self.assertIn("not written", r.stderr)
+                self.assertNotIn(text, r.stderr + r.stdout)
+        r = self.note(topic="tooling/secretbox")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("a listed name in --topic", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_ordinary_technical_text_is_written(self):
+        for text in ("pin basic-memory@1.0.0 and actions/checkout@v4", "image@sha256:abc and repo@main",
+                     "settings.local.json and CLAUDE.local.md under ~/.local/share", "bind 127.0.0.1 or ::1, not 0.0.0.0",
+                     "run ~/.agents/bin/lane-heavy at 12:30:45", "pytest test_x.py::test_case on user@host",
+                     "git@github.com:o/r.git, Orca 1.4.274", "examples use ~/code/<project> and trial-vps",
+                     "never copy auth.json by hand: name it, never open it"):
+            r = self.note(why=text)
+            self.assertEqual(r.returncode, 0, (text, r.stderr))
+        self.assertEqual(len(self.calls()), 9)
+
+    def test_a_name_list_that_cannot_be_read_stops_the_write(self):
+        self.env["LANE_PRIVATE_NAMES"] = str(self.tmp / "missing.txt")
+        r = self.run_(*NOTE)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("not written", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+
+class Settings(unittest.TestCase):
+    def test_the_example_config_has_the_setting_off(self):
+        text = (ROOT / "core" / "templates" / "machine.conf.example").read_text()
+        self.assertIn('\nLESSONS_STORE=""\n', text)
+        self.assertTrue(re.search(r"#.*basic-memory:<project>", text))
+
+
+if __name__ == "__main__":
+    unittest.main()
