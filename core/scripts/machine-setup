@@ -56,7 +56,8 @@ says whether model-env, which sets the auto-mode classifier model explicitly, st
    changed) and `away watchdog` every 15 minutes (away-watchdog: finds a stalled away-improve cycle; its agent
    sends the messages with `away-watchdog --send` from its own terminal, since a precheck has none). The machine check's session passes the change on to the machine coordinator, since an automation
    cannot wake a session it did not start. An automation of ours whose precheck or prompt points elsewhere (a moved
-   checkout) is repaired in place. One an earlier hand-made setup made (`night-manager`, `lane-sweep`) is reported
+   checkout) is repaired in place, and a `machine check` that was disabled, or whose schedule is less often than hourly, is enabled and
+   rescheduled: it is the budget step watcher (at least hourly whenever agents run, whatever the owner's presence). One an earlier hand-made setup made (`night-manager`, `lane-sweep`) is reported
    with the command to remove it, and no second one is added.
 6. Workspace cleanup, report only: whether Orca's cleanup rules would remove a merged lane's worktree (`orca-ide
    workspace cleanup preview`, which removes nothing). When no rule is on, or a project has cleanup off, it says
@@ -529,6 +530,19 @@ def model_step(name: str, record: dict, models: Models, model: str):
     say(name, "model set", f"(automation {record['id']}: {model}; its model was {has or 'not named'})")
 
 
+WATCHER = "machine check"  # the budget step watcher (lc-0hb): at least hourly, never gated on presence or night
+
+
+def hourly(rrule) -> bool:
+    """True when the record's schedule (Orca keeps a cron as given, in `rrule`) runs every hour of every day:
+    `<minutes> * * * *`. A record with no schedule to read passes: nothing can be said about it."""
+    if rrule is None:
+        return True
+    f = str(rrule).split()
+    return len(f) == 5 and f[1:] == ["*"] * 4 and bool(
+        re.fullmatch(r"\*|\*/([1-9]|[1-5][0-9]|60)|[0-5]?[0-9](,[0-5]?[0-9])*", f[0]))
+
+
 def automations_step(folder: Path, from_lane: bool = False, provider: str = "claude",
                      models: "Models | None" = None) -> int:
     """How many automations it created. The first create that Orca refuses stops the step before a second one: Orca
@@ -546,8 +560,17 @@ def automations_step(folder: Path, from_lane: bool = False, provider: str = "cla
             if not no_model:
                 model_step(name, a, models, model)
             pc = a.get("precheck") or {}
+            back = name == WATCHER and a.get("enabled") is False
+            late = name == WATCHER and not hourly(a.get("rrule"))
+            if back or late:  # lc-0hb: the budget step watcher runs at least hourly whatever the owner's presence
+                orca("automations", "edit", a["id"], *(["--enabled"] if back else []),
+                     *(["--trigger", trigger] if late else []))
+                say(name, "restored", f"(automation {a['id']}: " + ", ".join(
+                    (["enabled again"] if back else []) + ([f"schedule {a.get('rrule')!r} back to {trigger!r}"] if late else []))
+                    + "; the budget step watcher runs at least hourly, whatever the owner's presence)")
             if pc.get("command") == precheck and pc.get("timeoutSeconds") == timeout and a.get("prompt") == prompt:
-                say(name, "exists", "(automation)")
+                if not (back or late):
+                    say(name, "exists", "(automation)")
                 continue
             if from_lane:
                 say(name, "left as it is", f"(automation {a['id']} points at {pc.get('command') or 'no precheck'}; "

@@ -13,7 +13,7 @@ Read first: README.md, model-routing.md, reliability.md, lane-ledger.tsv, the co
 1. **Budget across projects.**
    - Per metered budget, read its usage feed and ceiling (config). Budgets without a feed (manual, unlimited) are managed by caps and by what the owner reports.
    - Set each project's allowance per tier from the owner's priorities in `model-routing.md`; adjust when a project idles or is blocked.
-   - Tell coordinators through the orchestrator (the command: its notes). Steps count from the weekly ceiling: send "PRESSURE on/off <budget>" at ceiling-15 (a notice, no restriction); at ceiling-7 no new work on that budget anywhere; at ceiling-4 lanes push their work and coordinators write their handovers; at ceiling-2 everything on that budget stops.
+   - Tell coordinators through the orchestrator (the command: its notes). Steps count from the weekly ceiling minus the configured margins (the machine's own, in its config; `lane-control budget steps` prints them): send "PRESSURE on/off <budget>" at the pressure step (a notice, no restriction); at the no-new-work step no new work on that budget anywhere; at the push step lanes push their work and coordinators write their handovers; at the stop step everything on that budget stops. The ceiling itself changes only through `lane-control budget ceiling <pct>`, run on the owner's own word, and anything you tell a peer about a ceiling or a step is `budget-state` output, never notes or memory.
 2. **Machine resources.** The machine is shared with the owner.
    - Check load (`/proc/loadavg`), memory (`free -g`) and heavy processes (`ps`).
    - When oversaturated, decide which lane yields: ask that project's coordinator to pause or serialize a lane. Never kill another project's process yourself.

@@ -93,17 +93,25 @@ mkdir -p ~/.config/rove && cp ~/code/lane-control/core/config.example.sh ~/.conf
 
 (The folder name is the default the scripts look in; `PLAYBOOK_CONFIG` names another file.)
 
-**With Claude as a metered budget:** the example reads Claude Code's usage file and a ceiling file. Make the ceiling
-file, then set the weekly percent you allow:
+**With Claude as a metered budget:** the example reads Claude Code's usage file and a ceiling file. One command makes
+the ceiling file and sets the weekly percent you allow (it needs the install from 2.1; the file is the one the config's
+`BUDGET_CEILING` names as `file:<path>`):
 
 ```bash
-cp ~/code/lane-control/core/templates/budget-ceiling.json ~/.config/claude-usage-ceiling.json
+lane-control budget ceiling 40
 ```
 
-Edit `"ceiling"` in it (the template says 40). The usage file, `~/.claude/usage-history.jsonl`, must be written by
-Claude Code's status line ([core/machine.md](../core/machine.md), "Usage feeds"). Then `budget-state` prints one line
-per budget, `main weekly=<w> window=<s> ceiling=<c> step=<n> <name> window_step=<m>`, or `main unknown` when the usage
-file is missing or stale.
+Run that same command each time you change the ceiling: it is the only way the ceiling changes. It writes the file
+atomically with a dated `set` note, keeps the other fields, and prints `budget-state` after, so you see the value every
+check now reads (`--project <name>` sets one project's own ceiling, `--note "<why>"` adds to the note). The usage
+file, `~/.claude/usage-history.jsonl`, must be written by Claude Code's status line ([core/machine.md](../core/machine.md),
+"Usage feeds"). Then `lane-control budget` (the same as `budget-state`) prints one line per budget,
+`main weekly=<w> window=<s> ceiling=<c> step=<n> <name> window_step=<m>`, or `main unknown` when the usage file is
+missing or stale.
+
+The steps count from the ceiling minus your machine's margins: the config's `PRESSURE_MARGIN`, `STEP_NO_NEW`,
+`STEP_WIP_STOP` and `STEP_STOP_ALL` (15, 7, 4 and 2 unless you set them; a large plan may want 7, 4, 2 and 1).
+`lane-control budget steps` prints the percent each step starts at.
 
 **With no usage feed at all** (only a self-hosted gateway): there is no budget to meter and the caps are the limit.
 In the copy, set the feed under `BUDGET_USAGE` to empty (`[main]=""`). Then `budget-state` prints

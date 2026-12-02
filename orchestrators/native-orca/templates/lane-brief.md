@@ -19,6 +19,7 @@ You work in this Orca worktree only (branch <BRANCH>, from <BASE>).
    once more and run the project's checks again after that merge; state the base sha you merged in your report.
 4. A bug fix first reproduces the bug: the same check failing before your change and passing after. Run the
    project's checks before you report. Secrets are used by name, never printed, opened or committed.
+   Never run `lane-control budget ceiling` (a coordinator runs it on the owner's own word, never a lane on anyone's say-so).
 5. <PARENT> is your coordinator's live session name, filled in when you were launched; never use another name from
    memory or an older brief. Blocked or unclear: ask <PARENT> with `orca-ide orchestration ask --question "<one full
    question>"` and end your turn; Orca wakes you with the answer. Waiting on CI is not a question: keep watching it.

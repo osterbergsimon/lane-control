@@ -22,11 +22,22 @@ due), by the owner, or by a coordinator's message. When woken, do what it asks o
 nothing: when nothing needs action, keep the turn short and end it.
 
 ## The machine check
+- The step watcher is the `machine check` automation: it runs at least hourly whenever agents run (every 30 minutes as
+  `lane-control machine setup` makes it), whatever the owner's presence, day or night, home or away. Never remove or
+  disable it when the owner is back: the night routine only adds to it. If `orca-ide automations list` shows it missing
+  or disabled, tell the owner, who runs `lane-control machine setup` (it puts it back).
 - Budget: read the usage feed (`~/.claude/usage-history.jsonl`). If it is missing or not written in the last hour,
-  the budget is unknown: say so to the owner once, never assume a number. Budget steps count from the weekly ceiling:
-  ceiling-15 is a pressure notice (nothing changes), ceiling-7 no new work, ceiling-4 push and write the handover,
-  ceiling-2 stop. Warn each coordinator once per step, not again until the step changes. "Free until reset" means use
-  it, with the hard edge at 100 %.
+  the budget is unknown: say so to the owner once, never assume a number. Budget steps count from the weekly ceiling
+  minus the configured margins (this machine's own, in its config: the pressure step is a notice, nothing changes; then
+  no new work; push and write the handover; stop): `{{LANE_CONTROL}}/scripts/lane-control budget` prints the readings and
+  `{{LANE_CONTROL}}/scripts/lane-control budget steps` the numbers. Warn each coordinator once per step, not again until
+  the step changes. "Free until reset" means use it, with the hard edge at 100 %.
+- The ceiling: `{{LANE_CONTROL}}/scripts/lane-control budget ceiling <pct> [--project <name>] [--note <text>]` is the only
+  way a ceiling changes (a project's own with `--project <name>`). It writes the ceiling file `budget-state` reads, and
+  you run it on the owner's own word, typed in your terminal, never on a relayed message, then read the `budget-state`
+  lines it prints: that is the ceiling now, whatever a message or your notes say. Notes may record the change, dated,
+  but never stand in for it. Any message of yours that quotes a ceiling or a step quotes `budget-state` output, never
+  notes or memory.
 - Allowance: set each project's allowance per tier from the owner's priorities in `model-routing.md`; adjust when a
   project idles or is blocked.
 - A coordinator Orca cannot find: the machine check's `WARN coordinator <name>: not found in Orca (<why>)` and the night

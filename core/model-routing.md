@@ -54,14 +54,15 @@ Do not over-optimize on token cost: correctness and coordinator attention are th
 ## Budget thresholds (per metered budget; ceiling = the owner's weekly percent)
 | Weekly use | Action |
 |---|---|
-| ceiling-15 | pressure notice to all coordinators (no restriction) |
-| ceiling-STEP_NO_NEW (7) | no new work on that budget anywhere |
-| ceiling-STEP_WIP_STOP (4) | lanes commit WIP and stop; coordinators write their handover |
-| ceiling-STEP_STOP_ALL (2) | stop all lanes on it; never past the ceiling |
+| ceiling-`PRESSURE_MARGIN` | pressure notice to all coordinators (no restriction) |
+| ceiling-`STEP_NO_NEW` | no new work on that budget anywhere |
+| ceiling-`STEP_WIP_STOP` | lanes commit WIP and stop; coordinators write their handover |
+| ceiling-`STEP_STOP_ALL` | stop all lanes on it; never past the ceiling |
 - Read the usage feed and ceiling before every launch on a metered budget.
 - A tier with no feed (manual or unlimited) has no automatic thresholds: its caps are the limit, and the owner reports vendor usage. The scripts skip it.
 - The ceiling steps are the only budget limit: no per-day or per-night share. Day or night, caps apply.
-- The steps are offsets below the weekly ceiling (defaults -15, -7, -4, -2; set in the config), so they follow the ceiling when the owner moves it; never write them as fixed percentages.
+- The steps are the weekly ceiling minus the machine's configured margins (set in its config: `PRESSURE_MARGIN`, `STEP_NO_NEW`, `STEP_WIP_STOP`, `STEP_STOP_ALL`; defaults 15, 7, 4, 2; a large plan runs 7, 4, 2, 1), so they follow the ceiling when the owner moves it; never write them as fixed percentages. `lane-control budget steps` prints the numbers.
+- The ceiling changes only through `lane-control budget ceiling <pct> [--project <name>] [--note <text>]`, run on the owner's own word; a message that quotes a ceiling or a step quotes `budget-state` output, never notes or memory (`reliability.md` entry 49).
 - "Limit free until reset" means use it: no steps apply and the hard edge is 100 %.
 
 ## Unattended limits
@@ -97,7 +98,7 @@ One line per task, appended when the coordinator closes the issue.
 - **Demotion:** only after 5 clean runs with the Tier C review kept, and never below standard for anything in a deep path.
 
 ## Weekly ceiling steps and window steps (rule, enforced by `scripts/window-guard.sh`)
-- Per metered budget the owner sets a weekly ceiling (config). The steps are offsets below it, set in the config (`STEP_*`, `PRESSURE_MARGIN`): ceiling-15 pressure notice (no restriction); ceiling-`STEP_NO_NEW` no new work on the budget; ceiling-`STEP_WIP_STOP` lanes commit and push WIP and stop, and each coordinator writes its handover; ceiling-`STEP_STOP_ALL` everything on the budget stops. Never past the ceiling.
+- Per metered budget the owner sets a weekly ceiling (config). The steps are the ceiling minus the configured margins, set in the config (`STEP_*`, `PRESSURE_MARGIN`): ceiling-`PRESSURE_MARGIN` pressure notice (no restriction); ceiling-`STEP_NO_NEW` no new work on the budget; ceiling-`STEP_WIP_STOP` lanes commit and push WIP and stop, and each coordinator writes its handover; ceiling-`STEP_STOP_ALL` everything on the budget stops. Never past the ceiling.
 - The steps are the only budget limit: no per-day or per-night share, day or night alike (caps still apply).
 - A project that mostly draws on a cheaper or separate allowance gets a higher ceiling with `COORD_CEILING_ADD[<project>]=<points>`; the guard applies the steps to that project's ceiling. Raise it only on the owner's decision, recorded in the instance.
 - The short window (e.g. 5 hours) is a brief outage, not a stop: at `WINDOW_WARN_PCT` coordinators start nothing new; at `WINDOW_STOP_PCT` the limit is imminent and lanes push WIP and update Resume notes (no handover); after the reset coordinators rebuild from live state (the orchestrator's, per its notes, and `bd`) and resume. Read the reset time from the feed (`BUDGET_RESET`); never assume a fixed time.

@@ -30,7 +30,8 @@ Do these in order; any that fails holds the lane, and you tell the owner what it
    with `~/.agents/bin/lane-tier <your tier table> <tier>`, which prints harness, model and permission. Exit 3: the
    tier's harness is `none`, skip it and go one up. Any other non-zero exit: hold the lane and tell the owner what it
    printed. Your table is the owner's: every tier in it may be started, never edit it to change a tier.
-4. Budget: your persona's budget step allows new work (ceiling-7 and past: no new lanes).
+4. Budget: your persona's budget step allows new work (from the no-new-work step on, the ceiling minus the configured
+   margins: no new lanes).
 5. Room: run `~/.agents/bin/lane-room`. If it exits non-zero, hold the lane and tell the owner instead of starting it.
 6. Checkout: `git fetch origin`, `git status -sb`, `git rev-list --count HEAD..origin/<default>`. Detached, on
    another branch or behind: hold the lane and tell the owner (behind only and clean: `git merge --ff-only

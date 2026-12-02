@@ -21,7 +21,7 @@ The limit on heavy work is per machine, across every project and lane, not per p
 - [ ] Each metered budget needs a feed: a command that prints `<weekly%> <window%>` as integers (`BUDGET_USAGE` in the config) and a ceiling (`BUDGET_CEILING`).
 - [ ] Example (a Claude Code setup): the owner's status line appends every sample to `~/.claude/usage-history.jsonl`; `tail -1` gives `session` (5-hour window) and `weekly` as 0-1 fractions, with reset times. **A new machine needs an equivalent writer**; without it the budget is unmetered and the scripts skip it.
 - [ ] Budgets with no feed (third-party plans seen only in a vendor console, unlimited, self-hosted): set the feed to empty. The owner reports usage; caps are the limit.
-- [ ] Ceiling file: `core/templates/budget-ceiling.json`, updated by the owner weekly.
+- [ ] Ceiling file: the one `BUDGET_CEILING` names as `file:<path>`, created and changed only by `lane-control budget ceiling <pct> [--project <name>]` (a dated `set` note each time; `core/templates/budget-ceiling.json` shows the shape). The step margins are this machine's own: `PRESSURE_MARGIN`, `STEP_NO_NEW`, `STEP_WIP_STOP` and `STEP_STOP_ALL` in the config (default 15, 7, 4, 2); `lane-control budget steps` prints the numbers.
 
 ## OS and tool quirks
 - [ ] Shebangs: use `#!/usr/bin/env bash`; some systems (NixOS) have no `/bin/bash`.

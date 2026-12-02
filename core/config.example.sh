@@ -25,6 +25,7 @@ declare -A BUDGET_USAGE=(
 declare -A BUDGET_RESET=(
   [main]="tail -60 \$HOME/.claude/usage-history.jsonl | jq -s 'map(.session_reset)|max'"
 )
+# The ceiling is changed only by `lane-control budget ceiling <pct>`, which writes the file named here (file:<path>).
 declare -A BUDGET_CEILING=( [main]="file:$HOME/.config/claude-usage-ceiling.json" [cheap]="" )
 DEFAULT_CEILING=40
 
@@ -33,10 +34,14 @@ MODE_FILE="${TMPDIR:-/tmp}/coordinator-mode"
 NIGHT_START_DIR="${TMPDIR:-/tmp}/night-start"   # per-budget weekly snapshot at the start of the night
 
 # --- Thresholds ---
-STEP_NO_NEW=7           # weekly >= ceiling-7: no new work on the budget
-STEP_WIP_STOP=4         # weekly >= ceiling-4: lanes push WIP and stop; coordinators write their handover
-STEP_STOP_ALL=2         # weekly >= ceiling-2: everything on the budget stops
-PRESSURE_MARGIN=15      # weekly >= ceiling-15: pressure notice only
+# The step margins (lc-16m): each weekly step is the ceiling minus its margin, per machine. These defaults are 15/7/4/2; a
+# large plan can run 7/4/2/1 (PRESSURE_MARGIN=7, STEP_NO_NEW=4, STEP_WIP_STOP=2, STEP_STOP_ALL=1). They must be whole numbers
+# without a leading zero that fall strictly from PRESSURE_MARGIN to STEP_STOP_ALL (STEP_STOP_ALL may be 0), or the
+# defaults apply, with a note on stderr. A ceiling at or below PRESSURE_MARGIN is refused by `lane-control budget ceiling`. `lane-control budget steps` prints the numbers they give.
+STEP_NO_NEW=7           # weekly >= ceiling minus this: no new work on the budget
+STEP_WIP_STOP=4         # weekly >= ceiling minus this: lanes push WIP and stop; coordinators write their handover
+STEP_STOP_ALL=2         # weekly >= ceiling minus this: everything on the budget stops
+PRESSURE_MARGIN=15      # weekly >= ceiling minus this: pressure notice only
 MEM_LOW_GB=4            # window guard notifies the machine coordinator below this (2 polls in a row), once per episode
 SWAP_HIGH_GB=12         # ... or above this much swap used
 WINDOW_NIGHT_PCT=80     # night: no new lanes on a budget at this window use

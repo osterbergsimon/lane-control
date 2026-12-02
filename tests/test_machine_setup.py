@@ -109,6 +109,7 @@ if cmd == "automations create":
         print(json.dumps({"ok": False, "error": {"message": "Unknown provider: " + opt("--provider")}})); sys.exit(1)
     x = {"id": "auto-%d" % (len(state["automations"]) + 1), "name": opt("--name"), "prompt": opt("--prompt"),
          "agentId": opt("--provider"),  # as Orca 1.4.268 stores it, extraAgentArgs only when there are any
+         "rrule": opt("--trigger"),  # Orca keeps a cron as given
          "precheck": {"command": opt("--precheck"), "timeoutSeconds": int(opt("--precheck-timeout", "60"))}}
     for v in a:
         if v.startswith("--extra-agent-args="): x["extraAgentArgs"] = v.split("=", 1)[1]
@@ -116,6 +117,8 @@ if cmd == "automations create":
 if cmd == "automations edit":
     x = [x for x in state["automations"] if x["id"] == a[2]][0]
     if "--prompt" in a: x["prompt"] = opt("--prompt")
+    if "--enabled" in a: x["enabled"] = True
+    if "--trigger" in a: x["rrule"] = opt("--trigger")
     if "--precheck" in a: x["precheck"] = {"command": opt("--precheck"), "timeoutSeconds": int(opt("--precheck-timeout", "60"))}
     for v in a:
         if v.startswith("--extra-agent-args="): x["extraAgentArgs"] = v.split("=", 1)[1]
@@ -2049,6 +2052,65 @@ class MachineSetupTests(MachineSetupBase):
         n = len(self.orca_calls())
         self.assertIn("lane sweep: exists", self.setup_from(copy, "--no-start").stdout)
         self.assertEqual([c for c in self.orca_calls()[n:] if c[1:2] in (["edit"], ["create"])], [])
+
+    def test_a_disabled_machine_check_is_switched_back_on_and_the_others_are_left(self):
+        # lc-0hb: the budget step watcher runs whatever the owner's presence; one switched off when they came back is
+        # put back by machine-setup. A disabled night manager is the owner's own choice and stays as it is.
+        self.assertEqual(self.setup_machine("--no-start").returncode, 0)
+        f = self.tmp / "orca.json"
+        st = json.loads(f.read_text())
+        for x in st["automations"]:
+            x["enabled"] = x["name"] not in ("machine check", "night manager")
+        f.write_text(json.dumps(st))
+        n = len(self.orca_calls())
+        r = self.setup_machine("--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        edits = [c for c in self.orca_calls()[n:] if c[:2] == ["automations", "edit"]]
+        (edit,) = edits
+        check = next(x for x in json.loads(f.read_text())["automations"] if x["name"] == "machine check")
+        self.assertEqual(edit[2], check["id"])
+        self.assertIn("--enabled", edit)
+        self.assertNotIn("--prompt", edit)  # nothing else about it changes
+        self.assertIn("machine check: restored", r.stdout)
+        self.assertNotIn("--trigger", edit)  # the schedule was fine
+        got = {x["name"]: x["enabled"] for x in json.loads(f.read_text())["automations"]}
+        self.assertEqual(got, {"night manager": False, "lane sweep": True, "machine check": True, "away watchdog": True})
+        n = len(self.orca_calls())
+        self.assertIn("machine check: exists", self.setup_machine("--no-start").stdout)
+        self.assertEqual([c for c in self.orca_calls()[n:] if c[1:2] in (["edit"], ["create"])], [])
+
+    def test_a_machine_check_whose_schedule_was_edited_gets_it_back(self):
+        # review m5: the 2026-11-20 miss was a night-only check; Orca's record keeps the cron as given in `rrule`
+        self.assertEqual(self.setup_machine("--no-start").returncode, 0)
+        f = self.tmp / "orca.json"
+        for bad in ("17 3 * * *", "*/30 0-6 * * *", "*/30 * * * 1-5", "FREQ=DAILY;BYHOUR=3", "0 */6 * * *"):
+            st = json.loads(f.read_text())
+            check = next(x for x in st["automations"] if x["name"] == "machine check")
+            check["rrule"] = bad
+            f.write_text(json.dumps(st))
+            n = len(self.orca_calls())
+            r = self.setup_machine("--no-start")
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            (edit,) = [c for c in self.orca_calls()[n:] if c[:2] == ["automations", "edit"]]
+            self.assertEqual(edit[edit.index("--trigger") + 1], "*/30 * * * *", bad)
+            self.assertNotIn("--enabled", edit)  # it was on
+            self.assertIn("machine check: restored", r.stdout, bad)
+            self.assertEqual(next(x for x in json.loads(f.read_text())["automations"]
+                                  if x["name"] == "machine check")["rrule"], "*/30 * * * *")
+        for fine in ("*/15 * * * *", "5 * * * *", "0,30 * * * *", "*/30 * * * *", None):  # hourly or more often: the owner's
+            st = json.loads(f.read_text())
+            check = next(x for x in st["automations"] if x["name"] == "machine check")
+            check.pop("rrule", None) if fine is None else check.update(rrule=fine)
+            f.write_text(json.dumps(st))
+            n = len(self.orca_calls())
+            self.assertIn("machine check: exists", self.setup_machine("--no-start").stdout, fine)
+            self.assertEqual([c for c in self.orca_calls()[n:] if c[1:2] == ["edit"]], [], fine)
+        st = json.loads(f.read_text())  # another automation's schedule is not ours to restore
+        next(x for x in st["automations"] if x["name"] == "lane sweep")["rrule"] = "0 4 * * *"
+        f.write_text(json.dumps(st))
+        n = len(self.orca_calls())
+        self.setup_machine("--no-start")
+        self.assertEqual([c for c in self.orca_calls()[n:] if c[1:2] == ["edit"]], [])
 
     def test_no_repair_from_a_lane_worktree(self):
         git = dict(self.env, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e", GIT_COMMITTER_NAME="t",

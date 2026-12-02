@@ -399,7 +399,9 @@ def front_door(argv: list) -> int:
     if argv[0] != group and F.for_a_person():  # the alias: works, and says the new name
         print(f"lane-control: note: `{argv[0]}` is now `{group}`: lane-control {' '.join([group, *argv[1:]])} "
               f"({argv[0]} keeps working)", file=sys.stderr, flush=True)
-    if argv[1:2] in ([], ["-h"], ["--help"], ["help"]):
+    if group == "budget" and (argv[1:2] == [] or (argv[1].startswith("-") and argv[1] not in ("-h", "--help"))):
+        r = ("budget-state", argv[1:])  # `lane-control budget [--project <name>]` is what budget-state prints
+    elif argv[1:2] in ([], ["-h"], ["--help"], ["help"]):
         print(F.group_help(group), file=sys.stdout if argv[1:] else sys.stderr)
         one = {s for (g, _), (s, *_) in F.ROUTES.items() if g == group}
         if not argv[1:] or len(one) != 1:

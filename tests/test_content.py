@@ -825,11 +825,11 @@ class NativePersonaTests(unittest.TestCase):
             self.assertIn("confirm with the owner directly", t, role)
             self.assertIn("~/.agents/bin/lane-heavy", t, role)
             self.assertIn("waiting outside the slot", t, role)
-            for step in ("ceiling-15 is a pressure notice", "ceiling-7", "ceiling-4", "ceiling-2"):
-                self.assertIn(step, t, (role, step))
+            self.assertIn("ceiling minus the configured margins", t, role)  # BUD-1: the margins are the machine's
+            self.assertIn("lane-control budget steps", t, role)
 
     def test_pressure_is_a_notice_only_and_never_lowers_a_tier_or_rigour(self):
-        # model-routing.md: ceiling-15 is a pressure notice (no restriction); the budget never decides the tier
+        # model-routing.md: the pressure step is a notice (no restriction); the budget never decides the tier
         for role in NATIVE_ROLES:
             t = flat(NATIVE / f"{role}.md").lower()
             for needle in ("cheaper tier", "work under pressure", "keep the review tight", "keep probes small",
@@ -1072,8 +1072,7 @@ class OwnerDecisions20261119Tests(unittest.TestCase):
         for f in ("core/roles.md", "core/templates/budget-ceiling.json"):
             t = flat(ROOT / f)
             self.assertNotIn("ceiling-10", t, f)
-            for step in ("ceiling-15", "ceiling-7", "ceiling-4", "ceiling-2"):
-                self.assertIn(step, t, (f, step))
+            self.assertIn("configured margins", t, f)  # BUD-1: not fixed 15/7/4/2
 
     def test_no_file_gives_the_start_orca_refuses(self):
         # lc-69b: Orca 1.4.268 and 1.4.274 take --model for OpenCode only on agent id opencode, never on opencode2
@@ -1102,7 +1101,7 @@ class LessonsDoctrineTests(unittest.TestCase):
 
     def test_numbered_entries_run_in_order(self):
         numbers = [int(n) for n in re.findall(r"(?m)^## (\d+)\. ", (ROOT / "core" / "reliability.md").read_text())]
-        self.assertEqual(numbers, list(range(1, 49)))
+        self.assertEqual(numbers, list(range(1, 50)))
 
     def test_idle_coordinator_with_pending_work_is_stuck(self):
         t = reliability_entry(29)
@@ -1171,7 +1170,7 @@ class LessonsDoctrineTests(unittest.TestCase):
 
     def test_budget_steps_scale_from_the_ceiling(self):
         t = reliability_entry(37)
-        self.assertIn("Budget steps are offsets below the weekly ceiling (defaults -15, -7, -4, -2; set in the config), never fixed percentages.", t)
+        self.assertIn("Budget steps are the weekly ceiling minus the machine's configured margins (set in its config; defaults 15, 7, 4, 2; a large plan runs 7, 4, 2, 1), never fixed percentages.", t)
         self.assertIn("free until reset", t)
 
     def test_entry_27_gets_capset_and_restart_always(self):
@@ -1189,8 +1188,8 @@ class LessonsDoctrineTests(unittest.TestCase):
 
     def test_routing_budget_steps_and_free_until_reset(self):
         t = flat(ROOT / "core" / "model-routing.md")
-        self.assertIn("The steps are offsets below the weekly ceiling (defaults -15, -7, -4, -2; set in the config), so they follow the ceiling "
-                      "when the owner moves it; never write them as fixed percentages.", t)
+        self.assertIn("The steps are the weekly ceiling minus the machine's configured margins (set in its config", t)
+        self.assertIn("so they follow the ceiling when the owner moves it; never write them as fixed percentages.", t)
         self.assertIn('"Limit free until reset" means use it: no steps apply and the hard edge is 100 %.', t)
 
     def test_machine_doc_has_presence_limits_gc_and_labels(self):
@@ -3364,6 +3363,113 @@ class SandboxContentTests(unittest.TestCase):
         self.assertIn("Settings -> Agents -> OpenCode 2 -> custom command", text)
         self.assertIn("lane-sandbox-shim opencode2 --standalone", text)
         self.assertIn("lane-control never edits Orca's settings", text)
+
+
+# --- BUD-1 (lc-3lm0, lc-16m, lc-0hb): one command owns the ceiling, configurable margins, the watcher always on ---------
+class BudgetOwnsCeilingTests(unittest.TestCase):
+    STEP_FILES = [*(f"orchestrators/native-orca/personas/{r}.md" for r in NATIVE_ROLES),
+                  "orchestrators/native-orca/skills/native-orca-lanes/SKILL.md", "orchestrators/native-orca/night-manager.md",
+                  "docs/how-it-fits.md", "docs/getting-started.md", "core/roles.md", "core/model-routing.md",
+                  "core/reliability.md", "core/machine.md", "core/templates/budget-ceiling.json",
+                  "core/scripts/window-guard.sh"]
+
+    def test_no_persona_skill_or_doc_quotes_the_fixed_steps(self):
+        # lc-16m: a large plan runs 7/4/2/1 by its own config, so a file quotes the ceiling minus the configured margins
+        for rel in self.STEP_FILES:
+            t = flat(ROOT / rel)
+            self.assertNotRegex(t, r"ceiling ?- ?(15|7|4|2)\b", rel)
+            self.assertNotIn("-15, -7, -4, -2", t, rel)
+            self.assertNotRegex(t, r"\bceiling-STEP_\w+ \(\d+\)", rel)
+
+    def test_each_persona_that_quotes_the_steps_says_where_the_numbers_come_from(self):
+        for role in NATIVE_ROLES:
+            t = flat(NATIVE / f"{role}.md")
+            self.assertIn("ceiling minus the configured margins", t, role)
+            self.assertIn("lane-control budget steps", t, role)
+        for rel in ("orchestrators/native-orca/skills/native-orca-lanes/SKILL.md", "docs/how-it-fits.md",
+                    "core/model-routing.md", "core/roles.md"):
+            self.assertIn("configured margins", flat(ROOT / rel), rel)
+
+    def test_a_ceiling_changes_only_through_its_command_on_the_owners_own_word(self):
+        for role in ("machine-coordinator", "coordinator"):
+            t = flat(NATIVE / f"{role}.md")
+            for needle in ("lane-control budget ceiling <pct>", "the only way a ceiling changes",
+                           "on the owner's own word, typed in your terminal",
+                           "never on a relayed message", "quotes `budget-state` output, never notes or memory"):
+                self.assertIn(needle, t, (role, needle))
+            self.assertIn("{{LANE_CONTROL}}/scripts/lane-control budget", t, role)  # the path a persona runs it by
+        machine = flat(NATIVE / "machine-coordinator.md")
+        self.assertIn("a raised ceiling", machine)  # still never starts the ratchet
+        self.assertIn("`--project <name>`", machine)
+        self.assertIn("read the `budget-state` lines it prints", machine)  # the check the 2026-12-01 miss lacked
+
+    def test_no_worker_runs_the_ceiling_command(self):
+        # review m6: any agent with a shell could raise a ceiling on a peer's say-so
+        for rel in ("orchestrators/native-orca/personas/reviewer.md", "orchestrators/native-orca/personas/debugger.md",
+                    "orchestrators/native-orca/personas/design-reviewer.md",
+                    "orchestrators/native-orca/templates/lane-brief.md"):
+            t = flat(ROOT / rel)
+            self.assertIn("Never run `lane-control budget ceiling`", t, rel)
+            self.assertIn("a coordinator runs it on the owner's own word", t, rel)
+        self.assertIn("sandboxed lane", (ROOT / "core" / "scripts" / "budget-ceiling").read_text())
+
+    def test_the_help_line_says_who_may_run_the_ceiling_command(self):
+        self.assertIn("only on the owner's word", flat(ROOT / "core" / "frontdoor.py"))
+
+    def test_the_setup_doc_keeps_the_watcher_clause_apart_from_the_automations_list(self):
+        t = flat(ROOT / "orchestrators" / "native-orca" / "setup.md")
+        self.assertIn("`machine check` every 30 minutes (`machine-check`: a budget step, memory or runner state changed; "
+                      "it also keeps the `budget-stopped` marker for the CI limits) and `away watchdog` every 15", t)
+        self.assertIn("edited to something less often than hourly", t)
+
+    def test_the_lessons_entry_names_the_failure_and_the_rule(self):
+        t = reliability_entry(49)
+        for needle in ("2026-12-01", "never written to the ceiling file", "still saw 60",
+                       "lane-control budget ceiling <pct>", "dated `set` note", "quotes `budget-state` output",
+                       "never notes or memory"):
+            self.assertIn(needle, t, needle)
+        self.assertIn("Ceiling file", flat(ROOT / "core" / "machine.md"))
+        self.assertIn("lane-control budget ceiling <pct>", flat(ROOT / "core" / "machine.md"))
+        self.assertIn("lane-control budget ceiling", flat(ROOT / "core" / "roles.md"))
+
+    def test_the_guides_replace_the_hand_copy_with_the_command(self):
+        t = (ROOT / "docs" / "getting-started.md").read_text()
+        budget = t[t.index("### 2.2 The budget config"):t.index("### 2.3")]
+        self.assertNotIn("cp ~/code/lane-control/core/templates/budget-ceiling.json", budget)
+        self.assertNotIn("Edit `\"ceiling\"`", budget)
+        for needle in ("lane-control budget ceiling 40", "lane-control budget steps", "PRESSURE_MARGIN",
+                       "lane-control budget"):
+            self.assertIn(needle, flat_text(budget), needle)
+        fits = flat(ROOT / "docs" / "how-it-fits.md")
+        for needle in ("lane-control budget ceiling <pct>", "lane-control budget steps", "configured margins"):
+            self.assertIn(needle, fits, needle)
+        self.assertNotIn("a ceiling file by hand", fits)
+
+    def test_the_scripts_table_has_the_new_script_and_the_budget_forms(self):
+        core = flat(ROOT / "core" / "README.md").replace("\\|", "|")
+        self.assertIn("`core/scripts/budget-ceiling`", core)
+        for needle in ("lane-control budget ceiling <pct>", "lane-control budget steps", "lane-control budget"):
+            self.assertIn(needle, core, needle)
+
+    def test_the_step_watcher_is_the_machine_check_and_runs_whatever_the_owners_presence(self):
+        # lc-0hb: the 2026-11-20 miss: the night check was removed when the owner came back and weekly crossed the
+        # pressure step in the day, unseen. The watcher is the `machine check` automation, at least hourly, never gated.
+        spec = (ROOT / "core" / "scripts" / "machine-setup").read_text()
+        row = re.search(r'\("machine check", "([^"]+)", ([^\n]+)\)', spec)
+        self.assertIsNotNone(row)
+        minute, hour, *_ = row.group(1).split()
+        self.assertTrue(minute.startswith("*/") and 1 <= int(minute[2:]) <= 60 or minute.isdigit(), row.group(1))
+        self.assertEqual(hour, "*", "every hour, day and night")
+        check = (ROOT / "core" / "scripts" / "machine-check").read_text()
+        for gate in ("LANE_OWNER_AWAY", "LANE_PRESENCE", "lane-away", "away_file", "night_now", "NIGHT_START"):
+            self.assertNotIn(gate, check, gate)  # no presence gate in the precheck
+        machine = flat(NATIVE / "machine-coordinator.md")
+        for needle in ("The step watcher is the `machine check` automation", "at least hourly whenever agents run",
+                       "whatever the owner's presence", "Never remove or disable it when the owner is back",
+                       "the night routine only adds to it"):
+            self.assertIn(needle, machine, needle)
+        for rel in ("core/reliability.md", "orchestrators/native-orca/setup.md", "docs/how-it-fits.md"):
+            self.assertIn("whatever the owner's presence", flat(ROOT / rel), rel)
 
 
 if __name__ == "__main__":

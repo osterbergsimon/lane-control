@@ -449,10 +449,15 @@ More: [night manager](../orchestrators/native-orca/night-manager.md), [a machine
 
 ## Budgets
 
-- A **metered budget** has a usage feed (how much is used) and a weekly **ceiling** you set. Steps count down from it:
-  at ceiling-15 a notice, -7 no new work, -4 push and write handovers, -2 stop. A short window (such as 5 hours) pauses
-  new work at 95 % and asks lanes to push at 98 %.
-- **`budget-state`** prints each budget's step now. Coordinators check the budget before a lane; the night manager's and
+- A **metered budget** has a usage feed (how much is used) and a weekly **ceiling** you set, only with
+  `lane-control budget ceiling <pct>` (it writes the ceiling file the checks read and prints what they now see; a
+  ceiling named in a message and never written there is not one). Steps count down from the ceiling minus the
+  configured margins, which are the machine's own in its config (`PRESSURE_MARGIN`, `STEP_*`; default 15, 7, 4, 2):
+  a notice, then no new work, then push and write handovers, then stop; `lane-control budget steps` prints the percent
+  each starts at. A short window (such as 5 hours) pauses new work at 95 % and asks lanes to push at 98 %.
+- The **step watcher** is the `machine check` automation: it runs at least hourly whenever agents run, whatever the
+  owner's presence, so a step crossed in the day is seen as at night.
+- **`budget-state`** (`lane-control budget`) prints each budget's step now. Coordinators check the budget before a lane; the night manager's and
   machine check's prechecks run it. With no usage feed at all there are no steps and the machine's caps are the limit.
 - **`window-guard`** is a daemon that sends budget and low-memory orders by itself. It sends them through Cotal, so it
   works only on the parked Orca + Cotal setup (`window-guard-install` installs it). On native Orca nothing like it
