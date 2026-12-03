@@ -1,8 +1,10 @@
 // Runs the plugin's worker over a mock Orca host and a fake machine: no real lane-control, Orca or agent is run.
 // The last tests run the real system layer against stub scripts in a temp folder of their own.
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 
@@ -21,7 +23,11 @@ const ok = (stdout: string): Ran => ({ code: 0, stdout, stderr: '' })
 const failed = (stderr: string, code = 1): Ran => ({ code, stdout: '', stderr })
 const status = (state: string, sessions = 'none') => ok(`demo: ${state} (sessions running: ${sessions})\n`)
 const NOT_SET_UP = failed(`project-pause: ${ROOT} is not set up on native Orca yet (its settings store has no models): run project-setup on it first`)
-const ONBOARD_LINE = `Read ${HOME}/.local/share/lane-control/current/ONBOARDING.md and follow it`
+const OB_PATH = `${HOME}/.local/share/lane-control/current/ONBOARDING.md`
+const OB_PROMPT = `Read ${OB_PATH} and follow it.`
+/** What OB-1's `lane-control onboard --json` prints, and its plain form: the prompt and two more lines. */
+const OB_JSON = `${JSON.stringify({ prompt: OB_PROMPT, path: OB_PATH })}\n`
+const OB_PLAIN = `${OB_PROMPT}\n(paste the line above into a Claude Code or OpenCode session opened in the new project's folder: it installs what is missing)\npath: ${OB_PATH}\n`
 
 function row(dispatch: string, workspace: string, origin = dispatch, more: Record<string, unknown> = {}) {
   return {
@@ -37,9 +43,12 @@ type Machine = {
   installed?: boolean
   setUp?: boolean
   agents?: string[]
-  status?: Ran
+  status?: Ran | Promise<Ran>
+  /** Orca cut its workspace list short. */
+  cut?: boolean
   start?: Ran | Promise<Ran>
-  onboard?: Ran
+  onboard?: Ran | Promise<Ran>
+  capabilities?: string[]
   budget?: Ran
   workers?: Ran[]
   workspaces?: unknown[]
@@ -47,7 +56,7 @@ type Machine = {
 }
 
 async function world(machine: Machine = {}, waits?: Waits) {
-  const calls: { file: string; args: string[]; env: Record<string, string | undefined>; timeoutMs: number }[] = []
+  const calls: { file: string; args: string[]; env: Record<string, string | undefined>; timeoutMs: number; outlive?: boolean }[] = []
   const executables = new Set(['/fake/path/orca-ide', ...(machine.agents ?? ['claude']).map((a) => `/fake/path/${a}`)])
   if (machine.installed !== false) executables.add(LC)
   const pages = [...(machine.workers ?? [ok(JSON.stringify({ result: { workers: [] } }))])]
@@ -62,17 +71,17 @@ async function world(machine: Machine = {}, waits?: Waits) {
       if (what === 'coordinator status') return machine.status ?? status('stopped')
       if (what === 'coordinator start') return machine.start ?? ok('session coordinator: started demo coordinator\n')
       if (what === 'budget state') return machine.budget ?? ok('claude weekly=10 window=3 ceiling=80 step=0 none window_step=0\n')
-      if (args[0] === 'onboard') return machine.onboard ?? ok(`${ONBOARD_LINE}\n`)
+      if (what === 'onboard --json') return machine.onboard ?? ok(OB_JSON)
       if (what === 'orchestration worker-list') return pages.shift() ?? failed('no more pages')
       return failed(`unexpected: ${file} ${args.join(' ')}`)
     }
   }
   const focused = machine.focused === undefined ? MAIN.id : machine.focused
   const host = mockHost({
-    capabilities: ['workspace:read', 'agent:launch'],
+    capabilities: machine.capabilities ?? ['workspace:read', 'agent:launch'],
     results: {
       'workspace.readContext': focused === null ? null : { workspaceId: focused, branch: 'main', displayName: 'demo', terminals: [] },
-      'workspace.list': { workspaces: machine.workspaces ?? [MAIN, LANE, QUIET], truncated: false },
+      'workspace.list': { workspaces: machine.workspaces ?? [MAIN, LANE, QUIET], truncated: machine.cut === true },
       'project.list': { projects: [{ id: 'repo1', name: 'demo', kind: 'git', hostId: 'local', path: ROOT }], truncated: false },
       'agent.launch': { terminalId: 'term_new' }
     }
@@ -91,26 +100,36 @@ test('without lane-control the command launches an agent with the public onboard
   assert.equal(state.kind, 'onboard')
   assert.match(await command(w), /Started claude/)
   assert.deepEqual(w.launches(), [{ workspaceId: MAIN.id, agent: 'claude', prompt: FALLBACK_PROMPT }])
-  assert.equal(FALLBACK_PROMPT, 'Read https://github.com/osterbergsimon/lane-control/blob/main/ONBOARDING.md and follow it')
+  assert.equal(FALLBACK_PROMPT, 'Read https://github.com/osterbergsimon/lane-control/blob/main/ONBOARDING.md and follow it.')
   assert.deepEqual(w.calls, [])
   assert.deepEqual(w.worker.refusals, [])
 })
 
-test('a project without .lane-control/ gets the prompt `lane-control onboard` prints', async () => {
+test('a project without .lane-control/ gets the prompt `lane-control onboard --json` gives', async () => {
   const w = await world({ setUp: false })
   assert.equal((await w.worker.request('project.state')).kind, 'onboard')
   assert.equal(w.ran('coordinator').length, 0)
-  await command(w)
-  assert.deepEqual(w.launches(), [{ workspaceId: MAIN.id, agent: 'claude', prompt: ONBOARD_LINE }])
-  assert.equal(w.ran('onboard')[0]?.file, LC)
+  assert.ok(!/public/.test(await command(w)))
+  assert.deepEqual(w.launches(), [{ workspaceId: MAIN.id, agent: 'claude', prompt: OB_PROMPT }])
+  assert.deepEqual(w.ran('onboard').map((c) => [c.file, ...c.args]), [[LC, 'onboard', '--json']])
   assert.deepEqual(w.worker.refusals, [])
 })
 
-test('an installed lane-control with no onboard prompt falls back to the public one and says so', async () => {
-  for (const onboard of [failed("lane-control: unknown command 'onboard'", 2), ok(''), ok('usage:\n  ONBOARDING.md\n'), ok('hello\n')]) {
+test('an installed lane-control that gives no usable prompt falls back to the public one and says so', async () => {
+  const useless = [
+    failed("lane-control: unknown command 'onboard'", 2),
+    { code: 1, stdout: OB_JSON, stderr: '' },
+    ok(''),
+    ok(OB_PLAIN), // not JSON: never guessed at
+    ok('null'),
+    ok(JSON.stringify({ path: OB_PATH })),
+    ok(JSON.stringify({ prompt: 7 })),
+    ok(JSON.stringify({ prompt: 'Read the manual.' }))
+  ]
+  for (const onboard of useless) {
     const w = await world({ setUp: false, onboard })
-    assert.match(await command(w), /public ONBOARDING\.md/)
-    assert.equal(w.launches()[0]?.prompt, FALLBACK_PROMPT)
+    assert.match(await command(w), /public ONBOARDING\.md/, onboard.stdout)
+    assert.equal(w.launches()[0]?.prompt, FALLBACK_PROMPT, onboard.stdout)
   }
 })
 
@@ -254,12 +273,14 @@ test('a second press while a start is under way starts nothing more', async () =
   let finish: (r: Ran) => void = () => {}
   const w = await world({ start: new Promise<Ran>((resolve) => (finish = resolve)) }, { panel: 20, command: 20 })
   const first = await w.worker.request('coordinator.start', { workspaceId: MAIN.id })
-  assert.match(first.message, /still starting/)
+  assert.match(first.message, /still under way/)
   const second = await w.worker.request('coordinator.start', { workspaceId: MAIN.id })
   assert.equal(second.ok, false)
   assert.match(second.message, /already under way/)
   assert.equal(w.ran('coordinator start').length, 1)
   assert.equal(w.ran('coordinator start')[0]?.timeoutMs, 0) // a slow start is left to finish, never killed
+  assert.equal(w.ran('coordinator start')[0]?.outlive, true) // nor by Orca stopping the idle worker
+  assert.deepEqual(w.calls.filter((c) => c.outlive).length, 1) // reads end with the worker
   finish(ok('done\n'))
   await new Promise((resolve) => setTimeout(resolve, 20))
   const third = await w.worker.request('coordinator.start', { workspaceId: MAIN.id })
@@ -271,6 +292,49 @@ test('two presses at once launch one onboarding agent', async () => {
   const both = await Promise.all([1, 2].map(() => w.worker.request('coordinator.start', { workspaceId: MAIN.id })))
   assert.deepEqual(both.map((r) => r.ok).sort(), [false, true])
   assert.equal(w.launches().length, 1)
+})
+
+test('the command answers inside its own time even while lane-control is slow to say anything', async () => {
+  // Orca gives a palette command 30 s; reading the status alone may take longer
+  let answer: (r: Ran) => void = () => {}
+  const w = await world({ status: new Promise<Ran>((resolve) => (answer = resolve)) }, { panel: 20, command: 20 })
+  assert.match(await command(w), /still under way[\s\S]*lane-control coordinator status/)
+  assert.match(await command(w), /already under way/)
+  answer(status('stopped'))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(w.ran('coordinator start').length, 1) // and what was under way carried on
+})
+
+test('a start that fails after the command has answered does not take the worker down', async () => {
+  let say: (r: Ran) => void = () => {}
+  // no agent:launch: the launch is refused, late, with nobody left waiting for it
+  const w = await world({ setUp: false, onboard: new Promise<Ran>((resolve) => (say = resolve)), capabilities: ['workspace:read'] }, { panel: 20, command: 20 })
+  assert.match(await command(w), /still under way/)
+  say(ok(OB_JSON))
+  await new Promise((resolve) => setTimeout(resolve, 20)) // an unhandled rejection here would fail the run
+  assert.ok(w.worker.logs.some((line) => /agent\.launch|capability/i.test(line)), w.worker.logs.join('\n'))
+})
+
+test('a workspace Orca’s cut-short list leaves out is said, not called closed', async () => {
+  const w = await world({ cut: true, workspaces: [LANE] })
+  const state = await w.worker.request('project.state')
+  assert.equal(state.kind, 'error')
+  assert.match(state.kind === 'error' ? state.message : '', /cut its workspace list short/)
+  for (const said of [await command(w), (await w.worker.request('coordinator.start', { workspaceId: MAIN.id })).message]) {
+    assert.match(said, /cut its workspace list short/)
+    assert.ok(!/Open a project/.test(said))
+  }
+  assert.deepEqual(w.calls, [])
+  assert.equal(w.launches().length, 0)
+})
+
+test('a cut-short workspace list is noted beside the lanes', async () => {
+  const cut = await world({ cut: true })
+  const state = await cut.worker.request('project.state')
+  assert.match((state.kind === 'set-up' && state.lanesNote) || '', /cut its workspace list short, so lanes may be missing/)
+  const both = await world({ cut: true, workers: [failed('runtime down')] })
+  const worse = await both.worker.request('project.state')
+  assert.match((worse.kind === 'set-up' && worse.lanesNote) || '', /runtime down[\s\S]*cut its workspace list short/)
 })
 
 function script(path: string, body: string): void {
@@ -324,6 +388,40 @@ test('the real system layer reports a failure, a time limit and a missing progra
     assert.equal(system.isExecutable(tmp), false)
     assert.equal(system.isDir(tmp), true)
     assert.equal(system.isDir(join(tmp, 'fails')), false)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('a start run to outlive the worker gives the same answer, and takes arguments as they are', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'lc-plugin-'))
+  try {
+    const system = realSystem({ PATH: '/usr/bin:/bin' }, tmp)
+    script(join(tmp, 'says'), 'printf "%s|" "$@"; echo; echo why >&2; exit 3')
+    const r = await system.run(join(tmp, 'says'), ['a b', '$(false)', "'"], { env: system.env, timeoutMs: 0, outlive: true })
+    assert.deepEqual(r, { code: 3, stdout: "a b|$(false)|'|\nwhy\n", stderr: '' })
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('a start still talking when its worker is gone runs to its end', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'lc-plugin-'))
+  try {
+    const end = join(tmp, 'ended')
+    script(join(tmp, 'slow'), 'sleep 1; echo one; sleep 0.2; echo two >&2; echo yes >"$1"')
+    // a process of its own stands for the worker: it starts the program and exits before the program says anything
+    const here = pathToFileURL(join(import.meta.dirname, 'system.ts')).href
+    writeFileSync(join(tmp, 'worker.mjs'), `import { realSystem } from ${JSON.stringify(here)}
+const system = realSystem({ PATH: '/usr/bin:/bin' }, ${JSON.stringify(tmp)})
+system.run(${JSON.stringify(join(tmp, 'slow'))}, [${JSON.stringify(end)}], { env: system.env, timeoutMs: 0, outlive: true })
+setTimeout(() => process.exit(0), 300)
+`)
+    const gone = spawnSync(process.execPath, ['--experimental-strip-types', '--no-warnings', join(tmp, 'worker.mjs')], { encoding: 'utf8', timeout: 20_000 })
+    assert.equal(gone.status, 0, gone.stderr)
+    assert.equal(existsSync(end), false) // it was still running when its worker went
+    for (let i = 0; i < 100 && !existsSync(end); i++) await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(existsSync(end), true)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }

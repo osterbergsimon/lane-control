@@ -5,7 +5,7 @@ import type { Env, Ran, System } from './system.ts'
 
 export const PUBLIC_ONBOARDING = 'https://github.com/osterbergsimon/lane-control/blob/main/ONBOARDING.md'
 /** The onboarding prompt where `lane-control onboard` cannot say it: the same line, naming the public copy. */
-export const FALLBACK_PROMPT = `Read ${PUBLIC_ONBOARDING} and follow it`
+export const FALLBACK_PROMPT = `Read ${PUBLIC_ONBOARDING} and follow it.`
 /** project-setup's words for a project this computer has no record of. */
 const NOT_SET_UP = /is not set up on native Orca yet/
 /** project-pause status, first line. */
@@ -21,6 +21,8 @@ export type Target = {
   root: string
   /** The project's other workspaces: where its lanes are. */
   others: { path: string; name: string; branch: string | null }[]
+  /** Orca cut its workspace list short: `others` may be missing some. */
+  cut: boolean
 }
 
 type Detected =
@@ -142,7 +144,8 @@ export async function lanes(system: System, target: Target): Promise<{ lanes: La
     const own = chain[0] ?? first
     out.push({ name: w.name, branch: w.branch, worker: own.worker, outcome: own.outcome, others: on.length - chain.length })
   }
-  return { lanes: out.sort((a, b) => a.name.localeCompare(b.name)), lanesNote: note }
+  const short = target.cut ? 'Orca cut its workspace list short, so lanes may be missing.' : null
+  return { lanes: out.sort((a, b) => a.name.localeCompare(b.name)), lanesNote: [note, short].filter(Boolean).join(' ') || null }
 }
 
 export async function budget(system: System, laneControl: string, project: string): Promise<string[]> {
@@ -162,12 +165,15 @@ export async function projectState(system: System, target: Target): Promise<Proj
   return { kind: 'set-up', workspaceId, name: found.name, coordinator: found.coordinator, ...listed, budget: money }
 }
 
-/** `lane-control onboard`'s one line, else the public one. */
+/** The prompt `lane-control onboard --json` gives (`{"prompt", "path"}`), else the public one. */
 export async function onboardingPrompt(system: System, laneControl: string | null): Promise<{ prompt: string; own: boolean }> {
   if (laneControl) {
-    const r = await run(system, laneControl, ['onboard'], 15_000)
-    const out = lines(r.stdout)
-    if (r.code === 0 && out.length === 1 && out[0]!.includes('ONBOARDING.md')) return { prompt: out[0]!.trim(), own: true }
+    const r = await run(system, laneControl, ['onboard', '--json'], 15_000)
+    let prompt: unknown
+    try {
+      if (r.code === 0) prompt = JSON.parse(r.stdout)?.prompt
+    } catch {}
+    if (typeof prompt === 'string' && prompt.includes('ONBOARDING.md')) return { prompt: prompt.trim(), own: true }
   }
   return { prompt: FALLBACK_PROMPT, own: false }
 }
@@ -181,16 +187,10 @@ export function agentToLaunch(system: System): string {
 
 export type Launch = (agent: string, prompt: string) => Promise<unknown>
 
-/** What both the palette command and the start button do. `waitMs`: how long to wait for a slow `coordinator start`
- * before answering; the start itself is never killed, and `finished` settles when it ends. */
-export async function startCoordinator(
-  system: System,
-  target: Target,
-  launch: Launch,
-  waitMs: number
-): Promise<{ result: StartResult; finished: Promise<unknown> }> {
-  const answer = (ok: boolean, did: StartResult['did'], message: string, finished: Promise<unknown> = Promise.resolve()) =>
-    ({ result: { ok, did, message }, finished })
+/** What both the palette command and the start button do, however long it takes: a slow `coordinator start` is never
+ * killed. */
+export async function startCoordinator(system: System, target: Target, launch: Launch): Promise<StartResult> {
+  const answer = (ok: boolean, did: StartResult['did'], message: string): StartResult => ({ ok, did, message })
   if (!isLocal(target.hostId))
     return answer(false, 'nothing', `${target.name} is on another host (${target.hostId}), which this plugin does not handle: use lane-control coordinator start <project> --on <host>.`)
   const found = await detect(system, target)
@@ -205,13 +205,7 @@ export async function startCoordinator(
   if (found.coordinator.state === 'running')
     return answer(true, 'nothing', `The ${found.name} coordinator is already running; nothing was started.`)
   // never --force: under `cannot tell` lane-control starts nothing, and forcing is a person's, in a terminal
-  const by = `lane-control coordinator start ${target.root}`
-  const running = run(system, found.laneControl, ['coordinator', 'start', target.root], 0)
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const slow = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), waitMs)))
-  const r = await Promise.race([running, slow])
-  clearTimeout(timer)
-  if (!r) return answer(true, 'start', `The ${found.name} coordinator is still starting; read the project again in a moment.`, running)
+  const r = await system.run(found.laneControl, ['coordinator', 'start', target.root], { env: childEnv(system), timeoutMs: 0, outlive: true })
   if (r.code === 0) return answer(true, 'start', said(r))
-  return answer(false, 'nothing', `${said(r)}\nTo see more, run in a terminal: ${by}`)
+  return answer(false, 'nothing', `${said(r)}\nTo see more, run in a terminal: lane-control coordinator start ${target.root}`)
 }

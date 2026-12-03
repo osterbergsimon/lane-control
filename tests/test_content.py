@@ -3667,7 +3667,7 @@ class OrcaPluginContentTests(unittest.TestCase):
                        "`--approve <fingerprint>`", "No agent runs it for you", "with your user account's access",
                        "`workspace:read`", "`agent:launch`", "It writes no file", "never passes `--force` or `--yes`",
                        "`lane-control coordinator status <main checkout>`", "`lane-control coordinator start <main checkout>`",
-                       "`lane-control budget state --project <name>`", "`lane-control onboard`",
+                       "`lane-control budget state --project <name>`", "`lane-control onboard --json`",
                        "`orca-ide orchestration worker-list --full`", "--template worker-panel"):
             self.assertIn(needle, t, needle)
         for rel in ("README.md", "../../../docs/getting-started.md"):
@@ -3693,7 +3693,48 @@ class OrcaPluginContentTests(unittest.TestCase):
         self.assertIsNotNone(url)
         public = f"{url.group(1)}/blob/main/ONBOARDING.md"
         self.assertIn(f"PUBLIC_ONBOARDING = '{public}'", self.source("lanecontrol.ts"))
-        self.assertIn(f"`Read {public} and follow it`", (self.PLUGIN / "README.md").read_text())
+        self.assertIn("export const FALLBACK_PROMPT = `Read ${PUBLIC_ONBOARDING} and follow it.`", self.source("lanecontrol.ts"))
+        self.assertIn(f"`Read {public} and follow it.`", flat(self.PLUGIN / "README.md"))
+
+    def test_its_readme_says_what_was_run_where_it_looks_and_what_a_slow_start_does(self):
+        t = flat(self.PLUGIN / "README.md")
+        self.assertNotIn("Tested on Orca", t)
+        for needle in ("pass on Orca 1.4.286; it has not been loaded into a running Orca",
+                       "`~/.agents/bin` first, then Orca's own `PATH`, then `~/.local/bin`",
+                       "runs on its own", "five minutes", "30 seconds", "`lane-control coordinator status <project>`"):
+            self.assertIn(needle, t, needle)
+        code = self.source("lanecontrol.ts")
+        self.assertIn("return [...new Set([`${home}/.agents/bin`, ...own, ...usual,", code)  # the order the README gives
+
+    def test_the_onboarding_prompt_it_reads_is_the_one_lane_control_gives(self):
+        """OB-1 (lc-y098) owns `lane-control onboard --json`: {"prompt", "path"}. Runs the real one where the tree has
+        it, so a change there cannot silently leave the plugin on its fallback."""
+        code = self.source("lanecontrol.ts")
+        self.assertIn("['onboard', '--json']", code)
+        if not (ROOT / "ONBOARDING.md").is_file():
+            self.skipTest("no ONBOARDING.md on this tree yet (OB-1, lc-y098)")
+        cli = ROOT / "core" / "scripts" / "lane-control"
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, **testhome.env_for(d)}
+            r = subprocess.run([sys.executable, str(cli), "onboard", "--json"], capture_output=True, text=True, env=env,
+                               timeout=60, stdin=subprocess.DEVNULL)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            prompt = json.loads(r.stdout)["prompt"]
+            self.assertIsInstance(prompt, str)
+            self.assertIn("ONBOARDING.md", prompt)
+            node = shutil.which("node")
+            strip = ["--experimental-strip-types", "--no-warnings"]
+            if not node or subprocess.run([node, *strip, "-e", ""], capture_output=True, env=env).returncode:
+                return  # the shape above is checked everywhere; the plugin's own parse needs a node that reads .ts
+            probe = Path(d) / "probe.mjs"
+            probe.write_text(
+                f"import {{ onboardingPrompt }} from {json.dumps((self.PLUGIN / 'src' / 'lanecontrol.ts').as_uri())}\n"
+                f"import {{ realSystem }} from {json.dumps((self.PLUGIN / 'src' / 'system.ts').as_uri())}\n"
+                f"console.log(JSON.stringify(await onboardingPrompt(realSystem(process.env, {json.dumps(d)}), "
+                f"{json.dumps(str(cli))})))\n")
+            r = subprocess.run([node, *strip, str(probe)], capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(json.loads(r.stdout), {"prompt": prompt, "own": True})
 
     def test_the_forms_it_runs_exist(self):
         F = load_script("lc_frontdoor_ob2", ROOT / "core" / "frontdoor.py")

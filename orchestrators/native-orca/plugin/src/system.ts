@@ -1,6 +1,6 @@
-// The only code that touches the machine: looks for programs and runs them by their path, never through a shell.
-// It writes nothing. Everything else gets a `System`, so tests use a fake one.
-import { execFile } from 'node:child_process'
+// The only code that touches the machine: looks for programs and runs them by their path, their arguments never read
+// by a shell. It writes nothing. Everything else gets a `System`, so tests use a fake one.
+import { execFile, spawn } from 'node:child_process'
 import { accessSync, constants, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 
@@ -13,11 +13,35 @@ export type System = {
   home: string
   isDir(path: string): boolean
   isExecutable(path: string): boolean
-  /** `timeoutMs` 0: no time limit. */
-  run(file: string, args: string[], options: { env: Env; timeoutMs: number }): Promise<Ran>
+  /** `timeoutMs` 0: no time limit. `outlive` (with no time limit): the program runs to its end even when this process
+   * is gone; its two outputs then come back as one, in `stdout`. */
+  run(file: string, args: string[], options: RunOptions): Promise<Ran>
 }
 
+export type RunOptions = { env: Env; timeoutMs: number; outlive?: boolean }
+
 const MOST_OUTPUT = 32 * 1024 * 1024
+/** A fixed script: what to run comes as its arguments. The program writes to this shell, never to us, so closing our
+ * end (Orca stopping an idle worker) cannot cut it off with a broken pipe. */
+const HOLD = 'out=$("$@" 2>&1); code=$?; printf "%s\\n" "$out"; exit "$code"'
+
+function outliving(file: string, args: string[], env: Env): Promise<Ran> {
+  return new Promise((resolve) => {
+    let stdout = ''
+    let stderr = ''
+    const failed = (why: string) => resolve({ code: null, stdout, stderr: `${stderr}${why}\n` })
+    try {
+      // detached: a session of its own, so nothing sent to the worker's process group reaches it
+      const child = spawn('/bin/sh', ['-c', HOLD, 'sh', file, ...args], { env: env as NodeJS.ProcessEnv, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      child.stdout.setEncoding('utf8').on('data', (text: string) => (stdout = (stdout + text).slice(-MOST_OUTPUT)))
+      child.stderr.setEncoding('utf8').on('data', (text: string) => (stderr = (stderr + text).slice(-MOST_OUTPUT)))
+      child.on('error', (error) => failed(error.message))
+      child.on('close', (code, signal) => (code === null ? failed(`stopped by ${signal}`) : resolve({ code, stdout, stderr })))
+    } catch (error) {
+      failed((error as Error).message)
+    }
+  })
+}
 
 function stat(path: string) {
   try {
@@ -42,7 +66,7 @@ export function realSystem(env: Env = process.env, home: string = homedir()): Sy
       }
     },
     run: (file, args, options) =>
-      new Promise((resolve) => {
+      options.outlive ? outliving(file, args, options.env) : new Promise((resolve) => {
         const done = (error: (Error & { code?: unknown; killed?: boolean }) | null, stdout: string, stderr: string) => {
           if (!error) return resolve({ code: 0, stdout, stderr })
           if (typeof error.code === 'number') return resolve({ code: error.code, stdout, stderr })

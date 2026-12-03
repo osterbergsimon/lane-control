@@ -193,7 +193,7 @@ export default function Panel() {
   if (state.kind === 'error')
     return (
       <Stack gap="md">
-        <Callout tone="danger" title={`${state.name}: lane-control could not say`}>
+        <Callout tone="danger" title={`${state.name} could not be read`}>
           <Text size="xs">{state.message}</Text>
         </Callout>
         <Outcome />

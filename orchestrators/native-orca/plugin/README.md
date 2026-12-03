@@ -5,8 +5,8 @@ Start a project's coordinator from Orca, and be onboarded where there is none ye
 - **Palette command `lane-control: start a coordinator`** (in a workspace). Where lane-control is set up for the
   project (`.lane-control/` in its main checkout, and this computer's record of it), it runs `lane-control coordinator
   start`. Otherwise it starts an agent in this workspace (Claude; OpenCode where that is the only engine) with the
-  onboarding prompt: the line `lane-control onboard` prints, or, without it,
-  `Read https://github.com/osterbergsimon/lane-control/blob/main/ONBOARDING.md and follow it`.
+  onboarding prompt: the one `lane-control onboard --json` gives, or, without it,
+  `Read https://github.com/osterbergsimon/lane-control/blob/main/ONBOARDING.md and follow it.`
 - **Sidebar panel `lane-control`**: whether the project's coordinator runs, its lanes (from Orca's worker list) and
   the budget line. It only reads, apart from its start button, which does what the command does. A project without
   lane-control gets an empty state with the same button. It reads again when you focus another workspace, when a
@@ -45,14 +45,16 @@ It asks for nothing else: no terminal typing or reading, no storage, settings, s
 
 ## What it runs and writes
 
-By path, never through a shell (`src/system.ts` is the only code that touches the machine):
+Each program by its path, its arguments never read by a shell (`src/system.ts` is the only code that touches the
+machine). `coordinator start` alone is held by a fixed `/bin/sh` line that takes the command as its arguments, so that
+it runs on its own (below):
 
 | Command | When |
 |---|---|
 | `lane-control coordinator status <main checkout>` | reading a project that has `.lane-control/` |
 | `lane-control budget state --project <name>` | the panel, for a set-up project. It runs the usage feed your own budget config names |
 | `orca-ide orchestration worker-list --full` | the panel's lanes, for a set-up project |
-| `lane-control onboard` | before starting an onboarding agent |
+| `lane-control onboard --json` | before starting an onboarding agent |
 | `lane-control coordinator start <main checkout>` | the command or the start button, when the coordinator is not shown running |
 
 It writes no file and opens no network connection of its own. A start writes what lane-control writes when it starts a
@@ -63,8 +65,13 @@ cannot tell whether a coordinator runs, nothing is started, and forcing stays yo
 
 - Projects on this computer only. For one on another host the panel says so: use `lane-control coordinator status
   <project> --on <host>`.
-- The worker finds programs on Orca's own `PATH`, then `~/.agents/bin`, `~/.local/bin` and the usual agent folders. If
-  a start fails there and works in a terminal, run `lane-control coordinator start <project>` in a terminal.
+- The worker finds programs in `~/.agents/bin` first, then Orca's own `PATH`, then `~/.local/bin` and the usual agent
+  folders. If a start fails there and works in a terminal, run `lane-control coordinator start <project>` in a terminal.
+- A slow start: Orca gives a palette command 30 seconds, so the command answers within 25 (the panel's button within
+  100) and says the start is still under way. `coordinator start` runs on its own: Orca stops a worker that has had
+  nothing to answer for five minutes, and the start goes on without it. The plugin has then forgotten it and refreshes
+  no panel, so look with `lane-control coordinator status <project>` before you press again. (Both times are read from
+  Orca 1.4.286's code, not tried.)
 - A lane is a workspace of the project with a worker in this computer's Orca; lanes on a paired server are not
   listed. `lane-control lane list <project>` adds each lane's PR and CI.
 
@@ -80,4 +87,5 @@ orca-ide plugin check .
 orca-ide plugin validate .
 ```
 
-Tested on Orca 1.4.286. `test` and `check` run this code on your computer, outside Orca's sandbox.
+Its tests, `check` and `validate` pass on Orca 1.4.286; it has not been loaded into a running Orca, so the command, the
+panel and a real start are untried there. `test` and `check` run this code on your computer, outside Orca's sandbox.
