@@ -30,7 +30,8 @@ ALWAYS_DENIED = (*S.DENIED_DIRS, *S.DENIED_FILES, "~/.config/orca/orca-runtime.j
 COMMON_READ = ("~/.agents/bin", "~/.local/bin", "~/.local/share/lane-control", "~/.gitconfig", "~/.config/git",
                "~/.orca/agent-hooks")
 CACHE_ROOT = "~/.cache/lane-agents"  # the agents' cache root (D7): never the real ~/.cache
-CACHE_ENV = {"XDG_CACHE_HOME": "", "npm_config_cache": "npm", "UV_CACHE_DIR": "uv", "CARGO_HOME": "cargo"}
+CACHE_ENV = {"XDG_CACHE_HOME": "", "npm_config_cache": "npm", "UV_CACHE_DIR": "uv", "CARGO_HOME": "cargo",
+             "UV_TOOL_DIR": "uv-tools", "UV_PYTHON_INSTALL_DIR": "uv-python"}  # uvx MCP servers (probed: OpenCode)
 
 # Each agent's own config and data: readable always; writable for that agent only, minus what its next unsandboxed
 # start would run or obey (settings, hooks, commands, agents, skills, plugins, instructions).
@@ -43,6 +44,8 @@ AGENTS = {
                "deny_write": tuple(f"~/.claude/{n}" for n in (
                    "settings.json", "settings.local.json", "CLAUDE.md", "hooks", "commands", "agents", "skills",
                    "plugins", "output-styles", "keybindings.json"))},
+    # OpenCode keeps every provider's key or login in auth.json (`opencode auth list`) and refreshes an OAuth login
+    # there: readable and writable to its process, its read and edit tools denied it (OPENCODE_CONFIG_CONTENT, probed).
     "opencode": {"read": ("~/.config/opencode", "~/.local/share/opencode", "~/.local/state/opencode"),
                  "write": ("~/.local/share/opencode", "~/.local/state/opencode"),
                  "deny_write": ()},
@@ -329,10 +332,22 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
         deny_rules += [f"WebFetch(domain:{d.split(':')[0]})" for d in denied if not d[:1].isdigit()]
         claude = {"sandbox": {"enabled": False},  # under srt already; Claude's own sandbox cannot nest (e3c)
                   "permissions": {"deny": deny_rules}}
+    oc = None
+    if agent in ("opencode", "opencode2"):
+        env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+        auth = expand("~/.local/share/opencode/auth.json")
+        perm = {"read": {"*": "allow", auth: "deny"}, "edit": {"*": "allow", auth: "deny"}}
+        hosts = [d.split(":")[0] for d in denied if not d[:1].isdigit()]
+        if hosts:
+            perm["webfetch"] = {"*": "allow", **{f"*://{h.lstrip('*.')}*": "deny" for h in hosts},
+                                **{f"*://*.{h.lstrip('*.')}*": "deny" for h in hosts}}
+            perm["websearch"] = "deny"  # it runs on a search service's side: no sandbox filters what it fetches
+            notes.append("OpenCode's websearch is off: you deny domains")
+        oc = {"permission": perm}
     if not gh_ok:
         notes.append(f"no dedicated gh dir at {gh}: gh and git push inside are not logged in "
                      "(docs/sandbox.md, 'The gh token')")
-    return {"srt": srt, "claude": claude, "env": env, "notes": notes}
+    return {"srt": srt, "claude": claude, "opencode": oc, "env": env, "notes": notes}
 
 
 # ---- what srt refused: lane-control sandbox blocked ----

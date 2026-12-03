@@ -88,6 +88,17 @@ class RenderTests(HomeCase):
             self.assertEqual(r["env"][k], f"{self.home}/.cache/lane-agents/{sub}")
         self.assertEqual(r["env"]["DISABLE_AUTOUPDATER"], "1")
 
+    def test_opencodes_rules_deny_its_auth_file_to_its_tools_and_follow_the_domain_denies(self):
+        r = P.render(P.defaults(), "opencode2", self.ctx())
+        perm = r["opencode"]["permission"]
+        auth = f"{self.home}/.local/share/opencode/auth.json"
+        self.assertEqual((perm["read"][auth], perm["edit"][auth]), ("deny", "deny"))
+        self.assertNotIn("webfetch", perm)  # nothing denied: srt's allow list alone
+        self.assertNotIn("websearch", perm)
+        self.assertEqual(r["env"]["OPENCODE_DISABLE_AUTOUPDATE"], "1")
+        self.assertIn(f"{self.home}/.cache/lane-agents/uv-tools", r["env"]["UV_TOOL_DIR"])
+        self.assertIsNone(P.render(P.defaults(), "claude", self.ctx())["opencode"])
+
     def test_opencode_never_reads_claudes_credentials_nor_writes_claudes_dir(self):
         r = P.render(P.defaults(), "opencode2", self.ctx())
         fs = r["srt"]["filesystem"]
@@ -391,6 +402,42 @@ class LaneSrtTests(LaneSrtCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         inner = self.got()["argv"][5:]
         self.assertEqual(inner[-2:], [str(self.bin / "opencode2"), "--standalone"])
+
+    def test_opencode_gets_standalone_when_it_has_it_and_never_a_server_outside(self):
+        # Without --standalone OpenCode 2 talks to the machine's background service, whose tools run unsandboxed.
+        self.tools("bwrap", "socat", "rg", "node")
+        write_exec(self.bin / "opencode", "#!/bin/sh\necho '  --standalone   Run with a private server'\n")
+        r = self.lane_srt("opencode", "run", "hi")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.got()["argv"][5:][-4:], [str(self.bin / "opencode"), "--standalone", "run", "hi"])
+        for bad in (["--server", "http://127.0.0.1:4096"], ["--server=http://x"]):
+            r = self.lane_srt("opencode", *bad)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("--server", r.stderr)
+        write_exec(self.bin / "opencode", "#!/bin/sh\necho 'opencode v1 help'\n")  # an OpenCode without the flag
+        r = self.lane_srt("opencode")
+        self.assertEqual(self.got()["argv"][5:][-1:], [str(self.bin / "opencode")])
+
+    def test_opencodes_permission_layer_merges_over_the_inline_config_given(self):
+        self.tools("bwrap", "socat", "rg", "node")
+        write_exec(self.bin / "opencode2", "#!/bin/sh\n")
+        P.render_file()
+        pol = P.load()
+        P.change(pol, "deny", "example.com", None, False)
+        P.save(pol)
+        given = {"model": "x/y", "permission": {"read": {"*.env": "deny"}, "webfetch": {"*://example.com*": "allow"}}}
+        r = self.lane_srt("opencode2", "--standalone", env={"OPENCODE_CONFIG_CONTENT": json.dumps(given)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        oc = json.loads(self.got()["env"]["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual(oc["model"], "x/y")
+        auth = f"{self.home}/.local/share/opencode/auth.json"
+        self.assertEqual(oc["permission"]["read"]["*.env"], "deny")
+        self.assertEqual(oc["permission"]["read"][auth], "deny")
+        self.assertEqual(oc["permission"]["edit"][auth], "deny")
+        rules = list(oc["permission"]["webfetch"].items())
+        self.assertEqual(rules[-2:], [("*://example.com*", "deny"), ("*://*.example.com*", "deny")])  # ours win: last
+        self.assertEqual(oc["permission"]["websearch"], "deny")
+        self.assertIn("OpenCode's websearch is off", r.stderr + r.stdout)
 
     def test_unknown_agent_and_root(self):
         r = self.lane_srt("bash")

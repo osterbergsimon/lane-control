@@ -3,7 +3,7 @@
 docs/sandbox.md).
 
   lane-srt claude [args]                  Orca's custom command for Claude (Settings -> Agents -> Claude)
-  lane-srt opencode2 --standalone [args]  ... for OpenCode 2 (--standalone keeps its tools in this process)
+  lane-srt opencode2 --standalone [args]  ... for OpenCode 2
   lane-srt opencode [args]                ... for OpenCode
 
 It reads the policy (~/.config/lane-control/sandbox-policy.json, core/srtpolicy.py), writes srt's settings for this
@@ -12,6 +12,10 @@ what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come aft
 
 - Claude runs with --settings that turn its own sandbox off (it cannot nest under srt) and deny Read of its
   credentials file; WebSearch is denied too when the policy denies any domain (no sandbox can filter it).
+- OpenCode runs with --standalone when it takes it (added if missing: without it OpenCode 2's tools run in the
+  machine's background service, outside), never --server; OPENCODE_CONFIG_CONTENT gets permission rules that deny
+  its read and edit tools its auth.json, and webfetch the denied domains (websearch off then), merged after any
+  rules already given. Its status plugin's fetch to 127.0.0.1 reaches the same forwarder as Claude's hook.
 - Orca's status hook (curl --noproxy to 127.0.0.1:<port>) reaches Orca through srt's proxy: the port is allowed and
   a forwarder inside listens on it (core/srt-inside/start).
 - Reporting: inside, `orca` and `orca-ide` are a shim that writes `orchestration send` into this terminal's outbox;
@@ -65,6 +69,33 @@ def real_agent(agent: str) -> "str | None":
         if f.is_file() and os.access(f, os.X_OK) and not is_me(f):
             return str(f)
     return None
+
+
+def has_standalone(real: str) -> bool:
+    """Whether this OpenCode takes --standalone (OpenCode 2 does, 1 does not): its --help, kept per binary."""
+    try:
+        st = os.stat(real)
+    except OSError:
+        return False
+    key = f"{os.path.realpath(real)}:{st.st_mtime_ns}:{st.st_size}"
+    cache = P.state_dir() / "opencode-flags.json"
+    try:
+        known = json.loads(cache.read_text())
+    except (OSError, ValueError):
+        known = {}
+    if key not in known:
+        try:
+            out = subprocess.run([real, "--help"], capture_output=True, text=True, timeout=20,
+                                 stdin=subprocess.DEVNULL).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        known = {key: "--standalone" in out}
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps(known))
+        except OSError:
+            pass
+    return bool(known[key])
 
 
 def plain(real: str, args: list, why: str = "") -> int:
@@ -137,7 +168,7 @@ def orca_reads(env: dict, args: list) -> list:
     ud = env.get("ORCA_USER_DATA_PATH")
     out = []
     names = [env.get(k) for k in ("ORCA_AGENT_HOOK_ENDPOINT", "ORCA_CLAUDE_AGENT_VIEW_PLUGIN_DIR",
-                                  "ORCA_CLAUDE_HOOK_PLUGIN_DIR", "ORCA_OPENCODE_CONFIG_DIR")]
+                                  "ORCA_CLAUDE_HOOK_PLUGIN_DIR", "ORCA_OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_DIR")]
     names += [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--plugin-dir"]
     for n in names:
         if not n:
@@ -205,12 +236,20 @@ def main(argv: list) -> int:
     missing = [t for t in (*S.tools(), "node") if not S.which(t)]
     if missing:
         return refuse(f"{', '.join(missing)} not on PATH; the owner's step: {S.install_line(missing)}")
+    if agent in ("opencode", "opencode2"):
+        # Without --standalone OpenCode 2 hands its work to the machine's background service, whose tools run outside
+        # (probed); --server names a server outside. (A --server spelled inside a prompt's text is refused too.)
+        if any(a == "--server" or a.startswith("--server=") for a in args):
+            return refuse("--server would run OpenCode's tools in a server outside the sandbox; lane-srt starts its "
+                          "own (--standalone)")
+        if "--standalone" not in args and has_standalone(real):
+            args = ["--standalone", *args]
 
     env = dict(os.environ)
     handle = env.get("ORCA_TERMINAL_HANDLE") or ""
     tag = P.safe(handle) if handle else f"pid{os.getpid()}"
     tmpdir = f"{P.CACHE_ROOT}/tmp/{tag}"
-    for k in ("", "npm", "uv", "cargo", f"tmp/{tag}"):
+    for k in (*P.CACHE_ENV.values(), f"tmp/{tag}"):
         Path(P.expand(P.CACHE_ROOT), k).mkdir(parents=True, exist_ok=True, mode=0o700)
     port = endpoint_port(env)
     read_extra = [str(INSIDE), *install_root(real), *orca_reads(env, args)]
@@ -246,6 +285,23 @@ def main(argv: list) -> int:
         env["ORCA_CLI_COMMAND"] = str(INSIDE / "bin" / "orca")
         env["PATH"] = f"{INSIDE / 'bin'}:{env.get('PATH', '')}"
         ensure_relay()
+    if r["opencode"] is not None:  # merged over any inline config already given (Orca's or the owner's)
+        try:
+            given = json.loads(env.get("OPENCODE_CONFIG_CONTENT") or "{}")
+        except ValueError:
+            given = {}
+        given = given if isinstance(given, dict) else {}
+        perm = given.get("permission") if isinstance(given.get("permission"), dict) else {}
+        for k, v in r["opencode"]["permission"].items():
+            cur = perm.get(k)
+            if isinstance(v, str):
+                perm[k] = v
+                continue
+            cur = {"*": cur} if isinstance(cur, str) else cur if isinstance(cur, dict) and cur else {"*": v["*"]}
+            denies = {pat: act for pat, act in v.items() if pat != "*"}
+            # OpenCode obeys the last rule that matches: what was given keeps its order, our denies come last
+            perm[k] = {**{pat: act for pat, act in cur.items() if pat not in denies}, **denies}
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({**given, "permission": perm}, separators=(",", ":"))
     agent_args = list(args)
     if r["claude"] is not None:
         agent_args = ["--settings", json.dumps(r["claude"], separators=(",", ":")), *agent_args]

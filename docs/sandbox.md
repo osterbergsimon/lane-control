@@ -14,6 +14,7 @@ what srt holds (the probes and results below); SRT-3 runs the agents under it (`
    settings; `lane-control sandbox check` says `set` or `not set` per agent):
    - Claude: `~/.local/share/lane-control/current/core/scripts/lane-srt claude`
    - OpenCode 2: `~/.local/share/lane-control/current/core/scripts/lane-srt opencode2 --standalone`
+     (lane-srt adds `--standalone` anyway when it is missing)
    - OpenCode: `~/.local/share/lane-control/current/core/scripts/lane-srt opencode`
    (written out with your home folder; Orca appends its own arguments after them). Every Claude and OpenCode start
    in Orca then goes through `lane-srt`: lanes, reviewers, coordinators and your own tabs.
@@ -37,8 +38,9 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
   `~/.netrc`, `~/.password-store`, `~/.docker/config.json`.
 - **Writes**: the worktree, the shared `.git` (its `hooks` and `config` denied), the beads repo (its `.git/hooks`
   and `.git/config` denied), the agent cache root
-  `~/.cache/lane-agents` (`XDG_CACHE_HOME`, `npm_config_cache`, `UV_CACHE_DIR`, `CARGO_HOME`, and `TMPDIR` under
-  it), the agent's own data, and nothing on your PATH. `~/.claude` is writable for Claude, but its `settings*.json`,
+  `~/.cache/lane-agents` (`XDG_CACHE_HOME`, `npm_config_cache`, `UV_CACHE_DIR`, `UV_TOOL_DIR`,
+  `UV_PYTHON_INSTALL_DIR`, `CARGO_HOME`, and `TMPDIR` under it), the agent's own data (OpenCode: its data and state
+  dirs; `~/.config/opencode` stays read-only, as Claude's settings do), and nothing on your PATH. `~/.claude` is writable for Claude, but its `settings*.json`,
   `CLAUDE.md`, `hooks`, `commands`, `agents`, `skills`, `plugins`, `output-styles` and `keybindings.json` are not.
 - **Network**: the allowed domains only (the engine APIs, GitHub, the package registries); denied domains and IPs beat
   them; private ranges are denied by resolved address. Whole-process srt also holds WebFetch and MCP servers (e3a,
@@ -58,7 +60,18 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
     needs srt's experimental `tlsTerminate`; the credentials file is then denied to everything inside and the
     owner's login is untouched. It needs that owner step and a probe first.
   Claude's permission rules get `WebFetch(domain:<d>)` for each denied domain too: a second layer under srt's proxy.
-- **Orca's status hook** posts with `curl --noproxy 127.0.0.1`, which inside srt reaches an empty private loopback
+- **OpenCode** (`opencode` and `opencode2`, the same binary in OpenCode 2) runs with `--standalone` whenever it takes
+  that flag; lane-srt adds it if the custom command or Orca left it out. Without it OpenCode 2 hands its work to the
+  machine's background service (`opencode serve --service`), whose tools run outside the sandbox. `--server` is
+  refused for the same reason. `OPENCODE_CONFIG_CONTENT` gets permission rules, merged after any Orca or you give:
+  its read and edit tools are denied `~/.local/share/opencode/auth.json`, and when the policy denies domains,
+  `webfetch` gets a deny per domain (the second layer) and `websearch` is off. auth.json holds every provider's key
+  or login (`opencode auth list`) and an OAuth login is refreshed into it, so like Claude's credentials file it stays
+  readable and writable to OpenCode's process and its bash. The narrowing is the same as Claude's and not built
+  either: a provider key passed as a masked env var (`credentials.envVars`, `tlsTerminate`); an OAuth login (OpenAI)
+  rotates its refresh token and cannot be masked in a file. `OPENCODE_DISABLE_AUTOUPDATE` is set.
+- **Orca's status hook** (Claude's script, and OpenCode's `orca-opencode*-status` plugin's `fetch`, which srt's
+  `NO_PROXY` sends direct) posts to `127.0.0.1:<port>`, and Claude's uses `curl --noproxy 127.0.0.1`, which inside srt reaches an empty private loopback
   (emptying `NO_PROXY` does not help against the flag). lane-srt allows exactly `127.0.0.1:<hook port>` and
   core/srt-inside/start listens on that port inside and carries each connection through srt's proxy. srt starts the
   agent in a new session, so the same helper passes pane resizes on (SIGWINCH).
@@ -105,7 +118,28 @@ sandbox cannot read goes out. `--to`, `--file`, `--payload` and the remote flags
 - `orca orchestration check` and `ask` inside (a lane cannot read its mail or ask): SRT-6.
 - `~/.config/lane-control` is not readable inside (machine.conf, the policy): a lane-control command run by an
   agent reads its defaults there.
-- OpenCode's `auth.json` is readable by its tools (D3, unavoidable); macOS is untested.
+- OpenCode's `auth.json` and Claude's credentials file are readable to the agent's own shell (above); macOS is
+  untested.
+- OpenCode's `acp` server (Agent Client Protocol) takes no `--standalone`; Orca's terminals do not start it, and
+  where it runs (if Orca's chat view uses it) is not probed.
+- The owner's local MCP servers start inside with the agent: one that writes outside the allowed dirs fails there
+  (probed: a uvx one wanted `~/.local/share/uv`, now in the cache root).
+
+## SRT-3 probes (2026-12-03, srt 0.0.83, Claude Code 2.1.335, OpenCode 2.2.1)
+
+bwrap from the nix store on a scratch PATH (it is not on this machine's PATH yet); real logins, a scratch git repo.
+
+| Probe | Claude (haiku) | OpenCode 2 (`run --standalone --auto`, glm-5.3-flash) |
+|---|---|---|
+| Logs in and answers under lane-srt | yes | yes |
+| `~/.mozilla`, `~/.ssh`, `~/.config/gh` | not there | not there |
+| `curl https://example.com` (not allowed) | 403 at srt's proxy | 403 at srt's proxy (`CONNECT tunnel failed`), logged |
+| `curl https://github.com` (allowed) | 200 | 200 |
+| The agent's own fetch tool to example.com | WebFetch `EGRESS_BLOCKED` | webfetch `Transport error`, logged by srt |
+| A remote MCP server on an unlisted host | (e3b) | refused at srt's proxy, logged (`mcp-probe.example.net:443`) |
+| Permission second layer (no srt) | WebFetch(domain:) deny | read deny on a named file, webfetch deny on example.com: both `Permission denied`; a control file and github.com work |
+| `orca orchestration send --from <other>` inside | (live test, stub agent) | outbox, then the relay sends with `--from` = the outbox's terminal |
+| Its credentials file from its own shell | readable | readable |
 
 ## SRT-2: probes and readiness
 
