@@ -132,6 +132,9 @@ Enter, y or yes turns it on, anything else leaves it off; without a terminal it 
 Every build and full test suite runs through `~/.agents/bin/lane-heavy <command>`, one machine-wide gate for every
 project and lane (`core/machine.md`); open a lane only when `~/.agents/bin/lane-room` exits 0. A project can route
 its own heavy targets (a CI script, a make target) through `lane-heavy` so every caller gets the gate.
+A setup script in `orca.yaml` is not heavy work: run its installs plain, or, for a memory limit, as
+`~/.agents/bin/lane-heavy --light <command>`, which never waits behind builds (an older `lane-heavy` has no `--light`:
+update that machine first). `~/.agents/bin/lane-heavy --status` names the slot holders and marks a stalled one.
 
 ## An SSH host
 `core/scripts/lane-control project setup <repo> <host>` sets a project up on an SSH box in two directions, each with its
@@ -304,6 +307,7 @@ automation's record names; `--automation-model <model> --replace-automation-mode
 - The `machine check` is the budget step watcher: it runs at least hourly whenever agents run, whatever the owner's
   presence, never gated on night or away. Machine setup puts it back when it was switched off or its schedule was
   edited to something less often than hourly.
+- The same check looks at `lane-heavy --status` and reports a stalled slot holder once; nothing is killed.
 - The `ci-presence` user timer: the CI slice's CPU and memory follow presence (`lane-limits.sh`).
 - On a machine set up by hand before: automations named `night-manager` or `lane-sweep` and an older CI timer
   (`ci-cpu`) are reported with the commands to remove them; nothing is doubled or replaced without the owner.

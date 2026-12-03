@@ -10,6 +10,8 @@ changed, so the automation's agent passes it on to the machine coordinator; anyt
                            WARN coordinator <name>: not found in Orca (<why>)   a COORDINATORS project Orca has no single
                                                        agent terminal for: the night manager cannot check in on it
                            CHANGED coordinator <name>: found in Orca again
+                           CHANGED heavy: <slot> <project/lane> pid <pid> is stalled ...   a lane-heavy slot holder using
+                                                       almost no cpu (`lane-heavy --status`), once; nothing is killed
   machine-check --last   print the changes the last check found (what the automation's agent passes on)
   machine-check --peek   what a check would find now, read only: the same lines, but nothing is recorded (no state,
                          no budget-stopped marker), so the automation's next check still finds and passes them on.
@@ -19,7 +21,7 @@ Every run also writes or clears the budget-stopped marker (`budget-state --mark`
 A coordinator is looked up as night-precheck does (the single agent terminal in its checkout; a paused project is not);
 one it cannot find is a WARN line when it first cannot be found or the reason changes, not on every run. Memory is low below lane-room's minimum (LANE_ROOM_MIN_MEM_GB from lane-limits.sh). Runners are RUNNER_REPOS from
 machine.conf; a runner list gh cannot read keeps the last known state. A first run counts the normal state (step 0,
-memory ok, no runner offline) as the last one. State: ~/.cache/lane-control/machine-check.json.
+memory ok, no runner offline, no stalled holder) as the last one. State: ~/.cache/lane-control/machine-check.json.
 Exit: 0 changed (or --last); 1 nothing changed; 2 the state file cannot be written (or a usage error).
 """
 import json
@@ -66,6 +68,27 @@ def mem_available_gb() -> int:
         if line.startswith("MemAvailable:"):
             return int(line.split()[1]) // 1048576
     raise OSError(f"{meminfo}: no MemAvailable")
+
+
+def stalled_holders() -> "list | None":
+    """["<slot> <name> pid <pid>"] of the slot holders `lane-heavy --status` calls stalled; None when it cannot say.
+    The look also feeds its measure: a job that worked and then hung is seen only from a later look on."""
+    try:
+        r = subprocess.run([str(HERE / "lane-heavy"), "--status"], capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"machine-check: slot holders unknown ({e})", file=sys.stderr)
+        return None
+    if r.returncode not in (0, 3):
+        why = (r.stderr.strip().splitlines() or [f"lane-heavy --status exit {r.returncode}"])[-1]
+        print(f"machine-check: slot holders unknown ({why})", file=sys.stderr)
+        return None
+    found = []
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) >= 5 and f[1] == "STALLED":
+            found.append(f"{f[0]} {f[2]} pid {f[4].rstrip(',')}")
+    return found
 
 
 def step_text(b: dict) -> str:
@@ -137,6 +160,13 @@ def main(argv) -> int:
             now_txt = f"offline {','.join(off)}" if off else "all online"
             changes.append(f"CHANGED runners {repo}: {now_txt} (was {('offline ' + ','.join(was)) if was else 'none'})")
     new["runners"] = {r: v for r, v in new["runners"].items() if r in repos}
+
+    stalled = stalled_holders()
+    new["stalled"] = old.get("stalled", []) if stalled is None else stalled
+    for holder in new["stalled"]:
+        if holder not in old.get("stalled", []):
+            changes.append(f"CHANGED heavy: {holder} is stalled (almost no cpu); see `~/.agents/bin/lane-heavy "
+                           "--status`; nothing is killed")
 
     new["unfound"] = dict(old.get("unfound", {}))
     try:

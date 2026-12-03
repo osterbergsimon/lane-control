@@ -31,6 +31,13 @@
 # LANE_HEAVY_MEM_GB=12       # memory limit of one job; 0 = no limit. Default: the lanes' share shared between the
 #                            # slots. The job may not swap: past the limit it is killed and reported, not left to thrash.
 # LANE_HEAVY_POLL_SECS=2     # how often a waiting job looks for a free slot.
+# LANE_HEAVY_STALL_MIN=20    # `lane-heavy --status` calls a slot holder stalled when its job used under 1 s of cpu a
+#                            # minute for this many minutes. It never kills one.
+
+# --- Light work (lane-heavy --light): worktree setup, which never waits behind builds, nor builds behind it ---
+# LANE_LIGHT_SLOTS=3         # dependency installs and fetches running at once, beside the build slots. Default 3.
+# LANE_LIGHT_MEM_GB=4        # memory limit of one; 0 = no limit. Default: memory GB/8, at least 1, at most 4. Not part
+#                            # of the sum above: measured installs took about 1G; this stops one that runs away.
 
 # --- CI's own pool (lane-heavy under GITHUB_ACTIONS=true, or LANE_HEAVY_CI=1): CI never waits behind lanes ---
 # LANE_CI_SLOTS=2            # CI jobs running at once, beside the lane slots. Default 2.

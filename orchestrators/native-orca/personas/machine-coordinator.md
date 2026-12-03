@@ -26,6 +26,9 @@ nothing: when nothing needs action, keep the turn short and end it.
   `lane-control machine setup` makes it), whatever the owner's presence, day or night, home or away. Never remove or
   disable it when the owner is back: the night routine only adds to it. If `orca-ide automations list` shows it missing
   or disabled, tell the owner, who runs `lane-control machine setup` (it puts it back).
+- A `CHANGED heavy:` line: a holder of a heavy-work slot has used almost no cpu for a long while, and work may queue
+  behind it. `~/.agents/bin/lane-heavy --status` names its lane and pid; look, and tell that project's coordinator.
+  Never kill a slot holder yourself: its lane or coordinator, or the owner, decides.
 - Budget: read the usage feed (`~/.claude/usage-history.jsonl`). If it is missing or not written in the last hour,
   the budget is unknown: say so to the owner once, never assume a number. Budget steps count from the weekly ceiling
   minus the configured margins (this machine's own, in its config: the pressure step is a notice, nothing changes; then

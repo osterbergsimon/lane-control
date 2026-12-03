@@ -80,7 +80,7 @@ fi
 # Only the file sets these; a value from the environment would differ between a lane's shells.
 unset LANE_RESERVE_GB LANE_HEAVY_SLOTS LANE_HEAVY_MEM_GB LANE_HEAVY_POLL_SECS LANE_CI_SLOTS LANE_CI_MEM_GB \
   LANE_CI_CPU_PCT LANE_CI_SLICE LANE_ROOM_MIN_MEM_GB LANE_ROOM_MAX_LOAD LANE_ROOM_MAX_AGENTS LANE_ROOM_SAMPLES \
-  LANE_ROOM_SAMPLE_SECS
+  LANE_ROOM_SAMPLE_SECS LANE_LIGHT_SLOTS LANE_LIGHT_MEM_GB LANE_HEAVY_STALL_MIN
 
 # The tools run with set -u; an unset variable in the file would end them, so it counts as an empty (bad) value.
 set +u
@@ -129,6 +129,11 @@ lane_default_slots=$(lane_at_least "$(lane_at_most $((LANE_CORES / 6)) $((LANE_M
 lane_setting LANE_HEAVY_SLOTS "$lane_default_slots" 1
 lane_setting LANE_HEAVY_MEM_GB "$(lane_at_least $((lane_lanes_gb / LANE_HEAVY_SLOTS)) 1)"
 lane_seconds LANE_HEAVY_POLL_SECS 2
+# Light work (lane-heavy --light: dependency installs in a new worktree). Not part of the memory fit above: an install
+# measured about 1G, and the limit is a ceiling for one that runs away.
+lane_setting LANE_LIGHT_SLOTS 3 1
+lane_setting LANE_LIGHT_MEM_GB "$(lane_at_least "$(lane_at_most 4 $((LANE_MEM_GB / 8)))" 1)"
+lane_setting LANE_HEAVY_STALL_MIN 20 1
 lane_setting LANE_CI_SLOTS 2 1
 lane_setting LANE_CI_MEM_GB "$(lane_at_least "$lane_ci_gb" 1)"
 # A third of the cores by day, two thirds at night or away; for whatever sets the CI slice's CPUQuota.
