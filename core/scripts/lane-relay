@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""lane-relay: the send-only relay for agents under lane-srt (SRT-3, lc-a0jb.11; docs/sandbox.md).
+
+usage:
+  lane-relay serve       run it (one per machine: a second one exits at once); `lane-control sandbox relay`
+  lane-relay ensure      start it in the background unless it runs (lane-srt does this before each agent)
+  lane-relay status      running or not, and the messages waiting
+
+A sandboxed agent cannot reach Orca. Its `orca orchestration send` (core/srt-inside/orca) writes a message file into
+its own outbox, `~/.local/state/lane-control/srt/outbox/<terminal handle>/`, the only part of that tree its sandbox
+can write. The relay, outside and never as root, sends each message with `orca orchestration send` and only that
+verb, with --from fixed to the outbox's terminal handle; it takes only the send flags (type, subject, body, task and
+dispatch ids, outcome, files modified, report path, phase, priority, thread id) as text, never a path to read, and
+writes Orca's answer back as `<id>.result.json`. A message file that is not a plain regular file (a link, say) is
+refused. Every message it handles is logged in `~/.local/state/lane-control/srt/relay.jsonl` (subject and type, not
+the body)."""
+import fcntl
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import srtpolicy as P  # noqa: E402
+
+FLAGS = {"type": "--type", "subject": "--subject", "body": "--body", "task_id": "--task-id",
+         "dispatch_id": "--dispatch-id", "outcome": "--outcome", "files_modified": "--files-modified",
+         "report_path": "--report-path", "phase": "--phase", "priority": "--priority", "thread_id": "--thread-id"}
+TYPES = ("status", "dispatch", "worker_done", "merge_ready", "escalation", "handoff", "decision_gate", "question")
+HANDLE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
+MAX = 256 * 1024
+POLL = float(os.environ.get("LANE_RELAY_POLL", "1"))
+
+
+def orca_cli() -> str:
+    given = os.environ.get("LANE_RELAY_ORCA")
+    if given:
+        return given
+    try:
+        import machineconf
+        return machineconf.orca_cli()
+    except Exception:
+        return "orca-ide"
+
+
+def lock_path() -> Path:
+    return P.state_dir() / "relay.lock"
+
+
+def held() -> bool:
+    p = lock_path()
+    if not p.exists():
+        return False
+    with open(p, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(f, fcntl.LOCK_UN)
+    return False
+
+
+def read_message(path: Path) -> dict:
+    """The message, opened without following a link: a plain file, one link, at most MAX bytes."""
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX:
+            raise ValueError("not a plain file of at most 256 KiB")
+        data = os.read(fd, MAX + 1)
+    finally:
+        os.close(fd)
+    m = json.loads(data.decode("utf-8", errors="replace"))
+    if not isinstance(m, dict) or not isinstance(m.get("send"), dict):
+        raise ValueError("no send in it")
+    return m
+
+
+def argv_for(handle: str, send: dict) -> list:
+    bad = [k for k in send if k not in FLAGS]
+    if bad:
+        raise ValueError(f"not relayed: {', '.join(sorted(bad))}")
+    if not isinstance(send.get("subject"), str) or not send["subject"].strip():
+        raise ValueError("a subject is required")
+    if "type" in send and send["type"] not in TYPES:
+        raise ValueError(f"type {send['type']!r} is not one Orca takes")
+    argv = [orca_cli(), "orchestration", "send", f"--from={handle}"]
+    for k, flag in FLAGS.items():
+        if k in send:
+            v = send[k]
+            if not isinstance(v, str) or "\0" in v:
+                raise ValueError(f"{k}: text only")
+            argv.append(f"{flag}={v}")
+    return argv
+
+
+def write_result(box: Path, mid: str, res: dict) -> None:
+    """Into the outbox, never through a link the sandbox planted: create it new or not at all."""
+    try:
+        fd = os.open(str(box / f"{mid}.result.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return
+    with os.fdopen(fd, "w") as f:
+        json.dump(res, f)
+
+
+def log(entry: dict) -> None:
+    with open(P.state_dir() / "relay.jsonl", "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def handle_one(box: Path, path: Path, run=subprocess.run) -> dict:
+    handle = box.name
+    mid = path.name[:-len(".msg.json")]
+    entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "from": handle, "id": mid}
+    try:
+        m = read_message(path)
+        argv = argv_for(handle, m["send"])
+        entry.update(type=m["send"].get("type"), subject=m["send"].get("subject", "")[:200])
+        try:
+            r = run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            res = {"rc": r.returncode, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]}
+        except (OSError, subprocess.TimeoutExpired) as e:
+            res = {"rc": 1, "stdout": "", "stderr": f"the relay could not run the Orca CLI: {type(e).__name__}\n"}
+    except (OSError, ValueError) as e:
+        res = {"rc": 2, "stdout": "", "stderr": f"the relay refused it: {e}\n"}
+    entry["rc"] = res["rc"]
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    write_result(box, mid, res)
+    log(entry)
+    return res
+
+
+def sweep(run=subprocess.run) -> int:
+    n = 0
+    root = P.outbox_root()
+    if not root.is_dir():
+        return 0
+    for box in sorted(root.iterdir()):
+        if not HANDLE.match(box.name) or box.is_symlink() or not box.is_dir():
+            continue
+        for path in sorted(box.glob("*.msg.json")):
+            if not path.is_file() or path.is_symlink():  # a dir or a link: refused once, then left alone
+                if not (box / f"{path.name[:-len('.msg.json')]}.result.json").exists():
+                    write_result(box, path.name[:-len(".msg.json")],
+                                 {"rc": 2, "stdout": "", "stderr": "the relay refused it: not a plain file\n"})
+                continue
+            handle_one(box, path, run)
+            n += 1
+    return n
+
+
+def serve(once: bool = False) -> int:
+    P.state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    f = open(lock_path(), "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("lane-relay: already running", file=sys.stderr)
+        return 0
+    while True:
+        sweep()
+        if once:
+            return 0
+        time.sleep(POLL)
+
+
+def ensure() -> int:
+    if held():
+        return 0
+    P.state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    errlog = open(P.state_dir() / "relay.log", "a")
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "serve"], stdin=subprocess.DEVNULL,
+                     stdout=errlog, stderr=errlog, start_new_session=True, close_fds=True)
+    for _ in range(20):
+        if held():
+            return 0
+        time.sleep(0.1)
+    print("lane-relay: started, not yet holding its lock", file=sys.stderr)
+    return 0
+
+
+def status() -> int:
+    root = P.outbox_root()
+    waiting = sum(1 for b in root.iterdir() if b.is_dir() for _ in b.glob("*.msg.json")) if root.is_dir() else 0
+    print(f"relay: {'running' if held() else 'not running'}; messages waiting: {waiting}")
+    return 0 if held() else 1
+
+
+def main(argv: list) -> int:
+    if os.geteuid() == 0:
+        print("lane-relay: refusing to run as root", file=sys.stderr)
+        return 2
+    cmd = argv[0] if argv else ""
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    if cmd == "serve":
+        return serve(once="--once" in argv)
+    if cmd == "ensure":
+        return ensure()
+    if cmd == "status":
+        return status()
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

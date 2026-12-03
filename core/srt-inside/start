@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""The first thing lane-srt runs inside srt (SRT-3, lc-a0jb.11): it starts a helper, then becomes the agent.
+
+  start [--hook-port P] -- <agent> [args]
+
+The helper (a grandchild, so the agent never has to reap it) does two things for the agent's life:
+- With --hook-port: Orca's status hook runs `curl --noproxy 127.0.0.1 http://127.0.0.1:P/...`, which inside srt
+  reaches the sandbox's own empty loopback. The helper listens on 127.0.0.1:P here and carries each connection to
+  Orca through srt's proxy (HTTP CONNECT with the proxy's credentials from HTTP_PROXY), where lane-srt allowed
+  exactly 127.0.0.1:P.
+- srt starts bwrap with --new-session, so a resized pane sends the agent no SIGWINCH: the helper polls the terminal's
+  size and sends the agent SIGWINCH when it changes."""
+import base64
+import fcntl
+import os
+import signal
+import socket
+import struct
+import sys
+import termios
+import threading
+import time
+from urllib.parse import unquote, urlsplit
+
+
+def pipe(a: socket.socket, b: socket.socket) -> None:
+    try:
+        while True:
+            data = a.recv(65536)
+            if not data:
+                break
+            b.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def tunnel(client: socket.socket, port: int, proxy) -> None:
+    host, pport, auth = proxy
+    try:
+        up = socket.create_connection((host, pport), timeout=5)
+        hdr = f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        if auth:
+            hdr += f"Proxy-Authorization: Basic {auth}\r\n"
+        up.sendall((hdr + "\r\n").encode())
+        resp = b""
+        while b"\r\n\r\n" not in resp and len(resp) < 8192:
+            chunk = up.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+        if b" 200" not in resp.split(b"\r\n", 1)[0]:
+            client.close()
+            up.close()
+            return
+        up.settimeout(None)
+        rest = resp.split(b"\r\n\r\n", 1)[1]
+        if rest:
+            client.sendall(rest)
+        threading.Thread(target=pipe, args=(up, client), daemon=True).start()
+        pipe(client, up)
+    except OSError:
+        client.close()
+
+
+def proxy_of(env) -> "tuple[str, int, str] | None":
+    url = env.get("HTTP_PROXY") or env.get("http_proxy")
+    if not url:
+        return None
+    u = urlsplit(url)
+    auth = ""
+    if u.username is not None:
+        auth = base64.b64encode(f"{unquote(u.username)}:{unquote(u.password or '')}".encode()).decode()
+    return u.hostname or "localhost", u.port or 80, auth
+
+
+def forwarder(port: int) -> None:
+    proxy = proxy_of(os.environ)
+    if not proxy:
+        return
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind(("127.0.0.1", port))
+        srv.listen(16)
+    except OSError:
+        return
+    while True:
+        try:
+            c, _ = srv.accept()
+        except OSError:
+            return
+        threading.Thread(target=tunnel, args=(c, port, proxy), daemon=True).start()
+
+
+def size() -> "bytes | None":
+    for fd in (1, 0, 2):
+        try:
+            if os.isatty(fd):
+                return fcntl.ioctl(fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+        except OSError:
+            continue
+    return None
+
+
+def helper(agent: int, port: "int | None") -> None:
+    if port:
+        threading.Thread(target=forwarder, args=(port,), daemon=True).start()
+    last = size()
+    while True:
+        time.sleep(0.5)
+        try:
+            os.kill(agent, 0)
+        except OSError:
+            os._exit(0)
+        now = size()
+        if now is not None and now != last:
+            last = now
+            try:
+                os.kill(agent, signal.SIGWINCH)
+            except OSError:
+                pass
+
+
+def main(argv: list) -> int:
+    port = None
+    if argv[:1] == ["--hook-port"]:
+        port, argv = int(argv[1]), argv[2:]
+    if argv[:1] != ["--"] or len(argv) < 2:
+        print("usage: start [--hook-port P] -- <agent> [args]", file=sys.stderr)
+        return 2
+    cmd = argv[1:]
+    tmp = os.environ.pop("LANE_SRT_TMPDIR", "")
+    if tmp:
+        os.environ["TMPDIR"] = tmp  # srt sets its own TMPDIR inside; the agent's is in its cache root (lane-srt)
+    agent = os.getpid()
+    if os.fork() == 0:
+        os.setsid()
+        if os.fork() == 0:
+            devnull = os.open(os.devnull, os.O_RDWR)
+            os.dup2(devnull, 0)
+            os.dup2(devnull, 2)  # stdout stays: the size is read from it
+            helper(agent, port)
+        os._exit(0)
+    os.wait()
+    os.execvp(cmd[0], cmd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

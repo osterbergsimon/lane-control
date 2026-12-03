@@ -1678,8 +1678,8 @@ class MachineSetupTests(MachineSetupBase):
         # SRT-2: machine setup runs the srt readiness check (read only) and says its verdict
         r = self.setup_machine("--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("sandbox (srt): ready (nothing is turned on yet)", r.stdout)
-        self.assertEqual((self.tmp / "sandbox.log").read_text(), "check --json\n")
+        self.assertIn("sandbox (srt): ready (srt works here)", r.stdout)
+        self.assertEqual((self.tmp / "sandbox.log").read_text(), "check --install --json\n")
 
     def test_sandbox_not_ready_names_each_thing_to_do_and_setup_still_succeeds(self):
         fix = ("add to your NixOS configuration: environment.systemPackages = with pkgs; [ bubblewrap ]; then sudo "
@@ -1690,7 +1690,7 @@ class MachineSetupTests(MachineSetupBase):
             {"step": "launch", "state": "skipped", "detail": "needs the steps above", "fix": ""}]})
         r = self.setup_machine("--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("sandbox (srt): not ready (bwrap missing; launch skipped: lanes are not sandboxed with srt until "
+        self.assertIn("sandbox (srt): not ready (bwrap missing; launch skipped: agents cannot run under srt until "
                       "this is ready; nothing was changed)", r.stdout)
         self.assertIn(f"sandbox (srt): todo {fix}", r.stdout)
 

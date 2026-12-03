@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""lane-srt: run an agent as a whole process under Anthropic's sandbox-runtime (srt) (SRT-3, lc-a0jb.11;
+docs/sandbox.md).
+
+  lane-srt claude [args]                  Orca's custom command for Claude (Settings -> Agents -> Claude)
+  lane-srt opencode2 --standalone [args]  ... for OpenCode 2 (--standalone keeps its tools in this process)
+  lane-srt opencode [args]                ... for OpenCode
+
+It reads the policy (~/.config/lane-control/sandbox-policy.json, core/srtpolicy.py), writes srt's settings for this
+launch where no sandbox can write, and execs the agent under the pinned srt through core/srt-run.mjs, which also logs
+what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come after the agent name, unchanged.
+
+- Claude runs with --settings that turn its own sandbox off (it cannot nest under srt) and deny Read of its
+  credentials file; WebSearch is denied too when the policy denies any domain (no sandbox can filter it).
+- Orca's status hook (curl --noproxy to 127.0.0.1:<port>) reaches Orca through srt's proxy: the port is allowed and
+  a forwarder inside listens on it (core/srt-inside/start).
+- Reporting: inside, `orca` and `orca-ide` are a shim that writes `orchestration send` into this terminal's outbox;
+  the relay (core/scripts/lane-relay, one per machine, started here when it is not running) sends it.
+- Fails closed: a missing bwrap, socat, rg, node or pinned srt, a policy file that cannot be read, or a run from the
+  home folder refuses with the exact step, and the agent does not start. The owner's opt-out
+  (`lane-control sandbox off [--project p]`) runs the agent plainly, said on one line.
+- `--version`, `-v`, `--help`, `-h` and `models` alone (Orca's probes) run plainly."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+sys.path.insert(0, str(ROOT / "core"))
+import srt as S  # noqa: E402
+import srtpolicy as P  # noqa: E402
+
+INSIDE = ROOT / "core" / "srt-inside"
+RUNNER = ROOT / "core" / "srt-run.mjs"
+
+
+def say(msg: str) -> None:
+    print(f"lane-srt: {msg}", file=sys.stderr, flush=True)
+
+
+def refuse(msg: str) -> int:
+    say(f"refused: {msg} (the agent did not start)")
+    return 2
+
+
+def is_me(p: Path) -> bool:
+    try:
+        r = p.resolve()
+        return r == Path(__file__).resolve() or INSIDE in r.parents
+    except OSError:
+        return False
+
+
+def real_agent(agent: str) -> "str | None":
+    """The agent binary: LANE_SRT_REAL_<AGENT>, else the first on PATH that is not lane-srt or the inside shims."""
+    given = os.environ.get("LANE_SRT_REAL_" + agent.upper())
+    if given:
+        return given if os.access(given, os.X_OK) else None
+    for d in os.environ.get("PATH", "").split(":"):
+        f = Path(d or ".") / agent
+        if f.is_file() and os.access(f, os.X_OK) and not is_me(f):
+            return str(f)
+    return None
+
+
+def plain(real: str, args: list, why: str = "") -> int:
+    if why:
+        say(why)
+    os.execv(real, [real, *args])
+    return 0  # not reached
+
+
+def git(*args, cwd: Path) -> "str | None":
+    try:
+        r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def where(cwd: Path) -> dict:
+    """The worktree, the git common dir, the project's name and its beads repo."""
+    top = git("rev-parse", "--show-toplevel", cwd=cwd)
+    wt = Path(top) if top else cwd
+    common = None
+    c = git("rev-parse", "--git-common-dir", cwd=cwd)
+    if c:
+        common = (cwd / c).resolve() if not os.path.isabs(c) else Path(c).resolve()
+    main = common.parent if common and common.name == ".git" else (common or wt)
+    beads = None
+    link = wt / ".beads"
+    if link.is_symlink() or link.is_dir():
+        target = link.resolve()
+        beads = target.parent if target.name == ".beads" else target
+        if beads == wt or wt in beads.parents:
+            beads = None  # inside the worktree already
+    return {"worktree": wt, "common": common, "project": main.name if top else None, "beads": beads}
+
+
+def install_root(binary: str) -> list:
+    """What must be readable for the agent's own binary to run: its link, and its real file's package or folder."""
+    out = [binary]
+    rp = os.path.realpath(binary)
+    parts = Path(rp).parts
+    if "node_modules" in parts:
+        i = parts.index("node_modules")
+        out.append(str(Path(*parts[:i + 1])))  # the whole node_modules: the agent's native packages sit next to it
+    else:
+        out.append(str(Path(rp).parent))
+    return out
+
+
+def endpoint_port(env: dict) -> "str | None":
+    """Orca's status hook port: the endpoint file Orca's hook sources (current after an Orca restart), else the env."""
+    f = env.get("ORCA_AGENT_HOOK_ENDPOINT")
+    port = env.get("ORCA_AGENT_HOOK_PORT")
+    if f:
+        try:
+            for line in Path(f).read_text().splitlines():
+                k, eq, v = line.partition("=")
+                if eq and k.strip() == "ORCA_AGENT_HOOK_PORT":
+                    port = v.strip().strip("'\"")
+        except OSError:
+            pass
+    return port if port and port.isdigit() else None
+
+
+def orca_reads(env: dict, args: list) -> list:
+    """Orca's files the agent needs inside: the hook endpoint file and the plugin dirs Orca names, never the rest of
+    Orca's user data (its runtime file holds the token that starts unsandboxed agents)."""
+    ud = env.get("ORCA_USER_DATA_PATH")
+    out = []
+    names = [env.get(k) for k in ("ORCA_AGENT_HOOK_ENDPOINT", "ORCA_CLAUDE_AGENT_VIEW_PLUGIN_DIR",
+                                  "ORCA_CLAUDE_HOOK_PLUGIN_DIR", "ORCA_OPENCODE_CONFIG_DIR")]
+    names += [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--plugin-dir"]
+    for n in names:
+        if not n:
+            continue
+        p = os.path.realpath(n)
+        if ud and (p + "/").startswith(os.path.realpath(ud) + "/") and not p.endswith("orca-runtime.json"):
+            out.append(p)
+    return out
+
+
+def srt_package() -> "tuple[str | None, str]":
+    """The pinned srt package dir, or (None, the step)."""
+    given = os.environ.get("LANE_SRT_PKG")
+    pkg = Path(given) if given else S.pinned_prefix() / "node_modules" / "@anthropic-ai" / "sandbox-runtime"
+    try:
+        v = json.loads((pkg / "package.json").read_text()).get("version")
+    except (OSError, ValueError):
+        return None, (f"srt {S.VERSION} is not installed in {P.tilde(str(S.pinned_prefix()))}: run "
+                      "`lane-control machine setup` (it installs the pinned srt)")
+    if v != S.VERSION:
+        return None, f"{P.tilde(str(pkg))} is srt {v}, the pin is {S.VERSION}: run `lane-control machine setup`"
+    return str(pkg), ""
+
+
+def ensure_relay() -> None:
+    try:
+        subprocess.run([sys.executable, str(HERE / "lane-relay"), "ensure"], capture_output=True, timeout=20,
+                       stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        say("the relay could not be started: run `lane-control sandbox relay` (reports wait in the outbox)")
+
+
+def main(argv: list) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 2
+    agent, args = argv[0], argv[1:]
+    if agent not in P.AGENTS:
+        return refuse(f"unknown agent {agent!r}: claude, opencode or opencode2")
+    if os.geteuid() == 0:
+        return refuse("agents never run as root")
+    real = real_agent(agent)
+    if not real:
+        return refuse(f"{agent} is not on PATH (or LANE_SRT_REAL_{agent.upper()} is not executable)")
+    if args in P.PASS_THROUGH:
+        return plain(real, args)
+    cwd = Path.cwd()
+    loc = where(cwd)
+    wt = loc["worktree"]
+    home = P.home().resolve()
+    if wt.resolve() in (home, Path("/")) or wt.resolve() in home.parents:
+        return refuse(f"{wt} is your home or above it: start agents in a project folder")
+    try:
+        policy = P.load()
+    except P.PolicyError as e:
+        return refuse(str(e))
+    st, who = P.state(policy, loc["project"])
+    if st == "off":
+        return plain(real, args, f"sandbox off ({who}, the owner's opt-out; `lane-control sandbox on` undoes it): "
+                                 f"{agent} runs unsandboxed")
+    pkg, step = srt_package()
+    if not pkg:
+        return refuse(step)
+    missing = [t for t in (*S.tools(), "node") if not S.which(t)]
+    if missing:
+        return refuse(f"{', '.join(missing)} not on PATH; the owner's step: {S.install_line(missing)}")
+
+    env = dict(os.environ)
+    handle = env.get("ORCA_TERMINAL_HANDLE") or ""
+    tag = P.safe(handle) if handle else f"pid{os.getpid()}"
+    tmpdir = f"{P.CACHE_ROOT}/tmp/{tag}"
+    for k in ("", "npm", "uv", "cargo", f"tmp/{tag}"):
+        Path(P.expand(P.CACHE_ROOT), k).mkdir(parents=True, exist_ok=True, mode=0o700)
+    port = endpoint_port(env)
+    read_extra = [str(INSIDE), *install_root(real), *orca_reads(env, args)]
+    exe = os.path.realpath(sys.executable)
+    if (exe + "/").startswith(str(home) + "/"):
+        read_extra.append(str(Path(exe).parent.parent))
+    outbox = None
+    if handle:
+        outbox = P.outbox_root() / P.safe(handle)
+        outbox.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(P.outbox_root(), 0o700)
+    ctx = {"project": loc["project"], "worktree": str(wt), "tmpdir": tmpdir, "hook_port": port,
+           "common": str(loc["common"]) if loc["common"] else None,
+           "beads": str(loc["beads"]) if loc["beads"] else None,
+           "outbox": str(outbox) if outbox else None, "read_extra": read_extra}
+    try:
+        r = P.render(policy, agent, ctx)
+    except P.PolicyError as e:
+        return refuse(str(e))
+    run_dir = P.state_dir() / "run"
+    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    settings = run_dir / f"{tag}-{agent}.json"
+    settings.write_text(json.dumps(r["srt"], indent=1) + "\n")
+    os.chmod(settings, 0o600)
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    vlog = P.violations_dir(loc["project"] or "none") / f"{stamp}-{agent}-{tag}.jsonl"
+    env.update(r["env"])
+    # srt keeps its bridge sockets in TMPDIR (a long path breaks them) and sets its own inside: the inner start sets
+    # the agent's from this one
+    env["LANE_SRT_TMPDIR"] = env.pop("TMPDIR")
+    if outbox:
+        env["LANE_OUTBOX"] = str(outbox)
+        env["ORCA_CLI_COMMAND"] = str(INSIDE / "bin" / "orca")
+        env["PATH"] = f"{INSIDE / 'bin'}:{env.get('PATH', '')}"
+        ensure_relay()
+    agent_args = list(args)
+    if r["claude"] is not None:
+        agent_args = ["--settings", json.dumps(r["claude"], separators=(",", ":")), *agent_args]
+    inner = [sys.executable, str(INSIDE / "start"), *(["--hook-port", port] if port else []), "--", real, *agent_args]
+    proj = f", project {loc['project']}" if loc["project"] else ""
+    say(f"{agent} under srt {S.VERSION} (policy {P.tilde(str(P.policy_path()))}{proj}); what it refuses: "
+        f"lane-control sandbox blocked")
+    for n in r["notes"]:
+        say(n)
+    run = os.environ.get("LANE_SRT_RUN")  # tests: a stub in place of node + srt-run.mjs
+    cmd = [run] if run else [S.which("node"), str(RUNNER)]
+    cmd += [pkg, str(settings), str(vlog), agent, "--", *inner]
+    os.execve(cmd[0], cmd, env)
+    return 0  # not reached
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

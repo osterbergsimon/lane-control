@@ -1639,6 +1639,12 @@ class CrossHostReportContractTests(unittest.TestCase):
                 self.assertIn('f"task {task}, dispatch {dispatch} is not this terminal\'s', text)
                 self.assertIn("orca-ide orchestration dispatch-show --task={task}", text)
                 continue
+            if path.name == "lane-relay":  # SRT-3: sends a sandboxed agent's own send with --from fixed; Orca's
+                text = path.read_text()     # answer (a refusal naming the ids included) goes back to it unchanged
+                self.assertIn('res = {"rc": r.returncode, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]}',
+                              text)
+                self.assertIn('f"--from={handle}"', text)
+                continue
             if path.is_file() and path.suffix not in (".md", ".pyc"):
                 self.assertNotIn("worker_done", path.read_text(errors="ignore"), path.name)
 

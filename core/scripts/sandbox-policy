@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""sandbox-policy: the owner's sandbox policy for every agent under lane-srt (SRT-3, lc-a0jb.11; docs/sandbox.md).
+
+  lane-control sandbox allow <domain|ip|dir> [--write] [--project p]   let agents reach it (a dir: read; --write: and
+                                                                         write)
+  lane-control sandbox deny <domain|ip|dir> [--write] [--project p]    keep agents off it (a dir: --write keeps it
+                                                                         readable)
+  lane-control sandbox blocked [--project p]     what srt refused, one ready allow line per item
+  lane-control sandbox off [--project p]         the owner's opt-out: agents run unsandboxed (a person only)
+  lane-control sandbox on [--project p]          undo off
+  lane-control sandbox show [--project p] [--json]   the policy in force and where it lives
+
+The policy is one file, ~/.config/lane-control/sandbox-policy.json, written from the repo's defaults on the first
+change; no sandbox can write it. In a layer the last word wins; deny beats allow across the machine and project
+layers, and nothing allows a browser profile, keyring, key or token dir. A change applies at an agent's next start."""
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import srtpolicy as P  # noqa: E402
+
+
+def say(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def person() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def cmd_change(a) -> int:
+    P.render_file()
+    pol = P.load()
+    try:
+        line = P.change(pol, a.verb, a.item, a.project, a.write)
+    except P.PolicyError as e:
+        print(f"sandbox: refused: {e}", file=sys.stderr)
+        return 2
+    P.save(pol)
+    say(line)
+    say("sandbox: agents get it at their next start (OpenCode too: restart it)")
+    return 0
+
+
+def cmd_onoff(a) -> int:
+    if a.verb == "off" and not person():
+        print("sandbox: refused: `sandbox off` is the owner's, typed in a terminal (no agent turns it off)",
+              file=sys.stderr)
+        return 2
+    P.render_file()
+    pol = P.load()
+    P.layer(pol, a.project)["sandbox"] = a.verb
+    P.save(pol)
+    where = f"project {a.project}" if a.project else "this machine"
+    if a.verb == "off":
+        say(f"sandbox: off for {where}: agents started from now run unsandboxed (lane-srt says so on one line); "
+            f"`lane-control sandbox on{' --project ' + a.project if a.project else ''}` undoes it")
+    else:
+        st, who = P.state(pol, a.project)
+        say(f"sandbox: on for {where}" + ("" if st == "on" else f" (still off: {who})"))
+    return 0
+
+
+def cmd_blocked(a) -> int:
+    pol = P.load()
+    vs = P.read_violations(a.project)
+    lines = P.blocked_lines(vs, pol)
+    if not lines:
+        say("sandbox: nothing blocked is logged" + (f" for project {a.project}" if a.project else ""))
+    for line in lines:
+        say(line)
+    say("(srt logs network and write refusals; a refused read shows in the agent as a missing file: the lane names "
+        "it in its report)")
+    return 0
+
+
+def cmd_show(a) -> int:
+    pol = P.load()
+    st, who = P.state(pol, a.project)
+    eff = P.effective(pol, a.project)
+    path = P.policy_path()
+    if a.json:
+        print(json.dumps({"file": str(path), "exists": path.exists(), "sandbox": st, "off_by": who,
+                          "allow": eff["allow"], "deny": eff["deny"], "always_denied": list(P.ALWAYS_DENIED),
+                          "gh_dir": pol.get("gh_dir")}, indent=2))
+        return 0
+    say(f"sandbox: {st}" + (f" (off: {who})" if who else ""))
+    say(f"policy: {P.tilde(str(path))}" + ("" if path.exists() else " (not written yet: the repo's defaults)"))
+    if a.project:
+        say(f"project layer: {a.project}")
+    for side in ("allow", "deny"):
+        for k in P.KINDS:
+            v = eff[side][k]
+            if v:
+                say(f"{side} {k}: {', '.join(v)}")
+    say(f"always denied: {', '.join(P.ALWAYS_DENIED)}")
+    gh = pol.get("gh_dir")
+    say(f"gh dir: {gh} ({'there' if gh and os.path.isdir(P.expand(gh)) else 'missing: gh inside is not logged in'})")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="lane-control sandbox", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    sub = ap.add_subparsers(dest="verb", required=True)
+    for verb in ("allow", "deny"):
+        p = sub.add_parser(verb)
+        p.add_argument("item")
+        p.add_argument("--write", action="store_true")
+        p.add_argument("--project")
+    for verb in ("off", "on", "blocked"):
+        sub.add_parser(verb).add_argument("--project")
+    p = sub.add_parser("show")
+    p.add_argument("--project")
+    p.add_argument("--json", action="store_true")
+    a = ap.parse_args(argv)
+    if os.geteuid() == 0:
+        print("sandbox: refusing to run as root", file=sys.stderr)
+        return 2
+    try:
+        return {"allow": cmd_change, "deny": cmd_change, "off": cmd_onoff, "on": cmd_onoff, "blocked": cmd_blocked,
+                "show": cmd_show}[a.verb](a)
+    except P.PolicyError as e:
+        print(f"sandbox: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -67,9 +67,13 @@ says whether model-env, which sets the auto-mode classifier model explicitly, st
 7. The ci-presence user timer (every 15 minutes and at boot), if systemd --user works; otherwise a warning and the
    CI limits stay the slice unit's own. An older timer that sets the CI slice (ci-cpu) is reported with the command
    to stop it, and ci-presence is not installed beside it.
-8. The srt readiness check (`lane-control sandbox check`, core/scripts/sandbox-probe; LANE_SANDBOX_PROBE names another
-   command), report only: `sandbox (srt): ready` or `not ready` and one `sandbox (srt): todo` line per thing to do
-   (the NixOS package line, the AppArmor fix, a failing probe). It turns no sandbox on (SRT-3 does).
+8. srt for every agent (docs/sandbox.md): the sandbox policy ~/.config/lane-control/sandbox-policy.json from the
+   repo's defaults when missing; the pinned srt laid in lane-control's data dir and the readiness check
+   (`lane-control sandbox check --install`, core/scripts/sandbox-probe; LANE_SANDBOX_PROBE names another command):
+   `sandbox (srt): ready` or `not ready` and one `sandbox (srt): todo` line per thing to do (the NixOS package line,
+   the AppArmor fix, a failing probe); then one `sandbox (orca, <agent>)` line per agent with the exact custom
+   command to set in Orca (Settings -> Agents), which turns lane-srt on for that agent. Orca's settings are only
+   read; setting them is the owner's step.
 --check only reads: whether --folder has the rendered persona and the anchor as setup writes it (exit 1 if not).
 Exit: 0 done (warnings included); 1 a step failed, or --check found something; 2 usage or an unknown harness.
 """
@@ -330,11 +334,20 @@ def bd_version_step():
 
 
 def sandbox_step():
-    """The srt readiness check (SRT-2): its verdict and each thing to do. Report only; never turns a sandbox on."""
+    """srt for every agent (SRT-2, SRT-3): the sandbox policy file from the repo's defaults when missing, the pinned
+    srt in lane-control's data dir (the readiness check's --install), the readiness verdict and each thing to do,
+    and Orca's custom command per agent, which only the owner sets (printed, never edited)."""
+    import srtpolicy
+    try:
+        path, written = srtpolicy.render_file()
+        say("sandbox policy", "created" if written else "exists", f"({srtpolicy.tilde(str(path))}; change it with "
+                                                                  "lane-control sandbox allow|deny)")
+    except (OSError, srtpolicy.PolicyError) as e:
+        say("sandbox policy", "failed", f"({e})")
     probe = os.environ.get("LANE_SANDBOX_PROBE") or str(HERE / "sandbox-probe")
     try:
-        r = subprocess.run([*shlex.split(probe), "check", "--json"], capture_output=True, text=True, timeout=900,
-                           stdin=subprocess.DEVNULL)
+        r = subprocess.run([*shlex.split(probe), "check", "--install", "--json"], capture_output=True, text=True,
+                           timeout=900, stdin=subprocess.DEVNULL)
         res = json.loads(r.stdout)
         steps = res["steps"]
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
@@ -342,11 +355,19 @@ def sandbox_step():
                                                "lane-control sandbox check)")
     bad = [s for s in steps if s.get("state") not in ("ok", "warn")]
     say("sandbox (srt)", "ready" if res.get("ready") else "not ready",
-        "(nothing is turned on yet)" if res.get("ready") else
-        "(" + "; ".join(f"{s['step']} {s['state']}" for s in bad) + ": lanes are not sandboxed with srt until this "
+        "(srt works here)" if res.get("ready") else
+        "(" + "; ".join(f"{s['step']} {s['state']}" for s in bad) + ": agents cannot run under srt until this "
         "is ready; nothing was changed)")
     for fix in dict.fromkeys(s["fix"] for s in steps if s.get("fix") and s.get("state") != "ok"):
         say("sandbox (srt)", "todo", fix)
+    agents = res.get("agents") if isinstance(res.get("agents"), dict) else {}
+    for o in agents.get("orca") or []:
+        if not isinstance(o, dict):
+            continue
+        state = o.get("state", "cannot tell")
+        say(f"sandbox (orca, {o.get('label')})", "exists" if state == "set" else "todo",
+            f"(Settings -> Agents -> {o.get('label')} -> custom command: {o.get('custom_command')}; {state}. The "
+            "owner sets it; lane-control never edits Orca's settings)")
 
 
 def cleanup_step():
