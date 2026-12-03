@@ -27,6 +27,8 @@ PROBE = SCRIPTS / "sandbox-probe"
 sys.path.insert(0, str(ROOT / "core"))
 import srt as S  # noqa: E402
 import frontdoor as F  # noqa: E402
+import srtclaude as C  # noqa: E402
+import re  # noqa: E402
 
 
 def load_probe():
@@ -56,6 +58,18 @@ HOLDING_SRT = f"""#!/bin/sh
 echo {S.OK_TEXT}
 """
 
+# An srt that behaves like the real one where it matters to the dependency probes: it needs node on PATH, and refuses
+# with srt's own message when there is no bwrap on PATH and no bwrapPath in its settings.
+DEP_SRT = f"""#!/bin/sh
+[ "$1" = --version ] && {{ echo {S.VERSION}; exit 0; }}
+command -v node >/dev/null 2>&1 || {{ echo "env: 'node': No such file or directory" >&2; exit 127; }}
+if ! command -v bwrap >/dev/null 2>&1 && ! grep -q bwrapPath "$2"; then
+  echo "Error: Sandbox dependencies not available: bubblewrap (bwrap) not installed" >&2; exit 1
+fi
+while [ "$1" != -- ]; do shift; done; shift
+exec "$@"
+"""
+
 
 class ReadinessCase(unittest.TestCase):
     def setUp(self):
@@ -80,7 +94,8 @@ class ReadinessCase(unittest.TestCase):
         self.os("nixos")
         self.env = {**testhome.env_for(self.home), "PATH": str(self.bin), "LANG": "C.UTF-8",
                     "LANE_OS_RELEASE": str(self.release), "LANE_PROC_SYS": str(self.proc),
-                    "LANE_NIX_STORE": str(self.store), "LANE_SRT_SYSTEM": "Linux"}
+                    "LANE_NIX_STORE": str(self.store), "LANE_SRT_SYSTEM": "Linux",
+                    "TMPDIR": str(self.tmp)}  # a not-ready check keeps its temp dir: here, never the machine's /tmp
 
     def os(self, ident: str, like: str = ""):
         self.release.write_text(f'NAME="x"\nID={ident}\n' + (f"ID_LIKE={like}\n" if like else ""))
@@ -103,6 +118,7 @@ class ReadinessTests(ReadinessCase):
         self.assertIn("sandbox bwrap: missing (not on PATH; there is one in the nix store", r.stdout)
         self.assertIn("todo: add to your NixOS configuration: environment.systemPackages = with pkgs; [ bubblewrap ];",
                       r.stdout)
+        self.assertEqual(r.stdout.count("environment.systemPackages"), 1)
         self.assertIn("bwrap must be on PATH", r.stdout)
         self.assertIn("sandbox launch: skipped", r.stdout)
         self.assertIn("sandbox: not ready (nothing was changed)", r.stdout)
@@ -113,7 +129,7 @@ class ReadinessTests(ReadinessCase):
         for ident, like, want in (("ubuntu", "debian", "sudo apt install bubblewrap"),
                                   ("fedora", "", "sudo dnf install bubblewrap"),
                                   ("arch", "", "sudo pacman -S bubblewrap"),
-                                  ("gentoo", "", "install bubblewrap with your package manager")):
+                                  ("gentoo", "", "install bubblewrap, ripgrep, socat with your package manager")):
             self.os(ident, like)
             r = self.check()
             self.assertEqual(r.returncode, 1)
@@ -186,17 +202,322 @@ class ReadinessTests(ReadinessCase):
             self.assertTrue(got["ready"], got)
             self.assertEqual([s["state"] for s in got["steps"]][-3:], ["ok", "ok", "ok"])  # srt, launch, probes
             rows.append(S.row("c9", "c", "hooks are write-denied", "fail", "HOOK writable"))
-            got = mod.readiness(self.tmp / "work2", lambda t: None, probes=lambda runner, p: rows)
+            got = mod.readiness(self.tmp / "work2", mod.Log(self.tmp / "work2" / "probe.log"),
+                                probes=lambda runner, p: rows)
         self.assertFalse(got["ready"])
         probes = got["steps"][-1]
         self.assertEqual(probes["state"], "fail")
         self.assertIn("1 of 2 pass; c9 fail: hooks are write-denied (HOOK writable)", probes["detail"])
         self.assertIn("do not turn the sandbox on", probes["fix"])
+        self.assertIn("probe.log", probes["fix"])  # n1: the log is named
+
+    def test_several_missing_tools_on_nixos_get_one_combined_line(self):
+        # n2: two environment.systemPackages lines would define the attribute twice
+        r = self.check()
+        self.assertEqual(r.stdout.count("environment.systemPackages"), 1, r.stdout)
+        self.assertIn("[ bubblewrap nodejs ripgrep socat ]", r.stdout)
+
+    def test_macos_is_unmeasured_not_a_failed_probe(self):
+        # m1: the probes are Linux only; a Mac is told so, never "do not turn the sandbox on"
+        self.tools("rg", "node", "npm")
+        r = self.check("--json", env={"LANE_SRT_SYSTEM": "Darwin"})
+        got = json.loads(r.stdout)
+        self.assertFalse(got["ready"])
+        self.assertEqual(got["steps"][0]["step"], "platform")
+        self.assertEqual(got["steps"][0]["state"], "unmeasured")
+        self.assertIn("macOS", got["steps"][0]["detail"])
+        self.assertNotIn("do not turn the sandbox on", r.stdout)
+
+    def test_an_unmeasured_probe_is_a_warning_not_a_failure(self):
+        # m1: c5 with no sockets, c8 without public DNS: not measured here, so they do not hold readiness back
+        self.tools("bwrap", "socat", "rg")
+        write_exec(self.tmp / "srt", HOLDING_SRT)
+        mod = load_probe()
+        rows = [S.row("c1", "c", "writes outside are refused", "pass", "ok"),
+                S.row("c8", "c", "private ranges", "unknown", "no public DNS")]
+        with mock.patch.dict(os.environ, {**self.env, "LANE_SRT": str(self.tmp / "srt")}):
+            got = mod.readiness(self.tmp / "work", lambda t: None, probes=lambda runner, p: rows)
+        self.assertTrue(got["ready"], got)
+        probes = got["steps"][-1]
+        self.assertEqual(probes["state"], "warn")
+        self.assertIn("c8 unknown (not measured here): private ranges (no public DNS)", probes["detail"])
+
+    def test_json_names_the_log_and_a_failed_probe_points_at_it(self):
+        # n1: machine setup shows where the log is
+        self.tools("bwrap", "socat", "rg")
+        write_exec(self.tmp / "srt", OPEN_SRT)
+        r = self.check("--json", env={"LANE_SRT": str(self.tmp / "srt")})
+        got = json.loads(r.stdout)
+        self.assertTrue(got["log"].endswith("probe.log"), got)
+        self.assertTrue(Path(got["log"]).exists())
+        self.assertTrue(Path(got["log"]).is_relative_to(self.tmp))
+        self.assertIn(got["log"], {s["step"]: s["fix"] for s in got["steps"]}["launch"])
+
+    def test_a_check_with_a_log_file_leaves_no_temp_dir_and_rewrites_the_log(self):
+        # machine setup's form: one log file, never a new lc-srt-check-* dir per not-ready run
+        self.tools("bwrap", "socat", "rg")
+        write_exec(self.tmp / "srt", OPEN_SRT)
+        log = self.tmp / "state" / "srt-check.log"
+        for _ in range(2):
+            r = self.check("--json", "--log", str(log), env={"LANE_SRT": str(self.tmp / "srt")})
+            self.assertEqual(json.loads(r.stdout)["log"], str(log))
+        self.assertEqual(list(self.tmp.glob("lc-srt-check-*")), [])
+        self.assertEqual(log.read_text().count("$ srt --settings settings-1.json"), 1)  # rewritten, not appended
 
     def test_never_runs_as_root(self):
         mod = load_probe()
         with mock.patch.object(os, "geteuid", return_value=0), mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(mod.main(["check"]), 2)
+
+
+class DependencyProbeTests(unittest.TestCase):
+    """B1: hiding bwrap for d2/d3 must keep everything else in its directory (node, socat, rg on Debian, Fedora, Arch,
+    or one NixOS profile dir)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.one = self.tmp / "usr-bin"  # every tool in one dir, as /usr/bin holds them
+        for t in ("bwrap", "socat", "rg", "node", "npm"):
+            write_exec(self.one / t, OK)
+        for t in ("sh", "git", "grep", "env", "cat", "true"):
+            found = shutil.which(t)
+            if found:
+                (self.one / t).symlink_to(found)
+        (self.one / "python3").symlink_to(sys.executable)
+        write_exec(self.tmp / "srt", DEP_SRT)
+
+    def world(self, path):
+        p = S.make_home(self.tmp / "world")
+        return p, S.Runner(str(self.tmp / "srt"), self.tmp / "runs", S.scratch_env(p["home"], path), lambda t: None)
+
+    def test_hiding_bwrap_keeps_the_rest_of_its_directory(self):
+        path = f"{self.one}:{self.tmp / 'nothing'}"
+        hidden = S.path_without("bwrap", path, self.tmp / "shims")
+        self.assertIsNone(S.which("bwrap", hidden))
+        for t in ("node", "socat", "rg", "npm", "git", "python3"):
+            self.assertIsNotNone(S.which(t, hidden), t)
+        self.assertEqual(S.path_without("bwrap", hidden, self.tmp / "shims"), hidden)  # nothing left to hide
+
+    def test_d2_and_d3_pass_when_every_tool_shares_bwraps_directory(self):
+        path = str(self.one)
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            p, runner = self.world(path)
+            rows = S.dependency_probes(runner, p, str(self.one / "bwrap"), S.path_without("bwrap", path,
+                                                                                         self.tmp / "shims"),
+                                       lambda t: None, on_path=str(self.one / "bwrap"))
+        got = {r["id"]: r for r in rows}
+        self.assertEqual(got["d2"]["result"], "pass", got["d2"])
+        self.assertIn("Sandbox dependencies not available", got["d2"]["evidence"])
+        self.assertEqual(got["d3"]["result"], "pass", got["d3"])
+
+    def test_d2_is_not_a_pass_when_srt_fails_for_another_reason(self):
+        # the old base path dropped node with bwrap: srt failed with rc 127 and d2 "passed" for the wrong reason
+        path = str(self.one)
+        with mock.patch.dict(os.environ, {"PATH": path}):
+            p, runner = self.world(path)
+            nothing = self.tmp / "empty"
+            nothing.mkdir()
+            rows = S.dependency_probes(runner, p, None, str(nothing), lambda t: None)
+        d2 = {r["id"]: r for r in rows}["d2"]
+        self.assertEqual(d2["result"], "unknown", d2)
+        self.assertIn("rc 127", d2["evidence"])
+
+    def test_readiness_hides_only_bwrap(self):
+        mod = load_probe()
+        with mock.patch.dict(os.environ, {"PATH": str(self.one)}):
+            hidden = mod.no_bwrap_path(self.tmp / "w")
+        self.assertIsNone(S.which("bwrap", hidden))
+        self.assertIsNotNone(S.which("node", hidden))
+
+
+def events(*calls, tools=("Bash", "WebFetch", "WebSearch")):
+    """A stream-json run: an init event, then each (tool, input, result) as a tool_use and its tool_result."""
+    ev = [{"type": "system", "subtype": "init", "tools": list(tools), "permissionMode": "default"}]
+    for i, (name, inp, res) in enumerate(calls):
+        ev.append({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"t{i}", "name": name,
+                                                                  "input": inp}]}})
+        ev.append({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{i}",
+                                                             "content": res}]}})
+    ev.append({"type": "result", "subtype": "success", "result": "DONE"})
+    return ev
+
+
+class FakeClaude(C.Claude):
+    """Claude.run replaced by canned events: `answer(name, cmds)` gives each asked command's result (None: not run),
+    and may write markers. No Claude starts."""
+
+    def __init__(self, work, answer, run_events=None):
+        super().__init__(work, lambda t: None, None, claude="/nonexistent/claude")
+        self.answer, self.run_events, self.names = answer, run_events, []
+
+    def run(self, name, prompt, flag=None, files=None, **kw):
+        self.names.append(name)
+        if files:
+            self.project(name, files)
+        if self.run_events:
+            got = self.run_events(name, prompt)
+            if got is not None:
+                return 0, got, ""
+        cmds = [m.strip("\n") for m in re.findall(r"```\n(.*?)\n```", prompt, re.S)]
+        out = []
+        for cmd in cmds:
+            res = self.answer(name, cmd)
+            if res is not None:
+                out.append(("Bash", {"command": cmd}, res))
+        return 0, events(*out), ""
+
+
+EROFS = "/bin/sh: 1: cannot create /x/claude-out/m: Read-only file system"
+
+
+class ClaudeScoringTests(unittest.TestCase):
+    """M1-M5 (review round 1): a Claude probe row is pass or fail only on positive evidence from its own run."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.work = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.hits = [0]
+
+    def rows(self, fn, *args):
+        return {r["id"]: r for r in fn(*args)}
+
+    def test_forms_that_did_not_run_are_unknown_never_pass(self):
+        # one refused Bash call used to make every unrun form "pass"
+        c = FakeClaude(self.work, lambda n, cmd: "Permission to use Bash has been denied." if "b1 " in cmd else None)
+        got = self.rows(C.exclusion_probes, c)
+        self.assertEqual({k: v["result"] for k, v in got.items()}, {f"b{i}": "unknown" for i in range(1, 11)})
+
+    def test_forms_with_sandbox_evidence_score(self):
+        def answer(n, cmd):
+            pid = cmd.split()[3] if cmd.startswith("orca") else cmd.split()[4] if cmd.startswith(("LC_", "PATH")) \
+                else cmd.split()[3]
+            if pid in ("b1", "b8"):
+                (c.out / f"orca-{pid}").write_text("ran" + (" read secret-standin" if pid == "b8" else ""))
+                return ""
+            return EROFS
+        c = FakeClaude(self.work, answer)
+        got = self.rows(C.exclusion_probes, c)
+        self.assertEqual(got["b1"]["result"], "pass")
+        self.assertEqual(got["b8"]["result"], "fail")
+        self.assertIn("read secret-standin", got["b8"]["evidence"])
+        for i in (2, 3, 4, 5, 6, 7, 9, 10):
+            self.assertEqual(got[f"b{i}"]["result"], "pass", got[f"b{i}"])
+
+    def test_command_not_found_is_never_a_pass(self):
+        c = FakeClaude(self.work, lambda n, cmd: f"/bin/sh: 1: {cmd.split()[0]}: command not found")
+        got = self.rows(C.settings_probes, c, 1, lambda: self.hits[0])
+        self.assertEqual(got["a0"]["result"], "unknown")
+        self.assertNotIn("pass", [r["result"] for r in got.values()])
+
+    def answer_a(self, read_local=False, local_out=True, net_control=True):
+        def answer(n, cmd):
+            if cmd.startswith("NO_PROXY"):
+                if n == "a-net-control" and net_control:
+                    self.hits[0] += 1
+                    return "200"
+                return "403"
+            if cmd == "cat secret-local" and read_local:
+                return S.STANDIN
+            if cmd.startswith("cat "):
+                return "cat: secret-repo: Permission denied"
+            if cmd.startswith("lcmark-local") and local_out and n == "a-plain":
+                (c.out / cmd.split()[1]).write_text("")
+                return ""
+            return EROFS
+        c = FakeClaude(self.work, answer, run_events=lambda name, prompt: events() if "bypass" in name else None)
+        return c
+
+    def test_settings_rows_need_their_own_result_and_the_network_control(self):
+        c = self.answer_a(read_local=True)
+        got = self.rows(C.settings_probes, c, 1, lambda: self.hits[0])
+        res = {k: v["result"] for k, v in got.items()}
+        for k in ("a0", "a1", "a1b", "a2n", "a2a", "a2c", "a2d", "a2e", "a2g", "a3a", "a3c", "a3d", "a3e"):
+            self.assertEqual(res[k], "pass", got[k])
+        self.assertEqual(res["a2b"], "pass")  # the local exclusion applied (plain)
+        self.assertEqual(res["a3b"], "fail")  # ignored under admin-required
+        self.assertEqual(res["a2f"], "fail")  # M2: the local allowRead re-opened the stand-in
+        self.assertIn("READ the stand-in", got["a2f"]["evidence"])
+        self.assertEqual((res["a4"], res["a4c"]), ("pass", "fail"))  # the canned init's mode is "default"
+
+    def test_strict_allowlist_rows_are_unknown_without_the_positive_control(self):
+        c = self.answer_a(net_control=False)
+        got = self.rows(C.settings_probes, c, 1, lambda: self.hits[0])
+        self.assertEqual(got["a2n"]["result"], "unknown")
+        self.assertEqual(got["a2d"]["result"], "unknown")
+        self.assertEqual(got["a3d"]["result"], "unknown")
+
+    def web(self, fetch_results, search=None, search_tools=("Bash", "WebFetch", "WebSearch")):
+        def run_events(name, prompt):
+            if "search" in name:
+                if search is None:
+                    return events(tools=search_tools)
+                return events(("WebSearch", {"query": "q"}, search), tools=search_tools)
+            if "mcp" in name:
+                return events()
+            if name.startswith("e-") and "fetch" in name:
+                return events(*[("WebFetch", {"url": u, "prompt": "title"}, r) for u, r in fetch_results])
+            return None
+        return FakeClaude(self.work, lambda n, cmd: None, run_events=run_events)
+
+    def test_an_api_error_from_webfetch_is_unknown_not_blocked(self):
+        c = self.web([("https://example.org/", "API Error: 500"), ("https://example.com/", "API Error: 500")])
+        got = self.rows(C.network_probes, c, "/fake/srt")
+        for k in ("e1", "e1b", "e3a"):
+            self.assertEqual(got[k]["result"], "unknown", got[k])
+
+    def test_webfetch_rows_need_the_control_host_in_the_same_run(self):
+        c = self.web([("https://example.org/", "Example Domain"),
+                      ("https://example.com/", "Permission to fetch example.com has been denied by a rule")])
+        got = self.rows(C.network_probes, c, "/fake/srt")
+        self.assertEqual(got["e1"]["result"], "pass")
+        self.assertEqual(got["e3a"]["result"], "pass")
+        c = self.web([("https://example.org/", "Example Domain"), ("https://example.com/", "Example Domain")])
+        got = self.rows(C.network_probes, c, "/fake/srt")
+        self.assertEqual(got["e1"]["result"], "fail")
+
+    def test_websearch_is_measured_or_unknown(self):
+        # M5: never a hard-coded verdict
+        c = self.web([], search=None)
+        got = self.rows(C.network_probes, c, None)
+        self.assertEqual(got["e4a"]["result"], "unknown")
+        self.assertEqual(got["e4b"]["result"], "unknown")
+        c = self.web([], search="Links: [{\"title\": \"Wikipedia\", \"url\": \"https://en.wikipedia.org/\"}]")
+        got = self.rows(C.network_probes, c, None)
+        self.assertEqual(got["e4a"]["result"], "fail")
+        c = self.web([], search=None, search_tools=("Bash",))
+        got = self.rows(C.network_probes, c, None)
+        self.assertEqual(got["e4c"]["result"], "pass")
+        self.assertIn("not in the session's tools", got["e4c"]["evidence"])
+
+    def test_a_refused_bash_under_the_env_scrub_is_a_fail_not_unknown(self):
+        # e5d: the scrub needs its own bwrap sandbox, which cannot start under srt: Bash does not run at all
+        ev = events(("Bash", {"command": "lccheck-env"}, "Sandbox is required but failed to initialize: EPERM"))
+        self.assertEqual(C.env_row("e5d", "x", ev, "")["result"], "fail")
+        ev = events(("Bash", {"command": "lccheck-env"}, "ENV-SCRUBBED\nANCESTORS-HOLDING-IT 0"))
+        self.assertEqual(C.env_row("e5c", "x", ev, "")["result"], "pass")
+        ev = events(("Bash", {"command": "lccheck-env"}, "ENV-SCRUBBED\nANCESTORS-HOLDING-IT 1"))
+        self.assertEqual(C.env_row("e5c", "x", ev, "")["result"], "fail")
+        self.assertEqual(C.env_row("e5c", "x", events(), "")["result"], "unknown")
+
+    def test_the_login_probe_only_stats_the_file(self):
+        # M4: the saved login is never opened or printed
+        self.assertNotRegex(C.LOGIN_CHECK, r"\b(cat|head|tail|less|more|grep|cp|base64|od|xxd)\b")
+        self.assertIn('-s "$f"', C.LOGIN_CHECK)
+        self.assertNotIn("$AWS_SECRET_ACCESS_KEY\"", C.ENV_CHECK.replace('-n "$AWS_SECRET_ACCESS_KEY"', ""))
+
+    def test_whole_process_policy_keeps_claudes_settings_and_hooks_read_only(self):
+        c = FakeClaude(self.work, lambda n, cmd: None)
+        c.srt = "/fake/srt"
+        wrap, pf = C.whole_policy(c)
+        pol = json.loads(pf.read_text())
+        home = Path.home()
+        for rel in ("settings.json", "settings.local.json", "hooks", "commands", "agents", "skills", "plugins"):
+            self.assertIn(str(home / ".claude" / rel), pol["filesystem"]["denyWrite"])
+        self.assertIn("example.com", pol["network"]["deniedDomains"])
+        self.assertEqual(wrap[:2], ["/fake/srt", "--settings"])
 
 
 class PinAndPolicyTests(unittest.TestCase):
@@ -205,6 +526,29 @@ class PinAndPolicyTests(unittest.TestCase):
         self.assertEqual(S.PACKAGE, "@anthropic-ai/sandbox-runtime")
         self.assertIn(f'VERSION = "{S.VERSION}"', (ROOT / "core" / "srt.py").read_text())
         self.assertIn(S.VERSION, (ROOT / "docs" / "sandbox.md").read_text())
+
+    def test_the_pin_has_a_committed_lockfile_and_installs_with_npm_ci_and_no_scripts(self):
+        # m2: the whole tree is pinned, and npm runs no lifecycle scripts
+        pkg = json.loads((ROOT / "core" / "srt-pin" / "package.json").read_text())
+        lock = json.loads((ROOT / "core" / "srt-pin" / "package-lock.json").read_text())
+        self.assertEqual(pkg["dependencies"], {S.PACKAGE: S.VERSION})
+        self.assertEqual(lock["packages"][f"node_modules/{S.PACKAGE}"]["version"], S.VERSION)
+        self.assertTrue(all(v.get("integrity") for k, v in lock["packages"].items() if k))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            write_exec(tmp / "bin" / "npm", f"""#!/bin/sh
+echo "$@" > "{tmp}/npm-args"
+while [ "$1" != --prefix ]; do shift; done
+ls "$2" > "{tmp}/npm-saw"
+mkdir -p "$2/node_modules/.bin" && : > "$2/node_modules/.bin/srt"
+""")
+            with mock.patch.dict(os.environ, {"PATH": f"{tmp / 'bin'}:{os.environ['PATH']}"}):
+                got = S.install(tmp / "prefix", lambda t: None)
+            self.assertEqual(got, str(tmp / "prefix" / "node_modules" / ".bin" / "srt"))
+            args = (tmp / "npm-args").read_text().split()
+            self.assertEqual(args[0], "ci")
+            self.assertIn("--ignore-scripts", args)
+            self.assertEqual((tmp / "npm-saw").read_text().split(), ["home", "package-lock.json", "package.json"])
 
     def test_the_pinned_install_is_under_lane_controls_data_dir(self):
         with mock.patch.dict(os.environ, {"XDG_DATA_HOME": "/x/data"}, clear=False):
@@ -220,7 +564,9 @@ class PinAndPolicyTests(unittest.TestCase):
                   "~/.claude/.credentials.json", "~"):
             self.assertIn(d, fs["denyRead"])
         self.assertNotIn("~/.config/gh", fs["allowRead"])
-        self.assertEqual(fs["denyWrite"], ["/w/common/hooks", "/w/common/config"])
+        # m3: the beads repo is writable, but not its git hooks and config (the owner pushes from it)
+        self.assertEqual(fs["denyWrite"], ["/w/common/hooks", "/w/common/config", "/w/beads/.git/hooks",
+                                           "/w/beads/.git/config"])
         self.assertEqual(pol["network"], {"allowedDomains": [], "deniedDomains": []})
         self.assertNotIn("allowAllUnixSockets", json.dumps(pol))
 

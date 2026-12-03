@@ -332,9 +332,10 @@ def bd_version_step():
 def sandbox_step():
     """The srt readiness check (SRT-2): its verdict and each thing to do. Report only; never turns a sandbox on."""
     probe = os.environ.get("LANE_SANDBOX_PROBE") or str(HERE / "sandbox-probe")
-    try:
-        r = subprocess.run([*shlex.split(probe), "check", "--json"], capture_output=True, text=True, timeout=900,
-                           stdin=subprocess.DEVNULL)
+    log = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "lane-control" / "srt-check.log"
+    try:  # one log, rewritten by each check: a not-ready check leaves no temp dir behind
+        r = subprocess.run([*shlex.split(probe), "check", "--json", "--log", str(log)], capture_output=True, text=True,
+                           timeout=900, stdin=subprocess.DEVNULL)
         res = json.loads(r.stdout)
         steps = res["steps"]
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
@@ -347,6 +348,8 @@ def sandbox_step():
         "is ready; nothing was changed)")
     for fix in dict.fromkeys(s["fix"] for s in steps if s.get("fix") and s.get("state") != "ok"):
         say("sandbox (srt)", "todo", fix)
+    if res.get("log") and not res.get("ready"):
+        say("sandbox (srt)", "log", res["log"])
 
 
 def cleanup_step():

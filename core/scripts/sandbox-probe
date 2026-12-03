@@ -29,18 +29,19 @@ import srt as S  # noqa: E402
 
 
 class Log:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, fresh: bool = False):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.f = open(self.path, "a")
+        self.f = open(self.path, "w" if fresh else "a")
 
     def __call__(self, text: str):
         self.f.write(text.rstrip() + "\n")
         self.f.flush()
 
 
-def base_path() -> str:
-    return ":".join(d for d in os.environ.get("PATH", "").split(":") if d and not os.path.exists(f"{d}/bwrap"))
+def no_bwrap_path(work: Path) -> str:
+    """This PATH with bwrap hidden and every other tool kept (d2, d3: srt with no bwrap on PATH)."""
+    return S.path_without("bwrap", os.environ.get("PATH", ""), Path(work) / "no-bwrap")
 
 
 def get_srt(work: Path, given: "str | None", log) -> "tuple[str, str]":
@@ -67,28 +68,32 @@ def readiness(work: Path, log, probes=None) -> dict:
         steps.append({"step": name, "state": state, "detail": detail, "fix": fix})
 
     sysname = S.system()
-    if sysname not in ("Linux", "Darwin"):
+    if sysname == "Darwin":
+        step("platform", "unmeasured", "macOS: srt uses sandbox-exec there, and lane-control's probes are Linux only "
+                                       "so far, so nothing here is measured",
+             "nothing to do yet: the macOS probes come later (docs/sandbox.md)")
+        return {"ready": False, "steps": steps}
+    if sysname != "Linux":
         step("platform", "fail", f"{sysname}: srt runs on Linux and macOS (Windows is alpha)",
-             "run lanes on a Linux or macOS machine")
+             "run lanes on a Linux machine")
         return {"ready": False, "steps": steps}
     step("platform", "ok", f"{sysname} ({S.distro()})")
     missing = [t for t in S.tools() if not S.which(t)]
-    for t in S.tools():
-        found = S.which(t)
-        extra = ""
-        if t == "bwrap" and not found and S.store_bwraps():
-            extra = f"; there is one in the nix store ({S.store_bwraps()[0]}) but Claude Code runs the first bwrap on PATH"
-        step(t, "ok" if found else "missing", (found or "not on PATH") + extra, "" if found else S.install_line([t]))
-    if sysname == "Linux":
-        state, detail = S.userns_state()
-        step("user namespaces", "ok" if state == "ok" else "warn" if state == "restricted" else "fail", detail,
-             S.USERNS_FIX if state != "ok" else "")
     found, where = S.find_srt()
-    if not found:
-        need = [t for t in S.INSTALL_TOOLS if not S.which(t)]
-        if need:
-            step("srt", "missing", f"no srt {S.VERSION} in {S.pinned_prefix()}, and {', '.join(need)} missing to "
-                                   "install one for this check", S.install_line(need))
+    need = [t for t in S.INSTALL_TOOLS if not S.which(t)] if not found else []
+    line = S.install_line(missing + need) if missing or need else ""  # one line for all, never one per tool
+    for t in S.tools():
+        found_t = S.which(t)
+        extra = ""
+        if t == "bwrap" and not found_t and S.store_bwraps():
+            extra = f"; there is one in the nix store ({S.store_bwraps()[0]}) but Claude Code runs the first bwrap on PATH"
+        step(t, "ok" if found_t else "missing", (found_t or "not on PATH") + extra, "" if found_t else line)
+    state, detail = S.userns_state()
+    step("user namespaces", "ok" if state == "ok" else "warn" if state == "restricted" else "fail", detail,
+         S.USERNS_FIX if state != "ok" else "")
+    if need:
+        step("srt", "missing", f"no srt {S.VERSION} in {S.pinned_prefix()}, and {', '.join(need)} missing to "
+                               "install one for this check", line)
     if missing or any(s["state"] in ("missing", "fail") for s in steps):
         step("launch", "skipped", "needs the steps above")
         return {"ready": False, "steps": steps}
@@ -103,33 +108,39 @@ def readiness(work: Path, log, probes=None) -> dict:
              f"install {S.PACKAGE}@{S.VERSION} (or remove {srt}): lane-control uses the pinned version only")
         return {"ready": False, "steps": steps}
     step("srt", "ok", f"{S.VERSION} (pinned; {how})")
+    logpath = getattr(log, "path", "the probe log")
     p, runner = world(work, srt, log, os.environ.get("PATH", ""))
     ok, detail = S.launch(runner, p["wt"], p["outside"])
     step("launch", "ok" if ok else "fail", detail,
          "" if ok else ("see the user namespaces step" if any(s["step"] == "user namespaces" and s["state"] != "ok"
-                                                              for s in steps) else
-                        f"read the log ({log.path if hasattr(log, 'path') else 'the probe log'})"))
+                                                              for s in steps) else f"read the log {logpath}"))
     if not ok:
         return {"ready": False, "steps": steps}
     rows = probes(runner, p) if probes else (S.srt_probes(runner, p, log) +
-                                             S.dependency_probes(runner, p, S.which("bwrap"), base_path(), log,
-                                                                   on_path=S.which("bwrap")))
-    bad = [r for r in rows if r["result"] != "pass"]
-    step("probes", "ok" if not bad else "fail", f"{len(rows) - len(bad)} of {len(rows)} pass" +
-         "".join(f"; {r['id']} {r['result']}: {r['claim']} ({r['evidence']})" for r in bad),
-         "" if not bad else "a probe that fails means srt does not hold what lane-control relies on here: do not "
-                            "turn the sandbox on; report it with the log")
+                                             S.dependency_probes(runner, p, S.which("bwrap"), no_bwrap_path(work), log,
+                                                                 on_path=S.which("bwrap")))
+    bad = [r for r in rows if r["result"] == "fail"]
+    unmeasured = [r for r in rows if r["result"] not in ("pass", "fail")]
+    passed = len(rows) - len(bad) - len(unmeasured)
+    step("probes", "fail" if bad else "warn" if unmeasured else "ok", f"{passed} of {len(rows)} pass" +
+         "".join(f"; {r['id']} fail: {r['claim']} ({r['evidence']})" for r in bad) +
+         "".join(f"; {r['id']} {r['result']} (not measured here): {r['claim']} ({r['evidence']})" for r in unmeasured),
+         f"a probe that fails means srt does not hold what lane-control relies on here: do not turn the sandbox on; "
+         f"report it with the log {logpath}" if bad else "")
     return {"ready": not bad and all(s["state"] in ("ok", "warn") for s in steps), "steps": steps, "probes": rows}
 
 
 def cmd_check(a) -> int:
     work = Path(tempfile.mkdtemp(prefix="lc-srt-check-"))
-    log = Log(a.log or work / "probe.log")
+    log = Log(a.log, fresh=True) if a.log else Log(work / "probe.log")  # --log: one file, rewritten each check
     try:
         r = readiness(work, log)
     except Exception as e:  # the check reports; it never leaves a traceback for the owner to read
         r = {"ready": False, "steps": [{"step": "check", "state": "fail", "detail": f"{type(e).__name__}: {e}",
                                         "fix": f"report it with the log {log.path}"}]}
+    if not r["ready"] or a.log:
+        r["log"] = str(log.path)
+    keep = not r["ready"] and not a.log  # with --log nothing in the temp dir is needed: no dir is left behind
     if a.json:
         print(json.dumps(r, indent=2))
     else:
@@ -139,9 +150,8 @@ def cmd_check(a) -> int:
         for t in dict.fromkeys(todo):
             print(f"todo: {t}")
         print("sandbox: ready (nothing is turned on yet)" if r["ready"] else "sandbox: not ready (nothing was changed)")
-    keep = not r["ready"] or a.log
-    shutil.rmtree(work / "srt-prefix", ignore_errors=True)
-    shutil.rmtree(work / "world", ignore_errors=True)
+    for d in ("srt-prefix", "world", "no-bwrap"):
+        shutil.rmtree(work / d, ignore_errors=True)
     if not keep:
         shutil.rmtree(work, ignore_errors=True)
     elif not a.log and not a.json:
@@ -170,7 +180,7 @@ def cmd_run(a) -> int:
     if "c" in groups:
         rows += S.srt_probes(runner, p, log)
     if "d" in groups:
-        rows += S.dependency_probes(runner, p, a.bwrap or own_bwrap, base_path(), log, on_path=own_bwrap)
+        rows += S.dependency_probes(runner, p, a.bwrap or own_bwrap, no_bwrap_path(work), log, on_path=own_bwrap)
     if a.claude and groups & {"a", "b", "d", "e"}:
         import srtclaude as C
         c = C.Claude(work, log, a.bwrap or S.which("bwrap"), model=a.model)
@@ -193,8 +203,8 @@ def cmd_run(a) -> int:
         print(f"{r['id']:<4} {r['result']:<7} {r['claim']}: {r['evidence']}")
     print(f"log: {log.path}")
     if not a.keep:
-        shutil.rmtree(work / "world", ignore_errors=True)
-        shutil.rmtree(work / "srt-prefix", ignore_errors=True)
+        for d in ("world", "srt-prefix", "no-bwrap"):
+            shutil.rmtree(work / d, ignore_errors=True)
     return 0
 
 
