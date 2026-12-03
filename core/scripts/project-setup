@@ -985,6 +985,8 @@ def beads_report(repo, override=None):
                 say(step, what, detail)
         state = b.inspect(repo)
         lines = [ln for ln in b.check(repo, state) if ln[1] in b.PROBLEMS and state.kind != "none"]
+        if not steps and slug is None:  # nothing was offered or done: the plain check, as with no gh
+            lines = b.check(repo, state)
     else:
         lines = b.check(repo, state)
         if state.kind == "none" and slug is None:
