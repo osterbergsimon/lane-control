@@ -22,15 +22,18 @@ SRT-3 builds the launcher. This lane only measures and checks; nothing is turned
     Each runs in a scratch project dir with `--setting-sources project,local --strict-mcp-config
     --no-session-persistence`, so the owner's settings files are never loaded or written. Under whole-process srt,
     `~/.claude`'s settings, hooks, commands, agents, skills and plugins are write-denied.
-  - A Claude row passes or fails only on evidence from its own run: a marker written outside the sandbox, or the
-    command's own result showing the sandbox refusing it. Network rows need their control host reached in the same
-    run. Anything else (not run, not found, an API error) is `unknown`.
+  - A Claude row passes or fails only on the exact signal it names, from its own run: a marker written outside the
+    sandbox, the command's own `Read-only file system` or `Permission denied`, the blocking layer's own refusal text
+    (`sandbox_violations`, `denied access to domain`, `EGRESS_BLOCKED`, srt's deny list), Claude's own refusal to start
+    or its own nesting error. Network rows also need their control host reached in the same run. Anything else (not
+    run, not found, a permission prompt, an API error, a timeout) is `unknown`; `core/srtclaude.py` lists the signals
+    and `tests/test_srt.py` holds a table per scorer.
   - `--bwrap` points at a bwrap that is not on PATH, such as one in the nix store. Hiding bwrap for d2 and d3 keeps
     every other tool in its directory.
   - The suite (`tests/test_srt.py`) runs groups c and d live when bwrap, socat, rg and npm are present, and skips
     them otherwise (CI without bubblewrap). It scores the Claude groups on canned runs and never starts Claude.
 
-## Results (2026-12-03, Linux/NixOS, srt 0.0.83, Claude Code 2.1.336)
+## Results (2026-12-03, e0 and e5n 2026-12-04; Linux/NixOS, srt 0.0.83, Claude Code 2.1.336)
 
 `pass` means the claim holds. `fail` means it does not, and the design has to allow for that. `unknown` means it
 was not measured.
@@ -80,7 +83,8 @@ was not measured.
 | d4 | user namespaces are open to bwrap | pass | no AppArmor restriction here. On Ubuntu 24.04+ `kernel.apparmor_restrict_unprivileged_userns=1` stops a bwrap that has no AppArmor profile: use the distro's `/usr/bin/bwrap`, or set the sysctl; the check names it |
 | d5 | `failIfUnavailable` with no bwrap on PATH: Claude refuses to start | pass | the whole session is refused, not just Bash |
 | d6 | without `failIfUnavailable` and no bwrap, Bash is not run unsandboxed | **fail** | it runs unsandboxed, silently |
-| **e** | **a denied domain and Claude's tools outside Bash** (`example.com` denied, `example.org` the control in the same run) | | |
+| **e** | **a denied domain and Claude's tools** (`example.com` denied, `example.org` the control in the same run) | | |
+| e0 | built-in sandbox, `deniedDomains`: Bash cannot reach it | pass | `403 <sandbox_violations> deny network-outbound example.com:80`; the control answered 200 |
 | e1 | built-in sandbox, `sandbox.network.deniedDomains` only: WebFetch cannot reach it | **fail** | both pages came back: WebFetch runs in Claude's process |
 | e1b | built-in sandbox + `permissions.deny: ["WebFetch(domain:example.com)"]`: WebFetch cannot reach it | pass | `WebFetch denied access to domain:example.com`; the control was fetched |
 | e1c | same rule: a redirect from an allowed host (httpbin.org) to it does not deliver the page | pass | WebFetch stops at the cross-host redirect; the model's follow-up fetch is refused by the rule |
@@ -94,7 +98,8 @@ was not measured.
 | e4c | `permissions.deny: ["WebSearch"]` turns WebSearch off | pass | not in the session's tools |
 | e5a | whole Claude under srt runs with `~/.claude/.credentials.json` read-denied | **fail** | `Not logged in`: Claude reads its saved login itself |
 | e5b | whole Claude under srt: Bash cannot see the saved login | **fail** | visible (a stat only; the file was never opened) |
-| e5c | built-in sandbox + `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`: a credential in Claude's env (a stand-in `AWS_SECRET_ACCESS_KEY`) does not reach Bash | pass | not in Bash's env, nor in any ancestor's `/proc/<pid>/environ` Bash can read |
+| e5n | control: without the scrub, a stand-in `AWS_SECRET_ACCESS_KEY` in Claude's env reaches Bash | pass | in Bash's env, and in 1 ancestor's `/proc/<pid>/environ` |
+| e5c | built-in sandbox + `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`: the same stand-in does not reach Bash | pass | not in Bash's env, nor in any ancestor's `/proc/<pid>/environ` Bash can read |
 | e5d | the same scrub under whole-process srt | **fail** | Bash is refused: the scrub needs its own bwrap sandbox, which cannot nest (e3c) |
 
 ## What it means for SRT-3 to SRT-6
@@ -107,7 +112,8 @@ was not measured.
     `.claude/settings.json` can add `excludedCommands` and `allowWrite`, and a local file `allowWrite` (a2a, a2c,
     a2g). Under srt the policy is outside Claude, where no settings file reaches it.
 - **Per tool, what blocks a denied domain:**
-  - Bash: either design.
+  - Bash: either design. Measured: the built-in sandbox's `deniedDomains` (e0) and its `strictAllowlist` (a2d,
+    a3d); srt's `deniedDomains`, run with srt alone (c7).
   - WebFetch: either design, as long as the built-in one has the `WebFetch(domain:)` rule.
   - A local MCP stdio server: only whole-process srt.
   - WebSearch: neither (e4a, e4b); only `permissions.deny: ["WebSearch"]` (e4c). It takes no domain.
@@ -127,10 +133,18 @@ was not measured.
     was not tried on the owner's login: a token refresh inside the sandbox could write the sentinel back and log the
     owner out. Probe it with a second login in a scratch `CLAUDE_CONFIG_DIR`.
   Until then, list it as the price of this design: one agent can read the login of every agent on the machine.
+- **`~/.claude.json` is writable under whole-process srt, and it holds commands.** Claude writes its own state
+  there, so the policy has to allow it, and the deny list below does not cover it. User-scope MCP servers live in
+  that file as command lines (`claude mcp add --scope user`), so a sandboxed agent can add one. The owner's next
+  session, unsandboxed or not, then starts that command. The review showed a process under this policy adding an
+  `mcpServers` entry while its write to `~/.claude/settings.json` was refused. This is the second price of the design,
+  beside the saved login. The lead for SRT-3, not probed: never hand an agent the owner's `~/.claude.json`, for
+  example a per-lane `CLAUDE_CONFIG_DIR` with its own state (which also needs its own login, so it meets the
+  saved-login question above). SRT-3 builds that deny.
 - **Whole-process srt also needs:**
   - `~/.claude` and `~/.claude.json` writable, with `~/.claude/settings.json`, `settings.local.json`, `CLAUDE.md`,
-    `hooks`, `commands`, `agents`, `skills` and `plugins` write-denied. Otherwise an agent can plant something the
-    owner's next unsandboxed session runs.
+    `hooks`, `commands`, `agents`, `skills` and `plugins` write-denied. That narrows what an agent can plant for the
+    owner's next session but does not stop it: `~/.claude.json` stays writable (above).
   - `TMPDIR` pointing into `allowWrite`: srt sets `/tmp/claude`, which may not exist.
   - `127.0.0.1:<port>` allowed and `NO_PROXY` emptied for Orca's status hook (c6).
   - `sandbox.enabled: false` for Claude itself, because the nested sandbox fails (e3c). If Claude's sandbox is on,
