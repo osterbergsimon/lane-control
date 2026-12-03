@@ -1143,6 +1143,8 @@ class LessonsDoctrineTests(unittest.TestCase):
         for needle in ("whose PR is merged", "clean tree including untracked files", "no terminal output for 30 minutes",
                        "newest of Orca's `lastActivityAt` (which alone can be days old), push, commit and terminal output", "`lastActivityAt`", "hold file", "report only",
                        "no activity for 6 hours (2 in the night manager's run) is reported stuck unless it is parked",
+                       "no live worker", "Orca tells a coordinator about its own", "no rule of Orca's cleanup took it",
+                       "follows the work-with-Orca rule, owner 2026-12-03",
                        "Terminal output can only keep a lane, never mark it idle", "a local `<user>/x` can push to `origin/x`",
                        "base branch's old merged PR"):
             self.assertIn(needle, t, needle)
@@ -1472,11 +1474,14 @@ class NativeHandsAfterMainTests(unittest.TestCase):
                 self.assertIn("worker-abandon", two)
                 self.assertIn("owner's word", two)
 
-    def test_who_notices_a_lost_cross_host_wake(self):
+    def test_orca_tells_the_coordinator_when_a_worker_stops(self):
+        """EASE-4 (lc-cnm): worker health is Orca's; one line in the persona and the skill, no list of our own."""
+        for path in (NATIVE / "coordinator.md", NATIVE_SKILL):
+            t = flat(path)
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertEqual(t.count("Orca tells you when a worker stops; act on that"), 1)
+                self.assertNotIn("What catches a report that is lost or never sent", t)
         t = flat(NATIVE / "coordinator.md")
-        self.assertIn("What catches a report that is lost or never sent: the night manager's idle check (while the owner "
-                      "is away or it is night), Orca's \"Worker stopped without reporting\" notice where the build has "
-                      "it, and otherwise the owner.", t)
         self.assertIn("Before you call a quiet lane lost, run `orca-ide orchestration worker-show --dispatch "
                       "<dispatch>`.", t)
 
@@ -2257,10 +2262,13 @@ class LaneCloseContentTests(unittest.TestCase):
 
     def test_the_fallback_is_triggered_by_the_lanes_own_preview_row_not_by_the_rule(self):
         for name, t in self.texts().items():
-            self.assertIn("a row whose `evaluation.reason` is not `merged`", t, name)
-            for cause in ("rules-off", "project-off", "unchanged", "no-rule-matched"):
-                self.assertIn(f"`{cause}`", t, (name, cause))
-            self.assertIn("`reason: merged`", t, name)
+            # the sweep's own rule (core/cleanup.py): a rule's row is Orca's, the fallback is for rows no rule took
+            self.assertIn("a row with an `evaluation.reason` (`merged`, `orchestration-worker`, `unchanged`", t, name)
+            self.assertIn("leave it to Orca", t, name)
+            self.assertIn("no reason and cause `rules-off`, `project-off` or `no-rule-matched`", t, name)
+            self.assertIn("any other row", t, name)
+            self.assertNotIn("a row whose `evaluation.reason` is not `merged`", t, name)
+            self.assertNotIn("tell the owner once to turn the rule on", t, name)  # setup and doctor do
             self.assertIn("Delete released orchestration worker workspaces", t, name)
             self.assertIn("recommended", t, name)
             self.assertIn("does not wait for a merge", t, name)
@@ -2902,6 +2910,22 @@ class ParkingTests(unittest.TestCase):
         self.assertIn('opened.get("headRefOid") == head and not dirty and is_quiet and not agent', sweep)
         self.assertIn('git(path, "status", "--porcelain", "--untracked-files=normal")', sweep)  # no --ignored
         self.assertIn('"--delete-branch"', sweep)
+
+    def test_the_sweeps_texts_leave_to_orca_what_orca_does(self):
+        """EASE-4 (lc-cnm, lc-93i)."""
+        night = flat(ROOT / "orchestrators" / "native-orca" / "night-manager.md")
+        self.assertNotIn("workers done, stuck or waiting", night)  # Orca tells a coordinator about its workers
+        self.assertLess(len(night.split()), 1243)
+        remote = flat(ROOT / "orchestrators" / "native-orca" / "remote.md")
+        self.assertIn("not tested across hosts, with an OpenCode worker, nor that it wakes an idle coordinator", remote)
+        for name in ("docs/orca-cleanup.md", "docs/getting-started.md"):
+            self.assertNotIn("a row whose reason is not `merged`", flat(ROOT / name), name)
+            self.assertNotIn("`evaluation.reason` other than `merged`", flat(ROOT / name), name)
+        how = self.read("docs", "how-it-fits.md")
+        for gone in ("pending, lc-cnm", "pending, lc-93i", "Not built yet:** today `--apply`"):
+            self.assertNotIn(gone, how, gone)
+        self.assertIn("removes a merged lane only when no rule of Orca's cleanup took it", how)
+        self.assertIn("no rule of Orca's cleanup took it", self.read("docs", "orca-cleanup.md"))
 
     def test_how_it_fits_says_which_automation_never_applies(self):
         t = self.read("docs", "how-it-fits.md")

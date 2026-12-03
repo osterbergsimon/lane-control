@@ -437,16 +437,16 @@ More: [native Orca on an SSH host](../orchestrators/native-orca/remote.md).
 
 They are already Orca automations, so there is nothing of ours to move onto that feature. The reasons come from the
 [overlap audit](research/2026-11-25-orca-overlap.md), rows 8 to 12 and 18. It read Orca's help, guides, release notes
-and source; no row was verified by a run. It also says:
+and source; no row was verified by a run. Two of its rows are built since:
 
-- **`STUCK` reports (pending, lc-cnm):** the sweep's stuck report, and the night manager repeating it, may give way to
-  Orca's own worker notices for supervised workers, after a trial. Today both still report it.
-- **Removing merged lanes (pending, lc-93i):** Orca's cleanup rule does the everyday removal. `lane-sweep --apply` is
-  your manual bulk fallback. The `lane sweep` automation that machine setup makes only reports; an automation made by
-  hand can run `--apply`, and then it removes lanes by itself, parked ones too. (Setup names an older hand-made one with
-  the command to remove it.) The plan is that the sweep removes only lanes Orca's rules did not take.
-  **Not built yet:** today `--apply` removes any merged lane that passes its own checks, and also a clean, quiet lane
-  whose open pull request already holds everything in it.
+- **`STUCK` reports:** the sweep reports a quiet lane only when no live worker runs it. About its own workers Orca tells
+  the coordinator, so the sweep and the night manager say nothing (an Orca older than 1.4.272 has no such notices:
+  there they are reported).
+- **Removing merged lanes:** Orca's cleanup rule does the everyday removal. `lane-sweep --apply` is your manual bulk
+  fallback: it removes a merged lane only when no rule of Orca's cleanup took it, and also a clean, quiet lane whose
+  open pull request already holds everything in it; neither when Orca keeps it (a pin, or its preview row). The
+  `lane sweep` automation that machine setup makes only reports; an automation made by hand can run `--apply`, and then
+  it removes lanes by itself, parked ones too. (Setup names an older hand-made one with the command to remove it.)
 
 Two other things run by themselves and are not Orca automations: **`ci-presence`**, a systemd user timer (every 15
 minutes and at boot) that sets CI's CPU and memory limits by whether you are there, and the tunnels above.
@@ -500,7 +500,8 @@ More: [the ratchet, the owner's guide](away-improve.md).
   it on.
 - When Orca does not take a merged lane, the coordinator removes it by hand, after checks.
 - `lane-sweep` reports what is left over. Without `--apply` it removes nothing. With `--apply` it also removes a parked
-  lane whose open pull request holds its HEAD.
+  lane whose open pull request holds its HEAD, and a merged lane no rule of Orca's cleanup took; never one Orca keeps.
+- Setup and `lane-control doctor` say in one line when Orca's cleanup rules are off, and where to turn them on.
 
 More: [lane cleanup](orca-cleanup.md).
 

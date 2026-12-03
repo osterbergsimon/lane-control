@@ -32,7 +32,8 @@
         ssh must not multiplex (ControlPath=none); this user must run at most one Orca server, and nothing of an older
         slot (the pin is named); on a box with orcad.service, the user manager's SHELL must be the login shell; and
         no Orca automation may name a lane-control path that is not the installed `current` (a flat copy, one sha's
-        tree, a checkout, a gone path). It reads only: Orca's automations through `automations list`, never Orca's
+        tree, a checkout, a gone path). When Orca's workspace cleanup rules are off, one line says where to turn them
+        on. It reads only: Orca's automations through `automations list` and its cleanup preview, never Orca's
         settings or a unit.
   lane-control prune [--apply]
         the trees that are not current, that no running process uses (cwd, open file or command line) and that no
@@ -49,6 +50,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import sys
 from pathlib import Path
 
@@ -280,6 +282,15 @@ def automations(out: dict) -> None:
                            "; ".join(f"{p} {why}" for p, why in bad) + f": {fix}")
 
 
+def cleanup_rules(out: dict) -> None:
+    """One todo when Orca's workspace cleanup rules are off, saying where to turn them on (core/cleanup.py; read only).
+    On a box (it has ~/.orca-remote) that is each project's own page."""
+    C = _load("lc_cleanup", "core/cleanup.py")
+    cli = _load("lc_machineconf", "core/machineconf.py").orca_cli()
+    box = socket.gethostname() if (I.home() / ".orca-remote").is_dir() else None
+    out["todo"] += [f"{step}: {what} {detail}" for step, what, detail in C.orca_report(cli, box=box) if what == "off"]
+
+
 def doctor(a) -> dict:
     cur = I.installed()
     out = {"current": cur, "root": str(I.data_root()), "projects": [], "links": {}, "skills": {}, "boxes": [],
@@ -334,6 +345,7 @@ def doctor(a) -> dict:
     tunnels(out)
     runtime(out)
     automations(out)
+    cleanup_rules(out)
     return out
 
 

@@ -92,12 +92,12 @@ box, setup says when `gh` needs a sign-in (a fine-grained token limited to the b
 
 ## Lane cleanup
 A merged lane's worktree is removed by Orca's own cleanup rule "Delete merged workspaces", not by a script of ours
-(`docs/orca-cleanup.md`). `lane-control project setup` and `lane-control machine setup` read `orca-ide workspace cleanup
-preview` and say plainly when no rule is on or the project has cleanup off, with where to turn it on in Orca (Settings
--> Workspace Cleanup -> Cleanup rules); they also report the recommended rule "Delete released orchestration worker
-workspaces" (lane-control lanes run as supervised workers), and say "cannot tell" when the preview shows no row it
-matched; they never change Orca's settings. That rule does not wait for a merge to the main branch, so never count on
-an unmerged lane's worktree ([what it matches](
+(`docs/orca-cleanup.md`). `lane-control project setup`, `machine setup` and `lane-control doctor` read `orca-ide
+workspace cleanup preview` and say in one line when no rule is on or the project has cleanup off, with where to turn it
+on in Orca (Settings -> Workspace Cleanup -> Cleanup rules) and the recommended rule "Delete released orchestration
+worker workspaces" beside it (lane-control lanes run as supervised workers); with a rule on, setup says "cannot tell"
+about that one when the preview shows no row it matched. None of them changes Orca's settings. That rule does not wait
+for a merge to the main branch, so never count on an unmerged lane's worktree ([what it matches](
 ../../docs/orca-cleanup.md#the-released-workers-rule-does-not-wait-for-a-merge)).
 For a project on a box, `lane-control project setup` names the box's server it read and the project's own rule
 ("Workspace cleanup" -> "Custom"), not the global Settings paths: rules are per server (`machine setup`'s lines do
