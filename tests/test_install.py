@@ -386,6 +386,36 @@ class DoctorPruneTests(Scratch):
         self.assertIn("no valid current", r.stdout)
         self.assertTrue((self.root / self.one).is_dir())
 
+    def preview(self, cause):
+        """The Orca stub answers the cleanup preview with one lane row of this cause."""
+        rows = [{"repoId": "r", "repoName": "app", "path": "/w/lane", "evaluation": {"action": "keep", "cause": cause}}]
+        (self.tmp / "orca-stub").write_text(
+            "#!/bin/sh\ncase \"$1 $2\" in\n"
+            f"  'workspace cleanup') echo '{json.dumps({'ok': True, 'result': {'rows': rows}})}';;\n"
+            "  *) echo '{\"ok\": true, \"result\": {\"automations\": []}}';;\nesac\n")
+
+    def cleanup_todos(self):
+        r = self.cli("doctor", "--no-ssh")
+        return [l for l in r.stdout.splitlines() if l.startswith("todo: ") and "cleanup" in l]
+
+    def test_doctor_tells_once_to_turn_on_orcas_cleanup_rules(self):
+        self.cli("install", "--from", str(self.src))
+        self.preview("rules-off")
+        (line,) = self.cleanup_todos()
+        for needle in ("turn", "Settings -> Workspace Cleanup -> Cleanup rules -> 'Delete merged workspaces'",
+                       "'Delete released orchestration worker workspaces'"):
+            self.assertIn(needle, line, needle)
+        self.preview("no-rule-matched")  # a rule is on: nothing to turn on
+        self.assertEqual(self.cleanup_todos(), [])
+
+    def test_doctor_on_a_box_names_the_projects_own_page(self):
+        self.cli("install", "--from", str(self.src))
+        (self.home / ".orca-remote").mkdir(parents=True, exist_ok=True)
+        self.preview("rules-off")
+        (line,) = self.cleanup_todos()
+        self.assertIn("'Workspace cleanup' section -> 'Custom'", line)
+        self.assertNotIn("Settings -> Workspace Cleanup", line)
+
     def test_doctor_names_a_box_behind(self):
         self.cli("install", "--from", str(self.src))
         b = self.home / ".config" / "lane-control" / "boxes"

@@ -409,7 +409,8 @@ class DoctorTests(Env):
         self.assertTrue(a2 and "itself, not current" in a2[0] and "orca-ide automations edit a2" in a2[0], todo)
         self.assertFalse(any("(a3)" in t for t in todo))
         calls = [json.loads(x) for x in self.olog.read_text().splitlines()]
-        self.assertEqual({tuple(c[:2]) for c in calls}, {("automations", "list")})
+        self.assertEqual({tuple(c[:3]) for c in calls if c[0] != "automations"}, {("workspace", "cleanup", "preview")})
+        self.assertEqual({tuple(c[:2]) for c in calls if c[0] == "automations"}, {("automations", "list")})
 
     def test_orca_not_answering_is_said_and_is_not_a_todo(self):
         self.ostate.write_text(json.dumps({"down": True}))
