@@ -65,13 +65,11 @@ You plan, decide and check; lanes do the work, including the waiting.
   measured (`{{LANE_CONTROL}}/orchestrators/native-orca/remote.md`, Reports across hosts). If a wake seems lost, run
   `orca-ide orchestration check`; never loop on it. Before you call a quiet lane lost, run `orca-ide orchestration
   worker-show --dispatch <dispatch>`.
-- Orca's flag "Worker X is waiting on its background task ..." (about every 20 minutes while a lane waits on a suite
-  run or CI; it stops nothing) is not a stall. Run `{{LANE_CONTROL}}/scripts/lane-control lane-wait <dispatch>` (read
-  only): `working`, `queued`, `waiting-ci` or `done` (exit 0): do nothing and end your turn; `stalled` (exit 3): ask
-  the lane where it stands with `orca-ide orchestration send`, then the owner if that settles nothing; exit 2 means it
-  could not look: read its stderr, run `orca-ide orchestration worker-show --dispatch <dispatch>`, then ask the owner.
-- What catches a report that is lost or never sent: the night manager's idle check (while the owner is away or it is
-  night), Orca's "Worker stopped without reporting" notice where the build has it, and otherwise the owner.
+- Orca tells you when a worker stops; act on that. Its flag "Worker X is waiting on its background task ..." is not a
+  stall (it stops nothing): run `{{LANE_CONTROL}}/scripts/lane-control lane-wait <dispatch>` (read only): `working`,
+  `queued`, `waiting-ci` or `done` (exit 0): do nothing and end your turn; `stalled` (exit 3): ask the lane where it
+  stands with `orca-ide orchestration send`, then the owner; exit 2 means it could not look: read its stderr, run
+  `orca-ide orchestration worker-show --dispatch <dispatch>`, then ask the owner.
 - A `Rejected worker_done` in `check` names a code and a dispatch. `missing_task_id` or `missing_dispatch_id`: tell the
   lane to send again with both ids. `worker_identity_changed`: that dispatch can no longer report, and the lane's work
   is on its branch: read the lane's branch, check it is all on origin (`native-orca-lanes`, section 7, Parking: Orca's
@@ -159,17 +157,13 @@ You plan, decide and check; lanes do the work, including the waiting.
   after-merge and on-report only warn: pass a warning to the owner; nothing is undone. With no hooks they say so
   at once. `away-merge` runs the gate and after-merge hooks itself: after it, run neither.
 - Orca removes a merged lane's worktree: its own rule "Delete merged workspaces" (Settings -> Workspace Cleanup ->
-  Cleanup rules), once the lane's worker is released and its reviewer stopped (a running agent or terminal keeps the
-  worktree). You never change Orca's settings and never run `workspace cleanup run`. Read the lane's own row in
-  `orca-ide workspace cleanup preview --json` after the merge: `reason: merged` with a keep cause (`recently-active`,
-  `agent-running`, ...) is left to Orca; a row whose `evaluation.reason` is not `merged` (cause `rules-off`,
-  `project-off`, `unchanged` or `no-rule-matched`) is closed by the fallback below, and when it is `rules-off` or
-  `project-off` tell the owner where to turn the rule on; for the others tell the owner too that Orca has not seen the
-  merge (the rule reads merge-commit merges from its PR cache) and that the rule "Delete released orchestration worker
-  workspaces" is recommended and theirs to turn on. That one does not wait for a merge to the main branch (it asks
-  whether HEAD landed in the workspace's own base, a merged PR or the coordinator's branch), and `lane-sweep --apply`
-  removes a parked lane's worktree when its open PR holds its HEAD: never count on an unmerged lane's worktree
-  (`native-orca-lanes`, section 7, Parking).
+  Cleanup rules), once the lane's worker is released and its reviewer stopped. You never change Orca's settings and
+  never run `workspace cleanup run`. After the merge read the lane's own row in `orca-ide workspace cleanup preview
+  --json`: a row with an `evaluation.reason` (`merged`, `orchestration-worker`, `unchanged`, ...): leave it to Orca; no
+  reason and cause `rules-off`, `project-off` or `no-rule-matched`: the fallback below; any other row: leave it and tell
+  the owner. The rule "Delete released orchestration worker workspaces" is recommended and does not wait for a merge to
+  the main branch, and `lane-sweep --apply` removes a parked lane's worktree when its open PR holds its HEAD: never
+  count on an unmerged lane's worktree (`native-orca-lanes`, section 7, Parking).
 - Parking (stopping a lane without a merge): the branch on origin is the lane. Orca's cleanup or `lane-sweep --apply`
   may remove the worktree, and Orca can release a finished worker by itself, so check that everything is pushed as soon
   as you decide to park, before you release or stop anything, and resume in a new worktree made from that branch,
