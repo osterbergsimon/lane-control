@@ -3945,3 +3945,24 @@ class OnboardingPromptTests(unittest.TestCase):
         quick = readme.split("\n## Quick start")[1].split("\n## ")[0]
         self.assertIn("lane-control onboard", quick)
         self.assertIn("ONBOARDING.md", quick)
+
+
+class PersonOnlyCommandsTests(unittest.TestCase):
+    """EASE-1 (lc-y098, lc-85bq): every command only the owner runs, in one list in getting-started, and the onboarding
+    prompt points at it."""
+
+    def test_getting_started_lists_every_person_only_command_once(self):
+        gs = (ROOT / "docs" / "getting-started.md").read_text()
+        s = gs.split("\n## Commands only you run")[1].split("\n## ")[0]
+        for cmd in ("lane-control project setup", "lane-control machine setup", "lane-control project extras add",
+                    "lane-control machine extras add", "lane-control coordinator restart",
+                    "lane-control coordinator start <project> --force", "lane-control lane new",
+                    "lane-control lane approve-ci", "lane-control budget ceiling", "lane-control ratchet on"):
+            self.assertIn(cmd, s, cmd)
+        flat = " ".join(s.split())
+        self.assertIn("then restart each coordinator", flat)  # lc-85bq: extras reach a coordinator at its start
+        self.assertIn("`lane-control coordinator start <project>` works from an agent session", flat)
+
+    def test_the_onboarding_prompt_points_at_the_list(self):
+        self.assertIn("docs/getting-started.md", (ROOT / "ONBOARDING.md").read_text())
+        self.assertIn("Commands only you run", (ROOT / "ONBOARDING.md").read_text())

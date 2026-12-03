@@ -9,7 +9,8 @@ Rules for this session:
 - Some commands need the owner's own terminal: they ask yes or no there, or open Claude for its folder question.
   You never run those: you print them as one block for the owner to paste, then wait until they say it is done.
   That block is the one below that starts with `# owner: paste in a terminal`. `lane-control project setup` and
-  `lane-control machine setup` are such commands. Their `--check` forms only read, so you may run those.
+  `lane-control machine setup` are such commands. Their `--check` forms only read, so you may run those. Every such
+  command is listed in `docs/getting-started.md`, "Commands only you run".
 - Never commit, push or edit files in the project yourself (`git init` on the owner's yes is the one exception). Never
   run `bd init` in the project: bd 1.x commits `.beads` into it. Setup starts beads in a private `<project>-beads` repo
   instead. Never print a secret or open a file that holds one.
@@ -27,9 +28,9 @@ Rules for this session:
    git clone https://github.com/osterbergsimon/lane-control ~/code/lane-control
    ~/code/lane-control/scripts/lane-control install
    ```
-   It prints `installed <sha>` and links `lane-control` into `~/.agents/bin`. If that folder is not on PATH, give the
-   owner the one line for their shell, to run once: `fish_add_path ~/.agents/bin` for fish, or
-   `echo 'export PATH="$HOME/.agents/bin:$PATH"' >> ~/.bashrc` for bash (`~/.zshrc` for zsh).
+   It prints `installed <sha>` and links `lane-control` into `~/.agents/bin` and `~/.local/bin`. When `~/.local/bin` is
+   not on PATH it prints the one line for fish or bash: give it to the owner to run once. (For `~/.agents/bin`, the
+   same lines are `fish_add_path ~/.agents/bin` and `echo 'export PATH="$HOME/.agents/bin:$PATH"' >> ~/.bashrc`.)
 3. The machine: `lane-control machine setup --check` only reads. Exit 0 means this machine is set up. Exit 1 means it
    is not. Then the owner's block gets `lane-control machine setup` first: it asks the owner, in a terminal, for a
    model and Claude's folder question. Say so in your list of findings; the owner drops that line to skip it.

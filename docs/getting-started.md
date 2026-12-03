@@ -56,7 +56,7 @@ lane-room
 You should see four lines (`memory`, `load`, `lanes`, `limits`) and last `room for another lane`, exit code 0.
 `lane-room` is the check a coordinator runs before it opens a lane.
 
-Then install it: `~/code/lane-control/scripts/lane-control install` prints `installed <sha>`. That puts the repo at its
+Then install it: `~/code/lane-control/scripts/lane-control install` prints `installed <sha>`. It also links `lane-control` into `~/.local/bin`; when that folder is not on your PATH it prints the one line to add for fish or bash. After that the bare name `lane-control` works. That puts the repo at its
 last commit in `~/.local/share/lane-control/<sha>/` with a `current` link, and links the lane tools (`lane-heavy`,
 `lane-room`, `lane-tier`, `lane-limits.sh`, `design-shots`) and `lane-control` into `~/.agents/bin`, where agents call
 them. Personas and hooks name `.../lane-control/current`, never this checkout. (`lane-control project setup`, step 4,
@@ -514,6 +514,27 @@ by hand or asks you ([docs/orca-cleanup.md](orca-cleanup.md)). You never need to
 - **More projects and models:** repeat step 4 per repo; tiers and routing are in [core/model-routing.md](../core/model-routing.md).
 - **Switch orchestrators:** `scripts/orch status ~/code/<project>`, then follow [the switch guide](../orchestrators/switching.md).
 - **Everything else:** [docs/README.md](README.md).
+
+## Commands only you run
+
+Some commands refuse an agent session or ask you yes or no, so they need your own terminal (in Orca, a terminal tab).
+Agents print them for you to paste; the onboarding session gives you its ones in one block.
+
+| Command | Why it is yours |
+|---|---|
+| `lane-control project setup [<repo>]` | asks you: the remote, beads, Claude's folder question, the commit of the adapted files, the push |
+| `lane-control machine setup` | asks you for the machine coordinator's model and Claude's folder question |
+| `lane-control project extras add\|remove ...`, `lane-control machine extras add\|remove ...` | refuses an agent; then restart each coordinator (below), since a coordinator reads its extras when it starts |
+| `lane-control coordinator restart <project>` | refuses an agent; asks the coordinator to stop, then starts it again |
+| `lane-control coordinator start <project> --force` | only when the live check cannot tell; asks you once |
+| `lane-control lane new <project> <issue>` | refuses an agent; the coordinator confirms with you |
+| `lane-control lane approve-ci <lane> <sha>` | lets a sandboxed lane's CI change through |
+| `lane-control budget ceiling <pct>` | only on your word |
+| `lane-control ratchet on` | only on your word |
+
+`lane-control coordinator start <project>` works from an agent session: it starts the coordinator only when it is not
+running. After an extras `add` or `remove`, restart each coordinator that should have the change
+(`lane-control coordinator restart <project>`).
 
 ## Adding extras
 

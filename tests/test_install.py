@@ -145,6 +145,31 @@ class InstallTests(Scratch):
         self.assertEqual(subprocess.run([str(tool)], capture_output=True, text=True).stdout, "two\n")
         self.assertEqual(os.readlink(self.root / "current"), two)
 
+    def test_install_puts_lane_control_on_the_path(self):
+        # EASE-1 (lc-y098): ~/.local/bin/lane-control, a link into current; the one line per shell when that folder
+        # is not on PATH
+        r = self.cli("install", "--from", str(self.src))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        f = self.home / ".local" / "bin" / "lane-control"
+        self.assertTrue(f.is_symlink())
+        self.assertEqual(os.readlink(f), str(self.root / "current" / "core" / "scripts" / "lane-control"))
+        self.assertIn("fish_add_path ~/.local/bin", r.stdout)
+        self.assertIn("export PATH=\"$HOME/.local/bin:$PATH\"", r.stdout)
+        self.env["PATH"] = f"{self.home / '.local' / 'bin'}:{self.env['PATH']}"
+        r = self.cli("install", "--from", str(self.src))
+        self.assertNotIn("fish_add_path", r.stdout)
+        self.assertIn(f"{f}: exists", r.stdout)
+
+    def test_a_file_of_its_own_at_that_path_is_never_replaced(self):
+        f = self.home / ".local" / "bin" / "lane-control"
+        f.parent.mkdir(parents=True)
+        f.write_text("#!/bin/sh\necho mine\n")
+        r = self.cli("install", "--from", str(self.src))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(f.is_symlink())
+        self.assertEqual(f.read_text(), "#!/bin/sh\necho mine\n")
+        self.assertIn("not a link", r.stdout)
+
     def test_an_old_copy_in_bin_becomes_a_link(self):
         bin_dir = self.home / ".agents" / "bin"
         bin_dir.mkdir(parents=True)

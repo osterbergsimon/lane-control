@@ -5565,8 +5565,9 @@ def box_pairing(args: list) -> int:
         return 1
 
 
-ADVANCED_EPILOG = ("Rare options (a box: the host, its pairing, tunnel and Orca server; a model gateway; Orca + Cotal; the "
-                   "adapting agents; retired flags): project-setup --help --advanced. With no repo, the git repo of "
+ADVANCED_EPILOG = ("Rare options (other models and modes, a tier table, an attached repo, the beads repo's name, a box: "
+                   "the host, its pairing, tunnel and Orca server; a model gateway; Orca + Cotal; the adapting agents; "
+                   "retired flags): project-setup --help --advanced. With no repo, the git repo of "
                    "the folder you are in is set up: native Orca, Claude, the default tiers.")
 
 
@@ -5595,10 +5596,8 @@ def main(argv=None) -> int:
                     help=rare("the host forgets this machine's Orca (direction 2), its tunnel stops, and you are told where "
                               "to revoke the share link; nothing else is changed"))
     ap.add_argument("--check", action="store_true",
-                    help="change nothing, exit 1 when something is missing: without a host, whether the project "
-                         "has its coordinator persona and anchor as setup writes them; with one, every prerequisite "
-                         "of project-setup <repo> <host> (ssh, Orca on both sides and their versions, pairing both "
-                         "ways, the tunnel, the agent and gateway key on the host)")
+                    help="change nothing; exit 1 when setup has something left to do here (with a host: every "
+                         "prerequisite of project-setup <repo> <host>, from ssh to the gateway key there)")
     ap.add_argument("--no-desktop-lanes", action="store_true",
                     help=rare("with a host: do not pair the host with this desktop's Orca (no lanes from the host here)"))
     ap.add_argument("--pair-by-hand", action="store_true",
@@ -5642,16 +5641,16 @@ def main(argv=None) -> int:
     ap.add_argument("--no-design-lead", action="store_true",
                     help=rare("accepted and does nothing: the design lead is retired, so no project has one"))
     ap.add_argument("--write-orca-yaml", action="store_true",
-                    help="when orca.yaml is not committed, leave the drafted setup script as orca.yaml in the repo (uncommitted) "
-                         "instead of .cotal/orca.yaml.proposed; never commits by itself")
+                    help=rare("when orca.yaml is not committed, leave the drafted setup script as orca.yaml in the repo (uncommitted) "
+                              "instead of .cotal/orca.yaml.proposed; never commits by itself"))
     ap.add_argument("--reviewer",
-                    help="default harness/model of the reviewer persona (default claude/opus); leads pick one per lane "
-                         "from the tiers")
-    ap.add_argument("--permission-mode", help="Claude permission mode (default auto); native-orca also takes "
-                                              "acceptEdits, plan and dontAsk for Claude roles (plan leaves an "
-                                              "unattended coordinator unable to act)")
+                    help=rare("default harness/model of the reviewer persona (default claude/opus); leads pick one per lane "
+                              "from the tiers"))
+    ap.add_argument("--permission-mode", help=rare("Claude permission mode (default auto); native-orca also takes "
+                                                   "acceptEdits, plan and dontAsk for Claude roles (plan leaves an "
+                                                   "unattended coordinator unable to act)"))
     ap.add_argument("--port", type=int, help=rare("Orca + Cotal only: the broker's port"))
-    ap.add_argument("--tiers", help="a full tier table to use as it is")
+    ap.add_argument("--tiers", help=rare("a full tier table to use as it is"))
     ap.add_argument("--suggest-tiers", metavar="PROVIDER",
                     help=rare("suggest the project's tier table from a gateway's model list, rows opencode/PROVIDER/<alias> "
                               "(PROVIDER: the gateway's provider id in OpenCode's config); writes it only on the owner's yes"))
@@ -5661,16 +5660,15 @@ def main(argv=None) -> int:
                     help=rare("with --suggest-tiers: the environment variable that holds the gateway key (default: the "
                               "{env:NAME} OpenCode's config names); the key itself is never an argument"))
     ap.add_argument("--beads-repo", metavar="OWNER/NAME",
-                    help="the private GitHub repo that holds this project's beads (default: the project's origin owner "
-                         "and `<repo name>-beads`). Kept in the settings store")
+                    help=rare("the private GitHub repo that holds this project's beads (default: the project's origin owner "
+                              "and `<repo name>-beads`). Kept in the settings store"))
     ap.add_argument("--no-start", action="store_true", help="set the project up and start no coordinator")
     ap.add_argument("--with", action="append", default=[], dest="with_repos", metavar="DIR|GIT-URL",
-                    help="attach a second repo to the project (repeatable): lanes from this project's coordinator, no "
-                         "space, manager or coordinator of its own. Kept in the settings store; later runs cover it")
+                    help=rare("attach a second repo to the project (repeatable): lanes from this project's coordinator, no "
+                              "space, manager or coordinator of its own. Kept in the settings store; later runs cover it"))
     ap.add_argument("--private", action="append", default=[], metavar="GLOB",
-                    help="a tracked file or folder the onboarding agents must not read, relative to the repo root "
-                         "(repeatable, e.g. 'shot*.png' or 'private/**'; applies to every repo of the project, attached ones too); git-ignored paths are always denied. Kept in "
-                         "the settings store: a later run adds to the list, it never drops one")
+                    help="a tracked file or folder agents must never read: a glob from the repo root, repeatable "
+                         "(git-ignored files are always denied); kept, a later run adds and never drops one")
     ap.add_argument("--adapter", default="claude/sonnet",
                     help=rare("harness/model of the agent that adapts the project's files"))
     ap.add_argument("--adapt-reviewer", default="claude/opus",
@@ -5678,15 +5676,14 @@ def main(argv=None) -> int:
     again = ap.add_mutually_exclusive_group()
     again.add_argument("--readapt", action="store_true", help=rare("adapt the project again although it was done before"))
     again.add_argument("--refresh", action="store_true",
-                       help="onboarded project: re-render the personas in .cotal/, reinstall the skill, say which "
-                            "running agents need a restart; keeps the project's tier table, starts and commits nothing")
+                       help="a project set up before: render its personas and skills again after a lane-control "
+                            "update; keeps its tier table, starts and commits nothing")
     again.add_argument("--show", action="store_true",
                        help="print the project's settings store (settings.json, lanes.tsv) and stop; "
                             "writes nothing")
-    again.add_argument("--skip-adapt", action="store_true", help="only the Orca setup: no adapting agent, no commit")
+    again.add_argument("--skip-adapt", action="store_true", help=rare("only the Orca setup: no adapting agent, no commit"))
     ap.add_argument("--advanced", action="store_true",
-                    help="with --help: also the rare options (a box, its pairing, tunnel and Orca server; a model "
-                         "gateway; Orca + Cotal; the adapting agents; retired flags)")
+                    help="with --help: every option")
     if argv[:1] == ["--box-pairing"]:  # on a box, from this machine's host run (direction 2)
         return box_pairing(argv[1:])
     a = ap.parse_args(argv)

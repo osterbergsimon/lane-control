@@ -2088,10 +2088,10 @@ class OnboardDefaultsTests(Case):
             "--orca-bundle", "--orca-version", "--tunnel-auth-sock", "--tunnel-ssh", "--tunnel-no-enable",
             "--tunnel-remote-port", "--orca-port", "--orchestrator", "--port", "--suggest-tiers", "--gateway",
             "--gateway-key-env", "--adapter", "--adapt-reviewer", "--readapt", "--design-lead", "--no-design-lead",
-            "--no-model-check", "--dest")
-    COMMON = ("--name", "--coordinator", "--reviewer", "--permission-mode", "--tiers", "--private", "--beads-repo",
-              "--no-start", "--trust-folder", "--with", "--check", "--refresh", "--show", "--skip-adapt",
-              "--write-orca-yaml", "--advanced")
+            "--no-model-check", "--dest", "--reviewer", "--permission-mode", "--tiers", "--beads-repo", "--with",
+            "--skip-adapt", "--write-orca-yaml")
+    COMMON = ("--name", "--coordinator", "--private", "--no-start", "--trust-folder", "--check", "--refresh", "--show",
+              "--advanced")  # about eight (EASE-1)
 
     def help(self, *extra):
         r = subprocess.run([sys.executable, str(SETUP), "--help", *extra], env=self.e.env, capture_output=True,

@@ -9,7 +9,9 @@
   lane-control install [--version <sha|tag|branch>] [--from <checkout>]
         lay the whole tree of that commit (default: the checkout's HEAD) at
         ${XDG_DATA_HOME:-~/.local/share}/lane-control/<sha>/, switch `current` to it by rename and link the lane tools
-        (and lane-control itself) into ~/.agents/bin. Prints "installed <sha>" or "exists <sha>". Old trees are kept:
+        (and lane-control itself) into ~/.agents/bin, and lane-control into ~/.local/bin (never over a file there that
+        is not a link; when that folder is not on PATH it prints the one line for fish or bash). Prints "installed
+        <sha>" or "exists <sha>". Old trees are kept:
         running lanes may use them. No network: the commit must be in the checkout (git fetch there first).
         The checkout is --from, else the one this script is in, else the one the last install came from.
   lane-control status
@@ -100,6 +102,10 @@ def cmd_install(a) -> int:
     links = I.link_tools(I.data_root() / "current")
     changed = [n for n, s in links.items() if s != "exists"]
     print(f"links: {'updated ' + ', '.join(changed) if changed else 'exist'} in {I.bin_dir()}")
+    path, state, line = I.on_path(I.data_root() / "current")
+    print(f"{path}: {state}")
+    if line:
+        print(line)
     print("next: project-setup --refresh <project> for each project set up on this machine")
     return 0
 
