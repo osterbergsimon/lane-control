@@ -47,6 +47,11 @@ MASKS = {
 }
 MASKS["opencode2"] = MASKS["opencode"]
 
+# Config in a worktree that an agent started there obeys, never committed in the projects here and so never reviewed:
+# Claude's local settings (their hooks run), OpenCode's project config and plugins (SRT-2 r2 M2). A project's tracked
+# .claude/settings.json and skills stay writable: they reach the owner through a reviewed PR.
+WORKTREE_CONFIG = (".claude/settings.local.json", "opencode.json", "opencode.jsonc", ".opencode")
+
 # Each agent's own config and data: readable always; writable for that agent only, minus what its next unsandboxed
 # start would run or obey (settings, hooks, commands, agents, skills, plugins, instructions).
 AGENTS = {
@@ -54,10 +59,12 @@ AGENTS = {
     # says "Not logged in"): readable to Claude's process and so to its Bash; its Read and Edit tools are denied it.
     "claude": {"needs": ("~/.claude/.credentials.json",),
                "read": ("~/.claude", "~/.claude.json"),
-               "write": ("~/.claude", "~/.claude.json"),
-               "deny_write": tuple(f"~/.claude/{n}" for n in (
+               # ~/.claude.json holds the user's MCP servers and settings an unsandboxed session would obey: read only
+               # (SRT-2 r2 M2; probed: Claude works without writing it, a planted server never reaches it)
+               "write": ("~/.claude",),
+               "deny_write": ("~/.claude.json", *(f"~/.claude/{n}" for n in (
                    "settings.json", "settings.local.json", "CLAUDE.md", "hooks", "commands", "agents", "skills",
-                   "plugins", "output-styles", "keybindings.json"))},
+                   "plugins", "output-styles", "keybindings.json")))},
     # OpenCode keeps every provider's key or login in auth.json (`opencode auth list`) and refreshes an OAuth login
     # there: readable and writable to its process, its read and edit tools denied it (OPENCODE_CONFIG_CONTENT, probed).
     "opencode": {"read": ("~/.config/opencode", "~/.local/share/opencode", "~/.local/state/opencode"),
@@ -326,7 +333,10 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
         allowed.append(f"127.0.0.1:{ctx['hook_port']}")
     denied = list(dict.fromkeys([*deny["domains"], *lits]))
     allowed = [d for d in dict.fromkeys(allowed) if d not in denied]
-    srt = S.settings(allow_write=writes, deny_write=list(dict.fromkeys(deny_write)), deny_read=deny_read,
+    # config in the worktree that no review sees (srt itself denies .mcp.json and .claude/commands|agents): literal
+    # entries, so what is not there yet is denied too
+    deny_write = [*dict.fromkeys(deny_write), *({"path": f"{wt}/{n}", "literal": True} for n in WORKTREE_CONFIG)]
+    srt = S.settings(allow_write=writes, deny_write=deny_write, deny_read=deny_read,
                      allow_read=reads, allowed=allowed, denied=denied, deniedResolvedAddresses=ranges)
     mask_note = ""
     if policy.get("mask_logins") is True and agent in MASKS:

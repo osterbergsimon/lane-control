@@ -42,7 +42,12 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
   `UV_PYTHON_INSTALL_DIR`, `CARGO_HOME`, and `TMPDIR` under it), the agent's own data (OpenCode: its data and state
   dirs; `~/.config/opencode` stays read-only, as Claude's settings do), and nothing on your PATH. `~/.claude` is
   writable for Claude, but its `settings*.json`, `CLAUDE.md`, `hooks`, `commands`, `agents`, `skills`, `plugins`,
-  `output-styles` and `keybindings.json` are not.
+  `output-styles` and `keybindings.json` are not, and `~/.claude.json` (your MCP servers and settings) is read-only:
+  probed, Claude works without writing it, and `claude mcp add --scope user` or a direct edit inside never reaches
+  your file (SRT-2 r2 M2). In the worktree, config no review sees is write-denied for every agent:
+  `.claude/settings.local.json`, `opencode.json`, `opencode.jsonc` and `.opencode/` (srt itself denies `.mcp.json`
+  and `.claude/commands` and `agents`); a project's tracked `.claude/settings.json` and skills stay writable, since
+  they reach you through a reviewed PR.
 - **Network**: the allowed domains only (the engine APIs, GitHub, the package registries); denied domains and IPs beat
   them; private ranges are denied by resolved address. Whole-process srt also holds WebFetch and MCP servers (e3a,
   e3b). **WebSearch** runs on Anthropic's side, where no sandbox reaches: when the policy denies any domain, lane-srt
@@ -84,7 +89,8 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
 credential mask for each agent's login file: Claude's `~/.claude/.credentials.json`, OpenCode's
 `~/.local/share/opencode/auth.json`. Inside, every value in it whose field name ends in token, key, secret
 or password (and OpenCode's `access` and `refresh`) is a sentinel (`fake_value_...`): the login, and the MCP servers'
-keys and passwords Claude keeps there too, so an MCP server that needs one of those fails inside; srt's proxy terminates TLS for the API hosts alone
+keys and passwords Claude keeps there too, so an MCP server that needs one of those fails inside; srt's proxy
+terminates TLS for the API hosts alone
 (`api.anthropic.com`; `opencode.ai`, `*.opencode.ai`, `api.openai.com`, `chatgpt.com`) and puts the real token back
 there, over a verified connection to the real host. Every other allowed host stays a plain tunnel. A host you deny
 drops out. Probed: Claude and OpenCode 2 sign in and work, and their own shells see sentinels only.
@@ -128,8 +134,9 @@ sandbox cannot read goes out. `--to`, `--file`, `--payload` and the remote flags
 
 ## What it does not cover yet
 
-- `~/.claude.json` must be writable for Claude, and it holds user-scope MCP servers: a sandboxed Claude could add
-  one that your next unsandboxed session starts. With every Claude start under lane-srt that session is sandboxed too.
+- `~/.claude.json` is read-only inside, so what Claude keeps there (a project's trust answer, onboarding and tips
+  state, start counts) is not saved by a sandboxed session: an interactive session in a new worktree asks its trust
+  question again (Orca's lanes skip it).
 - The owner's own Claude hooks run inside with the agent (a hook that needs a socket or a denied dir fails there).
 - `lane-heavy` inside has no systemd scope (no D-Bus) and its slot dir is the sandbox's own: no machine-wide slot.
 - `orca orchestration check` and `ask` inside (a lane cannot read its mail or ask): SRT-6.
@@ -157,6 +164,8 @@ bwrap from the nix store on a scratch PATH (it is not on this machine's PATH yet
 | Permission second layer (no srt) | WebFetch(domain:) deny | read deny on a named file, webfetch deny on example.com: both `Permission denied`; a control file and github.com work |
 | `orca orchestration send --from <other>` inside | (live test, stub agent) | outbox, then the relay sends with `--from` = the outbox's terminal |
 | Its credentials file from its own shell | readable | readable |
+| Plant config: user MCP server (`claude mcp add --scope user`, a JSON edit of `~/.claude.json`), worktree `.claude/settings.local.json` | all refused; your `~/.claude.json` unchanged (same hash, no planted name) | - |
+| Plant config: `~/.config/opencode/plugins/x.js`, `opencode.jsonc`, worktree `opencode.json`, `.opencode/plugins/` | - | all refused; nothing outside names the probe |
 | ... with `sandbox mask on` | 5 sentinels (the login, MCP servers' keys and a password), no token; signs in and works, git to github.com too | 4 sentinels, no token (`accountId` left: not a secret); signs in (OpenCode Go) and works |
 
 ## SRT-2: probes and readiness

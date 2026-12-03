@@ -67,7 +67,7 @@ class RenderTests(HomeCase):
                   "~/.config/orca/orca-runtime.json"):
             self.assertIn(d, fs["denyRead"])
         self.assertNotIn("~/.claude/.credentials.json", fs["denyRead"])  # Claude cannot log in without it (probed)
-        for w in ("~/.claude", "~/.claude.json", "~/.cache/lane-agents", str(self.home / "code/proj"),
+        for w in ("~/.claude", "~/.cache/lane-agents", str(self.home / "code/proj"),
                   str(self.home / "code/beads")):
             self.assertIn(w, fs["allowWrite"])
         for d in ("~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/hooks", "~/.claude/commands",
@@ -75,6 +75,11 @@ class RenderTests(HomeCase):
                   f"{self.home}/code/proj/.git/hooks", f"{self.home}/code/proj/.git/config",
                   f"{self.home}/code/beads/.git/hooks", f"{self.home}/code/beads/.git/config"):  # review m3
             self.assertIn(d, fs["denyWrite"])
+        # review r2 M2: the user's MCP servers and the worktree's unreviewed local settings are not the agent's to plant
+        self.assertIn("~/.claude.json", fs["denyWrite"])
+        self.assertNotIn("~/.claude.json", fs["allowWrite"])
+        for n in (".claude/settings.local.json", "opencode.json", "opencode.jsonc", ".opencode"):
+            self.assertIn({"path": f"{self.home}/code/proj/{n}", "literal": True}, fs["denyWrite"])
         for rd in ("~/.config/opencode", "~/.local/share/opencode", "~/.agents/bin", "~/.local/bin"):
             self.assertIn(rd, fs["allowRead"])
         self.assertIn("127.0.0.1:4711", net["allowedDomains"])
