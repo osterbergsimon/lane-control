@@ -845,11 +845,6 @@ class ContentTests(unittest.TestCase):
     def test_the_brief_sends_heavy_work_through_the_gate(self):
         self.assertIn("lane-heavy COMMAND", (ROOT / "orchestrators" / "orca-cotal" / "templates" / "lane-brief.md").read_text())
 
-    def test_the_rove_brief_sends_heavy_work_through_the_gate(self):
-        text = (ROOT / "orchestrators" / "rove" / "templates" / "worker-brief.md").read_text()
-        self.assertIn("~/.agents/bin/lane-heavy COMMAND", text)
-        self.assertNotIn("one at a time", text)
-
     def test_the_header_states_what_a_killed_gate_leaves_behind(self):
         header = HEAVY.read_text().split("\nset -u")[0]
         self.assertIn("--pdeathsig", header)
@@ -862,8 +857,8 @@ class ContentTests(unittest.TestCase):
 
     def test_config_comments_sit_on_their_own_settings(self):
         lines = (ROOT / "core" / "config.example.sh").read_text().splitlines()
-        self.assertTrue(any(l.startswith("NIGHT_MEM_MIN_GB=8") and "available memory" in l for l in lines))
-        self.assertFalse(any(l.startswith("WINDOW_STOP_PCT") and "available memory" in l for l in lines))
+        self.assertTrue(any(l.startswith("MEM_LOW_GB=4") and "2 polls in a row" in l for l in lines))
+        self.assertFalse(any(l.startswith("WINDOW_STOP_PCT") and "2 polls in a row" in l for l in lines))
 
 
 if __name__ == "__main__":

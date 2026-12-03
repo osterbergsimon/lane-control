@@ -9,13 +9,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 # Every file under scripts/ before the orchestrator split: machines, units and docs still call them by these paths.
-OLD_SCRIPT_PATHS = ("cotal-agent", "docs-review-launch.sh", "lane-heavy", "lane-limits.sh", "lane-room", "lane-tier",
-                    "lib.sh", "machine-coordinator-setup", "machine-night-watch.sh", "orca-cotal-task",
+OLD_SCRIPT_PATHS = ("lane-heavy", "lane-limits.sh", "lane-room", "lane-tier", "lib.sh", "machine-coordinator-setup",
                     "orca-host-install", "park-check.sh", "project-pause", "project-setup", "stale-claims.sh",
-                    "window-guard-install", "window-guard.sh", "wsp-owner-code.mjs")
+                    "window-guard-install", "window-guard.sh")
 # Root files a live machine reads by path (core/README.md, "Paths kept for live machines").
 OLD_DOC_PATHS = ("roles.md", "model-routing.md", "reliability.md", "lane-ledger.tsv")
-SOURCED_ONLY = ("lane-limits.sh", "lib.sh", "window-guard.sh", "wsp-owner-code.mjs")  # read, not run (as on main)
+SOURCED_ONLY = ("lane-limits.sh", "lib.sh", "window-guard.sh")  # read, not run (as on main)
 
 
 def load_lcroot():

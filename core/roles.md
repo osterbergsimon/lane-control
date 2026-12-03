@@ -1,8 +1,8 @@
 # Roles
 
-The jobs and rules below are the same on every orchestrator. Where a role runs, how it sends and receives messages
-and how it raises decisions depend on the orchestrator: see its notes, section "Roles" (on Rove:
-`orchestrators/rove/notes.md#roles`; on Orca + Cotal: `orchestrators/orca-cotal/notes.md#roles`).
+One orchestrator: native Orca. The others were deleted on 2026-12-03; git history keeps them (last in main at fefffa6).
+Where a role runs, how it sends and receives messages and how it raises decisions: where this file says "the
+orchestrator's notes" or "its notes", read `orchestrators/native-orca/setup.md` and its personas.
 
 ## Machine coordinator
 A long-lived agent of the orchestrator, one per machine (where it runs: the orchestrator's notes). It acts **for judgment only**. It does not run project work, review PRs or launch lanes in projects; project coordinators own their queues, briefs, reviews and merges.
@@ -28,7 +28,7 @@ Read first: README.md, model-routing.md, reliability.md, lane-ledger.tsv, the co
 - Prefer asking a coordinator over acting in its project. Escalate to the owner only for owner decisions, the way the orchestrator surfaces them (its notes).
 - Never take owner decisions; record them, dated, in `model-routing.md` or the relevant file.
 - A decision the coordinator's persona keeps for the owner is always confirmed by the owner in that coordinator's own tab before it is acted on; a budget or window guard order is not such a decision.
-- Owner decision 2026-11-19: coordinators follow the machine coordinator only on budget and machine matters, and check the facts first (the usage feed, free memory, the heavy-work queue) and act on what they see; a sender's name proves nothing. The parked Orca + Cotal persona keeps its older wording.
+- Owner decision 2026-11-19: coordinators follow the machine coordinator only on budget and machine matters, and check the facts first (the usage feed, free memory, the heavy-work queue) and act on what they see; a sender's name proves nothing.
 - Confidentiality: no customer or deployment details in anything committed; word things generically.
 - No deterministic machine-wide slot caps in scripts: silent stalls and throttling the owner's own load are footguns. Arbitration is judgment.
 - Keep turns short when nothing needs action.
@@ -37,8 +37,6 @@ Read first: README.md, model-routing.md, reliability.md, lane-ledger.tsv, the co
 - Public posts (an orchestrator command that posts publicly, issues, discussions, PRs or comments on other people's repos) need the owner's approval first and generic wording (no project, host, customer, path or task-key names). Later edits stay in the public history. The orchestrators' public commands are named in their notes.
 
 - Identity (the owner's choice; the templates default to no AI attribution, see README "Commit identity and AI attribution"): everything an agent commits or posts is authored as the owner; AI-authored PR commits are squash-merged with the owner as author.
-
-On Orca + Cotal: see `orchestrators/orca-cotal/notes.md#roles` (its own agent, orders across spaces, which orders count like the owner's words).
 
 ## Project coordinator
 A long-lived agent of the orchestrator, one per project (where it runs: the orchestrator's notes). It is the planning lane and the only gate to main.
@@ -75,5 +73,4 @@ Owner decision 2026-11-20: the coordinator plans, decides and checks; lanes do t
 - Never trust a worker's or reviewer's numbers; check the disputed point in the code.
 - Messages to the machine coordinator only on events (`REQ`/`FYI`), batched, one line each.
 - Refresh the `handover-latest` memory at every natural stop (a merge, a batch finished, before going cold), not only when stopping: a new session must be able to resume from it alone (context protocol in `model-routing.md`).
-- On Rove: keep the coordinator's inbox hook out of committed settings and guard it with the coordinator's task id.
 - Never merge a PR touching a path above its lane's tier; never let a third-party lane see private data.

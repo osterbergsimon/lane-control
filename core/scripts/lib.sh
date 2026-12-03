@@ -13,7 +13,6 @@ CONF="${PLAYBOOK_CONFIG:-$HOME/.config/rove/playbook.conf.sh}"
 declare -A COORD_CEILING_ADD=( )   # default: no per-project raise (config may override)
 declare -A COORD_REPO=( )
 declare -A COORD_SPACE=( )         # project -> Cotal space of its coordinator: the window guard's only target list
-declare -A COORD_SLOTS=( )         # parallel working lanes a project should keep busy (default 1)
 [ -r "$CONF" ] || { echo "no config: $CONF (copy config.example.sh)" >&2; exit 2; }
 # shellcheck disable=SC1090
 . "$CONF"
