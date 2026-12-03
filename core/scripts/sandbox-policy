@@ -9,6 +9,8 @@
   lane-control sandbox off [--project p]         the owner's opt-out: agents run unsandboxed (a person only)
   lane-control sandbox on [--project p]          undo off
   lane-control sandbox show [--project p] [--json]   the policy in force and where it lives
+  lane-control sandbox mask on|off               agents' login files hold srt's sentinels; the proxy puts the token
+                                                 back for the API hosts only (off: a person only)
 
 The policy is one file, ~/.config/lane-control/sandbox-policy.json, written from the repo's defaults on the first
 change; no sandbox can write it. In a layer the last word wins; deny beats allow across the machine and project
@@ -65,6 +67,24 @@ def cmd_onoff(a) -> int:
     return 0
 
 
+def cmd_mask(a) -> int:
+    if a.state == "off" and not person():
+        print("sandbox: refused: `sandbox mask off` is the owner's, typed in a terminal", file=sys.stderr)
+        return 2
+    P.render_file()
+    pol = P.load()
+    pol["mask_logins"] = a.state == "on"
+    P.save(pol)
+    if a.state == "on":
+        say("sandbox: logins masked from the next agent start: inside, Claude's credentials file and OpenCode's "
+            "auth.json hold srt's sentinels, and srt's proxy puts the real token back for the API hosts only. A token "
+            "that expires cannot be refreshed inside: an OAuth login then needs a start outside (docs/sandbox.md, "
+            "'Masked logins')")
+    else:
+        say("sandbox: logins readable again to each agent's own shell from its next start")
+    return 0
+
+
 def cmd_blocked(a) -> int:
     pol = P.load()
     vs = P.read_violations(a.project)
@@ -86,7 +106,7 @@ def cmd_show(a) -> int:
     if a.json:
         print(json.dumps({"file": str(path), "exists": path.exists(), "sandbox": st, "off_by": who,
                           "allow": eff["allow"], "deny": eff["deny"], "always_denied": list(P.ALWAYS_DENIED),
-                          "gh_dir": pol.get("gh_dir")}, indent=2))
+                          "gh_dir": pol.get("gh_dir"), "mask_logins": pol.get("mask_logins") is True}, indent=2))
         return 0
     say(f"sandbox: {st}" + (f" (off: {who})" if who else ""))
     say(f"policy: {P.tilde(str(path))}" + ("" if path.exists() else " (not written yet: the repo's defaults)"))
@@ -98,6 +118,8 @@ def cmd_show(a) -> int:
             if v:
                 say(f"{side} {k}: {', '.join(v)}")
     say(f"always denied: {', '.join(P.ALWAYS_DENIED)}")
+    say("logins: " + ("masked (`sandbox mask off` undoes it)" if pol.get("mask_logins") is True else
+                      "readable to the agent's own shell (`sandbox mask on` masks them)"))
     gh = pol.get("gh_dir")
     say(f"gh dir: {gh} ({'there' if gh and os.path.isdir(P.expand(gh)) else 'missing: gh inside is not logged in'})")
     return 0
@@ -114,6 +136,7 @@ def main(argv=None) -> int:
         p.add_argument("--project")
     for verb in ("off", "on", "blocked"):
         sub.add_parser(verb).add_argument("--project")
+    sub.add_parser("mask").add_argument("state", choices=("on", "off"))
     p = sub.add_parser("show")
     p.add_argument("--project")
     p.add_argument("--json", action="store_true")
@@ -123,6 +146,7 @@ def main(argv=None) -> int:
         return 2
     try:
         return {"allow": cmd_change, "deny": cmd_change, "off": cmd_onoff, "on": cmd_onoff, "blocked": cmd_blocked,
+                "mask": cmd_mask,
                 "show": cmd_show}[a.verb](a)
     except P.PolicyError as e:
         print(f"sandbox: {e}", file=sys.stderr)

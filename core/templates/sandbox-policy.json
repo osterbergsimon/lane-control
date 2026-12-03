@@ -1,6 +1,7 @@
 {
-  "about": "lane-control's sandbox policy (SRT-3): every agent runs under srt with this. Deny beats allow everywhere. Change it with lane-control sandbox allow|deny|off|on, read it with lane-control sandbox show. No agent can write this file.",
+  "about": "lane-control's sandbox policy (SRT-3): every agent runs under srt with this. Deny beats allow everywhere. Change it with lane-control sandbox allow|deny|off|on|mask, read it with lane-control sandbox show. No agent can write this file.",
   "sandbox": "on",
+  "mask_logins": false,
   "allow": {
     "domains": [
       "api.anthropic.com", "claude.ai", "platform.claude.com", "console.anthropic.com", "statsig.anthropic.com",

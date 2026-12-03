@@ -33,6 +33,20 @@ CACHE_ROOT = "~/.cache/lane-agents"  # the agents' cache root (D7): never the re
 CACHE_ENV = {"XDG_CACHE_HOME": "", "npm_config_cache": "npm", "UV_CACHE_DIR": "uv", "CARGO_HOME": "cargo",
              "UV_TOOL_DIR": "uv-tools", "UV_PYTHON_INSTALL_DIR": "uv-python"}  # uvx MCP servers (probed: OpenCode)
 
+# Masked logins (policy "mask_logins": true; docs/sandbox.md 'Masked logins'): inside, the agent's login file holds
+# srt's sentinels in place of its tokens and srt's proxy puts the real ones back for the hosts named here, over a
+# verified TLS connection. Never a host where a token is refreshed (platform.claude.com, auth.openai.com): a refresh
+# from inside carries a sentinel and is refused, so the owner's own login is never rotated away under a copy.
+# Every value whose field name ends in token, key, secret or password, and OpenCode's access and refresh: the login
+# and what else the file keeps (probed: Claude's holds MCP servers' api keys and a password too).
+SECRET_FIELDS = r'"(?:[A-Za-z_]*(?:[Tt]oken|[Kk]ey|[Ss]ecret|[Pp]assword)|access|refresh)"\s*:\s*"([^"]+)"'
+MASKS = {
+    "claude": (("~/.claude/.credentials.json", SECRET_FIELDS, ("api.anthropic.com",)),),
+    "opencode": (("~/.local/share/opencode/auth.json", SECRET_FIELDS,
+                  ("opencode.ai", "*.opencode.ai", "api.openai.com", "chatgpt.com")),),
+}
+MASKS["opencode2"] = MASKS["opencode"]
+
 # Each agent's own config and data: readable always; writable for that agent only, minus what its next unsandboxed
 # start would run or obey (settings, hooks, commands, agents, skills, plugins, instructions).
 AGENTS = {
@@ -314,13 +328,28 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
     allowed = [d for d in dict.fromkeys(allowed) if d not in denied]
     srt = S.settings(allow_write=writes, deny_write=list(dict.fromkeys(deny_write)), deny_read=deny_read,
                      allow_read=reads, allowed=allowed, denied=denied, deniedResolvedAddresses=ranges)
+    mask_note = ""
+    if policy.get("mask_logins") is True and agent in MASKS:
+        files, inject = [], []
+        for path, rx, hosts in MASKS[agent]:
+            to = [h for h in hosts if h in allowed]  # srt injects only into allowed hosts; a denied one drops out
+            if to:
+                files.append({"path": expand(path), "mode": "mask", "extract": rx, "onExtractNoMatch": "deny",
+                              "maskDuplicates": True, "injectHosts": to})
+                inject += to
+        if files:
+            srt["credentials"] = {"files": files}
+            # TLS is terminated for the inject hosts alone: every other allowed host stays a plain tunnel
+            srt["network"]["tlsTerminate"] = {"excludeDomains": [d for d in allowed if d not in inject]}
+            mask_note = (f"logins masked: the agent sees sentinels; the real token goes to {', '.join(inject)} only (a "
+                         "token that expires is not refreshed inside)")
     if ctx.get("bwrap"):
         srt["bwrapPath"] = ctx["bwrap"]
     env = {k: expand(cache) + (f"/{v}" if v else "") for k, v in CACHE_ENV.items()}
     env["TMPDIR"] = expand(ctx["tmpdir"])
     if gh_ok:
         env["GH_CONFIG_DIR"] = expand(gh)
-    notes = []
+    notes = [mask_note] if mask_note else []
     claude = None
     if agent == "claude":
         env["DISABLE_AUTOUPDATER"] = "1"

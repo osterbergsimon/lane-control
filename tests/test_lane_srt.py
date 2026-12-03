@@ -6,6 +6,7 @@ agent and is skipped where bwrap, socat, rg, node, npm (or LANE_SRT) or curl are
 that is not on PATH, as on NixOS without the package)."""
 import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
 import json
+import re
 import os
 import pty
 import shutil
@@ -98,6 +99,35 @@ class RenderTests(HomeCase):
         self.assertEqual(r["env"]["OPENCODE_DISABLE_AUTOUPDATE"], "1")
         self.assertIn(f"{self.home}/.cache/lane-agents/uv-tools", r["env"]["UV_TOOL_DIR"])
         self.assertIsNone(P.render(P.defaults(), "claude", self.ctx())["opencode"])
+
+    def test_logins_are_masked_only_when_the_owner_turns_it_on(self):
+        # SRT-2 r1's lead, probed (docs/sandbox.md 'Masked logins'): inside, the login file holds srt's sentinels and
+        # the proxy puts the real token back for the API hosts only, never where a token refreshes.
+        r = P.render(P.defaults(), "claude", self.ctx())
+        self.assertNotIn("credentials", r["srt"])
+        self.assertNotIn("tlsTerminate", r["srt"]["network"])
+        pol = P.defaults()
+        pol["mask_logins"] = True
+        r = P.render(pol, "claude", self.ctx())
+        (f,) = r["srt"]["credentials"]["files"]
+        self.assertEqual((f["path"], f["mode"], f["onExtractNoMatch"]),
+                         (f"{self.home}/.claude/.credentials.json", "mask", "deny"))
+        self.assertEqual(f["injectHosts"], ["api.anthropic.com"])
+        sample = ('{"claudeAiOauth":{"accessToken":"A1","refreshToken":"R1","expiresAt":5},"mcpOAuth":{"s":{"api_key":'
+                  '"K1","unraid_api_key":"K2","password":"P1","clientSecret":"S1","clientId":"c","serverUrl":"u"}},'
+                  '"x":{"key":"K3","access":"A2","refresh":"R2","accountId":"id"}}')
+        self.assertEqual(sorted(re.findall(f["extract"], sample)), ["A1", "A2", "K1", "K2", "K3", "P1", "R1", "R2", "S1"])
+        excl = r["srt"]["network"]["tlsTerminate"]["excludeDomains"]
+        self.assertIn("github.com", excl)  # only the API hosts are terminated: everything else stays a plain tunnel
+        self.assertNotIn("api.anthropic.com", excl)
+        self.assertTrue(any("masked" in n for n in r["notes"]))
+        P.change(pol, "deny", "api.openai.com", None, False)
+        r = P.render(pol, "opencode2", self.ctx())
+        (f,) = r["srt"]["credentials"]["files"]
+        self.assertEqual(f["path"], f"{self.home}/.local/share/opencode/auth.json")
+        self.assertEqual(f["injectHosts"], ["opencode.ai", "*.opencode.ai", "chatgpt.com"])  # a denied host drops out
+        for refresh in ("platform.claude.com", "auth.openai.com"):
+            self.assertNotIn(refresh, f["injectHosts"])
 
     def test_opencode_never_reads_claudes_credentials_nor_writes_claudes_dir(self):
         r = P.render(P.defaults(), "opencode2", self.ctx())
@@ -259,6 +289,21 @@ class PolicyCliTests(HomeCase):
         self.assertTrue(any(l.startswith("# bad.example.net: blocked by your deny list") for l in out))
         self.assertIn("lane-control sandbox allow ~/data --write --project proj", out)
         self.assertIn("# ~/.ssh/id_x: never allowed", out)
+
+    def test_mask_on_is_anyones_and_off_a_persons_only(self):
+        r = self.run_("mask", "on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("cannot be refreshed inside", r.stdout)
+        self.assertIs(json.loads(P.policy_path().read_text())["mask_logins"], True)
+        self.assertIn("logins: masked", self.run_("show").stdout)
+        self.assertIs(json.loads(self.run_("show", "--json").stdout)["mask_logins"], True)
+        r = self.run_("mask", "off")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("owner's, typed in a terminal", r.stderr)
+        r = self.run_("mask", "off", tty=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIs(json.loads(P.policy_path().read_text())["mask_logins"], False)
+        self.assertIn("logins: readable to the agent's own shell", self.run_("show").stdout)
 
     def test_show_json(self):
         got = json.loads(self.run_("show", "--json").stdout)
