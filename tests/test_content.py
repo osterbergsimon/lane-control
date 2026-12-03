@@ -3707,11 +3707,8 @@ class OrcaPluginContentTests(unittest.TestCase):
         linked, _ = linked_files(ROOT, ROOT / "docs" / "README.md")
         self.assertIn("orchestrators/native-orca/plugin/README.md", linked)
 
-    def test_the_public_onboarding_prompt_names_the_repo_the_setup_docs_clone(self):
-        url = re.search(r"git clone (https://github\.com/\S+/lane-control) ",
-                        (ROOT / "orchestrators" / "orca-cotal" / "setup.md").read_text())
-        self.assertIsNotNone(url)
-        public = f"{url.group(1)}/blob/main/ONBOARDING.md"
+    def test_the_public_onboarding_prompt_is_the_same_in_the_code_and_the_readme(self):
+        public = "https://github.com/osterbergsimon/lane-control/blob/main/ONBOARDING.md"
         self.assertIn(f"PUBLIC_ONBOARDING = '{public}'", self.source("lanecontrol.ts"))
         self.assertIn("export const FALLBACK_PROMPT = `Read ${PUBLIC_ONBOARDING} and follow it.`", self.source("lanecontrol.ts"))
         self.assertIn(f"`Read {public} and follow it.`", flat(self.PLUGIN / "README.md"))
@@ -3766,7 +3763,7 @@ class OrcaPluginContentTests(unittest.TestCase):
     def test_the_words_it_reads_are_the_words_lane_control_says(self):
         code = self.source("lanecontrol.ts")
         pause = (ROOT / "core" / "scripts" / "project-pause").read_text()
-        setup = (ROOT / "orchestrators" / "orca-cotal" / "scripts" / "project-setup").read_text()
+        setup = (ROOT / "core" / "scripts" / "project-setup").read_text()
         not_set_up = re.search(r"NOT_SET_UP = /(.+)/\n", code).group(1)
         self.assertIn(not_set_up, setup)
         # the status line: its shape in project-pause, matched by the plugin's own expression for every state word
