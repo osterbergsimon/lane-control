@@ -1860,12 +1860,15 @@ class MachineSetupTests(MachineSetupBase):
         r = self.setup_machine("--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("sandbox (srt): ready (srt works here)", r.stdout)
-        self.assertEqual((self.tmp / "sandbox.log").read_text(), "check --install --json\n")
+        args = (self.tmp / "sandbox.log").read_text().split()
+        self.assertEqual(args[:4], ["check", "--install", "--json", "--log"])
+        self.assertTrue(args[4].endswith("/lane-control/srt-check.log"), args)  # one log, never a temp dir per run
+        self.assertTrue(Path(args[4]).is_relative_to(self.home), args)
 
     def test_sandbox_not_ready_names_each_thing_to_do_and_setup_still_succeeds(self):
         fix = ("add to your NixOS configuration: environment.systemPackages = with pkgs; [ bubblewrap ]; then sudo "
                "nixos-rebuild switch")
-        self.sandbox_probe({"ready": False, "steps": [
+        self.sandbox_probe({"ready": False, "log": "/tmp/lc-srt-check-x/probe.log", "steps": [
             {"step": "bwrap", "state": "missing", "detail": "not on PATH", "fix": fix},
             {"step": "socat", "state": "ok", "detail": "/usr/bin/socat", "fix": ""},
             {"step": "launch", "state": "skipped", "detail": "needs the steps above", "fix": ""}]})
@@ -1874,6 +1877,7 @@ class MachineSetupTests(MachineSetupBase):
         self.assertIn("sandbox (srt): not ready (bwrap missing; launch skipped: agents cannot run under srt until "
                       "this is ready; nothing was changed)", r.stdout)
         self.assertIn(f"sandbox (srt): todo {fix}", r.stdout)
+        self.assertIn("sandbox (srt): log /tmp/lc-srt-check-x/probe.log", r.stdout)  # n1: where to look
 
     def test_sandbox_policy_is_written_once_and_orcas_custom_command_is_the_owners_step(self):
         # SRT-3: the policy file from the repo's defaults; the custom command per agent printed, Orca never edited

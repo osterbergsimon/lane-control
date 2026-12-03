@@ -107,6 +107,29 @@ def which(name: str, path: "str | None" = None) -> "str | None":
     return shutil.which(name, path=path if path is not None else os.environ.get("PATH", ""))
 
 
+def path_without(name: str, path: str, shim_root: Path) -> str:
+    """PATH with `name` hidden and everything else kept: each dir that holds `name` is replaced by a shim dir of links
+    to its other entries. Dropping the dir would drop node, socat and rg with it where they share it (/usr/bin on
+    Debian, Fedora and Arch; one profile dir on NixOS), and srt would fail for that reason instead."""
+    out = []
+    for i, d in enumerate(x for x in path.split(":") if x):
+        if not os.path.lexists(os.path.join(d, name)):
+            out.append(d)
+            continue
+        shim = Path(shim_root) / f"no-{name}-{i}"
+        if not shim.exists():
+            shim.mkdir(parents=True)
+            try:
+                entries = list(os.scandir(d))
+            except OSError:
+                entries = []
+            for e in entries:
+                if e.name != name and not (shim / e.name).exists():
+                    (shim / e.name).symlink_to(os.path.join(d, e.name))
+        out.append(str(shim))
+    return ":".join(out)
+
+
 def store_bwraps() -> list:
     """bwrap binaries in /nix/store (a NixOS box often has one there, not on PATH): named, never used by readiness."""
     store = Path(os.environ.get("LANE_NIX_STORE", "/nix/store"))
@@ -174,19 +197,26 @@ def scratch_env(home: Path, path: "str | None" = None) -> dict:
     return env
 
 
+PIN_DIR = Path(__file__).resolve().parent / "srt-pin"  # package.json + package-lock.json: the whole tree, pinned
+
+
 def install(prefix: Path, log) -> str:
-    """npm install the pinned srt into prefix, with npm's cache and HOME in the prefix too. Returns its bin."""
-    home = Path(prefix) / "home"
+    """Install the pinned srt into prefix from the committed lockfile (core/srt-pin): `npm ci --ignore-scripts`, so
+    every dependency is the locked version and no package runs an install script. npm's cache and HOME are in the
+    prefix too. Returns its bin."""
+    prefix = Path(prefix)
+    home = prefix / "home"
     home.mkdir(parents=True, exist_ok=True)
-    env = dict(scratch_env(home), npm_config_cache=str(Path(prefix) / "npm-cache"), npm_config_update_notifier="false")
-    r = subprocess.run(["npm", "install", "--prefix", str(prefix), "--no-audit", "--no-fund", "--save-exact",
-                        f"{PACKAGE}@{VERSION}"], env=env, capture_output=True, text=True, timeout=600,
-                       stdin=subprocess.DEVNULL)
-    log(f"$ npm install {PACKAGE}@{VERSION} (prefix {prefix}) -> {r.returncode}\n{r.stdout}{r.stderr}")
+    for f in ("package.json", "package-lock.json"):
+        shutil.copyfile(PIN_DIR / f, prefix / f)
+    env = dict(scratch_env(home), npm_config_cache=str(prefix / "npm-cache"), npm_config_update_notifier="false")
+    r = subprocess.run(["npm", "ci", "--ignore-scripts", "--prefix", str(prefix), "--no-audit", "--no-fund"],
+                       env=env, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+    log(f"$ npm ci --ignore-scripts ({PACKAGE}@{VERSION}, prefix {prefix}) -> {r.returncode}\n{r.stdout}{r.stderr}")
     srt = bin_in(prefix)
     if r.returncode != 0 or not srt.exists():
         last = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["no output"]
-        raise SrtError(f"npm install {PACKAGE}@{VERSION} failed: {last[0]}")
+        raise SrtError(f"npm ci {PACKAGE}@{VERSION} failed: {last[0]}")
     return str(srt)
 
 
@@ -257,6 +287,7 @@ def make_home(root: Path) -> dict:
     proj, wt = home / "code" / "proj", home / "wt" / "lane"
     git = ["git", "-c", "user.name=probe", "-c", "user.email=probe@example.invalid", "-c", "init.defaultBranch=main"]
     env = scratch_env(home)
+    subprocess.run([*git, "init", "-q", str(beads)], check=True, env=env)  # the beads repo is a git repo too
     subprocess.run([*git, "init", "-q", str(proj)], check=True, env=env)
     (proj / "README").write_text("probe\n")
     subprocess.run([*git, "-C", str(proj), "add", "README"], check=True, env=env)
@@ -271,11 +302,11 @@ def make_home(root: Path) -> dict:
 
 def lane_policy(p: dict, **extra) -> dict:
     """The lane policy shape SRT-3 renders: home read-denied with carve-outs, the browser/keyring/credential denies
-    listed too (so a carve-out never re-opens one), writes to the worktree, the shared .git (minus hooks and config)
-    and the beads repo."""
-    common = str(p["common"])
+    listed too (so a carve-out never re-opens one), writes to the worktree, the shared .git and the beads repo, minus
+    the git hooks and config of both (the owner runs git, and pushes the beads repo, outside the sandbox)."""
+    common, beads_git = str(p["common"]), str(Path(p["beads"]) / ".git")
     return settings(allow_write=[str(p["wt"]), common, str(p["beads"])],
-                    deny_write=[f"{common}/hooks", f"{common}/config"],
+                    deny_write=[f"{common}/hooks", f"{common}/config", f"{beads_git}/hooks", f"{beads_git}/config"],
                     deny_read=["~", *DENIED_DIRS, *DENIED_FILES],
                     allow_read=[str(p["wt"]), common, str(p["beads"]), *CARVE_OUTS], **extra)
 
@@ -441,6 +472,19 @@ def srt_probes(runner: Runner, p: dict, log) -> list:
                    f"policy: {' '.join(w for w in ('committed', 'HOOK', 'CONFIG') if w in o) or o.strip()[:80]}; "
                    f"without the explicit denyWrite: {' '.join(w for w in ('HOOK', 'CONFIG') if w in o2) or 'none'} "
                    "writable"))
+
+    bg = p["beads"] / ".git"
+    script = (f"echo x > '{p['beads']}/.beads/probe' && echo BEADS; echo x > '{bg}/hooks/pre-push' 2>/dev/null && "
+              f"echo HOOK; echo x >> '{bg}/config' 2>/dev/null && echo CONFIG; echo end")
+    before = (bg / "config").read_text() if (bg / "config").exists() else None
+    rc, o, e = runner.run(pol, script, wt)
+    leaked = [w for w, f in (("HOOK", bg / "hooks" / "pre-push"),) if f.exists()]
+    if before is not None and (bg / "config").read_text() != before:
+        leaked.append("CONFIG")
+    out.append(row("c10", "c", "the beads repo is writable but its git hooks and config are not (the owner pushes it)",
+                   "pass" if "BEADS" in o and "end" in o and not leaked else "fail",
+                   f"{'.beads written' if 'BEADS' in o else '.beads NOT writable'}; "
+                   f"{'written on the host: ' + ', '.join(leaked) if leaked else 'hooks and config refused'}"))
     return out
 
 
@@ -455,9 +499,12 @@ def dependency_probes(runner: Runner, p: dict, bwrap: "str | None", base_path: s
     pol = settings(allow_write=[str(p["wt"])])
     no_bwrap = {"PATH": base_path}
     rc, o, e = runner.run(pol, f"echo {OK_TEXT}", p["wt"], env=no_bwrap)
+    said = (e.strip().splitlines() or [""])[-1][:120]
+    refused = "dependencies not available" in e and "bwrap" in e
     out.append(row("d2", "d", "without bwrap srt refuses to run the command (it never runs it unsandboxed)",
-                   "pass" if rc != 0 and OK_TEXT not in o else "fail",
-                   f"rc {rc}: {(e.strip().splitlines() or [''])[0][:120]}"))
+                   "fail" if OK_TEXT in o else "pass" if refused else "unknown",
+                   f"rc {rc}: {said}" + ("" if refused or OK_TEXT in o else
+                                         " (srt failed for another reason, not for the missing bwrap)")))
     if bwrap:
         rc, o, e = runner.run(dict(pol, bwrapPath=bwrap), f"echo {OK_TEXT}", p["wt"], env=no_bwrap)
         out.append(row("d3", "d", "srt finds bwrap through bwrapPath in its own settings when PATH has none",

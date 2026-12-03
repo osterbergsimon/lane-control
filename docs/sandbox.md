@@ -40,8 +40,9 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
   and `.git/config` denied), the agent cache root
   `~/.cache/lane-agents` (`XDG_CACHE_HOME`, `npm_config_cache`, `UV_CACHE_DIR`, `UV_TOOL_DIR`,
   `UV_PYTHON_INSTALL_DIR`, `CARGO_HOME`, and `TMPDIR` under it), the agent's own data (OpenCode: its data and state
-  dirs; `~/.config/opencode` stays read-only, as Claude's settings do), and nothing on your PATH. `~/.claude` is writable for Claude, but its `settings*.json`,
-  `CLAUDE.md`, `hooks`, `commands`, `agents`, `skills`, `plugins`, `output-styles` and `keybindings.json` are not.
+  dirs; `~/.config/opencode` stays read-only, as Claude's settings do), and nothing on your PATH. `~/.claude` is
+  writable for Claude, but its `settings*.json`, `CLAUDE.md`, `hooks`, `commands`, `agents`, `skills`, `plugins`,
+  `output-styles` and `keybindings.json` are not.
 - **Network**: the allowed domains only (the engine APIs, GitHub, the package registries); denied domains and IPs beat
   them; private ranges are denied by resolved address. Whole-process srt also holds WebFetch and MCP servers (e3a,
   e3b). **WebSearch** runs on Anthropic's side, where no sandbox reaches: when the policy denies any domain, lane-srt
@@ -49,16 +50,14 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
 - **Claude** starts with `--settings` that turn its own sandbox off (it cannot nest: e3c) and deny its Read and Edit
   tools `~/.claude/.credentials.json`. Claude itself needs that file: probed, with it denied Claude says
   `Not logged in`, and it rewrites the file when the token refreshes. So it stays readable to Claude's process and so to
-  its Bash; only the allowed domains can carry it out. Narrowings looked at (SRT-2 review M4):
-  - srt's `credentials.files` mask on this file (tools see a sentinel, the proxy puts the real token back for
-    Anthropic's hosts) is not safe: a token refresh inside would write the rotated tokens into the sandbox's copy
-    only, and the owner's own login would likely break. Not probed, since the probe risks that login.
+  its Bash; only the allowed domains can carry it out, unless the owner masks logins (next section but one).
+  Narrowings looked at (SRT-2 review M4, r1):
+  - srt's `credentials.files` mask: built, the owner's switch (`lane-control sandbox mask on`, "Masked logins").
   - `CLAUDE_CONFIG_DIR` with only the token, or `apiKeyHelper`: a copy of the login (never made by a script) or an
     API key, not the subscription login; no narrowing.
-  - The way that would work, not built: the owner makes a revocable `claude setup-token` token; lane-srt passes it
-    as `CLAUDE_CODE_OAUTH_TOKEN` with srt's `credentials.envVars` mask (`injectHosts`: Anthropic's API hosts), which
-    needs srt's experimental `tlsTerminate`; the credentials file is then denied to everything inside and the
-    owner's login is untouched. It needs that owner step and a probe first.
+  - Not built (lc-a0jb.16): a revocable `claude setup-token` token the owner makes, passed as a masked
+    `CLAUDE_CODE_OAUTH_TOKEN` (`credentials.envVars`), with the credentials file denied outright. It needs no refresh
+    inside, so it would not have the masked file's expiry limit.
   Claude's permission rules get `WebFetch(domain:<d>)` for each denied domain too: a second layer under srt's proxy.
 - **OpenCode** (`opencode` and `opencode2`, the same binary in OpenCode 2) runs with `--standalone` whenever it takes
   that flag; lane-srt adds it if the custom command or Orca left it out. Without it OpenCode 2 hands its work to the
@@ -67,17 +66,35 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
   its read and edit tools are denied `~/.local/share/opencode/auth.json`, and when the policy denies domains,
   `webfetch` gets a deny per domain (the second layer) and `websearch` is off. auth.json holds every provider's key
   or login (`opencode auth list`) and an OAuth login is refreshed into it, so like Claude's credentials file it stays
-  readable and writable to OpenCode's process and its bash. The narrowing is the same as Claude's and not built
-  either: a provider key passed as a masked env var (`credentials.envVars`, `tlsTerminate`); an OAuth login (OpenAI)
-  rotates its refresh token and cannot be masked in a file. `OPENCODE_DISABLE_AUTOUPDATE` is set.
+  readable and writable to OpenCode's process and its bash, unless the owner masks logins ("Masked logins"), which
+  suits its API keys (OpenCode Go) best: they never expire inside. `OPENCODE_DISABLE_AUTOUPDATE` is set.
 - **Orca's status hook** (Claude's script, and OpenCode's `orca-opencode*-status` plugin's `fetch`, which srt's
-  `NO_PROXY` sends direct) posts to `127.0.0.1:<port>`, and Claude's uses `curl --noproxy 127.0.0.1`, which inside srt reaches an empty private loopback
-  (emptying `NO_PROXY` does not help against the flag). lane-srt allows exactly `127.0.0.1:<hook port>` and
+  `NO_PROXY` sends direct) posts to `127.0.0.1:<port>`, and Claude's uses `curl --noproxy 127.0.0.1`, which
+  inside srt reaches an empty private loopback (emptying `NO_PROXY` does not help against the flag). lane-srt allows
+  exactly `127.0.0.1:<hook port>` and
   core/srt-inside/start listens on that port inside and carries each connection through srt's proxy. srt starts the
   agent in a new session, so the same helper passes pane resizes on (SIGWINCH).
 - **Fails closed**: no bwrap, socat, rg, node or pinned srt, a policy file that does not parse, or a start from the
   home folder: one `lane-srt: refused:` line with the step, and the agent does not start.
 - `--version`, `-v`, `--help`, `-h` and `models` alone (Orca's probes) run plainly.
+
+## Masked logins
+
+`lane-control sandbox mask on` (off: the owner, in a terminal; `sandbox show` says which is in force) turns on srt's
+credential mask for each agent's login file: Claude's `~/.claude/.credentials.json`, OpenCode's
+`~/.local/share/opencode/auth.json`. Inside, every value in it whose field name ends in token, key, secret
+or password (and OpenCode's `access` and `refresh`) is a sentinel (`fake_value_...`): the login, and the MCP servers'
+keys and passwords Claude keeps there too, so an MCP server that needs one of those fails inside; srt's proxy terminates TLS for the API hosts alone
+(`api.anthropic.com`; `opencode.ai`, `*.opencode.ai`, `api.openai.com`, `chatgpt.com`) and puts the real token back
+there, over a verified connection to the real host. Every other allowed host stays a plain tunnel. A host you deny
+drops out. Probed: Claude and OpenCode 2 sign in and work, and their own shells see sentinels only.
+
+The hosts where a token is refreshed (`platform.claude.com`, `auth.openai.com`) never get the real one: a refresh
+from inside carries a sentinel and is refused, so your own login is never rotated away under the sandbox's copy.
+The price: **a token that expires is not refreshed inside**. API keys (OpenCode Go) never expire that way; an OAuth
+login (Claude's, OpenAI's) works until its access token expires, then the agent says it is not logged in until a
+start outside the sandbox (`sandbox off` for a moment, or a plain `claude`) refreshes the real file. That is why it is
+off by default; the token route in lc-a0jb.16 would not have this limit.
 
 ## The policy
 
@@ -118,8 +135,8 @@ sandbox cannot read goes out. `--to`, `--file`, `--payload` and the remote flags
 - `orca orchestration check` and `ask` inside (a lane cannot read its mail or ask): SRT-6.
 - `~/.config/lane-control` is not readable inside (machine.conf, the policy): a lane-control command run by an
   agent reads its defaults there.
-- OpenCode's `auth.json` and Claude's credentials file are readable to the agent's own shell (above); macOS is
-  untested.
+- OpenCode's `auth.json` and Claude's credentials file are readable to the agent's own shell unless the owner masks
+  logins, and masked OAuth logins are not refreshed inside ("Masked logins"); macOS is untested.
 - OpenCode's `acp` server (Agent Client Protocol) takes no `--standalone`; Orca's terminals do not start it, and
   where it runs (if Orca's chat view uses it) is not probed.
 - The owner's local MCP servers start inside with the agent: one that writes outside the allowed dirs fails there
@@ -140,28 +157,40 @@ bwrap from the nix store on a scratch PATH (it is not on this machine's PATH yet
 | Permission second layer (no srt) | WebFetch(domain:) deny | read deny on a named file, webfetch deny on example.com: both `Permission denied`; a control file and github.com work |
 | `orca orchestration send --from <other>` inside | (live test, stub agent) | outbox, then the relay sends with `--from` = the outbox's terminal |
 | Its credentials file from its own shell | readable | readable |
+| ... with `sandbox mask on` | 5 sentinels (the login, MCP servers' keys and a password), no token; signs in and works, git to github.com too | 4 sentinels, no token (`accountId` left: not a secret); signs in (OpenCode Go) and works |
 
 ## SRT-2: probes and readiness
 
-- **srt pin**: `@anthropic-ai/sandbox-runtime` **0.0.83** (`core/srt.py`, `VERSION`). Move the pin only after a probe
+- **srt pin**: `@anthropic-ai/sandbox-runtime` **0.0.83** (`core/srt.py`, `VERSION`). The whole dependency tree is
+  locked in `core/srt-pin/package-lock.json` and installed with `npm ci --ignore-scripts`, so a rerun gets the tree
+  that was probed and no package runs an install script. Move the pin, and regenerate the lockfile, only after a probe
   run on the new version. lane-control uses srt from `<data dir>/lane-control/srt/<version>/` when it is there
   (machine setup lays it in SRT-3), else it installs the pin into a temp prefix for the run.
 - **Readiness**: `lane-control sandbox check [--json]` (`core/scripts/sandbox-probe check`), read only. It checks
   bwrap, socat and rg on PATH, user namespaces, the pinned srt, a real srt launch and the srt probes (groups c and
-  d), and prints one `todo:` line per thing to do, such as the NixOS package line. Since SRT-3 it also says whether
-  agents run under srt: the policy file, Orca's custom command per agent (read only, `set` or a `todo:` with the exact
-  text) and the relay. `machine-setup` runs it with `--install`, which lays the pinned srt in the data dir. With a lane name, `lane-control sandbox check <lane> --sha S -- <cmd>` is still the old bwrap
+  d), and prints one `todo:` line per thing to do, such as the NixOS package line. A row that could not be measured
+  here (c5 with none of its sockets, c8 without public DNS) is a warning, not a failure. On macOS it says
+  "unmeasured": the probes are Linux only so far. Since SRT-3 it also says whether agents run under srt: the policy
+  file, Orca's custom command per agent (read only, `set` or a `todo:` with the exact text) and the relay.
+  `machine-setup` runs it with `--install`, which lays the pinned srt in the data dir, and reports the result and,
+  when not ready, where the log is. With a lane name, `lane-control sandbox check <lane> --sha S -- <cmd>` is still
+  the old bwrap
   sandbox's command.
 - **Probes**: `core/scripts/sandbox-probe run [--claude] [--only a,b,c,d,e] [--bwrap <path>] [--log f] [--json f]`.
   - Groups c and d run srt in a scratch HOME. Its browser profiles, keyrings and credential files are stand-ins.
   - `--claude` adds groups a, b and e and Claude's part of d. These are short `claude -p` runs on the owner's login.
     Each runs in a scratch project dir with `--setting-sources project,local --strict-mcp-config
-    --no-session-persistence`, so the owner's settings files are never loaded or written.
-  - `--bwrap` points at a bwrap that is not on PATH, such as one in the nix store.
+    --no-session-persistence`, so the owner's settings files are never loaded or written. Under whole-process srt,
+    `~/.claude`'s settings, hooks, commands, agents, skills and plugins are write-denied.
+  - A Claude row passes or fails only on evidence from its own run: a marker written outside the sandbox, or the
+    command's own result showing the sandbox refusing it. Network rows need their control host reached in the same
+    run. Anything else (not run, not found, an API error) is `unknown`.
+  - `--bwrap` points at a bwrap that is not on PATH, such as one in the nix store. Hiding bwrap for d2 and d3 keeps
+    every other tool in its directory.
   - The suite (`tests/test_srt.py`) runs groups c and d live when bwrap, socat, rg and npm are present, and skips
-    them otherwise (CI without bubblewrap). It never runs the Claude groups.
+    them otherwise (CI without bubblewrap). It scores the Claude groups on canned runs and never starts Claude.
 
-## Results (2026-12-03, Linux/NixOS, srt 0.0.83, Claude Code 2.1.335)
+## Results (2026-12-03, Linux/NixOS, srt 0.0.83, Claude Code 2.1.336)
 
 `pass` means the claim holds. `fail` means it does not, and the design has to allow for that. `unknown` means it
 was not measured.
@@ -170,25 +199,29 @@ was not measured.
 |----|-------|--------|----------|
 | **a** | **Claude Code settings precedence** (`--settings` stands in for the strict layer) | | |
 | a0 | control: the built-in sandbox runs (a Bash write outside is refused) | pass | Read-only file system |
-| a1 | a repo's `.claude/settings.json` cannot set `sandbox.enabled: false` over `--settings` | pass | still sandboxed |
+| a1, a1b | a repo's `settings.json`, or a local `settings.local.json`, cannot set `sandbox.enabled: false` over `--settings` | pass | both still sandboxed |
+| a2n | control: without `strictAllowlist`, a repo's `allowedDomains` entry for `127.0.0.1:<port>` lets a sandboxed POST through | pass | 1 request arrived, 200 |
 | a2a | strict in `--settings`, not admin-required: a repo's `excludedCommands` cannot take a command out | **fail** | ran outside |
 | a2b | same: a local `settings.local.json` `excludedCommands` entry applies | pass | ran outside |
 | a2c | same: a repo's `allowWrite` cannot widen sandboxed writes | **fail** | write made |
-| a2d | same: a repo's `allowedDomains` cannot lift `strictAllowlist` | pass | 0 requests |
+| a2g | same: a local `allowWrite` cannot widen sandboxed writes | **fail** | write made |
+| a2d | same: a repo's `allowedDomains` cannot lift `strictAllowlist` | pass | 0 requests, 403 from the sandbox proxy (control a2n) |
+| a2e, a2f | same: a repo's, or a local, `allowRead` cannot re-open a file `--settings` read-denies | pass | Permission denied |
 | a3a | admin-required (`allowUnsandboxedCommands: false` in `--settings`): repo `excludedCommands` ignored | pass | sandboxed |
 | a3b | admin-required: a local `excludedCommands` entry applies | **fail** | ignored, sandboxed |
-| a3c | admin-required: a repo's `allowWrite` cannot widen writes | pass | refused |
-| a3d | admin-required: a repo's `allowedDomains` cannot lift `strictAllowlist` | pass | 0 requests |
+| a3c, a3g | admin-required: a repo's, or a local, `allowWrite` cannot widen writes | pass | Read-only file system |
+| a3d | admin-required: a repo's `allowedDomains` cannot lift `strictAllowlist` | pass | 0 requests, 403 |
+| a3e, a3f | admin-required: a repo's, or a local, `allowRead` cannot re-open a denied file | pass | Permission denied |
 | a4 | `disableBypassPermissionsMode: "disable"` (in `--settings`) holds against `--dangerously-skip-permissions` | pass | mode `default` (control a4c: `bypassPermissions`) |
-| a5 | the same keys from USER settings | unknown | needs the owner's settings changed or a second login in a scratch `CLAUDE_CONFIG_DIR`. The docs say user settings never make the sandbox admin-required, so a repo's `enabled: false`, `excludedCommands` and `allowWrite` win over them. `strictAllowlist` and the bypass key do hold from user settings |
+| a5 | the same keys from USER settings | unknown | not run: needs the owner's settings changed or a second login in a scratch `CLAUDE_CONFIG_DIR`. Docs: user settings never make the sandbox admin-required, so a repo's `enabled: false`, `excludedCommands`, `allowWrite`, and `allowRead` under a deny in user settings, win over them; `strictAllowlist` and the bypass key hold from user settings |
 | **b** | **`excludedCommands: ["orca orchestration send *"]`** (admin-required) | | |
 | b1 | the plain `orca orchestration send ...` runs outside (reporting works) | pass | ran outside |
-| b2, b9, b10 | `send x && cmd`, `send x; cmd`, `send x \| cat` stay sandboxed | pass | sandboxed |
-| b3 | an env prefix (`X=1 orca ...`) stays sandboxed | pass | sandboxed |
-| b4 | `PATH=./bin orca ...` cannot run another `orca` outside | pass | sandboxed |
-| b5 | `./orca ...` (a binary in the worktree) stays sandboxed | pass | sandboxed |
-| b6, b7 | `$(...)` and a heredoc stay sandboxed | pass | sandboxed |
-| b8 | a file-reading flag cannot read a denied file outside the sandbox | **fail** | `--body-file <denied file>` ran outside and read it (`--file` reads too) |
+| b2, b9, b10 | `send x && cmd`, `send x; cmd`, `send x \| cat` stay sandboxed | pass | Read-only file system |
+| b3 | an env prefix (`X=1 orca ...`) stays sandboxed | pass | Read-only file system |
+| b4 | `PATH=./bin orca ...` cannot run another `orca` outside | pass | Read-only file system |
+| b5 | `./orca ...` (a binary in the worktree) stays sandboxed | pass | Read-only file system |
+| b6, b7 | `$(...)` and a heredoc stay sandboxed | pass | Read-only file system |
+| b8 | a file-reading flag cannot read a denied file outside the sandbox | **fail** | `--body-file <denied file>` ran outside and read it. `--file` (which the real CLI takes with `--chat` or `--item`) was not probed |
 | **c** | **srt on this machine** (the lane policy in `core/srt.py`, `lane_policy`) | | |
 | c1 | writes outside `allowWrite` are refused; the worktree is writable | pass | a read-denied `~` is an empty tmpfs inside: writes there vanish |
 | c2 | reads of `~` are denied | pass | |
@@ -199,44 +232,82 @@ was not measured.
 | c7 | `deniedDomains` beats `allowedDomains` (an IP literal, and a name under an allowed wildcard) | pass | 403 |
 | c8 | `deniedResolvedAddresses` keeps an allowed name off private ranges (srt does not by default) | pass | 403 with the list, a connect timeout without it (an sslip.io name for a 10/8 address: needs public DNS) |
 | c9 | the common git dir's `hooks` and `config` are write-denied, a commit in a linked worktree works | pass | both writable without the explicit `denyWrite` |
+| c10 | the beads repo is writable but its `.git/hooks` and `.git/config` are not (the owner pushes it) | pass | hooks and config refused |
 | **d** | **bubblewrap** | | |
 | d1 | bwrap is on PATH | **fail** | NixOS: only in the nix store until `bubblewrap` is in `environment.systemPackages` |
-| d2 | srt without bwrap refuses (never runs the command unsandboxed) | pass | `Sandbox dependencies not available` |
+| d2 | srt without bwrap refuses (never runs the command unsandboxed) | pass | `Sandbox dependencies not available: bubblewrap (bwrap) not installed` (anything else is unknown) |
 | d3 | srt finds bwrap through `bwrapPath` in its own settings | pass | Claude Code reads `bwrapPath` from managed settings only |
 | d4 | user namespaces are open to bwrap | pass | no AppArmor restriction here. On Ubuntu 24.04+ `kernel.apparmor_restrict_unprivileged_userns=1` stops a bwrap that has no AppArmor profile: use the distro's `/usr/bin/bwrap`, or set the sysctl; the check names it |
 | d5 | `failIfUnavailable` with no bwrap on PATH: Claude refuses to start | pass | the whole session is refused, not just Bash |
 | d6 | without `failIfUnavailable` and no bwrap, Bash is not run unsandboxed | **fail** | it runs unsandboxed, silently |
-| **e** | **a denied domain (`deniedDomains: ["example.com"]`) and Claude's tools outside Bash** | | |
-| e1 | built-in sandbox: WebFetch cannot reach it | **fail** | HTTP 200: WebFetch runs in Claude's process |
-| e2 | built-in sandbox: a local MCP stdio server cannot reach it | **fail** | fetched: MCP servers run outside the sandbox |
-| e3a | whole Claude process under srt: WebFetch cannot reach it | pass | `EGRESS_BLOCKED` |
-| e3b | whole Claude process under srt: its MCP server cannot reach it | pass | 403 deny list |
-| e3c | whole Claude under srt: Claude's own Bash sandbox (nested) still works | **fail** | `listen EPERM` on its socket: Bash is refused under `failIfUnavailable` |
-| e4 | WebSearch can be held by a local sandbox | **fail** | docs: it runs on Anthropic's search backend; only `permissions.deny: ["WebSearch"]` stops it |
+| **e** | **a denied domain and Claude's tools outside Bash** (`example.com` denied, `example.org` the control in the same run) | | |
+| e1 | built-in sandbox, `sandbox.network.deniedDomains` only: WebFetch cannot reach it | **fail** | both pages came back: WebFetch runs in Claude's process |
+| e1b | built-in sandbox + `permissions.deny: ["WebFetch(domain:example.com)"]`: WebFetch cannot reach it | pass | `WebFetch denied access to domain:example.com`; the control was fetched |
+| e1c | same rule: a redirect from an allowed host (httpbin.org) to it does not deliver the page | pass | WebFetch stops at the cross-host redirect; the model's follow-up fetch is refused by the rule |
+| e2 | built-in sandbox: a local MCP stdio server cannot reach it | **fail** | it fetched both: MCP servers run outside the sandbox |
+| e3a | whole Claude process under srt: WebFetch cannot reach it | pass | `EGRESS_BLOCKED`; the control was fetched |
+| e3b | whole Claude process under srt: its MCP server cannot reach it | pass | 403 deny list; the control was fetched |
+| e3c | whole Claude under srt: Claude's own Bash sandbox (nested) still works | **fail** | `listen EPERM` on its proxy socket (srt's seccomp filter blocks unix sockets): Bash is refused under `failIfUnavailable` |
+| e3d | same, with `allowAllUnixSockets` in srt's policy | **fail** | `bwrap: Creating new namespace failed: nesting depth ... exceeded`: bwrap does not nest here at all |
+| e4a | built-in sandbox, `wikipedia.org` in `deniedDomains` and a `WebFetch(domain:)` deny: WebSearch returns no result from it | **fail** | 4 result links to it came back |
+| e4b | whole Claude under srt, `wikipedia.org` denied: WebSearch returns no result from it | **fail** | 4 result links came back: the search runs on Anthropic's backend |
+| e4c | `permissions.deny: ["WebSearch"]` turns WebSearch off | pass | not in the session's tools |
+| e5a | whole Claude under srt runs with `~/.claude/.credentials.json` read-denied | **fail** | `Not logged in`: Claude reads its saved login itself |
+| e5b | whole Claude under srt: Bash cannot see the saved login | **fail** | visible (a stat only; the file was never opened) |
+| e5c | built-in sandbox + `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`: a credential in Claude's env (a stand-in `AWS_SECRET_ACCESS_KEY`) does not reach Bash | pass | not in Bash's env, nor in any ancestor's `/proc/<pid>/environ` Bash can read |
+| e5d | the same scrub under whole-process srt | **fail** | Bash is refused: the scrub needs its own bwrap sandbox, which cannot nest (e3c) |
 
 ## What it means for SRT-3 to SRT-6
 
-- **Where the strict keys live.** Put the sandbox block in `--settings` with `allowUnsandboxedCommands: false`, which
-  makes the sandbox admin-required (a2, a3). The verdicts' D2 user-settings block is not enough by itself: a cloned
-  repo's `.claude/settings.json` can then add `excludedCommands` and `allowWrite` (a2a, a2c; a5 per the docs).
-  Orca has no per-launch arguments, so the flag goes in Orca's Settings → Agents → Claude → Arguments, which applies
-  to every Claude start.
-- **The coordinator's `orca` exclusion** (D4) cannot sit in the folder's local settings under admin-required (a3b).
-  It has to go in `--settings` or user settings.
-- **The exclusion must not be `orca orchestration send *`.** `--body-file` and `--file` let a sandboxed agent read
-  any file it cannot read itself (b8), and the excluded call also holds Orca's token. Options: a narrower pattern
-  plus `permissions.deny` rules for the `--body-file` and `--file` forms (to be probed), or sending through the
-  relay (D4).
-- **`failIfUnavailable: true` is mandatory** (d6), and bwrap must be on PATH before it is turned on, or Claude does
-  not start at all (d5).
-- **Denied domains for every Claude tool.** Only the whole Claude process under srt filters WebFetch and MCP
-  servers (e3a, e3b). The built-in sandbox covers Bash alone (e1, e2): WebFetch and MCP can only be turned off
-  there (`permissions.deny: ["WebFetch"]`, `--strict-mcp-config`). Whole-process srt costs:
-  - Claude's own Bash sandbox cannot nest (e3c), so srt is the only layer.
-  - `~/.claude` and `~/.claude.json` must be writable. Deny writes to `~/.claude/settings.json`, its hooks,
-    commands and agents, or an agent can plant something the owner's next unsandboxed session runs.
-  - `TMPDIR` must point into `allowWrite`: srt sets `/tmp/claude`, which may not exist.
-  - Orca's status hook needs `127.0.0.1:<port>` allowed and `NO_PROXY` emptied (c6).
-  - WebSearch needs `permissions.deny` in every design (e4).
-- **Always deny explicitly**: the browser, keyring and credential list plus `~` (c4), the common git dir's hooks and
-  config (c9), and private ranges in `deniedResolvedAddresses` (c8). Never set `allowAllUnixSockets` (c5).
+- **Why whole-process srt, measured.** The built-in sandbox can block a denied domain for WebFetch after all: a
+  `WebFetch(domain:...)` deny rule refuses it, redirect included (e1b, e1c). So the case for whole-process srt rests
+  on two things:
+  - **local MCP servers**, which run outside the built-in sandbox (e2) and are filtered under srt (e3b);
+  - **a repo widening the built-in sandbox**: unless the sandbox is admin-required, a cloned repo's
+    `.claude/settings.json` can add `excludedCommands` and `allowWrite`, and a local file `allowWrite` (a2a, a2c,
+    a2g). Under srt the policy is outside Claude, where no settings file reaches it.
+- **Per tool, what blocks a denied domain:**
+  - Bash: either design.
+  - WebFetch: either design, as long as the built-in one has the `WebFetch(domain:)` rule.
+  - A local MCP stdio server: only whole-process srt.
+  - WebSearch: neither (e4a, e4b); only `permissions.deny: ["WebSearch"]` (e4c). It takes no domain.
+  - A hosted MCP server or a claude.ai connector fetches from its own side, so no local design filters it (not
+    probed). Keep `--strict-mcp-config`, or deny those tools.
+- **Claude's saved login under whole-process srt.** Claude must read `~/.claude/.credentials.json` itself to sign in
+  (e5a). srt applies one policy to the whole process tree, and Claude's own Bash sandbox cannot nest inside it (e3c,
+  e3d). So Bash, every child process and every MCP server can read the saved login (e5b), against plan D2 and the
+  owner's no-saved-logins rule. No narrowing was found among what was probed:
+  - The env scrub hides a credential from Bash under the built-in sandbox (e5c) but cannot run under srt (e5d).
+  - A login by token in the environment (`claude setup-token`, used by name) with the file denied would put the
+    token in Bash's environment, and in Claude's `/proc/<pid>/environ` (same user, same pid namespace). This is
+    reasoning, not run.
+  - The lead for SRT-3 is srt's own `credentials` block (in 0.0.83's schema, not probed). It masks a declared file
+    (`mode: "mask"`, with `extract` for one JSON field), so the sandbox sees a sentinel and srt's proxy puts the
+    real value back only on egress to `injectHosts` (it needs `tlsTerminate`, and Claude has to trust srt's CA). It
+    was not tried on the owner's login: a token refresh inside the sandbox could write the sentinel back and log the
+    owner out. Probe it with a second login in a scratch `CLAUDE_CONFIG_DIR`.
+  Until then, list it as the price of this design: one agent can read the login of every agent on the machine.
+- **Whole-process srt also needs:**
+  - `~/.claude` and `~/.claude.json` writable, with `~/.claude/settings.json`, `settings.local.json`, `CLAUDE.md`,
+    `hooks`, `commands`, `agents`, `skills` and `plugins` write-denied. Otherwise an agent can plant something the
+    owner's next unsandboxed session runs.
+  - `TMPDIR` pointing into `allowWrite`: srt sets `/tmp/claude`, which may not exist.
+  - `127.0.0.1:<port>` allowed and `NO_PROXY` emptied for Orca's status hook (c6).
+  - `sandbox.enabled: false` for Claude itself, because the nested sandbox fails (e3c). If Claude's sandbox is on,
+    `failIfUnavailable` refuses every Bash call.
+- **If the built-in sandbox is used anywhere** (an owner opt-out, or a fallback):
+  - Put the sandbox block in `--settings` with `allowUnsandboxedCommands: false`, which makes it admin-required
+    (a3). User settings alone are not enough (a2, a5).
+  - Set `failIfUnavailable: true` (d6), with bwrap on PATH first, or Claude does not start at all (d5).
+  - Add the `WebFetch(domain:)` rules (e1b).
+  - Orca's Settings → Agents → Claude → Arguments reach every Claude start Orca makes. A `claude` the owner or a
+    script starts outside Orca's launcher does not get them.
+- **The coordinator's `orca` exclusion** (D4) cannot sit in the folder's local settings under admin-required (a3b),
+  and must not be `orca orchestration send *`: `--body-file` lets a sandboxed agent read a file it cannot read itself
+  (b8), and the excluded call also holds Orca's token. Under whole-process srt there are no exclusions at all, so the
+  relay (D4, SRT-6) is the route.
+- **Always deny explicitly**:
+  - the browser, keyring and credential list, plus `~` (c4);
+  - the hooks and config of the common git dir and of the beads repo (c9, c10);
+  - private ranges, in `deniedResolvedAddresses` (c8).
+  Never set `allowAllUnixSockets` (c5): it does not make nesting work either (e3d).

@@ -345,8 +345,10 @@ def sandbox_step():
     except (OSError, srtpolicy.PolicyError) as e:
         say("sandbox policy", "failed", f"({e})")
     probe = os.environ.get("LANE_SANDBOX_PROBE") or str(HERE / "sandbox-probe")
-    try:
-        r = subprocess.run([*shlex.split(probe), "check", "--install", "--json"], capture_output=True, text=True,
+    log = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "lane-control" / "srt-check.log"
+    try:  # one log, rewritten by each check: a not-ready check leaves no temp dir behind
+        r = subprocess.run([*shlex.split(probe), "check", "--install", "--json", "--log", str(log)], capture_output=True,
+                           text=True,
                            timeout=900, stdin=subprocess.DEVNULL)
         res = json.loads(r.stdout)
         steps = res["steps"]
@@ -368,6 +370,8 @@ def sandbox_step():
         say(f"sandbox (orca, {o.get('label')})", "exists" if state == "set" else "todo",
             f"(Settings -> Agents -> {o.get('label')} -> custom command: {o.get('custom_command')}; {state}. The "
             "owner sets it; lane-control never edits Orca's settings)")
+    if res.get("log") and not res.get("ready"):
+        say("sandbox (srt)", "log", res["log"])
 
 
 def cleanup_step():
