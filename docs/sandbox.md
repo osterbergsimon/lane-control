@@ -35,7 +35,8 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
   profiles (`~/.mozilla`, Chromium, Chrome, Brave, flatpak and snap apps), keyrings, `~/.ssh`, `~/.gnupg`,
   `~/.config/gh` (your full token), Orca's runtime file (its token starts unsandboxed agents), `~/.aws`, `~/.kube`,
   `~/.netrc`, `~/.password-store`, `~/.docker/config.json`.
-- **Writes**: the worktree, the shared `.git` (its `hooks` and `config` denied), the beads repo, the agent cache root
+- **Writes**: the worktree, the shared `.git` (its `hooks` and `config` denied), the beads repo (its `.git/hooks`
+  and `.git/config` denied), the agent cache root
   `~/.cache/lane-agents` (`XDG_CACHE_HOME`, `npm_config_cache`, `UV_CACHE_DIR`, `CARGO_HOME`, and `TMPDIR` under
   it), the agent's own data, and nothing on your PATH. `~/.claude` is writable for Claude, but its `settings*.json`,
   `CLAUDE.md`, `hooks`, `commands`, `agents`, `skills`, `plugins`, `output-styles` and `keybindings.json` are not.
@@ -46,8 +47,17 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
 - **Claude** starts with `--settings` that turn its own sandbox off (it cannot nest: e3c) and deny its Read and Edit
   tools `~/.claude/.credentials.json`. Claude itself needs that file: probed, with it denied Claude says
   `Not logged in`, and it rewrites the file when the token refreshes. So it stays readable to Claude's process and so to
-  its Bash; only the allowed domains can carry it out. A stricter option for the owner: a revocable
-  `claude setup-token` token instead of the login (not built).
+  its Bash; only the allowed domains can carry it out. Narrowings looked at (SRT-2 review M4):
+  - srt's `credentials.files` mask on this file (tools see a sentinel, the proxy puts the real token back for
+    Anthropic's hosts) is not safe: a token refresh inside would write the rotated tokens into the sandbox's copy
+    only, and the owner's own login would likely break. Not probed, since the probe risks that login.
+  - `CLAUDE_CONFIG_DIR` with only the token, or `apiKeyHelper`: a copy of the login (never made by a script) or an
+    API key, not the subscription login; no narrowing.
+  - The way that would work, not built: the owner makes a revocable `claude setup-token` token; lane-srt passes it
+    as `CLAUDE_CODE_OAUTH_TOKEN` with srt's `credentials.envVars` mask (`injectHosts`: Anthropic's API hosts), which
+    needs srt's experimental `tlsTerminate`; the credentials file is then denied to everything inside and the
+    owner's login is untouched. It needs that owner step and a probe first.
+  Claude's permission rules get `WebFetch(domain:<d>)` for each denied domain too: a second layer under srt's proxy.
 - **Orca's status hook** posts with `curl --noproxy 127.0.0.1`, which inside srt reaches an empty private loopback
   (emptying `NO_PROXY` does not help against the flag). lane-srt allows exactly `127.0.0.1:<hook port>` and
   core/srt-inside/start listens on that port inside and carries each connection through srt's proxy. srt starts the

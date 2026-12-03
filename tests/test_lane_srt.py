@@ -71,7 +71,8 @@ class RenderTests(HomeCase):
             self.assertIn(w, fs["allowWrite"])
         for d in ("~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/hooks", "~/.claude/commands",
                   "~/.claude/agents", "~/.claude/skills", "~/.claude/plugins", "~/.claude/CLAUDE.md",
-                  f"{self.home}/code/proj/.git/hooks", f"{self.home}/code/proj/.git/config"):
+                  f"{self.home}/code/proj/.git/hooks", f"{self.home}/code/proj/.git/config",
+                  f"{self.home}/code/beads/.git/hooks", f"{self.home}/code/beads/.git/config"):  # review m3
             self.assertIn(d, fs["denyWrite"])
         for rd in ("~/.config/opencode", "~/.local/share/opencode", "~/.agents/bin", "~/.local/bin"):
             self.assertIn(rd, fs["allowRead"])
@@ -103,6 +104,7 @@ class RenderTests(HomeCase):
         self.assertIn("example.com", r["srt"]["network"]["deniedDomains"])
         self.assertNotIn("example.com", r["srt"]["network"]["allowedDomains"])
         self.assertIn("WebSearch", r["claude"]["permissions"]["deny"])
+        self.assertIn("WebFetch(domain:example.com)", r["claude"]["permissions"]["deny"])  # review M3: second layer
         self.assertTrue(any("WebSearch" in n for n in r["notes"]))
 
     def test_a_denied_dir_beats_every_carve_out(self):

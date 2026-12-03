@@ -292,6 +292,7 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
         deny_write += [f"{common}/hooks", f"{common}/config"]
     if beads:
         writes.append(beads)
+        deny_write += [f"{beads}/.git/hooks", f"{beads}/.git/config"]  # srt's own .git denies cover the cwd only
     if ctx.get("outbox"):
         writes.append(ctx["outbox"])
     gh = policy.get("gh_dir") if isinstance(policy.get("gh_dir"), str) else None
@@ -324,6 +325,8 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
         if denied:
             deny_rules.append("WebSearch")  # WebSearch runs on Anthropic's side: no sandbox filters it (e4)
             notes.append("WebSearch is off: you deny domains, and no sandbox can filter WebSearch")
+        # a second layer for WebFetch, which srt's proxy already holds (e3a)
+        deny_rules += [f"WebFetch(domain:{d.split(':')[0]})" for d in denied if not d[:1].isdigit()]
         claude = {"sandbox": {"enabled": False},  # under srt already; Claude's own sandbox cannot nest (e3c)
                   "permissions": {"deny": deny_rules}}
     if not gh_ok:
