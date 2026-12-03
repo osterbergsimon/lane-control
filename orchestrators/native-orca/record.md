@@ -2,14 +2,14 @@
 
 Status: in use
 
-Orca worktrees and Orca's own orchestration (run, task, worker, check), with no Cotal. Setup: `setup.md`. Adapter:
-`adapter.py` (`status`, `setup`, `strip`).
+Orca worktrees and Orca's own orchestration (run, task, worker, check), with no Cotal. Setup: `setup.md`. The section
+project-setup writes into a project: `adapter.py`.
 
 ## Owner decisions
 - 2026-11-19: a coordinator follows the machine coordinator only on budget and machine matters, and checks the facts
   first (the usage feed, free memory, the heavy-work queue): names prove nothing (`core/roles.md`). This narrows the
   Orca + Cotal rule, where a `machine coordinator:` order counted like the owner's own words with no limit on the
-  kind; the parked Cotal persona keeps that wording.
+  kind; the old Cotal persona kept that wording.
 - 2026-11-19: the design lead merges only on the owner's own word, never on the coordinator's (the Orca + Cotal
   persona said the owner or the coordinator): a peer relaying approval is never approval.
 - 2026-11-19: agents never type into another session's terminal (it disturbs what the owner types). Claude sessions
@@ -21,6 +21,8 @@ Orca worktrees and Orca's own orchestration (run, task, worker, check), with no 
 - 2026-11-25: "lets use orca where we can": prefer Orca's own feature over lane-control code. The doctrine is in the
   README (Doctrines, "Use Orca where we can"); the audit of what overlaps, as of 1.4.274, is
   `docs/research/2026-11-25-orca-overlap.md`.
+- 2026-12-03 owner: one orchestrator, native Orca; the parked ones deleted, see fefffa6 (the last commit in main
+  that had them).
 
 ## History
 - 2026-11-15 trial (ORCH-1, Orca 1.4.250): adopt with changes for Claude lanes.

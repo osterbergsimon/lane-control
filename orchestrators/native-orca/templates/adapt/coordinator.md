@@ -14,7 +14,7 @@ Additions to your persona for this project. They never relax a rule there.
 <!-- slot brief-adds: required. Only lines a lane would otherwise lack: not what AGENTS.md or project.md already says. -->
 
 ## Opening lanes here
-<!-- slot lane-setup: required. What the orca-cotal-lanes skill cannot know: base branch, orca.yaml or none, setup time. -->
+<!-- slot lane-setup: required. What the lane skill cannot know: base branch, orca.yaml or none, setup time. -->
 
 ## Owner first
 <!-- slot owner-first: required. Changes that need the owner's word before a lane starts, beyond those in your persona. -->
