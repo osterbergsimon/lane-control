@@ -976,19 +976,29 @@ def offer_remote(repo: Path, project: str) -> None:
     say("remote", "created", f"private GitHub repo {full}, added as origin (the onboarding commit is pushed later)")
 
 
-def empty_origin(repo: Path) -> "str | None":
-    """origin's URL when it has no branches at all (made, never pushed): Orca makes a lane's worktree from
-    origin/<branch>, so there is nothing to make one from. None when it has branches, there is no origin, or git cannot
-    tell (unreachable: never a stop on a guess)."""
-    url = run(["git", "remote", "get-url", "origin"], cwd=repo, check=False).stdout.strip()
-    if not url:
+def empty_origin(repo: Path) -> "tuple[str, str] | None":
+    """(origin's URL, why) when origin may have no branches: Orca makes a lane's worktree from origin/<branch>, so an
+    empty one gives lanes nothing. A GitHub origin is asked of gh, which has its own sign-in (git may have no
+    credentials yet: the case a made-but-unpushed origin comes from); git ls-remote answers for any other origin and when
+    gh cannot. 'Could not tell' is a stop too, never taken as fine. None when it has branches or there is no origin."""
+    url = run(["git", "config", "--get", "remote.origin.url"], cwd=repo, check=False).stdout.strip()  # as set, not
+    if not url:  # rewritten by an insteadOf
         return None
+    shown = re.sub(r"(?<=://)[^/@]*@", "", url)  # never print a token held in a URL
+    b = load_beads()
+    m = b._GITHUB.fullmatch(url)
+    count = b._branches(f"{m['owner']}/{m['name']}") if m and shutil.which("gh") else None
+    if count is not None:
+        return None if count else (shown, "it has no branches")
     try:
         r = run(["git", "ls-remote", "--heads", "origin"], cwd=repo, check=False, timeout=60,
                 env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
-    except Fail:
-        return None
-    return re.sub(r"(?<=://)[^/@]*@", "", url) if r.returncode == 0 and not r.stdout.strip() else None
+    except Fail as e:
+        return shown, f"could not tell whether it has branches: {e}"
+    if r.returncode != 0:
+        said = (r.stderr.strip() or r.stdout.strip()).splitlines()
+        return shown, f"could not tell whether it has branches ({said[-1][-160:] if said else 'git ls-remote failed'})"
+    return None if r.stdout.strip() else (shown, "it has no branches")
 
 
 def beads_report(repo, override=None, project=None):
@@ -4256,12 +4266,12 @@ def native_main(a, tiers: Path) -> int:
                     return STOPPED
                 publish_onboarding(d)
         for d in (repo, *attached):
-            url = empty_origin(d)
-            if url:  # made this run (or an earlier one) and never pushed: lanes would have nothing to branch from
-                print(f"project-setup: stopped: origin {url} of {d.name} has no branches, so Orca has nothing to make "
-                      "lanes from, and the coordinator was not started. Push to it (when git cannot push over https "
-                      "here, run `gh auth setup-git` first), or run project-setup again: it pushes, then starts the "
-                      "coordinator.", file=sys.stderr)
+            empty = empty_origin(d)
+            if empty:  # made this run (or an earlier one) and never pushed: lanes would have nothing to branch from
+                print(f"project-setup: stopped: origin {empty[0]} of {d.name}: {empty[1]}, so Orca may have nothing "
+                      "to make lanes from, and the coordinator was not started. Push to it (when git cannot reach it "
+                      "over https here, run `gh auth setup-git` first), or run project-setup again: it pushes, then "
+                      "starts the coordinator.", file=sys.stderr)
                 return 1
         repo_id = orca_repo(repo, place)
         for d in attached:

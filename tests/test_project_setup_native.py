@@ -325,8 +325,7 @@ class RenderTests(Case):
     def test_a_plain_beads_folder_without_a_terminal_is_only_described(self):
         (self.repo / ".beads").mkdir()
         (self.repo / ".beads" / "config.yaml").write_text("x: 1\n")
-        subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/app.git"], cwd=self.repo,
-                       capture_output=True)
+        self.origin()
         r = self.e.run(str(self.repo), "--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("beads: would", r.stdout)
@@ -334,16 +333,22 @@ class RenderTests(Case):
         self.assertTrue((self.repo / ".beads").is_dir() and not (self.repo / ".beads").is_symlink())
 
     def origin(self):
+        """origin https://github.com/acme/app.git, which git reaches as a local bare repo with a branch (pushed): an
+        origin nobody can read, or one with no branches, stops the run (OnePassTests)."""
         subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/app.git"], cwd=self.repo,
                        capture_output=True)
-
-    def test_a_project_without_beads_gets_the_restore_described_without_a_terminal(self):
-        self.origin()
-        (self.e.bin / "gh").write_text("#!/bin/sh\nexit 0\n")
         remotes = self.e.home / "remotes"  # git reaches "GitHub" here, never the network
-        subprocess.run(["git", "init", "-q", "--bare", str(remotes / "app-beads.git")], check=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(remotes / "app.git")], check=True)
+        subprocess.run(["git", "push", "-q", str(remotes / "app.git"), "HEAD:refs/heads/main"], cwd=self.repo,
+                       check=True, capture_output=True)
         self.e.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.file://{remotes}/.insteadOf",
                           GIT_CONFIG_VALUE_0="https://github.com/acme/")
+        return remotes
+
+    def test_a_project_without_beads_gets_the_restore_described_without_a_terminal(self):
+        remotes = self.origin()
+        (self.e.bin / "gh").write_text("#!/bin/sh\nexit 0\n")
+        subprocess.run(["git", "init", "-q", "--bare", str(remotes / "app-beads.git")], check=True)
         r = self.e.run(str(self.repo), "--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("beads: would clone the private GitHub repo acme/app-beads", r.stdout)
@@ -2313,6 +2318,38 @@ class OnePassTests(unittest.TestCase):
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo),
                          git("rev-parse", "main", cwd=self.remotes / "newapp.git"))
         self.assertEqual(git("status", "--porcelain", cwd=self.repo), "")
+
+    def test_an_origin_git_cannot_read_stops_before_the_coordinator(self):
+        # round 2: with no git credentials (gh auth setup-git not run) the push and git ls-remote both fail; gh, with
+        # its own sign-in, still tells the origin is empty, so the run stops with its one line
+        self.repo, self.args = self.fresh(1), []
+        self.e.env.update(GIT_CONFIG_KEY_0="url.file:///nonexistent-no-credentials/.insteadOf")  # git: no access
+        status, out, asked = self.asked_remote(lambda q: "y")
+        self.assertNotEqual(status, 0, out)
+        self.assertIn("remote: created", out)
+        self.assertEqual(self.coordinators(), [], out)
+        stop = [ln for ln in out.splitlines() if "project-setup: stopped: origin" in ln]
+        self.assertEqual(len(stop), 1, out)
+        self.assertIn("has no branches", stop[0])
+        self.assertIn("gh auth setup-git", stop[0])
+        self.assertIn("api repos/acme/newapp/branches", (self.e.home / "gh.log").read_text())
+
+    def test_an_origin_that_cannot_be_checked_at_all_is_a_stop_too(self):
+        # gh cannot tell (not a GitHub origin) and git cannot read it: never taken as fine
+        m = load()
+        repo = self.fresh(1)
+        git("remote", "add", "origin", "https://git.example.invalid/acme/newapp.git", cwd=repo)
+        with mock.patch.dict(os.environ, self.e.env, clear=True):
+            got = m.empty_origin(repo)
+        self.assertIsNotNone(got)
+        self.assertEqual(got[0], "https://git.example.invalid/acme/newapp.git")
+        self.assertIn("could not tell", got[1])
+        bare = self.e.home / "full.git"
+        git("init", "-q", "--bare", "-b", "main", str(bare), cwd=self.e.home)
+        git("remote", "set-url", "origin", str(bare), cwd=repo)
+        git("push", "-q", "origin", "main", cwd=repo)
+        with mock.patch.dict(os.environ, self.e.env, clear=True):
+            self.assertIsNone(m.empty_origin(repo))  # a non-GitHub origin with branches: git's answer, fine
 
     def test_github_out_of_reach_is_named_as_such(self):
         # m1: no network is not 'not signed in', no origin is not 'not a GitHub URL', and a run in a terminal is not
