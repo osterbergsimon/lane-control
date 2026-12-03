@@ -32,8 +32,8 @@ lane-control checkout; `<lc>` below means that path. Keep every step short: you 
    takes (`<lc>/core/scripts/night-precheck --checked <name>`, with ` improve` or ` wrapup` after the name for those
    lines) all the same, so it is not due again and the next run, an hour on, does not start for nothing,
    and put the line in your record (step 6) for the owner. Then send it one message:
-   "night manager: For the coordinator of <checkout> (<name>); if you are not it, ignore this and reply nothing. Check-in (owner away). You have been idle <n> min. Check your lanes (workers done, stuck or
-   waiting), CI on your PRs (failures and finished runs to act on) and merge trains, and act on what is ready. If
+   "night manager: For the coordinator of <checkout> (<name>); if you are not it, ignore this and reply nothing. Check-in (owner away). You have been idle <n> min. Check your lanes,
+   CI on your PRs (failures and finished runs to act on) and merge trains, and act on what is ready. If
    nothing needs doing, reply 'nothing' in one line."
    Then run `<lc>/core/scripts/night-precheck --checked <name>`, so it is not due again for two hours.
    For a `DUE <name> improve` line send this instead: "night manager: For the coordinator of <checkout> (<name>); if you are not it, ignore this and reply nothing. Improve mode is on for your project and you

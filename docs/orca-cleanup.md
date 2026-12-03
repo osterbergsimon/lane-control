@@ -100,7 +100,8 @@ Two things can remove it:
 - **Orca's cleanup rules**, as above.
 - **`lane-sweep --apply`**, by design (owner, 2026-11-19; [reliability, entry 30](../core/reliability.md)): it removes a
   lane whose open pull request holds its HEAD (the PR's head is exactly HEAD) once `git status` is clean, no terminal
-  has printed for 30 minutes and no agent runs in it. It asks for no release and no merge. It does not look at ignored
+  has printed for 30 minutes, no agent runs in it and Orca does not keep it ([a pin, its preview row](#what-lane-control-does)).
+  It asks for no release and no merge. It does not look at ignored
   files, so they go with the worktree, and it deletes the local branch (`--delete-branch`); the pull request and the
   branch on origin stay. A path listed in `lane-sweep.hold` is skipped. The sweep automation that machine setup makes
   only reports; a person, or an automation made by hand, runs `--apply`.
@@ -132,10 +133,19 @@ on the branch on origin.
 
 ## What lane-control does
 
-- **project-setup** and **machine-setup** read the preview and say plainly when the rules are off (`rules-off`) or off
-  for the project (`project-off`), with the exact path in Orca's Settings. They report only, never change Orca's
-  settings, and an Orca without the command or a failing CLI is a `skipped` line. The preview cannot say which rule is
-  on, so a project shown as "on" is told to check that "Delete merged workspaces" is one of them.
+- **project-setup**, **machine-setup** and **`lane-control doctor`** read the preview. When no rule is on (`rules-off`)
+  or the project has cleanup off (`project-off`), they say so in one line that names both rules and the path in Orca's
+  Settings. They report only, never change Orca's settings, and an Orca without the command or a failing CLI is a
+  `skipped` line (doctor then says nothing). The preview cannot say which rule is on, so a project shown as "on" is told
+  to check that "Delete merged workspaces" is one of them.
+- **`lane-sweep --apply`**, the owner's fallback, removes a lane, merged or open-PR, only when no rule of Orca's cleanup
+  took it and nothing else of Orca's keeps it: the worktree is not pinned, and its preview row has no `reason` and the
+  cause `rules-off`, `project-off` or `no-rule-matched`. Otherwise, and when the preview cannot be read or has no row,
+  the lane is kept (`MERGED-KEEP` or `PR-KEEP`, with Orca's reason and cause). A merged lane a rule took is not a finding, since Orca removes it, unless a pin or
+  ignored files keep it. The preview names a pin only while cleanup has a rule on, so the sweep also reads it from
+  `worktree list`; it names ignored files only on a row a rule took, so otherwise they go with the worktree (read from
+  Orca v1.4.286's evaluation source, not run). Its own checks (pull request read live with gh, clean, quiet, no agent)
+  stay.
 - **For a project on a box**, `project-setup` runs on the box and reads the box's own preview. Each of its cleanup
   lines names that server ("the Orca server on the box `<name>`", the box's host name). Where a rule is to be turned
   on, it names the project's own page in Settings, section "Workspace cleanup" -> "Custom", with that rule on, in
@@ -144,20 +154,20 @@ on the branch on origin.
   `--no-desktop-lanes` before the store kept `box` is known after one more full run with the host (`--refresh`
   does not read the preview or keep `box`). `machine-setup`'s
   machine-wide lines do not do this yet: on a box they still name the global paths (lc-l78.34).
-- They report the recommended released-workers rule in its own line (`orca cleanup workers`): `off` when no rule is on or
-  the project has cleanup off (then it is off too), `exists` when a row's reason is `orchestration-worker` (a rule that
-  matched it, so it is on), and otherwise `check`: "cannot tell; turn it on at Settings -> Workspace Cleanup -> Cleanup
-  rules -> 'Delete released orchestration worker workspaces'". Nothing read-only says more: the preview and `report`
-  name only the rule that matched a row (merged first, so a released worker that also merged reads `merged`), a project
-  with no released worker shows no row for this rule, and neither `orca-ide agent-context` nor any other command
-  prints Orca's settings. (Orca 1.4.268's CLI help and shipped code, read-only.)
+- With the rules on they report the recommended released-workers rule in its own line (`orca cleanup workers`):
+  `exists` when a row's reason is `orchestration-worker` (a rule that matched it, so it is on), and otherwise `check`:
+  "cannot tell; turn it on at Settings -> Workspace Cleanup -> Cleanup rules -> 'Delete released orchestration worker
+  workspaces'". Nothing read-only says more: the preview and `report` name only the rule that matched a row (merged
+  first, so a released worker that also merged reads `merged`), a project with no released worker shows no row for this
+  rule, and neither `orca-ide agent-context` nor any other command prints Orca's settings. (Orca 1.4.268's CLI help and
+  shipped code, read-only.)
 - **project-setup** also turns on GitHub's "Automatically delete head branches" (`delete_branch_on_merge`) on the
   owner's yes in a terminal, where it is marked recommended and Enter means yes (`[Y/n]`; Enter, y or yes turns
   it on, anything else leaves it off); without a terminal it says so ("recommended") and a re-run says `exists`.
 - **The coordinator's lane close** (`native-orca-lanes`, section 7): merge on the owner's word with `--merge
   --match-head-commit <full head sha>`, then `bd close` and `bd dolt push`. The merged rule removes the worktree. The
-  trigger for the manual route is the lane's own preview row, not the rule: `reason: merged` with a keep cause is left
-  to Orca; a row whose reason is not `merged` is closed by hand. First `git -C <W> status --porcelain --ignored`
+  trigger for the manual route is the lane's own preview row, not the rule: a row with a reason is left to Orca; one
+  with no reason and cause `rules-off`, `project-off` or `no-rule-matched` is closed by hand. First `git -C <W> status --porcelain --ignored`
   (only known build output and the `.beads` link: `worktree rm` removes ignored files such as `.env` without
   `--force`), `git fetch origin` and `git -C <W> merge-base --is-ancestor HEAD origin/<base>`; then `orca-ide terminal
   close --worktree path:<W> --all --json` and `orca-ide worktree rm --worktree path:<W> --delete-branch --json`,
