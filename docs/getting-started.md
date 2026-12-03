@@ -480,7 +480,6 @@ by hand or asks you ([docs/orca-cleanup.md](orca-cleanup.md)). You never need to
   It keeps a lane away from your secrets and other repos; the internet, CI with a read-only token, and your own
   sessions stay open in phase 1.
 - **More projects and models:** repeat step 4 per repo; tiers and routing are in [core/model-routing.md](../core/model-routing.md).
-- **Switch orchestrators:** `scripts/orch status ~/code/<project>`, then follow [the switch guide](../orchestrators/switching.md).
 - **Everything else:** [docs/README.md](README.md).
 
 ## Start a coordinator from Orca (optional plugin)

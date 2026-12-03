@@ -30,14 +30,12 @@ with the first one.
 - [Model routing](../core/model-routing.md): tiers, routing by paths, escalation, budget steps and limits. Read it to change which models run what.
 - [OpenCode on a self-hosted gateway](../orchestrators/native-orca/setup.md#opencode-on-a-self-hosted-litellm-gateway): the config, `--suggest-tiers` and a machine without Claude. Read it before you use model aliases such as `chat` and `code`.
 
-## Orchestrators
+## The orchestrator
 
-- [Orchestrators](../orchestrators/README.md): what an orchestrator is, the status table and how to add one. Read it to compare or add one.
-- [Switching a project](../orchestrators/switching.md): moving a project from one orchestrator to another. Read it before you switch.
-- [The trial checklist](../orchestrators/checklist.md): the one checklist for trying or retesting an orchestrator. Read it when you test one.
-- [native Orca: record](../orchestrators/native-orca/record.md): status, decisions and history of the orchestrator in use.
-- [Orca + Cotal: setup](../orchestrators/orca-cotal/setup.md): setting up the parked Orca + Cotal orchestrator. Read it only to retest it.
-- [Rove: setup](../orchestrators/rove/setup.md): setting up the parked Rove orchestrator. Read it only to retest it.
+- [Orchestrators](../orchestrators/README.md): one orchestrator, native Orca, and what lane-control writes into a project. Read it to see what setup puts in a repo.
+- [The trial checklist](../orchestrators/checklist.md): the checklist for trying or retesting a harness or Orca. Read it when you test one.
+- [native Orca: record](../orchestrators/native-orca/record.md): status, decisions and history.
+- [Orca + Cotal: what is left](../orchestrators/orca-cotal/README.md): why a folder of the deleted setup is still there. Read it before you touch that folder.
 
 ## Reference and doctrine
 

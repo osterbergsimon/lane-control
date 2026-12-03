@@ -1,8 +1,8 @@
 # Evaluation checklist (every trial and retest)
 
-One checklist for every orchestrator, so results compare. It joins what the ORCH-1 trial of native Orca tested
-(2026-11-15: setup, messages, restart, remote, cost, the owner's view) with the Orca + Cotal checklist
-(`orca-cotal/docs/orca.md` section 9), without naming an orchestrator.
+One checklist, so results compare: of native Orca after an upgrade that needs a retest, and of an agent harness (below).
+It joins what the ORCH-1 trial of native Orca tested (2026-11-15: setup, messages, restart, remote, cost, the owner's
+view) with the checklist of the deleted Orca + Cotal setup.
 
 ## Result format
 Each trial adds a dated block to the orchestrator's `record.md`, under `## Trials`, one line per point:

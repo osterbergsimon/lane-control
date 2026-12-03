@@ -4,7 +4,7 @@ process, N at a time.
 
     python3 tests/run.py                     every file, -j from the cpu count (at most 8)
     python3 tests/run.py -j 4                four at a time; -j 1 is one file after another, still one process each
-    python3 tests/run.py --files test_orch.py tests/test_content.py     only those (name, name.py or a path)
+    python3 tests/run.py --files test_run.py tests/test_content.py     only those (name, name.py or a path)
     python3 tests/run.py --log-dir DIR       also keep each file's whole output as DIR/<file>.log
 
 Why tests/run.py and not a script in core/scripts: it is the test tree's own tool (it needs testhome.py beside it) and
