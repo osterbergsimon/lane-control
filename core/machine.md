@@ -3,7 +3,7 @@
 Check each item on a new box before adopting the playbook.
 
 ## Resources
-- [ ] Cores and memory (`nproc`, `free -g`). Set `MEM_LOW_GB` and `SWAP_HIGH_GB` in the config from them (and `NIGHT_MEM_MIN_GB` where the orchestrator has a night routine); the owner's own work shares the machine, so leave headroom.
+- [ ] Cores and memory (`nproc`, `free -g`). Set `MEM_LOW_GB` and `SWAP_HIGH_GB` in the config from them; the owner's own work shares the machine, so leave headroom.
 - [ ] Machine caps (see below): check the limits `~/.agents/bin/lane-room` prints; a wrapper script per project if builds are large.
 - [ ] Swap size and whether the OS kills on OOM or freezes; the window guard's memory check fires on available memory, not on crashes.
 - [ ] Native Orca's own machine items: `orchestrators/native-orca/setup.md`, "A machine".

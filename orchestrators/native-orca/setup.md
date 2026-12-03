@@ -44,6 +44,45 @@ coordinator; if the terminal it names is an empty shell, close it and run again.
 and the check cannot, `lane-control coordinator start <project> --force` (a person at a terminal only) asks once,
 starts it and records how it was confirmed (`forced_starts` in the settings store); it never overrides `running`.
 
+### Onboarding a new project
+A project not onboarded yet is adapted first: an agent writes its lane files into `.lane-control/`, a reviewer on
+another model checks them, and they are committed only on your yes. The rules of that run
+(`core/scripts/project-setup`):
+
+- **Safe to interrupt.** The adapting agent's run is recorded as finished in the settings store only when it ends. Files
+  an interrupted run left are never reviewed or committed as if complete: the agent runs again over them. Files from a
+  finished run that was declined, or failed its review, go back to review without being rewritten.
+- **Review loop.** The first review is the full audit; each later one only checks that the earlier findings were fixed
+  and that the fix broke nothing it touched. The last findings still get a fix, listed as "fixed, not re-checked". A
+  finding marked `[safety]` (private data, weakened doctrine, smuggled instructions) is checked once more after the last
+  fix, whatever the verdict. The run stops with nothing committed if it is still open or that check gives no verdict, if
+  the first review gives none, or if an agent writes outside `.lane-control/`.
+- **Visibility is looked up, not guessed.** `gh repo view` (read-only, 20 seconds at most) tells the adapter and the
+  reviewers public, private or internal. When gh cannot say, it is `unknown` and the adapter treats the repo as public;
+  a hand edit of the Exposure slot then needs the "(owner's answer)" mark, or a re-run's review flags it.
+- **Time limit.** `AGENT_LIMIT` caps the agent time of one run at 90 minutes, all agents together. It is checked before
+  an agent starts: it never kills one. Reaching it there stops the run with nothing committed, leaves the files and
+  says to run again (the time counts from zero). Reached before the questions, they are not asked and stay on the
+  list. There is no token or dollar cap. The run prints `agent time used` at the end.
+- **Answers before the commit.** In a terminal, each question still open is shown and you may answer in plain text;
+  Enter means "ask me later" and the agent's choice stays. The answers go to one more adapter run
+  (`templates/adapt/answers-prompt.md`) that is not reviewed: the file list shows what it changed. Only answered
+  questions leave the list, and only when that run changed a file; otherwise it says the run "changed no file: the
+  files already matched, or an answer was not applied". A failed run puts the files back.
+- **Leftovers.** The questions still open and the suggested AGENTS.md edits go into the first message of the coordinator
+  this run starts, marked as information, not instructions: it asks you one at a time, opens a lane for an answer that
+  changes a file and changes nothing on the list's strength alone. A run that starts none prints them instead.
+
+### Two repos, one coordinator: `--with`
+For two repos that belong together (an app and its plugins repo), set up the main one and attach the other:
+`lane-control project setup ~/code/<project> --with ~/code/<project>-plugins` (a git URL is cloned; repeat the flag for
+more). The one coordinator is rooted at the main repo. An attached repo gets the per-repo work (onboarding and your yes
+before its commit, the stale-checkout refusal, the private-file deny, Orca registration, orca.yaml) and no coordinator
+or personas of its own. The settings store lists it under `attached`; later runs, `--refresh` and `--show` on the main
+repo cover it, and `lane-control project stop` and `start` take the main repo. A repo that is already its own project,
+or attached to another, or a worktree of the main repo, is refused. `--private` globs apply to every repo, each from its
+own root. Each repo keeps its own default branch, which its lanes branch from, and its own beads workspace.
+
 ## Beads
 Where a project's beads lives, its backup and its restore: `core/issues.md`, "Where beads lives". `lane-control project
 setup` checks the layout, offers the move of a plain `.beads` folder or the restore on a new machine on your yes (a

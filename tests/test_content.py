@@ -155,7 +155,9 @@ class TierTableTests(unittest.TestCase):
         text = (ROOT / "core" / "config.example.sh").read_text()
         self.assertIn("[swift]=none", text)
         self.assertNotIn("opencode --auto", text)
-        self.assertNotIn("DOCS_REVIEW_TIER=swift", text)
+        for dead in ("DOCS_REVIEW", "BRIEF_DIR", "COORD_SLOTS", "TIER_CMD", "MODE_FILE", "NIGHT_START_DIR",
+                     "NIGHT_MEM_MIN_GB", "WINDOW_NIGHT_PCT"):  # only the deleted scripts read these
+            self.assertNotIn(dead, text)
 
 
 class NoTypingIntoAgentsTests(unittest.TestCase):
@@ -233,6 +235,16 @@ class AdaptTemplateTests(unittest.TestCase):
         review = " ".join((ADAPT / "review-prompt.md").read_text().split())
         self.assertIn("without a named harm", review)
         self.assertIn("Never raise a row to C for \"in doubt\"", review)
+
+    def test_docs_describe_the_time_limit_and_leftovers(self):
+        setup = (ROOT / "orchestrators" / "native-orca" / "setup.md").read_text()
+        text = " ".join(setup.split("\n## A project\n", 1)[1].split("\n## Beads\n", 1)[0].split())
+        for needle in ("AGENT_LIMIT", "90 minutes", "never kills", "agent time used", "ask me later",
+                       "changed no file: the files already matched, or an answer was not applied",
+                       "needs the \"(owner's answer)\" mark", "Safe to interrupt", "Review loop", "`[safety]`",
+                       "`gh repo view`", "treats the repo as public", "`templates/adapt/answers-prompt.md`",
+                       "Two repos, one coordinator: `--with`", "under `attached`"):
+            self.assertIn(needle, text)
 
     def test_additions_never_relax(self):
         for name in ("coordinator.md", "reviewer.md"):

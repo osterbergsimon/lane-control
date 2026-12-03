@@ -857,8 +857,8 @@ class ContentTests(unittest.TestCase):
 
     def test_config_comments_sit_on_their_own_settings(self):
         lines = (ROOT / "core" / "config.example.sh").read_text().splitlines()
-        self.assertTrue(any(l.startswith("NIGHT_MEM_MIN_GB=8") and "available memory" in l for l in lines))
-        self.assertFalse(any(l.startswith("WINDOW_STOP_PCT") and "available memory" in l for l in lines))
+        self.assertTrue(any(l.startswith("MEM_LOW_GB=4") and "2 polls in a row" in l for l in lines))
+        self.assertFalse(any(l.startswith("WINDOW_STOP_PCT") and "2 polls in a row" in l for l in lines))
 
 
 if __name__ == "__main__":
