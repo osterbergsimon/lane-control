@@ -1654,6 +1654,21 @@ class CrossHostReportContractTests(unittest.TestCase):
                 self.assertNotIn("worker_done", path.read_text(errors="ignore"), path.name)
 
 
+class SrtBlockedTests(unittest.TestCase):
+    """SRT-3 (lc-a0jb.11): a lane names what the sandbox refused, and the coordinator asks the owner one line."""
+
+    def test_the_brief_puts_blocked_items_in_the_report(self):
+        t = flat(NATIVE_BRIEF)
+        self.assertIn("goes on your report's deviations line as `blocked: <item>`; never work around it", t)
+
+    def test_the_coordinator_asks_the_owner_one_allow_line(self):
+        t = flat(NATIVE / "coordinator.md")
+        for needle in ("lane-control sandbox blocked --project {{PROJECT}}",
+                       "`Allow <item> for {{PROJECT}}? lane-control sandbox allow <item> --project {{PROJECT}}`",
+                       "Never run allow, deny or off yourself"):
+            self.assertIn(needle, t)
+
+
 class OrcaCanaryTests(unittest.TestCase):
     """lc-seu: the canary for one Orca version (docs/research/2026-11-21-orca-newer.md, "Canary results"), and what
     its results force in remote.md: what `orca pair` does to the desktop's listener, the "too old" texts a newer box

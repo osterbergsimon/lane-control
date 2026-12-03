@@ -1875,6 +1875,27 @@ class MachineSetupTests(MachineSetupBase):
                       "this is ready; nothing was changed)", r.stdout)
         self.assertIn(f"sandbox (srt): todo {fix}", r.stdout)
 
+    def test_sandbox_policy_is_written_once_and_orcas_custom_command_is_the_owners_step(self):
+        # SRT-3: the policy file from the repo's defaults; the custom command per agent printed, Orca never edited
+        lsrt = f"{self.home}/.local/share/lane-control/current/core/scripts/lane-srt"
+        self.sandbox_probe({"ready": True, "steps": [], "agents": {"orca": [
+            {"agent": "claude", "label": "Claude", "custom_command": f"{lsrt} claude", "state": "not set"},
+            {"agent": "opencode2", "label": "OpenCode 2", "custom_command": f"{lsrt} opencode2 --standalone",
+             "state": "set"}]}})
+        r = self.setup_machine("--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        policy = self.conf_dir / "sandbox-policy.json"
+        self.assertEqual(json.loads(policy.read_text()), json.loads(
+            (ROOT / "core" / "templates" / "sandbox-policy.json").read_text()))
+        self.assertIn("sandbox policy: created (~/.config/lane-control/sandbox-policy.json", r.stdout)
+        self.assertIn(f"sandbox (orca, Claude): todo (Settings -> Agents -> Claude -> custom command: {lsrt} claude; "
+                      "not set. The owner sets it; lane-control never edits Orca's settings)", r.stdout)
+        self.assertIn("sandbox (orca, OpenCode 2): exists", r.stdout)
+        policy.write_text('{"sandbox": "off"}\n')
+        r = self.setup_machine("--no-start")
+        self.assertIn("sandbox policy: exists", r.stdout)
+        self.assertEqual(policy.read_text(), '{"sandbox": "off"}\n')  # never rewritten
+
     def test_sandbox_check_that_does_not_answer_is_unknown_not_a_failure(self):
         self.sandbox_probe("Traceback: boom")
         r = self.setup_machine("--no-start")

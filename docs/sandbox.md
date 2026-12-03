@@ -1,17 +1,112 @@
-# Sandboxing agents with srt: probes and readiness
+# Sandboxing agents with srt
 
-SRT-2 (lc-a0jb.9), the first of the srt lanes. The plan: every agent (Claude Code and OpenCode; lanes, reviewers,
-coordinators, the owner's own sessions) runs under Anthropic's sandbox-runtime (srt) unless the owner opts out.
-This lane only measures and checks; nothing is turned on yet (SRT-3 renders the policy and adds
-`lane-control sandbox allow|deny|blocked|off`).
+The plan (owner, 2026-12-03): every agent (Claude Code and OpenCode; lanes, reviewers, coordinators, the owner's own
+sessions) runs as a whole process under Anthropic's sandbox-runtime (srt), unless the owner opts out. SRT-2 measured
+what srt holds (the probes and results below); SRT-3 runs the agents under it (`lane-srt`, next section).
+
+## Turning it on (SRT-3)
+
+1. bwrap, socat and rg on PATH. On NixOS: `environment.systemPackages = with pkgs; [ bubblewrap socat ripgrep ];`
+   then `sudo nixos-rebuild switch` (`lane-control sandbox check` prints the line for your distro).
+2. `lane-control machine setup`: writes the policy file from the repo's defaults, installs the pinned srt into
+   lane-control's data dir and runs the readiness check.
+3. In Orca, Settings -> Agents -> <agent> -> custom command, set once by the owner (lane-control never edits Orca's
+   settings; `lane-control sandbox check` says `set` or `not set` per agent):
+   - Claude: `~/.local/share/lane-control/current/core/scripts/lane-srt claude`
+   - OpenCode 2: `~/.local/share/lane-control/current/core/scripts/lane-srt opencode2 --standalone`
+   - OpenCode: `~/.local/share/lane-control/current/core/scripts/lane-srt opencode`
+   (written out with your home folder; Orca appends its own arguments after them). Every Claude and OpenCode start
+   in Orca then goes through `lane-srt`: lanes, reviewers, coordinators and your own tabs.
+4. Optional, for `gh` and `git push` inside: a fine-grained GitHub token over the selected repos (contents and pull
+   requests, no admin, no workflows) logged in under the dedicated gh dir, never `~/.config/gh`:
+   `GH_CONFIG_DIR=~/.config/lane-control/gh gh auth login --with-token < <token file>` (you type this; the token
+   file is yours to delete after).
+
+## lane-srt: what an agent gets
+
+`lane-srt <agent> [args]` (core/scripts/lane-srt) reads the policy, writes srt's settings for this launch where no
+sandbox can write (`~/.local/state/lane-control/srt/run/`), and execs the agent under the pinned srt through
+core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one line saying so.
+
+- **Reads**: the home folder is denied, with carve-outs: each agent's own config and data (`~/.claude`,
+  `~/.claude.json`; `~/.config/opencode`, `~/.local/share/opencode`, `~/.local/state/opencode`), `~/.agents/bin`,
+  `~/.local/bin`, lane-control's tree, `~/.gitconfig`, `~/.config/git`, Orca's hook scripts and the plugin dirs Orca
+  names, the worktree, the project's beads repo and the dedicated gh dir. Always denied, whatever a layer says: browser
+  profiles (`~/.mozilla`, Chromium, Chrome, Brave, flatpak and snap apps), keyrings, `~/.ssh`, `~/.gnupg`,
+  `~/.config/gh` (your full token), Orca's runtime file (its token starts unsandboxed agents), `~/.aws`, `~/.kube`,
+  `~/.netrc`, `~/.password-store`, `~/.docker/config.json`.
+- **Writes**: the worktree, the shared `.git` (its `hooks` and `config` denied), the beads repo, the agent cache root
+  `~/.cache/lane-agents` (`XDG_CACHE_HOME`, `npm_config_cache`, `UV_CACHE_DIR`, `CARGO_HOME`, and `TMPDIR` under
+  it), the agent's own data, and nothing on your PATH. `~/.claude` is writable for Claude, but its `settings*.json`,
+  `CLAUDE.md`, `hooks`, `commands`, `agents`, `skills`, `plugins`, `output-styles` and `keybindings.json` are not.
+- **Network**: the allowed domains only (the engine APIs, GitHub, the package registries); denied domains and IPs beat
+  them; private ranges are denied by resolved address. Whole-process srt also holds WebFetch and MCP servers (e3a,
+  e3b). **WebSearch** runs on Anthropic's side, where no sandbox reaches: when the policy denies any domain, lane-srt
+  adds `WebSearch` to Claude's permission denies.
+- **Claude** starts with `--settings` that turn its own sandbox off (it cannot nest: e3c) and deny its Read and Edit
+  tools `~/.claude/.credentials.json`. Claude itself needs that file: probed, with it denied Claude says
+  `Not logged in`, and it rewrites the file when the token refreshes. So it stays readable to Claude's process and so to
+  its Bash; only the allowed domains can carry it out. A stricter option for the owner: a revocable
+  `claude setup-token` token instead of the login (not built).
+- **Orca's status hook** posts with `curl --noproxy 127.0.0.1`, which inside srt reaches an empty private loopback
+  (emptying `NO_PROXY` does not help against the flag). lane-srt allows exactly `127.0.0.1:<hook port>` and
+  core/srt-inside/start listens on that port inside and carries each connection through srt's proxy. srt starts the
+  agent in a new session, so the same helper passes pane resizes on (SIGWINCH).
+- **Fails closed**: no bwrap, socat, rg, node or pinned srt, a policy file that does not parse, or a start from the
+  home folder: one `lane-srt: refused:` line with the step, and the agent does not start.
+- `--version`, `-v`, `--help`, `-h` and `models` alone (Orca's probes) run plainly.
+
+## The policy
+
+One file, `~/.config/lane-control/sandbox-policy.json`, written from core/templates/sandbox-policy.json by machine
+setup or the first change; no sandbox can write it. It has `allow` and `deny` lists of domains, IPs (and ranges) and
+read and write dirs, and a `projects` map with the same lists per project. In one layer the last word wins; across the
+machine and project layers, against lane-srt's carve-outs and in srt itself, deny beats allow.
+
+- `lane-control sandbox allow <domain|ip|dir> [--write] [--project p]`: a dir is readable, with `--write` writable.
+- `lane-control sandbox deny <domain|ip|dir> [--write] [--project p]`: a dir with `--write` stays readable.
+- `lane-control sandbox blocked [--project p]`: what srt refused (its proxy's network denies and its write denies,
+  logged per launch in `~/.local/state/lane-control/srt/violations/<project>/`), one ready allow line per item. A
+  refused read is not logged by srt on Linux (the path is just not there): the lane names it in its report.
+- `lane-control sandbox off [--project p]` (the owner, typed in a terminal) and `on`: the opt-out, recorded in the
+  policy file and shown by `sandbox show`; lane-srt then runs the agent plainly and says so on one line.
+- `lane-control sandbox show [--project p] [--json]`.
+
+A change applies at an agent's next start (an OpenCode one too: restart it). A lane names what it needed and was
+refused on its report's deviations line (`blocked: <item>`); the coordinator asks the owner one allow line.
+
+## Reporting from inside: the relay
+
+A sandboxed agent cannot reach Orca: no Unix sockets, and Orca's token is unreadable. Inside, `orca` and `orca-ide`
+(and `ORCA_CLI_COMMAND`) are core/srt-inside/orca, which takes `orca orchestration send` only. It writes the send
+into this terminal's outbox (`~/.local/state/lane-control/srt/outbox/<terminal handle>/`, the only part of that tree
+the sandbox can write) and waits for the answer. The relay (core/scripts/lane-relay; one per machine, never root;
+lane-srt starts it when it is not running, `lane-control sandbox relay` runs it in a terminal) sends it with
+`orca orchestration send --from <that handle>` and the send flags as text: a body file is read inside, so nothing the
+sandbox cannot read goes out. `--to`, `--file`, `--payload` and the remote flags are refused. Every other verb
+(`check`, `ask`, `reply`) does not work inside: a coordinator's verbs are SRT-6.
+
+## What it does not cover yet
+
+- `~/.claude.json` must be writable for Claude, and it holds user-scope MCP servers: a sandboxed Claude could add
+  one that your next unsandboxed session starts. With every Claude start under lane-srt that session is sandboxed too.
+- The owner's own Claude hooks run inside with the agent (a hook that needs a socket or a denied dir fails there).
+- `lane-heavy` inside has no systemd scope (no D-Bus) and its slot dir is the sandbox's own: no machine-wide slot.
+- `orca orchestration check` and `ask` inside (a lane cannot read its mail or ask): SRT-6.
+- `~/.config/lane-control` is not readable inside (machine.conf, the policy): a lane-control command run by an
+  agent reads its defaults there.
+- OpenCode's `auth.json` is readable by its tools (D3, unavoidable); macOS is untested.
+
+## SRT-2: probes and readiness
 
 - **srt pin**: `@anthropic-ai/sandbox-runtime` **0.0.83** (`core/srt.py`, `VERSION`). Move the pin only after a probe
   run on the new version. lane-control uses srt from `<data dir>/lane-control/srt/<version>/` when it is there
   (machine setup lays it in SRT-3), else it installs the pin into a temp prefix for the run.
 - **Readiness**: `lane-control sandbox check [--json]` (`core/scripts/sandbox-probe check`), read only. It checks
   bwrap, socat and rg on PATH, user namespaces, the pinned srt, a real srt launch and the srt probes (groups c and
-  d), and prints one `todo:` line per thing to do, such as the NixOS package line. `machine-setup` runs it and
-  reports the result. With a lane name, `lane-control sandbox check <lane> --sha S -- <cmd>` is still the old bwrap
+  d), and prints one `todo:` line per thing to do, such as the NixOS package line. Since SRT-3 it also says whether
+  agents run under srt: the policy file, Orca's custom command per agent (read only, `set` or a `todo:` with the exact
+  text) and the relay. `machine-setup` runs it with `--install`, which lays the pinned srt in the data dir. With a lane name, `lane-control sandbox check <lane> --sha S -- <cmd>` is still the old bwrap
   sandbox's command.
 - **Probes**: `core/scripts/sandbox-probe run [--claude] [--only a,b,c,d,e] [--bwrap <path>] [--log f] [--json f]`.
   - Groups c and d run srt in a scratch HOME. Its browser profiles, keyrings and credential files are stand-ins.

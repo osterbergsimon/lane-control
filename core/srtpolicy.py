@@ -35,7 +35,10 @@ CACHE_ENV = {"XDG_CACHE_HOME": "", "npm_config_cache": "npm", "UV_CACHE_DIR": "u
 # Each agent's own config and data: readable always; writable for that agent only, minus what its next unsandboxed
 # start would run or obey (settings, hooks, commands, agents, skills, plugins, instructions).
 AGENTS = {
-    "claude": {"read": ("~/.claude", "~/.claude.json"),
+    # Claude cannot log in without its credentials file, and rewrites it when the token refreshes (probed: denied, it
+    # says "Not logged in"): readable to Claude's process and so to its Bash; its Read and Edit tools are denied it.
+    "claude": {"needs": ("~/.claude/.credentials.json",),
+               "read": ("~/.claude", "~/.claude.json"),
                "write": ("~/.claude", "~/.claude.json"),
                "deny_write": tuple(f"~/.claude/{n}" for n in (
                    "settings.json", "settings.local.json", "CLAUDE.md", "hooks", "commands", "agents", "skills",
@@ -278,7 +281,8 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
     eff = effective(policy, ctx.get("project"))
     allow, deny = eff["allow"], eff["deny"]
     a = AGENTS[agent]
-    deny_read = list(dict.fromkeys(["~", *ALWAYS_DENIED, *deny["read"]]))
+    always = [d for d in ALWAYS_DENIED if d not in a.get("needs", ())]
+    deny_read = list(dict.fromkeys(["~", *always, *deny["read"]]))
     deny_write = list(dict.fromkeys([*a["deny_write"], *deny["write"], *deny["read"]]))
     wt, common, beads = ctx["worktree"], ctx.get("common"), ctx.get("beads")
     cache = CACHE_ROOT
@@ -296,8 +300,8 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
     if gh_ok:
         reads.append(gh)
     # deny beats allow: nothing the owner or the defaults denied comes back through a carve-out
-    reads = [r for r in dict.fromkeys(reads) if not under(r, [*ALWAYS_DENIED, *deny["read"]])]
-    writes = [w for w in dict.fromkeys(writes) if not under(w, [*ALWAYS_DENIED, *deny["read"], *deny["write"]])]
+    reads = [r for r in dict.fromkeys(reads) if not under(r, [*always, *deny["read"]])]
+    writes = [w for w in dict.fromkeys(writes) if not under(w, [*always, *deny["read"], *deny["write"]])]
     lits, ranges = ip_entries(deny["ips"])
     allowed = [*allow["domains"], *[i for i in allow["ips"]]]
     if ctx.get("hook_port"):

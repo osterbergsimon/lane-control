@@ -228,6 +228,9 @@ You plan, decide and check; lanes do the work, including the waiting.
   of the pushed sha. You never check its branch out on the host and never rerun its checks in a shell of yours:
   `lane-control sandbox check <KEY> --sha <sha> -- <command>`. Close it with `lane-control sandbox close <KEY>`, never
   with the worktree checks below (its Orca worktree is always at the base, so they prove nothing).
+- A report with `blocked: <item>` (the sandbox refused it): run `lane-control sandbox blocked --project {{PROJECT}}`
+  and ask the owner one line: `Allow <item> for {{PROJECT}}? lane-control sandbox allow <item> --project
+  {{PROJECT}}`. Never run allow, deny or off yourself.
 - A lane that reports `NEEDS_STANDARD` or `NEEDS_DEEP` (the lane brief's outcome words) is reopened one tier up;
   after one failed round on swift the next round runs on standard.
 - Decisions only the owner can make: ask once, with your recommendation first, ending with one full question that
