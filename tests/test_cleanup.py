@@ -177,6 +177,18 @@ class ReleasedWorkersRuleTests(Stubs):
                 self.assertNotIn("\n", detail)
                 self.assertLess(len(detail), 420)
 
+    def test_a_project_with_cleanup_off_is_told_its_own_page_first(self):
+        # the global rules do not apply to it, so they may be on already
+        own = ("in Orca: the project's own page in Settings, 'Workspace cleanup' "
+               "('Use global' follows Settings -> Workspace Cleanup -> Cleanup rules)")
+        one = cleanup.orca_report(self.orca([main_row(path=str(self.repo)), row("lane-1", cause="project-off")]),
+                                  str(self.repo))
+        machine = cleanup.orca_report(self.orca([row("l1", "a", "r-a", cause="project-off")]))
+        for lines in (one, machine):
+            (detail,) = [d for _, w, d in lines if w == "off"]
+            self.assertIn(own, detail)
+            self.assertNotIn("in Orca: Settings ->", detail)
+
     def test_with_a_rule_on_but_no_released_worker_row_it_says_it_cannot_tell(self):
         # a merged row hides which rule matched; an unmatched row shows no rule at all
         for r in (row("lane-1", action="delete", reason="merged"), row("lane-1", cause="no-rule-matched")):

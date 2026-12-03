@@ -1144,6 +1144,7 @@ class LessonsDoctrineTests(unittest.TestCase):
                        "newest of Orca's `lastActivityAt` (which alone can be days old), push, commit and terminal output", "`lastActivityAt`", "hold file", "report only",
                        "no activity for 6 hours (2 in the night manager's run) is reported stuck unless it is parked",
                        "no live worker", "Orca tells a coordinator about its own", "no rule of Orca's cleanup took it",
+                       "follows the work-with-Orca rule, owner 2026-12-03",
                        "Terminal output can only keep a lane, never mark it idle", "a local `<user>/x` can push to `origin/x`",
                        "base branch's old merged PR"):
             self.assertIn(needle, t, needle)

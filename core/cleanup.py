@@ -140,6 +140,9 @@ def _off_detail(off: dict, box=None) -> str:
     if box:
         where = (f"the project's own rule in Orca: {_own(MERGED_RULE)}, recommended beside it {WORKERS_RULE} "
                  f"({BOX_GLOBAL})")
+    elif list(off) == ["project-off"]:  # the global rules do not apply there, and may be on already
+        where = (f"{MERGED_RULE}, recommended beside it {WORKERS_RULE}, in Orca: the project's own page in Settings, "
+                 "'Workspace cleanup' ('Use global' follows Settings -> Workspace Cleanup -> Cleanup rules)")
     else:
         where = f"in Orca: {WHERE_RULE}, recommended beside it {WORKERS_RULE}"
         if "project-off" in off:
