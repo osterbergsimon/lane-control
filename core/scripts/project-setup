@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Set up an Orca project with a coordinator: on native Orca (the default), or run by Cotal
-agents (--orchestrator orca-cotal; see orchestrators/orca-cotal/docs/orca.md).
+"""Set up a project on native Orca and start its coordinator.
 
   project-setup <git-url|dir> [<host>] [--orchestrator native-orca|orca-cotal] [--name N] [--dest DIR] [--coordinator HARNESS/MODEL]
                 [--permission-mode auto|bypassPermissions|default]
@@ -13,6 +12,8 @@ agents (--orchestrator orca-cotal; see orchestrators/orca-cotal/docs/orca.md).
   project-setup --remove-host <host>
   project-setup --check <dir> | <git-url|dir> <host>
   project-setup <dir> --suggest-tiers <provider> [--gateway URL] [--gateway-key-env NAME]
+
+The other orchestrator, run by Cotal agents: --orchestrator orca-cotal (orchestrators/orca-cotal/docs/orca.md).
 
 Native Orca (docs/superpowers/specs/2026-11-19-native-orca-setup-design.md, section 11): the same onboarding (an
 adapting agent and a reviewer, committed only on the owner's yes; the role files go to .lane-control/additions/ and
@@ -938,19 +939,22 @@ def branch_protection_report(repo):
     say("branch-protection", *protection.report(repo, branch))
 
 
-def offer_remote(repo: Path) -> None:
+def offer_remote(repo: Path, project: str) -> None:
     """A project with no origin (a repo Orca has just made; OB-1, lc-y098): lanes branch from origin, and the beads
-    repo takes its name from it. Offers, on the owner's yes in a terminal, the private GitHub repo <gh account>/<folder
-    name>, made and added as origin (gh repo create --source); the onboarding commit is pushed to it later
-    (publish_onboarding). Without a terminal it says what it would do; nothing is ever made on a guess."""
+    repo takes its name from it. Offers, on the owner's explicit yes in a terminal ([y/N], like every question that
+    makes something on GitHub), the private GitHub repo <gh account>/<project> (the project's name: --name, else the
+    folder's), made and added as origin (gh repo create --source); the onboarding commit is pushed to it later
+    (publish_onboarding), and a run that leaves it with no branches stops before the coordinator (empty_origin).
+    Without a terminal it says what it would do; nothing is ever made on a guess."""
     if run(["git", "remote", "get-url", "origin"], cwd=repo, check=False).returncode == 0:
         return
     why = "lanes branch from the local branch until there is one"
-    if not shutil.which("gh") or run(["gh", "auth", "status"], check=False, timeout=GH_TIMEOUT).returncode != 0:
-        say("remote", "none", f"no origin remote, and gh is not signed in here to make one; {why}")
+    problem = load_beads().gh_problem()
+    if problem:
+        say("remote", "none", f"no origin remote, and none was made: {problem}; {why}")
         return
     login = run(["gh", "api", "user", "--jq", ".login"], check=False, timeout=GH_TIMEOUT).stdout.strip()
-    full = f"{login}/{repo.name}"
+    full = f"{login}/{project}"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+", full):
         say("remote", "none", f"no origin remote, and gh did not name its account; {why}")
         return
@@ -963,7 +967,7 @@ def offer_remote(repo: Path) -> None:
             f"terminal to do it on your yes. Until then {why}")
         return
     if not owner_says_yes(f"This project has no remote, and lanes branch from origin. Create the private GitHub repo "
-                          f"{full} and add it as origin? [Y/n] ", "remote", default=True):
+                          f"{full} and add it as origin? [y/N] ", "remote"):
         say("remote", "declined", f"no origin remote; {why}")
         return
     r = run(["gh", "repo", "create", full, "--private", "--source", str(repo), "--remote", "origin"], cwd=repo,
@@ -974,7 +978,22 @@ def offer_remote(repo: Path) -> None:
     say("remote", "created", f"private GitHub repo {full}, added as origin (the onboarding commit is pushed later)")
 
 
-def beads_report(repo, override=None):
+def empty_origin(repo: Path) -> "str | None":
+    """origin's URL when it has no branches at all (made, never pushed): Orca makes a lane's worktree from
+    origin/<branch>, so there is nothing to make one from. None when it has branches, there is no origin, or git cannot
+    tell (unreachable: never a stop on a guess)."""
+    url = run(["git", "remote", "get-url", "origin"], cwd=repo, check=False).stdout.strip()
+    if not url:
+        return None
+    try:
+        r = run(["git", "ls-remote", "--heads", "origin"], cwd=repo, check=False, timeout=60,
+                env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    except Fail:
+        return None
+    return re.sub(r"(?<=://)[^/@]*@", "", url) if r.returncode == 0 and not r.stdout.strip() else None
+
+
+def beads_report(repo, override=None, project=None):
     """Says plainly how this project's beads stands (core/beads.py) and, for a plain `.beads` folder, offers the move to
     the standard layout on the owner's yes (only in a terminal; without one it says what it would do). `override` is
     --beads-repo OWNER/NAME; the settings store keeps it for later runs."""
@@ -1006,13 +1025,17 @@ def beads_report(repo, override=None):
         lines = [ln for ln in b.check(repo, state) if ln[1] in b.PROBLEMS]
     elif state.kind == "none" and shutil.which("bd") and (slug is not None or shutil.which("gh")):
         yes = (lambda q: owner_says_yes(q, "beads")) if has_terminal() else None
-        fresh = slug or b.new_slug(repo)  # no GitHub origin (a new project): the signed-in account's <folder>-beads
-        steps = b.start_new(repo, fresh, yes) if fresh else []  # no beads repo on GitHub: start one, on a yes (OB-1)
+        fresh = slug or b.new_slug(repo, project)  # no GitHub origin (a new project): the account's <project>-beads
+        steps = b.start_new(repo, fresh, yes, project) if fresh else []  # none on GitHub: start one, on a yes (OB-1)
         if steps and slug is None and b.inspect(repo).kind == "link":
             settings(repo, beads_repo="/".join(fresh))  # later runs (and restores) use the same repo
         if not steps and slug is not None:
             steps = b.restore(repo, slug, yes)
-        if not steps and slug is None:
+        problem = b.gh_problem() if not steps and slug is None and has_terminal() else None
+        if problem:  # in a terminal already: the cause, not "run it in a terminal" or a flag to pass
+            print(f"project-setup: note: beads: {repo} has no beads, and none were started: {problem}. Run "
+                  "project-setup again once that is fixed: it offers to start them.", file=sys.stderr)
+        elif not steps and slug is None:
             print(f"project-setup: note: beads: {slug_problem}", file=sys.stderr)
         for step, what, detail in steps:
             if what in b.PROBLEMS:
@@ -1021,7 +1044,7 @@ def beads_report(repo, override=None):
                 say(step, what, detail)
         state = b.inspect(repo)
         lines = [ln for ln in b.check(repo, state) if ln[1] in b.PROBLEMS and state.kind != "none"]
-        if not steps and slug is None:  # nothing was offered or done: the plain check, as with no gh
+        if not steps and slug is None and not problem:  # nothing was offered or done: the plain check, as with no gh
             lines = b.check(repo, state)
     else:
         lines = b.check(repo, state)
@@ -4184,9 +4207,10 @@ def native_main(a, tiers: Path) -> int:
             print(f"project-setup: warning: {why}", file=sys.stderr)
         elif why:
             raise Fail(f"{why}. Nothing was changed")
+        named = a.name or settings(repo).get("name") or repo.name  # the remote and beads repo follow it
         if not a.skip_adapt:  # a run that commits: the remote first, since the beads repo is named after it
-            offer_remote(repo)
-        beads_report(repo, a.beads_repo)
+            offer_remote(repo, named)
+        beads_report(repo, a.beads_repo, named)
         branch_protection_report(repo)
         validate_settings(repo, settings(repo))
         drop_design_lead_settings(repo)
@@ -4233,6 +4257,14 @@ def native_main(a, tiers: Path) -> int:
                 if not onboard_attached(d, project, adapter, adapt_reviewer, a.readapt):
                     return STOPPED
                 publish_onboarding(d)
+        for d in (repo, *attached):
+            url = empty_origin(d)
+            if url:  # made this run (or an earlier one) and never pushed: lanes would have nothing to branch from
+                print(f"project-setup: stopped: origin {url} of {d.name} has no branches, so Orca has nothing to make "
+                      "lanes from, and the coordinator was not started. Push to it (when git cannot push over https "
+                      "here, run `gh auth setup-git` first), or run project-setup again: it pushes, then starts the "
+                      "coordinator.", file=sys.stderr)
+                return 1
         repo_id = orca_repo(repo, place)
         for d in attached:
             orca_repo(d, place)
@@ -5566,7 +5598,7 @@ def box_pairing(args: list) -> int:
 
 
 ADVANCED_EPILOG = ("Rare options (other models and modes, a tier table, an attached repo, the beads repo's name, a box: "
-                   "the host, its pairing, tunnel and Orca server; a model gateway; Orca + Cotal; the adapting agents; "
+                   "the host, its pairing, tunnel and Orca server; a model gateway; another orchestrator; the adapting agents; "
                    "retired flags): project-setup --help --advanced. With no repo, the git repo of "
                    "the folder you are in is set up: native Orca, Claude, the default tiers.")
 

@@ -2106,6 +2106,7 @@ class OnboardDefaultsTests(Case):
         for flag in self.RARE:  # neither in the usage line nor in the option list (the description may name one)
             self.assertNotRegex(short, rf"(?m)^  {re.escape(flag)}\b|\[{re.escape(flag)}\b", flag)
         self.assertIn("--help --advanced", short)
+        self.assertNotIn("cotal", short.lower())  # n2: Orca + Cotal is being retired (EASE-3): not in the short help
         full = self.help("--advanced")
         for flag in (*self.COMMON, *self.RARE):
             self.assertRegex(full, rf"(?m)^  {re.escape(flag)}\b", flag)
@@ -2175,12 +2176,16 @@ class OnePassTests(unittest.TestCase):
         self.remotes = self.e.home / "remotes"
         self.remotes.mkdir()
         (self.e.bin / "gh").write_text(  # signed in as acme; a repo exists once created
-            '#!/bin/sh\necho "$*" >> "$HOME/gh.log"\ncase "$1 $2" in\n'
+            '#!/bin/sh\necho "$*" >> "$HOME/gh.log"\n'
+            '[ -n "$GH_DOWN" ] && { echo "error connecting to api.github.com" >&2; exit 1; }\ncase "$1 $2" in\n'
             '  "auth status") exit 0 ;;\n'
             '  "api user") echo acme; exit 0 ;;\n'
+            '  "api repos/"*) n="${2#repos/*/}"; n="${n%/branches}"; [ -d "$HOME/remotes/$n.git" ] || exit 1\n'
+            '    git --git-dir "$HOME/remotes/$n.git" for-each-ref refs/heads | wc -l | tr -d " "; exit 0 ;;\n'
             '  "repo view") [ -d "$HOME/remotes/${3#*/}.git" ] && { echo PRIVATE; exit 0; }\n'
             '    echo "GraphQL: Could not resolve to a Repository with the name \'$3\'." >&2; exit 1 ;;\n'
             '  "repo create") n="${3#*/}"; git init -q --bare -b main "$HOME/remotes/$n.git"\n'
+            '    [ "$n" = "$PUSH_REFUSED" ] && { printf "#!/bin/sh\\necho refused >&2; exit 1\\n" > "$HOME/remotes/$n.git/hooks/pre-receive"; chmod +x "$HOME/remotes/$n.git/hooks/pre-receive"; }\n'
             '    case "$*" in *--source*) git remote add origin "https://github.com/acme/$n.git";; esac; exit 0 ;;\n'
             'esac\nexit 0\n')
         (self.e.bin / "bd").write_text(
@@ -2255,6 +2260,78 @@ class OnePassTests(unittest.TestCase):
         self.assertEqual(len(order), 2)
         self.assertLess(max(order), commit)
         self.assertLess(out.index("remote: created"), out.index("adapt: running"))
+
+    def asked_remote(self, answers):
+        """One run in a terminal with answers by question: `answers(question) -> str`."""
+        m = load()
+        asked = []
+
+        def answer(q=""):
+            asked.append(q)
+            return answers(q)
+        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
+                mock.patch("builtins.input", side_effect=answer), contextlib.redirect_stdout(Tty()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            status = m.main([str(self.repo), "--trust-folder", *self.args])
+        return status, out.getvalue() + err.getvalue(), asked
+
+    def coordinators(self):
+        return [x for x in self.e.sessions() if x["role"] == "coordinator"]
+
+    def test_enter_at_the_remote_question_makes_no_repo(self):
+        # m2: like every question that makes something on GitHub, the remote is made on an explicit yes only
+        self.repo, self.args = self.fresh(1), []
+        status, out, asked = self.asked_remote(lambda q: "" if "no remote" in q else "y")
+        q = next(q for q in asked if "no remote" in q)
+        self.assertTrue(q.rstrip().endswith("[y/N]"), q)
+        self.assertIn("remote: declined", out)
+        self.assertFalse((self.remotes / "newapp.git").exists())
+
+    def test_the_repos_are_named_after_the_project_name(self):
+        # m3: --name names the remote and the beads repo, as ONBOARDING.md tells the owner
+        self.repo, self.args = self.fresh(1), ["--name", "gadget"]
+        status, out, asked = self.asked_remote(lambda q: "y")
+        self.assertEqual(status, 0, out)
+        self.assertEqual(git("remote", "get-url", "origin", cwd=self.repo), "https://github.com/acme/gadget.git")
+        self.assertTrue((self.remotes / "gadget-beads.git").is_dir(), out)
+        self.assertFalse((self.remotes / "newapp.git").exists() or (self.remotes / "newapp-beads.git").exists())
+
+    def test_a_remote_that_cannot_be_pushed_to_stops_before_the_coordinator_and_the_next_run_finishes(self):
+        # M2: an origin with no branches gives lanes nothing to branch from: never exit 0 with one
+        self.repo, self.args = self.fresh(1), []
+        self.e.env["PUSH_REFUSED"] = "newapp"
+        status, out, asked = self.asked_remote(lambda q: "y")
+        self.assertNotEqual(status, 0, out)
+        self.assertIn("remote: created", out)
+        self.assertEqual(self.coordinators(), [], out)
+        stop = [ln for ln in out.splitlines() if "has no branches" in ln]
+        self.assertEqual(len(stop), 1, out)
+        self.assertIn("project-setup again", stop[0])
+        self.assertIn("gh auth setup-git", out)
+        self.assertEqual(git("for-each-ref", "refs/heads", cwd=self.remotes / "newapp.git"), "")
+        (self.remotes / "newapp.git" / "hooks" / "pre-receive").unlink()
+        status, out, asked = self.asked_remote(lambda q: "y")
+        self.assertEqual(status, 0, out)
+        self.assertIn("publish: pushed", out)
+        self.assertEqual(len(self.coordinators()), 1, out)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo),
+                         git("rev-parse", "main", cwd=self.remotes / "newapp.git"))
+        self.assertEqual(git("status", "--porcelain", cwd=self.repo), "")
+
+    def test_github_out_of_reach_is_named_as_such(self):
+        # m1: no network is not 'not signed in', no origin is not 'not a GitHub URL', and a run in a terminal is not
+        # told to run in a terminal
+        self.repo, self.args = self.fresh(1), []
+        self.e.env["GH_DOWN"] = "1"
+        status, out, asked = self.asked_remote(lambda q: "y")
+        self.assertIn("GitHub could not be reached", out)
+        self.assertNotIn("not signed in", out)
+        self.assertNotIn("not a GitHub URL", out)
+        beads = [ln for ln in out.splitlines() if "beads" in ln and ("note" in ln or "missing" in ln)]
+        self.assertTrue(beads, out)
+        self.assertFalse(any("in a terminal" in ln for ln in beads), beads)
+        self.assertFalse(any(("no remote" in q or "no beads" in q) for q in asked), asked)
+        self.assertEqual(git("status", "--porcelain", cwd=self.repo), "")
 
     def test_without_a_terminal_the_remote_is_only_described(self):
         repo = self.fresh(1)

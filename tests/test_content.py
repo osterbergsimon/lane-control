@@ -3856,10 +3856,10 @@ class OnboardingPromptTests(unittest.TestCase):
 
     def test_step_a_finds_or_installs_lane_control_and_the_machine_setup(self):
         t = self.text()
-        public = re.search(r"git clone (https://github\.com/\S+/lane-control)",
-                           (ROOT / "orchestrators" / "orca-cotal" / "setup.md").read_text()).group(1)
-        for needle in ("~/.local/share/lane-control/current", "lane-control status", f"git clone {public} "
-                       "~/code/lane-control", "~/code/lane-control/scripts/lane-control install",
+        # the public clone URL, by its shape (no other file is read: EASE-3 deletes the setup docs that held it)
+        self.assertRegex(t, r"git clone https://github\.com/[A-Za-z0-9-]+/lane-control ~/code/lane-control\n")
+        for needle in ("~/.local/share/lane-control/current", "lane-control status",
+                       "~/code/lane-control/scripts/lane-control install",
                        "~/.agents/bin/lane-control", "lane-control machine setup --check"):
             self.assertIn(needle, t, needle)
 
@@ -3962,6 +3962,44 @@ class PersonOnlyCommandsTests(unittest.TestCase):
         flat = " ".join(s.split())
         self.assertIn("then restart each coordinator", flat)  # lc-85bq: extras reach a coordinator at its start
         self.assertIn("`lane-control coordinator start <project>` works from an agent session", flat)
+
+    def test_the_list_has_skip_hook_and_names_who_refuses_an_agent(self):
+        gs = (ROOT / "docs" / "getting-started.md").read_text()
+        s = gs.split("\n## Commands only you run")[1].split("\n## ")[0]
+        self.assertIn("--skip-hook", s)
+        setup = next(ln for ln in s.splitlines() if ln.startswith("| `lane-control project setup"))
+        self.assertIn("does not refuse an agent session", setup)
+        # every row that says it refuses an agent is backed by a test that proves it
+        proofs = {"extras add": ("test_extras.py", "def test_an_agent_cannot_add_or_remove"),
+                  "coordinator restart": ("test_spawn.py", "restart is for a person at a terminal"),
+                  "lane new": ("test_spawn.py", "is for a person at a terminal"),
+                  "--force": ("test_spawn.py", "def test_force_is_refused_when_an_agent_may_run_it"),
+                  "--skip-hook": ("test_hooks.py", "def test_an_agent_cannot_skip")}
+        rows = [ln for ln in s.splitlines() if ln.startswith("| `") and "refuses an agent" in ln]
+        self.assertGreaterEqual(len(rows), 4)
+        for row in rows:
+            key = next((k for k in proofs if k in re.split(r"(?<!\\)\|", row)[1]), None)
+            self.assertIsNotNone(key, row)
+            f, needle = proofs[key]
+            self.assertIn(needle, (ROOT / "tests" / f).read_text(), (row, f))
+
+    def test_the_lessons_store_and_the_machine_coordinator_say_terminal_then_restart(self):
+        gs = " ".join((ROOT / "docs" / "getting-started.md").read_text().split())
+        lessons = gs.split("## A lessons store")[1].split("## Updating")[0]
+        self.assertIn("In your own terminal (`extras add` refuses an agent session)", lessons)
+        self.assertLess(lessons.index("extras add --mcp basic-memory"), lessons.index("Restart each coordinator"))
+        self.assertIn("lane-control coordinator restart <project>", lessons)
+        mc = " ".join((ROOT / "orchestrators" / "native-orca" / "personas" / "machine-coordinator.md").read_text().split())
+        for needle in ("`lane-control machine extras add|remove`", "`--skip-hook`", "Commands only you run",
+                       "needs `lane-control coordinator restart <project>`, run by them"):
+            self.assertIn(needle, mc, needle)
+
+    def test_onboarding_says_setup_does_not_refuse_an_agent_and_passes_the_name(self):
+        t = " ".join((ROOT / "ONBOARDING.md").read_text().split())
+        self.assertIn("you print them for the owner", t)
+        self.assertIn("They do not refuse an agent session", t)
+        self.assertIn("`--name <project>`", t)
+        self.assertIn("Setup names the remote and the beads repo after `<project>`", t)
 
     def test_the_onboarding_prompt_points_at_the_list(self):
         self.assertIn("docs/getting-started.md", (ROOT / "ONBOARDING.md").read_text())

@@ -56,11 +56,13 @@ lane-room
 You should see four lines (`memory`, `load`, `lanes`, `limits`) and last `room for another lane`, exit code 0.
 `lane-room` is the check a coordinator runs before it opens a lane.
 
-Then install it: `~/code/lane-control/scripts/lane-control install` prints `installed <sha>`. It also links `lane-control` into `~/.local/bin`; when that folder is not on your PATH it prints the one line to add for fish or bash. After that the bare name `lane-control` works. That puts the repo at its
-last commit in `~/.local/share/lane-control/<sha>/` with a `current` link, and links the lane tools (`lane-heavy`,
+Then install it: `~/code/lane-control/scripts/lane-control install` prints `installed <sha>`. That puts the repo at
+its last commit in `~/.local/share/lane-control/<sha>/` with a `current` link, and links the lane tools (`lane-heavy`,
 `lane-room`, `lane-tier`, `lane-limits.sh`, `design-shots`) and `lane-control` into `~/.agents/bin`, where agents call
-them. Personas and hooks name `.../lane-control/current`, never this checkout. (`lane-control project setup`, step 4,
-also installs when nothing is installed yet and says `lane-control: installed <sha>`.)
+them. It also links `lane-control` into `~/.local/bin`; when that folder is not on your PATH it prints the one line to
+add for fish or bash, and after that the bare name `lane-control` works. Personas and hooks name
+`.../lane-control/current`, never this checkout. (`lane-control project setup`, step 4, also installs when nothing is
+installed yet and says `lane-control: installed <sha>`.)
 
 `lane-control` is the one command you run from here on; `lane-control help` lists everything it does on one screen.
 Each `lane-control project|coordinator|lane|machine|ratchet ...` form runs a script of the tree that `lane-control` is
@@ -337,7 +339,7 @@ machine with only OpenCode can do today:
 In order, roughly:
 
 1. With no origin remote (a repo Orca has just made), it offers `This project has no remote ... Create the private
-   GitHub repo <account>/<project> and add it as origin? [Y/n]`. The onboarding commit is pushed there later in the
+   GitHub repo <account>/<project> and add it as origin? [y/N]`. The onboarding commit is pushed there later in the
    same run. Then it reads the integration branch's protection (reads only). Turn on branch protection if it says
    none.
 2. It looks at the repo's beads, and may ask to change them. A plain `.beads` folder (what `bd init` makes) is offered
@@ -522,13 +524,14 @@ Agents print them for you to paste; the onboarding session gives you its ones in
 
 | Command | Why it is yours |
 |---|---|
-| `lane-control project setup [<repo>]` | asks you: the remote, beads, Claude's folder question, the commit of the adapted files, the push |
-| `lane-control machine setup` | asks you for the machine coordinator's model and Claude's folder question |
+| `lane-control project setup [<repo>]` | asks you: the remote, beads, Claude's folder question, the commit of the adapted files, the push. It does not refuse an agent session, so agents print it for you and never run it |
+| `lane-control machine setup` | asks you for the machine coordinator's model and Claude's folder question; like project setup, agents print it for you |
 | `lane-control project extras add\|remove ...`, `lane-control machine extras add\|remove ...` | refuses an agent; then restart each coordinator (below), since a coordinator reads its extras when it starts |
 | `lane-control coordinator restart <project>` | refuses an agent; asks the coordinator to stop, then starts it again |
-| `lane-control coordinator start <project> --force` | only when the live check cannot tell; asks you once |
+| `lane-control coordinator start <project> --force` | refuses an agent; only when the live check cannot tell, and asks you once |
 | `lane-control lane new <project> <issue>` | refuses an agent; the coordinator confirms with you |
 | `lane-control lane approve-ci <lane> <sha>` | lets a sandboxed lane's CI change through |
+| `lane-control project gate\|hook ... --skip-hook <name> --reason <why>` | refuses an agent; skips one failing hook once, recorded with the reason |
 | `lane-control budget ceiling <pct>` | only on your word |
 | `lane-control ratchet on` | only on your word |
 
@@ -595,8 +598,8 @@ coordinator.
    LESSONS_STORE="basic-memory:lessons"
    ```
 
-3. Give each project's coordinator its MCP server, pinned, under Claude Code and OpenCode alike, then refresh each
-   project:
+3. In your own terminal (`extras add` refuses an agent session), give each project's coordinator its MCP server,
+   pinned, under Claude Code and OpenCode alike, then refresh each project:
 
    ```sh
    lane-control machine extras add --mcp basic-memory --for coordinator -- <absolute path to uvx> basic-memory@1.0.0 mcp --project lessons
@@ -613,7 +616,8 @@ coordinator.
    with `mcp --project lessons`; lanes then still get its write and delete tools, over the lessons store. To check, run
    `claude mcp list` and `opencode mcp list` in a lane's worktree: with it removed, neither shows a Basic Memory server.
 
-4. Restart each coordinator and check that the server shows connected: `/mcp` in the coordinator's Claude session (it
+4. Restart each coordinator, also in your own terminal (`lane-control coordinator restart <project>` refuses an agent
+   session): a coordinator started before step 3 has no Basic Memory server. Then check that the server shows connected: `/mcp` in the coordinator's Claude session (it
    is given to that session at launch), or `opencode mcp list` in the project's checkout, where an OpenCode coordinator
    reads it.
 

@@ -7,16 +7,18 @@ you stop. The coordinator, not you, makes the project's own decisions (its remot
 Rules for this session:
 - Detect what you can, and ask the owner at most four questions, each with your recommended answer.
 - Some commands need the owner's own terminal: they ask yes or no there, or open Claude for its folder question.
-  You never run those: you print them as one block for the owner to paste, then wait until they say it is done.
-  That block is the one below that starts with `# owner: paste in a terminal`. `lane-control project setup` and
-  `lane-control machine setup` are such commands. Their `--check` forms only read, so you may run those. Every such
-  command is listed in `docs/getting-started.md`, "Commands only you run".
+  You never run those, even when one would let you: you print them for the owner, as one block to paste, then wait
+  until they say it is done. That block is the one below that starts with `# owner: paste in a terminal`.
+  `lane-control project setup` and `lane-control machine setup` are such commands. They do not refuse an agent
+  session (some others do), so this rule is what keeps them the owner's. Their `--check` forms only read, so you may
+  run those. Every such command is listed in `docs/getting-started.md`, "Commands only you run".
 - Never commit, push or edit files in the project yourself (`git init` on the owner's yes is the one exception). Never
   run `bd init` in the project: bd 1.x commits `.beads` into it. Setup starts beads in a private `<project>-beads` repo
   instead. Never print a secret or open a file that holds one.
 - Keep each message to the owner short and plain.
 
-`<folder>` is this session's folder. `<project>` is its name: the folder's name unless the owner gives another.
+`<folder>` is this session's folder. `<project>` is its name: the folder's name unless the owner gives another, which
+then goes to setup as `--name <project>`. Setup names the remote and the beads repo after `<project>`.
 
 ## a. lane-control on this machine
 
@@ -89,7 +91,7 @@ Then ask, in one message, only what you could not detect. That is at most four q
    ```sh
    # owner: paste in a terminal (in Orca: a new terminal in this project) and answer its questions; I wait for "done"
    ~/.agents/bin/lane-control machine setup
-   ~/.agents/bin/lane-control project setup <folder> --trust-folder --private '<glob>'
+   ~/.agents/bin/lane-control project setup <folder> --name <project> --trust-folder --private '<glob>'
    ```
 3. On "done", run `lane-control coordinator start <project>`. It starts the coordinator only when it is not running,
    and says so when it is. Then `lane-control coordinator status <project>` must say it is running. If it does not,

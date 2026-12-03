@@ -28,7 +28,7 @@ MODES = ("--check", "--refresh", "--show", "--remove-host")  # project-setup's f
 # (group, verb): (script in core/scripts/, the arguments it puts before the rest, usage, one line for the help)
 ROUTES = {
     ("project", "setup"): ("project-setup", [], "[<repo>] [<host>]", "set one up (default: this folder)"),
-    ("project", "check"): ("project-setup", ["--check"], "<repo> [<host>]", "what setup needs; changes nothing"),
+    ("project", "check"): ("project-setup", ["--check"], "[<repo>] [<host>]", "what setup needs; changes nothing"),
     ("project", "refresh"): ("project-setup", ["--refresh"], "<repo> [<host>]", "render personas, skills again"),
     ("project", "show"): ("project-setup", ["--show"], "<repo> [<host>]", "print the project's settings"),
     ("project", "remove-host"): ("project-setup", ["--remove-host"], "<host>", "undo a box's desktop lanes"),
