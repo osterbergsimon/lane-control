@@ -7,7 +7,7 @@ scripts, personas, skills, templates); `orchestrators/orca-cotal/` holds only wh
 file in `scripts/` is a link kept at an old path (`core/README.md`). Scripts find the repo root by `.lane-control-root`.
 
 ## Checks
-- The suite (about 2900 tests in 45 files, stubs for Orca and Cotal in `tests/stubs/`) is not fast: about 20 minutes
+- The suite (about 3000 tests in 46 files, stubs for Orca and Cotal in `tests/stubs/`) is not fast: about 20 minutes
   one file after another, so run it through `~/.agents/bin/lane-heavy` in the background and read only the summary.
   `python3 tests/run.py` is the way: each `tests/test_*.py` file in its own process, `-j N` at a time (default: the
   cpu count, at most 8), one line per file and the tail of a failing one, exit 1 on any failure; `--files test_a
