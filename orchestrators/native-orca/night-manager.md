@@ -48,8 +48,9 @@ lane-control checkout; `<lc>` below means that path. Keep every step short: you 
    When `waited` is 12 or more, add that line to what you tell the machine coordinator once: the owner should know.
 4. **Runners and coordinators not found.** Send each `OFFLINE` line and each `UNFOUND` line to the machine coordinator. Never restart a runner yourself.
 5. **Lanes.** Before sending the check-ins, run `<lc>/core/scripts/lane-sweep --stuck-hours 2` (report only,
-   never `--apply`) and add each `STUCK` line whose `owner=` is a coordinator you check in on to that coordinator's
-   check-in. Send nothing else from it: the lane sweep automation routes the rest, once each.
+   never `--apply`) and add each `STUCK` line (a lane with no live worker: Orca tells a coordinator when its own stops)
+   whose `owner=` is a coordinator you check in on to that coordinator's check-in. Send nothing else from it: the lane
+   sweep automation routes the rest, once each.
 6. **Record.** If you sent anything, add one dated line to `notes.md` in your folder: whom you checked in on and
    what you routed. Then end; you do not wait for replies.
 

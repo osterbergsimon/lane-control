@@ -164,6 +164,7 @@ The one copy: the coordinator and machine coordinator personas link here.
 ## 4. Wait
 After starting every independent lane, tell the owner in one line which lanes run, and end your turn. Do not poll,
 never `check --wait`, never `sleep`: the lane's report wakes you. The lane waits on its own CI; you never do.
+Orca tells you when a worker stops; act on that.
 
 Orca's flag "Worker X is waiting on its background task ..." comes about every 20 minutes while a lane waits on a
 suite run or CI; it stops nothing and is not a stall. Run `<lane-control>/scripts/lane-control lane-wait <dispatch>`
@@ -267,25 +268,21 @@ commits; `--done` and `--discard` are the owner's), then remove its worktree as 
 Orca removes the worktree, not you. Its own cleanup rule "Delete merged workspaces" (in Orca: Settings -> Workspace
 Cleanup -> Cleanup rules) removes a merged lane's worktree and its merged branch once nothing runs in it, it is clean
 and pushed, and it was not used in the last hour. So release the lane's worker (`orca-ide orchestration
-worker-release`) and stop its reviewer after the last round: a running agent or terminal keeps the worktree. You
-never change Orca's settings, and never `orca-ide workspace cleanup run`, which is the owner's.
+worker-release`) and stop its reviewer after the last round. You never change Orca's settings, and never `orca-ide
+workspace cleanup run`, which is the owner's.
 
 Then read the lane's own row in `orca-ide workspace cleanup preview --json` (read-only; the row whose `path` is the
-lane's worktree, `evaluation.reason` and `evaluation.cause`), not the project's setup line:
-- `reason: merged` with a keep cause (`recently-active`, `agent-running`, `terminal-running`, ...): Orca has it and
-  removes it when the cause clears. Leave it to Orca.
+lane's worktree):
+- `reason: merged`, whatever its keep cause (`recently-active`, `agent-running`, ...): leave it to Orca.
 - a row whose `evaluation.reason` is not `merged` (cause `rules-off`, `project-off`, `unchanged` or `no-rule-matched`):
-  Orca will not take it, so close it with the fallback below. `rules-off` and `project-off` mean no rule is on or
-  cleanup is off for the project (project-setup said `orca cleanup: off`): tell the owner once where to turn it on:
-  Settings -> Workspace Cleanup -> Cleanup rules -> 'Delete merged workspaces', or the project's own 'Workspace
-  cleanup' page in Settings. `unchanged` or `no-rule-matched` with the rule on means Orca has not seen the PR as merged
-  (it reads merge-commit merges from its own PR cache, which the app refreshes). The rule "Delete released
-  orchestration worker workspaces" in the same Cleanup rules list can take such a lane without that cache. It is
-  recommended: lanes run as supervised workers. It does not wait for a merge to the main branch: it takes a released
-  worker's workspace once its HEAD has landed in the workspace's own base, a merged PR or the coordinator's branch.
-  And `lane-sweep --apply` removes a parked lane's worktree when its open PR holds its HEAD. So never count on an
-  unmerged lane's worktree (Parking, below). Setup reports the rule (project-setup's `orca cleanup workers` line);
-  turning it on is still the owner's.
+  close it with the fallback below. With `rules-off` or `project-off`, tell the owner once to turn the rule on there,
+  or on the project's own 'Workspace cleanup' page; with the rule on, Orca's PR cache has not seen the merge commit.
+
+The rule "Delete released orchestration worker workspaces" in the same list is recommended; setup reports it and the
+owner switches it on. It does not wait for a merge to the main branch: it takes a released worker's workspace once its
+HEAD has landed in the workspace's own base, a merged PR or the coordinator's branch. And `lane-sweep --apply` removes
+a parked lane's worktree when its open PR holds its HEAD. So never count on an unmerged lane's worktree (Parking,
+below).
 
 The fallback, right after the merge and the worker release, with no ask when every check passes. Before any
 command that closes or removes: `git -C <W> status --porcelain --ignored` shows only known build output and the

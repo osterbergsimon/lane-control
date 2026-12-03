@@ -164,24 +164,18 @@ class ReleasedWorkersRuleTests(Stubs):
                                                 row("lane-1", cause="recently-active", reason="orchestration-worker")])
         self.assertEqual(what, "exists")
 
-    def test_rules_off_says_it_is_off_recommended_and_where(self):
-        (step, what, detail), = self.project([main_row(path=str(self.repo)), row("lane-1", cause="rules-off")])
-        self.assertEqual(what, "off")
-        self.assertIn("recommended", detail)
-        self.assertIn(WORKERS, detail)
-        self.assertIn("HEAD has landed (in the workspace's own base, a merged pull request or the coordinator's branch)", detail)
-        self.assertIn("that is not 'merged into the main branch'", detail)
-        self.assertIn("never count on an unmerged lane's worktree", detail)
-        self.assertIn("the branch on origin is the lane", detail)
-        self.assertNotIn("an unmerged lane's worktree stays", detail)
-        self.assertNotIn("released only after", detail)
-        self.assertIn("lane-control does not change Orca's settings", detail)
-
-    def test_project_off_names_the_project_page_then_the_rule(self):
-        (step, what, detail), = self.project([main_row(path=str(self.repo)), row("lane-1", cause="project-off")])
-        self.assertEqual(what, "off")
-        self.assertIn("'Use global'", detail)
-        self.assertIn(WORKERS, detail)
+    def test_off_is_one_plain_line_naming_both_rules_and_where(self):
+        for cause in ("rules-off", "project-off"):
+            with self.subTest(cause=cause):
+                (step, what, detail), = cleanup.orca_report(
+                    self.orca([main_row(path=str(self.repo)), row("lane-1", cause=cause)]), str(self.repo))
+                self.assertEqual((step, what), ("orca cleanup", "off"))
+                for needle in ("turn", "'Delete merged workspaces'", "'Delete released orchestration worker workspaces'",
+                               "recommended", "Settings -> Workspace Cleanup -> Cleanup rules",
+                               "lane-control does not change Orca's settings"):
+                    self.assertIn(needle, detail, needle)
+                self.assertNotIn("\n", detail)
+                self.assertLess(len(detail), 420)
 
     def test_with_a_rule_on_but_no_released_worker_row_it_says_it_cannot_tell(self):
         # a merged row hides which rule matched; an unmatched row shows no rule at all
@@ -223,13 +217,14 @@ class ReleasedWorkersRuleTests(Stubs):
         rows = [row("l1", "a", "r-a", action="delete", reason="orchestration-worker"),
                 row("l2", "b", "r-b", cause="rules-off"), row("l3", "c", "r-c", cause="project-off"),
                 row("l4", "d", "r-d", cause="no-rule-matched")]
-        lines = [l for l in cleanup.orca_report(self.orca(rows)) if l[0] == cleanup.WORKERS_STEP]
-        self.assertEqual(sorted(w for _, w, _ in lines), ["check", "exists", "off", "off"])
-        text = {w: d for _, w, d in lines if w != "off"}
-        self.assertIn("projects: a", text["exists"])
-        self.assertIn("for d", text["check"])
-        offs = [d for _, w, d in lines if w == "off"]
-        self.assertTrue(any("for b" in d for d in offs) and any("for c" in d for d in offs))
+        lines = cleanup.orca_report(self.orca(rows))
+        (off,) = [d for _, w, d in lines if w == "off"]  # told once, for every project that is off
+        self.assertIn(" b", off)
+        self.assertIn(" c", off)
+        workers = {w: d for s, w, d in lines if s == cleanup.WORKERS_STEP}
+        self.assertEqual(sorted(workers), ["check", "exists"])
+        self.assertIn("projects: a", workers["exists"])
+        self.assertIn("for d", workers["check"])
 
     def test_machine_wide_with_no_project_at_all_still_says_it_cannot_tell(self):
         (step, what, detail), = cleanup.orca_report(self.orca([]), None)[-1:]
@@ -256,32 +251,19 @@ class BoxProjectTests(Stubs):
             self.assertIn("the Orca server on the box trial-vps", detail, what)
             self.assertNotIn(GLOBAL_PATH, detail, what)
 
-    def test_rules_off_names_the_projects_own_rule_for_both_rules(self):
-        lines = self.report(self.rows(cause="rules-off"))
-        self.check(lines)
-        what, detail = lines[cleanup.ORCA_STEP]
-        self.assertEqual(what, "off")
-        self.assertIn("no cleanup rule is on", detail)
-        self.assertIn(OWN + "'Delete merged workspaces' on", detail)
-        self.assertIn("'Use global' follows that server's own global rules", detail)
-        self.assertIn("lane-control does not change Orca's settings", detail)
-        what, detail = lines[cleanup.WORKERS_STEP]
-        self.assertEqual(what, "off")
-        self.assertIn(OWN + "'Delete released orchestration worker workspaces' on", detail)
-        self.assertIn("never count on an unmerged lane's worktree", detail)
-
-    def test_project_off_names_the_projects_own_rule_for_both_rules(self):
-        lines = self.report(self.rows(cause="project-off"))
-        self.check(lines)
-        what, detail = lines[cleanup.ORCA_STEP]
-        self.assertEqual(what, "off")
-        self.assertIn("cleanup is off for this project", detail)
-        self.assertIn(OWN + "'Delete merged workspaces' on", detail)
-        self.assertIn("'Use global' follows that server's own global rules", detail)
-        what, detail = lines[cleanup.WORKERS_STEP]
-        self.assertEqual(what, "off")
-        self.assertIn("is off too", detail)
-        self.assertIn(OWN + "'Delete released orchestration worker workspaces' on", detail)
+    def test_off_is_one_line_naming_the_projects_own_rules(self):
+        for cause, head in (("rules-off", "no cleanup rule is on"), ("project-off", "cleanup is off for this project")):
+            with self.subTest(cause=cause):
+                lines = self.report(self.rows(cause=cause))
+                self.check(lines)
+                self.assertEqual(list(lines), [cleanup.ORCA_STEP])
+                what, detail = lines[cleanup.ORCA_STEP]
+                self.assertEqual(what, "off")
+                self.assertIn(head, detail)
+                self.assertIn(OWN + "'Delete merged workspaces' on", detail)
+                self.assertIn("'Delete released orchestration worker workspaces'", detail)
+                self.assertIn("'Use global' follows that server's own global rules", detail)
+                self.assertIn("lane-control does not change Orca's settings", detail)
 
     def test_a_rule_that_is_on_but_not_named_points_at_the_projects_own_rule(self):
         lines = self.report(self.rows(cause="no-rule-matched"))

@@ -46,9 +46,11 @@ from pathlib import Path
 sys.dont_write_bytecode = True  # read only, even of its own tree
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import machineconf  # noqa: E402
+import orcaworkers  # noqa: E402
 import prlookup  # noqa: E402
+from orcaworkers import is_done  # noqa: E402
+from orcaworkers import path_of as row_path  # noqa: E402
 
-DONE_STATES = {"succeeded", "failed", "cancelled", "canceled", "completed", "abandoned", "stopped", "released"}
 SHELLS = {"bash", "sh", "dash"}  # comm of a script run by its #! line; lane-heavy is a bash script
 HEAVY = "lane-heavy"
 POLL_CHILDREN = {"sleep", "flock"}  # what lane-heavy's wait loop starts; any other child is its job
@@ -80,38 +82,6 @@ def minutes(text: str) -> float:
 
 
 # -- Orca's workers
-
-def worker_rows() -> list:
-    """Every worker row of `worker-list --json`, all pages. Raises RuntimeError with Orca's own message."""
-    rows, cursor = [], None
-    for _ in range(20):
-        cmd = [machineconf.orca_cli(), "orchestration", "worker-list", "--json"] + (["--cursor", cursor] if cursor else [])
-        try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
-            data = json.loads(r.stdout or "{}")
-        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
-            raise RuntimeError(f"orca-ide orchestration worker-list: {type(e).__name__}") from None
-        if r.returncode != 0 or not data.get("ok", False):
-            msg = (data.get("error") or {}).get("message") or r.stderr.strip().splitlines()[-1:] or f"exit {r.returncode}"
-            raise RuntimeError(f"orca-ide orchestration worker-list: {msg if isinstance(msg, str) else msg[0]}")
-        res = data.get("result") or {}
-        rows += [w for w in res.get("workers") or [] if isinstance(w, dict)]
-        cursor = res.get("nextCursor")
-        if not cursor:
-            break
-    return rows
-
-
-def row_path(w: dict) -> str:
-    ws = str(w.get("workspace") or "")
-    return ws.split("::", 1)[1] if "::" in ws else ""
-
-
-def is_done(w: dict) -> bool:
-    """A finished state or a released terminal. An exited agent with an unfinished state is not done: it died without
-    reporting."""
-    return str(w.get("state") or "").lower() in DONE_STATES or w.get("terminalState") == "released"
-
 
 def exited_unfinished(w: "dict | None") -> bool:
     return bool(w) and w.get("liveness") == "exited" and not is_done(w)
@@ -348,7 +318,7 @@ def resolve(target: str) -> "tuple[str, dict | None, str, bool]":
     """(worktree path, the governing worker row or None, a note on the worker, finished). Exits 2 on bad input."""
     if target.startswith("ctx_"):
         try:
-            rows = worker_rows()
+            rows = orcaworkers.rows(machineconf.orca_cli())
         except RuntimeError as e:
             die(f"cannot look up dispatch {target}: {e}")
         row = next((w for w in rows if w.get("dispatchId") == target), None)
@@ -365,7 +335,8 @@ def resolve(target: str) -> "tuple[str, dict | None, str, bool]":
     path = os.path.realpath(target)
     refuse_wide(path)
     try:
-        mine = [w for w in worker_rows() if row_path(w) and os.path.realpath(row_path(w)) == path]
+        rows = orcaworkers.rows(machineconf.orca_cli())
+        mine = [w for w in rows if row_path(w) and os.path.realpath(row_path(w)) == path]
     except RuntimeError as e:
         return path, None, f"not known ({e})", False
     live = sorted((w for w in mine if not is_done(w)), key=exited_unfinished)  # an exited one only when no other

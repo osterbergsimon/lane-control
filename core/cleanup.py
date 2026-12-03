@@ -12,6 +12,7 @@ Every function returns `say` triples `(step, what, detail)` (project-setup's mes
 means the owner should read it. A missing or failing CLI is a `skipped` line, never an exception.
 """
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -89,6 +90,28 @@ def _evaluation(row) -> dict:
     return ev if isinstance(ev, dict) else {}
 
 
+NOT_TAKEN = frozenset({"rules-off", "project-off", "no-rule-matched"})
+
+
+def left_to_orca(orca: str, path: str, timeout: float = TIMEOUT) -> str:
+    """'' when the worktree's own preview row shows that no rule of Orca's took it, so `lane-sweep --apply` may remove
+    a merged lane; else why it stays. A row with a reason is a rule's; of the causes without one only NOT_TAKEN say
+    that no rule did (a pin, ignored files and the like keep a workspace for the owner)."""
+    rows, why = _rows(orca, timeout)
+    if rows is None:
+        return f"cannot tell: Orca's cleanup preview could not be read ({why})"
+    want = os.path.realpath(path)
+    row = next((r for r in rows if isinstance(r, dict) and r.get("path") and os.path.realpath(str(r["path"])) == want),
+               None)
+    if row is None:
+        return "cannot tell: Orca's cleanup preview has no row for it"
+    ev = _evaluation(row)
+    reason, cause = ev.get("reason"), ev.get("cause")
+    if not reason and cause in NOT_TAKEN:
+        return ""
+    return f"left to Orca's cleanup: reason {reason or 'none'}, cause {cause or 'none'}"
+
+
 def _status(rows) -> str:
     """One project's state from its rows: project-off, rules-off, merged (a row the merged rule matched), on (a rule
     is on, which one the preview does not say), or unknown (only a main workspace, which Orca keeps before it looks
@@ -107,15 +130,18 @@ def _status(rows) -> str:
 
 
 def _off_detail(status: str, names: str, box=None) -> str:
+    """The one line that tells the owner to turn Orca's cleanup rules on, and where."""
+    head = "cleanup is off for this project" if status == "project-off" else "no cleanup rule is on"
+    head += f"{names}{_read_on(box)}, so merged lanes stay: turn on"
     if box:
-        head = "cleanup is off for this project" if status == "project-off" else "no cleanup rule is on"
-        return (f"({head}{names}{_read_on(box)}, so Orca will not remove a merged lane's worktree. Turn on the project's "
-                f"own rule in Orca: {_own(MERGED_RULE)} ({BOX_GLOBAL}). {NOT_CHANGED})")
-    if status == "project-off":
-        return (f"(cleanup is off for this project{names}, so Orca will not remove a merged lane's worktree. Turn it "
-                f"on in Orca: {WHERE_PROJECT}; the rule to have on is 'Delete merged workspaces'. {NOT_CHANGED})")
-    return (f"(no cleanup rule is on{names}, so Orca will not remove a merged lane's worktree. Turn it on in Orca: "
-            f"{WHERE_RULE}; a project with its own rules: {WHERE_PROJECT}. {NOT_CHANGED})")
+        where = (f"the project's own rule in Orca: {_own(MERGED_RULE)}, recommended beside it {WORKERS_RULE} "
+                 f"({BOX_GLOBAL})")
+    elif status == "project-off":
+        where = (f"{MERGED_RULE}, recommended beside it {WORKERS_RULE}, in Orca: the project's own page in Settings, "
+                 "'Workspace cleanup' ('Use global' follows Settings -> Workspace Cleanup -> Cleanup rules)")
+    else:
+        where = f"in Orca: {WHERE_RULE}, recommended beside it {WORKERS_RULE}"
+    return f"({head} {where}; {NOT_CHANGED})"
 
 
 ON_DETAIL = ("(a cleanup rule is on, but the preview does not say which; 'Delete merged workspaces' must be one of "
@@ -152,19 +178,6 @@ def _workers_rows(rs) -> bool:
     return any(_evaluation(r).get("reason") == "orchestration-worker" for r in rs)
 
 
-def _workers_off(status: str, names: str, box=None) -> str:
-    if box:
-        head = (f"cleanup is off for this project{names}{_read_on(box)}, so the recommended rule {WORKERS_RULE} is off too"
-                if status == "project-off" else f"the recommended rule {WORKERS_RULE} is off{names}{_read_on(box)}")
-        return (f"({head}; {WORKERS_WHY}. Turn it on for the project in Orca: {_own(WORKERS_RULE)}. {NOT_CHANGED})")
-    if status == "project-off":
-        return (f"(cleanup is off for this project{names}, so the recommended rule 'Delete released orchestration "
-                f"worker workspaces' is off too; {WORKERS_WHY}. Turn cleanup on for the project: {WHERE_PROJECT}, "
-                f"then this rule: {WHERE_WORKERS}. {NOT_CHANGED})")
-    return (f"(the recommended rule 'Delete released orchestration worker workspaces' is off{names}; {WORKERS_WHY}. "
-            f"Turn it on in Orca: {WHERE_WORKERS}. {NOT_CHANGED})")
-
-
 def _workers_unsure(names: str, box=None) -> str:
     where = _own(WORKERS_RULE) if box else WHERE_WORKERS
     return (f"(cannot tell whether the recommended rule {WORKERS_RULE} is on{names}{_read_on(box)}: "
@@ -173,19 +186,15 @@ def _workers_unsure(names: str, box=None) -> str:
 
 
 def _workers_lines(projects, repo_ids=None, box=None) -> list:
-    """The released-workers rule, per project (`projects`: repoId -> (name, rows)); `repo_ids` limits it to those."""
-    on, off, project_off, unsure = [], [], [], []
+    """The released-workers rule, per project (`projects`: repoId -> (name, rows)); `repo_ids` limits it to those. A
+    project with every rule off says nothing here: `_off_detail`'s line names this rule too."""
+    on, unsure = [], []
     for rid, (name, rs) in projects.items():
         if repo_ids is not None and rid not in repo_ids:
             continue
-        status = _status(rs)
         if _workers_rows(rs):
             on.append(name)
-        elif status == "rules-off":
-            off.append(name)
-        elif status == "project-off":
-            project_off.append(name)
-        else:
+        elif _status(rs) not in ("rules-off", "project-off"):
             unsure.append(name)
     one = repo_ids is not None  # one project: no names, as the merged line has none
     nm = lambda names: "" if one else f" for {', '.join(sorted(names))}"  # noqa: E731
@@ -193,10 +202,6 @@ def _workers_lines(projects, repo_ids=None, box=None) -> list:
     if on:
         said = WORKERS_ON[:-1] + (f"; read from {_server(box)}" if box else "")
         lines.append((WORKERS_STEP, "exists", said + ("" if one else f"; projects: {', '.join(sorted(on))}") + ")"))
-    if off:
-        lines.append((WORKERS_STEP, "off", _workers_off("rules-off", nm(off), box)))
-    if project_off:
-        lines.append((WORKERS_STEP, "off", _workers_off("project-off", nm(project_off), box)))
     if unsure:
         lines.append((WORKERS_STEP, "check", _workers_unsure(nm(unsure), box)))
     return lines
@@ -204,9 +209,9 @@ def _workers_lines(projects, repo_ids=None, box=None) -> list:
 
 def orca_report(orca: str, repo=None, timeout: float = TIMEOUT, box: str = None) -> list:
     """What Orca's cleanup rules would do for lane worktrees: the merged rule (`ORCA_STEP`) and the recommended
-    released-workers rule (`WORKERS_STEP`). With `repo` (a project's checkout) only that project; without it, every
-    project Orca lists (the machine-wide part, for machine-setup). `box` (with `repo`): the project is on this box, whose
-    Orca server `orca` reads."""
+    released-workers rule (`WORKERS_STEP`); rules that are off are one `ORCA_STEP` line for both. With `repo` (a
+    project's checkout) only that project; without it, every project Orca lists (the machine-wide part, for
+    machine-setup and doctor). `box`: this machine is that box, whose own Orca server `orca` reads."""
     rows, why = _rows(orca, timeout)
     if rows is None:
         if box:
@@ -242,9 +247,15 @@ def orca_report(orca: str, repo=None, timeout: float = TIMEOUT, box: str = None)
     for name, rs in projects.values():
         by.setdefault(_status(rs), []).append(name)
     lines = []
-    for status in ("rules-off", "project-off"):
-        if by.get(status):
-            lines.append((ORCA_STEP, "off", _off_detail(status, f" for {', '.join(sorted(by[status]))}")))
+    off, project_off = (", ".join(sorted(by.get(s, []))) for s in ("rules-off", "project-off"))
+    if off and project_off:  # told once, however many projects
+        line = _off_detail("rules-off", f" for {off} and {project_off} (cleanup off for the project)", box)
+        if not box:
+            line = line[:-1] + "; a project with cleanup off: its own page in Settings, 'Workspace cleanup', 'Use global')"
+        lines.append((ORCA_STEP, "off", line))
+    elif off or project_off:
+        lines.append((ORCA_STEP, "off", _off_detail("rules-off" if off else "project-off", f" for {off or project_off}",
+                                                    box)))
     if by.get("on"):
         lines.append((ORCA_STEP, "check", ON_DETAIL[:-1] + f"; projects: {', '.join(sorted(by['on']))})"))
     if by.get("merged"):
@@ -253,7 +264,10 @@ def orca_report(orca: str, repo=None, timeout: float = TIMEOUT, box: str = None)
         lines.append((ORCA_STEP, "unknown", f"({', '.join(sorted(by['unknown']))}: " + UNKNOWN_DETAIL[1:]))
     if not lines:
         lines.append((ORCA_STEP, "unknown", UNKNOWN_DETAIL))
-    return lines + (_workers_lines(projects) or [(WORKERS_STEP, "check", _workers_unsure(""))])
+    workers = _workers_lines(projects)
+    if not projects:
+        workers = [(WORKERS_STEP, "check", _workers_unsure(""))]
+    return lines + workers
 
 
 def github_report(repo, yes=None, gh: str = None) -> list:
