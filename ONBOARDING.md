@@ -71,16 +71,17 @@ Then ask, in one message, only what you could not detect. That is at most four q
    ```sh
    "$(git -C <folder> rev-parse --path-format=absolute --git-common-dir)/lane-control-handoff.md"
    ```
-   Include a remote repo if there is none (a private GitHub repo, since lanes branch from origin), beads if setup does
-   not start them, and what to build first (from the folder's README and files, or the owner's words). Each suggestion is one line with your recommendation.
+   Include a remote repo if setup does not make one (lanes branch from origin), beads if setup does not start them, and what to build first (from the folder's README and files, or the owner's words). Each suggestion is one line with your recommendation.
    Setup puts the file into the coordinator's first message, where it is marked as data. The coordinator's first
    message to the owner starts from these suggestions. The file lives in git's own folder and is never committed.
 2. Before the block, tell the owner what the setup will ask in their terminal:
-   - Without `--trust-folder`, Claude's folder question: setup opens Claude; answer yes, then type /exit.
-   - Some minutes of agents adapting the project's files, then whether to commit them: yes.
-   - Whether to commit orca.yaml and push: this comes up only when there is a remote.
+   - With no remote: whether to create the private GitHub repo `<account>/<project>` as origin: yes.
    - With no beads: whether to start them in a private `<project>-beads` repo on GitHub: yes. Nothing about beads
      is committed in the project.
+   - Without `--trust-folder`, Claude's folder question: setup opens Claude; answer yes, then type /exit.
+   - Some minutes of agents adapting the project's files, then whether to commit them: yes.
+   - Whether to commit orca.yaml and push to origin: yes.
+   One run gets to the coordinator: answer yes and nothing needs a second run.
    The setup starts the coordinator at its end. Print the block with only the lines and flags that apply and the real
    folder and globs filled in. Keep the full path `~/.agents/bin/lane-control`: it works when that folder is not on
    the owner's PATH. Then wait:

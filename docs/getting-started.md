@@ -247,8 +247,8 @@ The rest of this step is the manual way, and the reference for what the onboardi
 with no repo sets up the git repo of the folder you are in: native Orca, Claude, the default tiers. Its rare options (a
 box, a gateway, Orca + Cotal, the adapting agents) are listed by `lane-control project setup --help --advanced`.
 
-`lane-control project setup` onboards one repo. You need the repo cloned, with a remote on GitHub. Beads come from
-setup: a project with none is offered new ones in a private `<project>-beads` repo. Never run `bd init` in the project
+`lane-control project setup` onboards one repo in one run. A repo with no remote is offered a private GitHub repo as
+origin. A project with no beads is offered new ones in a private `<project>-beads` repo. Never run `bd init` in the project
 itself, because bd 1.x commits `.beads` there. Where beads lives and how it is backed up:
 [core/issues.md](../core/issues.md), "Where beads lives".
 
@@ -336,7 +336,10 @@ machine with only OpenCode can do today:
 
 In order, roughly:
 
-1. It reads the integration branch's protection (reads only). Turn on branch protection if it says none.
+1. With no origin remote (a repo Orca has just made), it offers `This project has no remote ... Create the private
+   GitHub repo <account>/<project> and add it as origin? [Y/n]`. The onboarding commit is pushed there later in the
+   same run. Then it reads the integration branch's protection (reads only). Turn on branch protection if it says
+   none.
 2. It looks at the repo's beads, and may ask to change them. A plain `.beads` folder (what `bd init` makes) is offered
    a move: `Move <repo>/.beads to a private repo <owner>/<project>-beads ...? [y/N]`, then `Create the private
    GitHub repo ... now? This publishes beads data to GitHub (private). [y/N]`. Stop agents that write to beads first.

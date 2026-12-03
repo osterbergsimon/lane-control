@@ -938,6 +938,42 @@ def branch_protection_report(repo):
     say("branch-protection", *protection.report(repo, branch))
 
 
+def offer_remote(repo: Path) -> None:
+    """A project with no origin (a repo Orca has just made; OB-1, lc-y098): lanes branch from origin, and the beads
+    repo takes its name from it. Offers, on the owner's yes in a terminal, the private GitHub repo <gh account>/<folder
+    name>, made and added as origin (gh repo create --source); the onboarding commit is pushed to it later
+    (publish_onboarding). Without a terminal it says what it would do; nothing is ever made on a guess."""
+    if run(["git", "remote", "get-url", "origin"], cwd=repo, check=False).returncode == 0:
+        return
+    why = "lanes branch from the local branch until there is one"
+    if not shutil.which("gh") or run(["gh", "auth", "status"], check=False, timeout=GH_TIMEOUT).returncode != 0:
+        say("remote", "none", f"no origin remote, and gh is not signed in here to make one; {why}")
+        return
+    login = run(["gh", "api", "user", "--jq", ".login"], check=False, timeout=GH_TIMEOUT).stdout.strip()
+    full = f"{login}/{repo.name}"
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+", full):
+        say("remote", "none", f"no origin remote, and gh did not name its account; {why}")
+        return
+    if run(["gh", "repo", "view", full], check=False, timeout=GH_TIMEOUT).returncode == 0:
+        say("remote", "none", f"no origin remote, and {full} already exists on GitHub: if it is this project's, add it "
+            f"(git remote add origin https://github.com/{full}.git); {why}")
+        return
+    if not has_terminal():
+        say("remote", "would", f"create the private GitHub repo {full} and add it as origin; run project-setup in a "
+            f"terminal to do it on your yes. Until then {why}")
+        return
+    if not owner_says_yes(f"This project has no remote, and lanes branch from origin. Create the private GitHub repo "
+                          f"{full} and add it as origin? [Y/n] ", "remote", default=True):
+        say("remote", "declined", f"no origin remote; {why}")
+        return
+    r = run(["gh", "repo", "create", full, "--private", "--source", str(repo), "--remote", "origin"], cwd=repo,
+            check=False, timeout=120)
+    if r.returncode != 0 or run(["git", "remote", "get-url", "origin"], cwd=repo, check=False).returncode != 0:
+        say("remote", "warning", f"gh repo create {full} failed ({(r.stderr.strip() or r.stdout.strip())[-200:]}); {why}")
+        return
+    say("remote", "created", f"private GitHub repo {full}, added as origin (the onboarding commit is pushed later)")
+
+
 def beads_report(repo, override=None):
     """Says plainly how this project's beads stands (core/beads.py) and, for a plain `.beads` folder, offers the move to
     the standard layout on the owner's yes (only in a terminal; without one it says what it would do). `override` is
@@ -4148,6 +4184,8 @@ def native_main(a, tiers: Path) -> int:
             print(f"project-setup: warning: {why}", file=sys.stderr)
         elif why:
             raise Fail(f"{why}. Nothing was changed")
+        if not a.skip_adapt:  # a run that commits: the remote first, since the beads repo is named after it
+            offer_remote(repo)
         beads_report(repo, a.beads_repo)
         branch_protection_report(repo)
         validate_settings(repo, settings(repo))

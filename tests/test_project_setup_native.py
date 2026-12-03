@@ -2163,6 +2163,118 @@ class OnboardDefaultsTests(Case):
         self.assertFalse(f.exists())
 
 
+class OnePassTests(unittest.TestCase):
+    """OB-1 (lc-y098), the owner's bar: from an empty repo Orca has just made, one project setup run in a terminal gets
+    to a running coordinator, with no stop and no 'run again': the remote and the beads repo made on a yes, the
+    onboarding commit pushed, and the project left clean. (On main a fresh repo took five runs, four stops: no remote,
+    beads 'never created empty', .beads committed by bd init, a dirty .gitignore.)"""
+
+    def setUp(self):
+        self.e = NativeEnv()
+        self.addCleanup(self.e.close)
+        self.remotes = self.e.home / "remotes"
+        self.remotes.mkdir()
+        (self.e.bin / "gh").write_text(  # signed in as acme; a repo exists once created
+            '#!/bin/sh\necho "$*" >> "$HOME/gh.log"\ncase "$1 $2" in\n'
+            '  "auth status") exit 0 ;;\n'
+            '  "api user") echo acme; exit 0 ;;\n'
+            '  "repo view") [ -d "$HOME/remotes/${3#*/}.git" ] && { echo PRIVATE; exit 0; }\n'
+            '    echo "GraphQL: Could not resolve to a Repository with the name \'$3\'." >&2; exit 1 ;;\n'
+            '  "repo create") n="${3#*/}"; git init -q --bare -b main "$HOME/remotes/$n.git"\n'
+            '    case "$*" in *--source*) git remote add origin "https://github.com/acme/$n.git";; esac; exit 0 ;;\n'
+            'esac\nexit 0\n')
+        (self.e.bin / "bd").write_text(
+            '#!/bin/sh\ncase "$1" in\n'
+            '  init) mkdir -p .beads; echo "prefix: $3" > .beads/config.yaml; exit 0 ;;\n'
+            '  dolt) case "$2 $3" in "remote add") echo "$5" > .beads/dolt-remote ;;\n'
+            '    "remote list") [ -f .beads/dolt-remote ] && echo "origin $(cat .beads/dolt-remote)" ;; esac; exit 0 ;;\n'
+            '  recall) exit 1 ;;\n'
+            'esac\nexit 0\n')
+        self.e.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.file://{self.remotes}/.insteadOf",
+                          GIT_CONFIG_VALUE_0="https://github.com/acme/")
+        # claude: the adapting agent and its reviewer (claude -p) are scripted; a started session stays running
+        self.e.script_agents(sonnet=[WRITE_NATIVE], opus=[PASS])
+        (self.e.bin / "claude-session").write_text(SESSION)
+        (self.e.bin / "claude-session").chmod(0o755)
+        (self.e.bin / "claude").unlink()
+        (self.e.bin / "claude").write_text(
+            f'#!/bin/sh\nfor a in "$@"; do [ "$a" = -p ] && exec -a claude "{ROOT}/tests/stubs/fake_agent.py" "$@"; done\n'
+            f'exec -a claude "{self.e.bin}/claude-session" "$@"\n')
+        (self.e.bin / "claude").chmod(0o755)
+
+    def fresh(self, commits):
+        """A repo as Orca makes one for a new project: git init, at most one empty commit, no remote, no beads."""
+        d = self.e.home / "code" / "newapp"
+        d.mkdir(parents=True)
+        git("init", "-q", "-b", "main", cwd=d)
+        if commits:
+            git("commit", "-q", "--allow-empty", "-m", "Initial commit", cwd=d)
+        return d
+
+    def one_run(self, repo, *args, answer="y"):
+        m = load()
+        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
+                mock.patch("builtins.input", return_value=answer) as asked, contextlib.redirect_stdout(Tty()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            status = m.main([str(repo), *args])
+        return status, out.getvalue() + err.getvalue(), [str(c) for c in asked.call_args_list]
+
+    def test_a_fresh_empty_repo_reaches_a_started_coordinator_in_one_run(self):
+        for commits in (0, 1):
+            with self.subTest(commits=commits):
+                self.setUp()
+                repo = self.fresh(commits)
+                status, out, asked = self.one_run(repo, "--trust-folder")  # as ONBOARDING.md runs it
+                self.assertEqual(status, 0, out)
+                self.assertIn("session coordinator: created", out)
+                coord = [x for x in self.e.sessions() if x["role"] == "coordinator"]
+                self.assertEqual(len(coord), 1, out)
+                self.assertNotIn("run again", out.lower().replace("runs again", ""))
+                # the remote, made on a yes, holds the onboarding commit
+                self.assertEqual(git("remote", "get-url", "origin", cwd=repo), "https://github.com/acme/newapp.git")
+                self.assertEqual(git("rev-parse", "HEAD", cwd=repo),
+                                 git("rev-parse", "main", cwd=self.remotes / "newapp.git"))
+                self.assertIn(".lane-control/project.md", git("ls-tree", "-r", "--name-only", "main",
+                                                              cwd=self.remotes / "newapp.git"))
+                # beads started in their own repo, linked, never committed in the project
+                self.assertTrue((repo / ".beads").is_symlink())
+                self.assertEqual(git("ls-files", ".beads", ".gitignore", cwd=repo), "")
+                self.assertTrue((self.remotes / "newapp-beads.git").is_dir())
+                self.assertEqual(git("status", "--porcelain", cwd=repo), "")  # never left dirty
+                self.assertTrue(any("no remote" in q for q in asked) and any("no beads" in q for q in asked), asked)
+
+    def test_the_remote_and_beads_are_asked_before_the_agents_run(self):
+        repo = self.fresh(1)
+        status, out, asked = self.one_run(repo, "--trust-folder")
+        self.assertEqual(status, 0, out)
+        order = [i for i, q in enumerate(asked) if "no remote" in q or "no beads" in q]
+        commit = next(i for i, q in enumerate(asked) if "Commit these files" in q)
+        self.assertEqual(len(order), 2)
+        self.assertLess(max(order), commit)
+        self.assertLess(out.index("remote: created"), out.index("adapt: running"))
+
+    def test_without_a_terminal_the_remote_is_only_described(self):
+        repo = self.fresh(1)
+        r = self.e.run(str(repo), "--no-start", adapt=True)
+        self.assertIn("remote: would create the private GitHub repo acme/newapp", r.stdout)
+        self.assertNotEqual(subprocess.run(["git", "remote", "get-url", "origin"], cwd=repo,
+                                           capture_output=True).returncode, 0)
+        self.assertFalse((self.remotes / "newapp.git").exists())
+
+    def test_a_no_to_the_remote_makes_none_and_the_run_goes_on(self):
+        repo = self.fresh(1)
+        m = load()
+        answers = lambda q="": "n" if "no remote" in q else "y"
+        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
+                mock.patch("builtins.input", side_effect=answers), contextlib.redirect_stdout(Tty()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            status = m.main([str(repo), "--trust-folder"])
+        self.assertEqual(status, 0, out.getvalue())
+        self.assertIn("remote: declined", out.getvalue())
+        self.assertFalse((self.remotes / "newapp.git").exists())
+        self.assertTrue([x for x in self.e.sessions() if x["role"] == "coordinator"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

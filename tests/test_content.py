@@ -3919,7 +3919,7 @@ class OnboardingPromptTests(unittest.TestCase):
         for needle in ("lane-control coordinator start <project>", "lane-control coordinator status <project>",
                        f"--git-common-dir)/{handoff}", "first message to the owner starts from",
                        "The coordinator, not you", "remote repo", "beads", "what to build first",
-                       "`<project> coordinator`"):
+                       "`<project> coordinator`", "With no remote", "One run gets to the coordinator"):
             self.assertIn(needle, t, needle)
 
     def test_step_d_offers_refresh_or_start_and_git_init_is_the_owners_call(self):
