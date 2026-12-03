@@ -486,12 +486,14 @@ def lane_new(target: str, issue: str, tier: "str | None", note: "str | None") ->
 
 
 def all_pages(place, *args) -> "tuple[list, dict]":
+    """(worker rows, scope) of a worker-list, page after page. The next page's cursor is result.nextCursor in the
+    concise view and result.page.nextCursor with --full (Orca 1.4.286)."""
     rows, cursor, scope = [], None, {}
     for _ in range(20):
         r = (place.jrun(*args, "--limit", "100", *(["--cursor", cursor] if cursor else [])).get("result") or {})
         rows += [w for w in (r.get("workers") or []) if isinstance(w, dict)]
         scope = scope or r.get("scope") or {}
-        cursor = r.get("nextCursor")
+        cursor = r.get("nextCursor") or (r.get("page") or {}).get("nextCursor")
         if not cursor:
             break
     return rows, scope

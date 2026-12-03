@@ -236,8 +236,13 @@ def orca():
         if state.get("worker_list_fails"):
             out({"ok": False, "error": {"message": "stub: worker-list failed"}}, 1)
         page = {"workers": rows[start:start + limit], "scope": {"source": state.get("worker_scope", "all")}}
-        if start + limit < len(rows):
-            page["nextCursor"] = str(start + limit)
+        more = {"nextCursor": str(start + limit)} if start + limit < len(rows) else {}
+        # Orca 1.4.286: the concise view has the cursor at the top, --full in `page`; "worker_full_cursor": "top" is
+        # a --full that has it at the top
+        if "--full" in args and state.get("worker_full_cursor") != "top":
+            page["page"] = {"limit": limit, "total": len(rows), "hasMore": bool(more), **more}
+        else:
+            page.update(more)
         out({"ok": True, "result": page})
     if cmd == "orchestration send":
         sent = state.setdefault("sent", [])
