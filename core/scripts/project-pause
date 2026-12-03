@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Let a project rest, or pause its standing agent (the coordinator); see orchestrators/orca-cotal/docs/orca.md.
+"""Let a project rest, or pause its standing agent (the coordinator); the Cotal docs are in git history (fefffa6).
 
   project-pause rest|wake|stop|start|status <project-dir | project-name>
 

@@ -124,7 +124,7 @@ def say(step: str, what: str, detail: str = ""):
 
 def project_setup():
     """project-setup as a module, for its folder-trust step (one implementation of Claude's trust question)."""
-    path = ROOT / "orchestrators" / "orca-cotal" / "scripts" / "project-setup"
+    path = ROOT / "core" / "scripts" / "project-setup"
     loader = importlib.machinery.SourceFileLoader("project_setup", str(path))
     spec = importlib.util.spec_from_loader("project_setup", loader)
     mod = importlib.util.module_from_spec(spec)

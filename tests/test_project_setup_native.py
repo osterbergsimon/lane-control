@@ -168,10 +168,6 @@ class OrchestratorChoiceTests(Case):
         r = self.e.run(str(self.repo), "--orchestrator", "rove")
         self.assertEqual(r.returncode, 2)
 
-    def test_orca_cotal_adapter_names_its_orchestrator(self):
-        text = (ROOT / "orchestrators" / "orca-cotal" / "adapter.py").read_text()
-        self.assertTrue('"--no-start", "--orchestrator", "orca-cotal"' in text, "setup must name orca-cotal")
-
 
 class RolePinTests(Case):
     def test_any_opencode_model_is_taken_for_every_role(self):

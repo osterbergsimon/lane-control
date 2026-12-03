@@ -67,7 +67,7 @@ tier set to `none` is skipped.
 What each agent reads: a **persona** (its standing instructions, in `orchestrators/native-orca/personas/`, copied into
 the project by setup) and **skills** (how-to pages it loads when needed). The lane skills are `native-orca-lanes`
 (the coordinator's gate, lane, report, review and close), `away-improve` (the away-improve cycle) and
-`component-gallery` (a UI lane's gallery and screenshots). `orca-cotal-lanes` belongs to the parked Orca + Cotal setup.
+`component-gallery` (a UI lane's gallery and screenshots).
 
 More: [roles](../core/roles.md), [model routing](../core/model-routing.md), [native Orca setup](../orchestrators/native-orca/setup.md).
 
@@ -348,11 +348,11 @@ direction 2: the box's coordinator starts lanes on the desktop
 | Who makes the pairing code | the box's `orcad`, by itself; `orca-host-install` reads it over ssh | the desktop's Orca: `lane-control project setup` runs `orca pair` after your yes; or **you**, by hand (`--pair-by-hand`) |
 | Who saves it | `orca-host-install` gives it to `orca environment add` on the desktop on stdin | `lane-control project setup` sends it on ssh's stdin; the box runs `environment add --pairing-code -` |
 
-**Direction 1 is automatic.** `orchestrators/orca-cotal/scripts/orca-host-install <host> --pair` (`lane-control project
+**Direction 1 is automatic.** `orchestrators/native-orca/scripts/orca-host-install <host> --pair` (`lane-control project
 setup` runs it when the box's server does not answer yet) copies `orcad` and its Node runtime from the desktop's own
 Orca install, so the box downloads nothing, and checks Node's checksum. It starts `orcad` on the box's 127.0.0.1, opens
-the `-L` tunnel, reads the box's pairing code and adds the box to your Orca. No click and no code from you. The script
-sits in the parked Orca + Cotal folder, but native Orca uses it. Without `--pair` it only puts the files on the box, for
+the `-L` tunnel, reads the box's pairing code and adds the box to your Orca. No click and no code from you.
+Without `--pair` it only puts the files on the box, for
 Orca's own Settings > SSH connect to reuse (useful where the box has no internet); that route makes no
 `orca-tunnel-<host>`.
 
@@ -468,9 +468,8 @@ More: [night manager](../orchestrators/native-orca/night-manager.md), [a machine
   owner's presence, so a step crossed in the day is seen as at night.
 - **`budget-state`** (`lane-control budget`) prints each budget's step now. Coordinators check the budget before a lane; the night manager's and
   machine check's prechecks run it. With no usage feed at all there are no steps and the machine's caps are the limit.
-- **`window-guard`** is a daemon that sends budget and low-memory orders by itself. It sends them through Cotal, so it
-  works only on the parked Orca + Cotal setup (`window-guard-install` installs it). On native Orca nothing like it
-  runs: the machine check and the coordinators do this.
+- **`window-guard`** is a daemon that sends budget and low-memory orders by itself. It sends them with `cotal send`, so
+  nothing runs it on native Orca today: the machine check and the coordinators do this.
 
 More: [budget steps](../core/model-routing.md#budget-thresholds-per-metered-budget-ceiling--the-owners-weekly-percent),
 [usage feeds](../core/machine.md#usage-feeds-per-metered-budget).
@@ -528,9 +527,9 @@ More: [lane cleanup](orca-cleanup.md).
 More: [setup](../orchestrators/native-orca/setup.md#the-opencode-lane-sandbox-phase-1) and the
 [design](superpowers/specs/2026-11-27-agent-sandbox-design.md).
 
-## Parked parts
+## One orchestrator
 
-Orca + Cotal, Rove and wsp are parked and herdr is untested. Their scripts are still in the repo, marked parked in the
-[Scripts table](../core/README.md#scripts). This page does not describe them.
+One orchestrator: native Orca. The others were deleted on 2026-12-03;
+git history keeps them (last in main at fefffa6).
 
-More: [orchestrators](../orchestrators/README.md), [switching a project](../orchestrators/switching.md).
+More: [orchestrators](../orchestrators/README.md).
