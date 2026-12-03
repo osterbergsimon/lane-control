@@ -45,10 +45,10 @@ step 2), so it is ready when the prompt comes.
    link is switched to it (`core/install.py`, `core/README.md` "The install"). The box's personas name its own
    `~/.local/share/lane-control/current`. A box set up before has its old partial copy in that folder; it stays, unused.
    The box's copy then says which orchestrator the
-   project is on there (`--which-orchestrator`). A project the box already runs on Orca + Cotal keeps that path, and
-   nothing below is done for it.
+   project is on there (`--which-orchestrator`). A project the box still finds on the deleted Orca + Cotal path gets
+   nothing below.
 2. Orca's server on the box: when the environment `<host>` (every character but letters, digits, `.`, `_`, `-` made
-   `-`) does not answer here, `orchestrators/orca-cotal/scripts/orca-host-install <host> --pair --port <p>` puts it
+   `-`) does not answer here, `orchestrators/native-orca/scripts/orca-host-install <host> --pair --port <p>` puts it
    there from this machine's Orca install (the server and its node runtime, node checked against its sha, so the box
    downloads neither), starts it on the box's 127.0.0.1 (a systemd user unit when the box has a user manager, else a
    detached process), opens `orca-tunnel-<host>` (`ssh -L`, direction 1, a user unit here), reads the box server's

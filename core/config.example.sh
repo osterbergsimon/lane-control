@@ -9,7 +9,6 @@
 #   deep:     careful lane, reviews from tier B  top: rare second opinion, only via the machine coordinator
 TIERS="swift standard deep top"
 declare -A TIER_ENGINE=( [swift]=none [standard]=claude [deep]=claude [top]=claude )
-declare -A TIER_CMD=(    [swift]="" [standard]="" [deep]="" [top]="" )   # engine launch command, "" = default
 declare -A TIER_MODEL=(  [swift]="" [standard]="sonnet" [deep]="opus" [top]="<top-model-id>" )
 declare -A TIER_BUDGET=( [swift]=none [standard]=main [deep]=main [top]=main )         # budget name, or none | manual
 
@@ -29,10 +28,6 @@ declare -A BUDGET_RESET=(
 declare -A BUDGET_CEILING=( [main]="file:$HOME/.config/claude-usage-ceiling.json" [cheap]="" )
 DEFAULT_CEILING=40
 
-# --- Mode file (day|night), written by the machine coordinator ---
-MODE_FILE="${TMPDIR:-/tmp}/coordinator-mode"
-NIGHT_START_DIR="${TMPDIR:-/tmp}/night-start"   # per-budget weekly snapshot at the start of the night
-
 # --- Thresholds ---
 # The step margins (lc-16m): each weekly step is the ceiling minus its margin, per machine. These defaults are 15/7/4/2; a
 # large plan can run 7/4/2/1 (PRESSURE_MARGIN=7, STEP_NO_NEW=4, STEP_WIP_STOP=2, STEP_STOP_ALL=1). They must be whole numbers
@@ -44,8 +39,6 @@ STEP_STOP_ALL=2         # weekly >= ceiling minus this: everything on the budget
 PRESSURE_MARGIN=15      # weekly >= ceiling minus this: pressure notice only
 MEM_LOW_GB=4            # window guard notifies the machine coordinator below this (2 polls in a row), once per episode
 SWAP_HIGH_GB=12         # ... or above this much swap used
-WINDOW_NIGHT_PCT=80     # night: no new lanes on a budget at this window use
-NIGHT_MEM_MIN_GB=8      # night: no launches below this much available memory
 HANDOVER_HINT="done, open, decisions for the owner, how to resume; in your handover memory, detailed enough for a new session"
 WINDOW_WARN_PCT=95      # window guard: coordinators start nothing new
 WINDOW_STOP_PCT=98      # window guard: limit imminent, lanes push WIP
@@ -56,8 +49,8 @@ POLL_SECS=30
 declare -A COORD_SPACE=(
   ["<PROJECT_A>"]="<project_a>"
 )
-# --- Rove coordinators: name -> Rove main task id; one engine tab for all. Read by the Rove-only scripts
-# (night watch, stale-claim and park checks, docs review), never by the window guard. ---
+# --- Rove coordinators: name -> Rove main task id; one engine tab for all. Read only by scripts/stale-claims.sh and
+# park-check.sh, never by the window guard. ---
 declare -A COORD_TASK=(
   ["<PROJECT_A>"]="<COORDINATOR_TASK_ID_A>"
   ["<PROJECT_B>"]="<COORDINATOR_TASK_ID_B>"
@@ -66,13 +59,5 @@ COORD_TAB=tab-1
 declare -A COORD_REPO=(   # project checkout, for scripts/stale-claims.sh
   ["<PROJECT_A>"]="$HOME/code/<project_a>"
 )
-declare -A COORD_SLOTS=( )   # optional: working lanes the night watch wants busy per project (default 1): it prods a coordinator with ready issues and fewer working lanes
 # Optional: raise one project's weekly ceiling by N points (e.g. a project that mostly uses a cheap tier)
 declare -A COORD_CEILING_ADD=( )
-
-# --- Docs review launcher (runs on a tier: standard, since swift is none here) ---
-DOCS_REVIEW_TIER=standard
-BRIEF_DIR="$HOME/.config/rove"     # <PROJECT>-docs-review.md lives here
-DOCS_REVIEW_WAIT=90                # seconds before checking the first prompt was submitted
-# Run in the worktree; empty output = first prompt not submitted. Empty setting = always nudge once.
-DOCS_REVIEW_SUBMITTED_CMD=""

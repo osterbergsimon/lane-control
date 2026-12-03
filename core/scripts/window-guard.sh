@@ -11,7 +11,7 @@
 # Reset times vary: read from BUDGET_RESET (a command printing the window's reset as epoch seconds).
 # State survives restarts: wstage/stage/reset_at/handled are kept in
 # ${GUARD_STATE_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/lane-control/window-guard.state} (persistent
-# dir on purpose: /tmp, where NIGHT_START_DIR lives, is wiped on reboot). Rewritten whenever a value
+# dir on purpose: /tmp is wiped on reboot). Rewritten whenever a value
 # changes; loaded at start so a restart does not re-send orders already sent. A file older than 7 days is
 # ignored, and on the first poll of a budget its weekly steps are cleared if weekly usage is below
 # ceiling/2 (the weekly reset), so a stale file from a previous week never suppresses orders.
