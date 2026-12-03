@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""sandbox-probe: Anthropic's sandbox-runtime (srt) on this machine (SRT-2, lc-a0jb.9; docs/sandbox.md).
+
+  sandbox-probe check [--json] [--log FILE]
+        (lane-control sandbox check) readiness, read only: srt's tools on PATH (bwrap, socat, rg), user namespaces,
+        the pinned srt (lane-control's data dir, else installed for this run into a temp prefix with npm), a real
+        srt launch, and the srt probe suite (groups c and d). Prints each step and exactly what to do for each one
+        that is not ready. Exit 0 ready, 1 not ready. It never turns a sandbox on and writes nothing outside its
+        temp dir.
+  sandbox-probe run [--claude] [--only a,b,c,d,e] [--bwrap PATH] [--srt PATH] [--log FILE] [--json FILE] [--keep]
+        the probe suite, one row per claim: pass, fail or unknown. --bwrap runs srt with that bwrap first on PATH (a
+        machine where it is not on PATH yet, such as NixOS without the package); --claude adds groups a, b, e and
+        Claude's part of d: short `claude -p` runs on the owner's own login, in scratch project dirs, never with the
+        owner's settings files (docs/sandbox.md says what each group asks). Exit 0 when the run finished.
+
+The verbose output of every launch goes to --log (default: probe.log in the temp dir, kept with --keep or on a
+failed check). srt is pinned in core/srt.py (VERSION)."""
+import argparse
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "core"))
+import srt as S  # noqa: E402
+
+
+class Log:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.f = open(self.path, "a")
+
+    def __call__(self, text: str):
+        self.f.write(text.rstrip() + "\n")
+        self.f.flush()
+
+
+def base_path() -> str:
+    return ":".join(d for d in os.environ.get("PATH", "").split(":") if d and not os.path.exists(f"{d}/bwrap"))
+
+
+def get_srt(work: Path, given: "str | None", log) -> "tuple[str, str]":
+    """(srt, how it was found): --srt, LANE_SRT, the data dir's pinned install, or a temp install for this run."""
+    if given:
+        return given, "--srt"
+    found, where = S.find_srt()
+    if found:
+        return found, where
+    return S.install(work / "srt-prefix", log), f"installed for this run in {work / 'srt-prefix'}"
+
+
+def world(work: Path, srt: str, log, path: str):
+    p = S.make_home(work / "world")
+    env = S.scratch_env(p["home"], path)
+    return p, S.Runner(srt, work / "runs", env, log)
+
+
+def readiness(work: Path, log, probes=None) -> dict:
+    """Each step: {'step', 'state' (ok|missing|fail|warn|skipped), 'detail', 'fix'}; 'ready' is all ok or warn."""
+    steps = []
+
+    def step(name, state, detail, fix=""):
+        steps.append({"step": name, "state": state, "detail": detail, "fix": fix})
+
+    sysname = S.system()
+    if sysname not in ("Linux", "Darwin"):
+        step("platform", "fail", f"{sysname}: srt runs on Linux and macOS (Windows is alpha)",
+             "run lanes on a Linux or macOS machine")
+        return {"ready": False, "steps": steps}
+    step("platform", "ok", f"{sysname} ({S.distro()})")
+    missing = [t for t in S.tools() if not S.which(t)]
+    for t in S.tools():
+        found = S.which(t)
+        extra = ""
+        if t == "bwrap" and not found and S.store_bwraps():
+            extra = f"; there is one in the nix store ({S.store_bwraps()[0]}) but Claude Code runs the first bwrap on PATH"
+        step(t, "ok" if found else "missing", (found or "not on PATH") + extra, "" if found else S.install_line([t]))
+    if sysname == "Linux":
+        state, detail = S.userns_state()
+        step("user namespaces", "ok" if state == "ok" else "warn" if state == "restricted" else "fail", detail,
+             S.USERNS_FIX if state != "ok" else "")
+    found, where = S.find_srt()
+    if not found:
+        need = [t for t in S.INSTALL_TOOLS if not S.which(t)]
+        if need:
+            step("srt", "missing", f"no srt {S.VERSION} in {S.pinned_prefix()}, and {', '.join(need)} missing to "
+                                   "install one for this check", S.install_line(need))
+    if missing or any(s["state"] in ("missing", "fail") for s in steps):
+        step("launch", "skipped", "needs the steps above")
+        return {"ready": False, "steps": steps}
+    try:
+        srt, how = get_srt(work, None, log)
+    except (S.SrtError, OSError) as e:
+        step("srt", "fail", str(e), "check the network to the npm registry, then run this check again")
+        return {"ready": False, "steps": steps}
+    have = S.version_of(srt)
+    if have != S.VERSION:
+        step("srt", "fail", f"{srt} is {have or 'unreadable'}, the pin is {S.VERSION}",
+             f"install {S.PACKAGE}@{S.VERSION} (or remove {srt}): lane-control uses the pinned version only")
+        return {"ready": False, "steps": steps}
+    step("srt", "ok", f"{S.VERSION} (pinned; {how})")
+    p, runner = world(work, srt, log, os.environ.get("PATH", ""))
+    ok, detail = S.launch(runner, p["wt"], p["outside"])
+    step("launch", "ok" if ok else "fail", detail,
+         "" if ok else ("see the user namespaces step" if any(s["step"] == "user namespaces" and s["state"] != "ok"
+                                                              for s in steps) else
+                        f"read the log ({log.path if hasattr(log, 'path') else 'the probe log'})"))
+    if not ok:
+        return {"ready": False, "steps": steps}
+    rows = probes(runner, p) if probes else (S.srt_probes(runner, p, log) +
+                                             S.dependency_probes(runner, p, S.which("bwrap"), base_path(), log,
+                                                                   on_path=S.which("bwrap")))
+    bad = [r for r in rows if r["result"] != "pass"]
+    step("probes", "ok" if not bad else "fail", f"{len(rows) - len(bad)} of {len(rows)} pass" +
+         "".join(f"; {r['id']} {r['result']}: {r['claim']} ({r['evidence']})" for r in bad),
+         "" if not bad else "a probe that fails means srt does not hold what lane-control relies on here: do not "
+                            "turn the sandbox on; report it with the log")
+    return {"ready": not bad and all(s["state"] in ("ok", "warn") for s in steps), "steps": steps, "probes": rows}
+
+
+def cmd_check(a) -> int:
+    work = Path(tempfile.mkdtemp(prefix="lc-srt-check-"))
+    log = Log(a.log or work / "probe.log")
+    try:
+        r = readiness(work, log)
+    except Exception as e:  # the check reports; it never leaves a traceback for the owner to read
+        r = {"ready": False, "steps": [{"step": "check", "state": "fail", "detail": f"{type(e).__name__}: {e}",
+                                        "fix": f"report it with the log {log.path}"}]}
+    if a.json:
+        print(json.dumps(r, indent=2))
+    else:
+        for s in r["steps"]:
+            print(f"sandbox {s['step']}: {s['state']} ({s['detail']})")
+        todo = [s["fix"] for s in r["steps"] if s["fix"] and s["state"] != "ok"]
+        for t in dict.fromkeys(todo):
+            print(f"todo: {t}")
+        print("sandbox: ready (nothing is turned on yet)" if r["ready"] else "sandbox: not ready (nothing was changed)")
+    keep = not r["ready"] or a.log
+    shutil.rmtree(work / "srt-prefix", ignore_errors=True)
+    shutil.rmtree(work / "world", ignore_errors=True)
+    if not keep:
+        shutil.rmtree(work, ignore_errors=True)
+    elif not a.log and not a.json:
+        print(f"log: {log.path}")
+    return 0 if r["ready"] else 1
+
+
+def cmd_run(a) -> int:
+    groups = set((a.only or "a,b,c,d,e").split(","))
+    if not a.claude:
+        groups -= {"a", "b", "e"}
+    work = Path(tempfile.mkdtemp(prefix="lc-srt-probe-"))
+    log = Log(a.log or work / "probe.log")
+    path = os.environ.get("PATH", "")
+    own_bwrap = S.which("bwrap")
+    if a.bwrap:
+        shim = work / "bwrap-bin"
+        shim.mkdir()
+        (shim / "bwrap").symlink_to(a.bwrap)
+        path = f"{shim}:{path}"
+        os.environ["PATH"] = path  # the Claude runs and srt both find it first
+    rows = []
+    srt = get_srt(work, a.srt, log)[0]
+    log(f"srt {srt} version {S.version_of(srt)}")
+    p, runner = world(work, srt, log, path)
+    if "c" in groups:
+        rows += S.srt_probes(runner, p, log)
+    if "d" in groups:
+        rows += S.dependency_probes(runner, p, a.bwrap or own_bwrap, base_path(), log, on_path=own_bwrap)
+    if a.claude and groups & {"a", "b", "d", "e"}:
+        import srtclaude as C
+        c = C.Claude(work, log, a.bwrap or S.which("bwrap"), model=a.model)
+        server, port = S.serve()
+        try:
+            if "a" in groups:
+                rows += C.settings_probes(c, port, lambda: server.RequestHandlerClass.hits)
+            if "b" in groups:
+                rows += C.exclusion_probes(c)
+            if "d" in groups:
+                rows += C.dependency_probes(c)
+            if "e" in groups:
+                rows += C.network_probes(c, srt)
+        finally:
+            server.shutdown()
+    rows.sort(key=lambda r: (r["group"], r["id"]))
+    if a.json:
+        Path(a.json).write_text(json.dumps(rows, indent=1) + "\n")
+    for r in rows:
+        print(f"{r['id']:<4} {r['result']:<7} {r['claim']}: {r['evidence']}")
+    print(f"log: {log.path}")
+    if not a.keep:
+        shutil.rmtree(work / "world", ignore_errors=True)
+        shutil.rmtree(work / "srt-prefix", ignore_errors=True)
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="sandbox-probe", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("check", help="readiness, read only")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--log")
+    p = sub.add_parser("run", help="the probe suite")
+    p.add_argument("--claude", action="store_true", help="also the Claude groups (a, b, e): model calls")
+    p.add_argument("--only", help="groups, comma separated (a,b,c,d,e)")
+    p.add_argument("--bwrap", help="a bwrap to put first on PATH for this run")
+    p.add_argument("--srt", help="an srt binary (default: the pinned install, else a temp install)")
+    p.add_argument("--model", default="claude-haiku-5-5")
+    p.add_argument("--log")
+    p.add_argument("--json")
+    p.add_argument("--keep", action="store_true")
+    a = ap.parse_args(argv)
+    if os.geteuid() == 0:
+        print("sandbox-probe: refusing to run as root", file=sys.stderr)
+        return 2
+    return {"check": cmd_check, "run": cmd_run}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
