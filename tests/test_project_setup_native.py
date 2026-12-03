@@ -2194,12 +2194,15 @@ class OnePassTests(unittest.TestCase):
                           GIT_CONFIG_VALUE_0="https://github.com/acme/")
         # claude: the adapting agent and its reviewer (claude -p) are scripted; a started session stays running
         self.e.script_agents(sonnet=[WRITE_NATIVE], opus=[PASS])
-        (self.e.bin / "claude-session").write_text(SESSION)
-        (self.e.bin / "claude-session").chmod(0o755)
+        for kind in ("agent", "session"):  # one stub each, both named claude (dash has no exec -a)
+            (self.e.bin / kind).mkdir()
+        (self.e.bin / "agent" / "claude").symlink_to(ROOT / "tests" / "stubs" / "fake_agent.py")
+        (self.e.bin / "session" / "claude").write_text(SESSION)
+        (self.e.bin / "session" / "claude").chmod(0o755)
         (self.e.bin / "claude").unlink()
         (self.e.bin / "claude").write_text(
-            f'#!/bin/sh\nfor a in "$@"; do [ "$a" = -p ] && exec -a claude "{ROOT}/tests/stubs/fake_agent.py" "$@"; done\n'
-            f'exec -a claude "{self.e.bin}/claude-session" "$@"\n')
+            f'#!/bin/sh\nfor a in "$@"; do [ "$a" = -p ] && exec "{self.e.bin}/agent/claude" "$@"; done\n'
+            f'exec "{self.e.bin}/session/claude" "$@"\n')
         (self.e.bin / "claude").chmod(0o755)
 
     def fresh(self, commits):
