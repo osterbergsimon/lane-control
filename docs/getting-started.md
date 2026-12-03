@@ -453,8 +453,8 @@ bd show <id>                              # status: closed
 orca-ide workspace cleanup preview --json # the lane's row says evaluation.reason: merged, until Orca removes it
 ```
 
-If a row stays with an `evaluation.reason` other than `merged`, a rule is off, and the coordinator removes the clean, merged worktree
-by hand or asks you ([docs/orca-cleanup.md](orca-cleanup.md)). You never need to delete a lane's worktree yourself.
+If its row has no `evaluation.reason` (cause `rules-off`, `project-off` or `no-rule-matched`), no rule takes it, and the coordinator
+removes the clean, merged worktree by hand or asks you ([docs/orca-cleanup.md](orca-cleanup.md)). You never need to delete a lane's worktree yourself.
 
 ## 8. Where to go next
 

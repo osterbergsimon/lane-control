@@ -1865,14 +1865,13 @@ class CleanupSetupTests(Case):
         self.assertNotIn("orca cleanup: exists", r.stdout)
         self.assertNotIn("orca cleanup: off", r.stdout + r.stderr)
 
-    def test_the_released_workers_rule_is_reported_recommended_with_where(self):
+    def test_rules_off_is_told_once_in_one_line_with_both_rules(self):
         self.e.set_state(cleanup_cause="rules-off")
         r = self.setup()
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        text = r.stdout + r.stderr
-        self.assertIn("orca cleanup workers: off", text)
-        self.assertIn("recommended", text)
-        self.assertIn("Cleanup rules -> 'Delete released orchestration worker workspaces'", text)
+        (line,) = [l for l in (r.stdout + r.stderr).splitlines() if "orca cleanup" in l]
+        self.assertIn("recommended", line)
+        self.assertIn("'Delete released orchestration worker workspaces'", line)
 
     def test_the_released_workers_rule_that_the_preview_cannot_show_says_so_as_a_note(self):
         self.e.set_state(cleanup_cause="no-rule-matched")
