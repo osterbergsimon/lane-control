@@ -228,27 +228,33 @@ held_gb() {
   echo "$sum"
 }
 
-# The name --status gives this job. Only plain characters: it is printed into other sessions' terminals.
-holder_name() {
-  local top common main label
+# set_name: the name --status gives this job, in $name. Only plain characters: it is printed into other sessions'
+# terminals. One git call and no other process: every job pays for this before it asks for a slot.
+set_name() {
+  local both top= common= main
   if [ -n "$ci" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
-    label=$GITHUB_REPOSITORY:${GITHUB_JOB:-job}
-  elif top=$(git rev-parse --show-toplevel 2>/dev/null) &&
-    common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
-    case $common in */.git) main=${common%/.git} ;; *) main=${common%.git} ;; esac
-    label=${main##*/}
-    [ "$top" = "$main" ] || label=$label/${top##*/}
+    name=$GITHUB_REPOSITORY:${GITHUB_JOB:-job}
   else
-    label=${PWD##*/}
+    both=$(git rev-parse --path-format=absolute --show-toplevel --git-common-dir 2>/dev/null) &&
+      top=${both%%$'\n'*} common=${both##*$'\n'}
+    case $top in
+      /*)
+        case $common in */.git) main=${common%/.git} ;; *) main=${common%.git} ;; esac
+        name=${main##*/}
+        [ "$top" = "$main" ] || name=$name/${top##*/} ;;
+      *) name=${PWD##*/} ;;
+    esac
   fi
-  printf %s "$label" | LC_ALL=C tr -c 'A-Za-z0-9._/:@+-' _
+  local LC_ALL=C
+  name=${name//[^A-Za-z0-9._\/:@+-]/_}
 }
 
 # record_holder: who holds the slot just taken, for --status. It is removed when this gate ends; one a SIGKILLed gate
 # left behind names a dead pid, or sits on a free slot, and is not believed.
 record_holder() {
   holder=$LANE_STATE_DIR/$slot_prefix.$slot_no
-  { rm -f -- "${holder:?}.cpu"; printf 'pid=%s\nsince=%s\nname=%s\n' $$ "$(date +%s)" "$name" >"$holder.holder"; } 2>/dev/null
+  # a mark a killed holder left is ignored by --status: it names another pid or start
+  { printf 'pid=%s\nsince=%(%s)T\nname=%s\n' $$ -1 "$name" >"$holder.holder"; } 2>/dev/null
   trap 'rm -f -- "${holder:?}.holder" "${holder:?}.cpu" 2>/dev/null' EXIT
 }
 
@@ -286,7 +292,8 @@ state_dir_usable() {
   mkdir -p -- "$LANE_STATE_DIR" 2>/dev/null && state_dir_ours && chmod 700 -- "$LANE_STATE_DIR" 2>/dev/null
 }
 
-slot_no= why= name=$(holder_name)
+slot_no= why= name=
+set_name
 if ! command -v flock >/dev/null; then
   say "no flock on this host: running without the machine-wide limit"
 elif ! state_dir_usable; then

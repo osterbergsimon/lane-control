@@ -511,12 +511,12 @@ class HeavyTests(Machine):
         ci, ci_release = self.holder("ci")           # the one CI slot is taken: the next CI job waits for it
         marker = self.dir / "ci2.ran"
         waiter = self.start("sh", "-c", f"touch {marker}")
-        time.sleep(0.3)
+        said = waiter.stderr.readline()              # a fixed sleep lost to a slow start on a loaded machine
+        self.assertIn("all 1 CI heavy-work slot(s)", said)
         self.assertFalse(marker.exists())
         ci_release.touch()
-        _, err = waiter.communicate(timeout=TIMEOUT)
+        waiter.communicate(timeout=TIMEOUT)
         self.assertTrue(marker.exists())
-        self.assertIn("all 1 CI heavy-work slot(s)", err)
         release.touch()
         self.assertEqual((holder.wait(timeout=TIMEOUT), ci.wait(timeout=TIMEOUT)), (0, 0))
 
