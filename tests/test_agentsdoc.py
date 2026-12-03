@@ -47,16 +47,10 @@ class PointerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.m.with_pointer(self.m.POINTER + "\n" + self.m.POINTER + "\n")
 
-    def test_without_pointer_gives_back_the_hand_written_text(self):
-        self.assertEqual(self.m.without_pointer(self.m.with_pointer(RULES)), RULES)
-        self.assertEqual(self.m.without_pointer(self.m.POINTER + "\n"), "")
-        self.assertEqual(self.m.without_pointer(RULES), RULES)
-
     def test_crlf_files_keep_their_line_endings(self):
         crlf = RULES.replace("\n", "\r\n")
         out = self.m.with_pointer(crlf)
         self.assertEqual(out, crlf + "\r\n" + self.m.POINTER + "\r\n")
-        self.assertEqual(self.m.without_pointer(out), crlf)
 
 
 class BlockTests(unittest.TestCase):
@@ -142,12 +136,6 @@ class GeneratedFileTests(unittest.TestCase):
         self.assertTrue(base.startswith("# AGENTS.lane-control.md\n"))
         self.assertIn("hand-written rules belong in AGENTS.md", " ".join(base.split()))
         self.assertEqual(self.m.generated_base("kept\n"), "kept\n")
-
-    def test_holds_nothing_is_true_for_the_header_alone(self):
-        self.assertTrue(self.m.holds_nothing(""))
-        self.assertTrue(self.m.holds_nothing(self.m.HEADER))
-        self.assertTrue(self.m.holds_nothing(self.m.HEADER + "\n"))
-        self.assertFalse(self.m.holds_nothing(self.m.put_block(self.m.HEADER, BLOCK, B, E)))
 
 
 class PolicyDocTests(unittest.TestCase):

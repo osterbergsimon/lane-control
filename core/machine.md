@@ -6,7 +6,7 @@ Check each item on a new box before adopting the playbook.
 - [ ] Cores and memory (`nproc`, `free -g`). Set `MEM_LOW_GB` and `SWAP_HIGH_GB` in the config from them (and `NIGHT_MEM_MIN_GB` where the orchestrator has a night routine); the owner's own work shares the machine, so leave headroom.
 - [ ] Machine caps (see below): check the limits `~/.agents/bin/lane-room` prints; a wrapper script per project if builds are large.
 - [ ] Swap size and whether the OS kills on OOM or freezes; the window guard's memory check fires on available memory, not on crashes.
-- [ ] The orchestrator's own machine items: its notes, section "Machine" (`orchestrators/<name>/notes.md`) and its `setup.md`.
+- [ ] Native Orca's own machine items: `orchestrators/native-orca/setup.md`, "A machine".
 
 ## Machine caps
 The limit on heavy work is per machine, across every project and lane, not per project: several lanes building at once overwhelm a machine (load 23 on 12 cores with four lanes). `lane-heavy` runs its jobs at nice 19, so its slots are what limit lane builds; `lane-room` leaves nice-19 tasks out and counts the rest.
@@ -29,7 +29,7 @@ The limit on heavy work is per machine, across every project and lane, not per p
 - [ ] Browser-automation MCP: if the default browser channel is absent, set its executable path env var (e.g. `PLAYWRIGHT_MCP_EXECUTABLE_PATH`) to an installed browser, plus headless and isolated-profile settings, in the harness env settings; restart sessions. Test once from a fresh session.
 - [ ] Basic Memory (the lessons store, where this machine has one): its MCP server only through the coordinator-only extra, never in user settings of Claude Code or OpenCode, where it reaches every lane and reviewer with write and delete tools over every Basic Memory project ([getting started](../docs/getting-started.md#a-lessons-store-optional)).
 - [ ] Claude Code `/config`: turn off "← opens agents" on each machine that runs Claude lanes (machine-wide; the built-in agent switcher can drop a spawned lane off the orchestrator's messages, seen with Cotal; cause not proven).
-- [ ] Tools: `jq`, `awk`, `gh`, `bd`, the orchestrator's own tools (its notes), the engine CLIs for every configured tier. `bd` DB location and remote; off-machine backup of issues and memories.
+- [ ] Tools: `jq`, `awk`, `gh`, `bd`, Orca's own tools (`orchestrators/native-orca/setup.md`), the engine CLIs for every configured tier. `bd` DB location and remote; off-machine backup of issues and memories.
 - [ ] Containers: run as the invoking user, or caches become root-owned and block worktree deletion.
 - [ ] CI runner: self-hosted if gates need local data; pin image versions.
 - [ ] Nix machines that run night CI: schedule Nix garbage collection in the daytime (`reliability.md` entry 33).

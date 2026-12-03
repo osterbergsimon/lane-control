@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TOOL = ROOT / "orchestrators" / "orca-cotal" / "scripts" / "orca-host-install"
+TOOL = ROOT / "orchestrators" / "native-orca" / "scripts" / "orca-host-install"
 
 FAKE_SSH = """#!/bin/sh
 # runs the host's command in the box's HOME, stdin passed through; options and the host name are dropped

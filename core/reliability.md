@@ -1,7 +1,7 @@
 # Coordinator reliability log
 
 Failures of coordinators (long-lived agent main tasks directing worker lanes), each with the durable fix and how to reuse it. Newest last. Add an entry for every failure that leads to a durable fix.
-An entry that came from one orchestrator says so on an `Orchestrator:` line under its heading; entries without one apply to all.
+An entry that came from one orchestrator says so on an `Orchestrator:` line under its heading; entries without one apply to all. Rove and the other parked orchestrators were deleted on 2026-12-03: their entries stay as history, and the files they name are in git history (last in main at fefffa6).
 
 ## 1. Read usage, never assume it is unknowable
 - **Failure:** a coordinator told a peer that weekly usage could not be read, and kept working at 95-98 % of the weekly limit, past the owner's ceiling.
@@ -12,7 +12,7 @@ An entry that came from one orchestrator says so on an `Orchestrator:` line unde
 Orchestrator: Rove
 - **Failure:** a worker reported while the coordinator session had crashed; the report was never read.
 - **Fix:** a hook in the coordinator's checkout only (`UserPromptSubmit` and `SessionStart`) injects `rove api context --text` into every turn: finished, stuck and unknown tasks and open decision gates.
-- **Reuse:** `orchestrators/rove/templates/coordinator-settings.local.json`. Keep it out of committed settings so workers do not pay for it. On every report: verify the claims, decide, follow up, record the outcome on the issue.
+- **Reuse:** Rove's coordinator settings template (git history). Keep it out of committed settings so workers do not pay for it. On every report: verify the claims, decide, follow up, record the outcome on the issue.
 
 ## 3. Owner decisions as gates, not chat lines
 Orchestrator: Rove

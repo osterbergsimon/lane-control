@@ -24,8 +24,8 @@ where we can"; what overlaps today: `docs/research/2026-11-25-orca-overlap.md`).
 - Check: `orca-ide orchestration --help` lists the commands below.
 
 ## A project
-`scripts/orch setup <project> --orchestrator native-orca` opens a PR that adds a short section
-(`templates/agents-section.md`) to the project's `AGENTS.lane-control.md`, with one pointer line to it in AGENTS.md:
+`lane-control project setup` writes a short section
+(`templates/agents-section.md`) into the project's `AGENTS.lane-control.md`, with one pointer line to it in AGENTS.md:
 how the coordinator works on Orca's orchestration, the heavy-work rule and where the handovers live. The project's own
 facts stay in its AGENTS.md (the policy: `../README.md`, "What lane-control writes into a project").
 

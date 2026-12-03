@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TUNNEL = ROOT / "core" / "scripts" / "lane-tunnel"
 TEMPLATE = ROOT / "core" / "templates" / "lane-tunnel@.service"
-HOST_INSTALL = ROOT / "orchestrators" / "orca-cotal" / "scripts" / "orca-host-install"
+HOST_INSTALL = ROOT / "orchestrators" / "native-orca" / "scripts" / "orca-host-install"
 CLI = ROOT / "core" / "scripts" / "lane-control"
 
 

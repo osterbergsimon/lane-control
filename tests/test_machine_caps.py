@@ -845,11 +845,6 @@ class ContentTests(unittest.TestCase):
     def test_the_brief_sends_heavy_work_through_the_gate(self):
         self.assertIn("lane-heavy COMMAND", (ROOT / "orchestrators" / "orca-cotal" / "templates" / "lane-brief.md").read_text())
 
-    def test_the_rove_brief_sends_heavy_work_through_the_gate(self):
-        text = (ROOT / "orchestrators" / "rove" / "templates" / "worker-brief.md").read_text()
-        self.assertIn("~/.agents/bin/lane-heavy COMMAND", text)
-        self.assertNotIn("one at a time", text)
-
     def test_the_header_states_what_a_killed_gate_leaves_behind(self):
         header = HEAVY.read_text().split("\nset -u")[0]
         self.assertIn("--pdeathsig", header)
