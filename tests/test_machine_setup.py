@@ -2,6 +2,7 @@
 budget-state, machine-check and machine-setup. Every outside tool is a stub on a temp PATH and HOME is a temp dir: no
 test reaches the live machine, Orca's automations or a real systemd."""
 import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
+import fcntl
 import json
 import os
 import sqlite3
@@ -1680,6 +1681,33 @@ class MachineCheckTests(BudgetTest):
         self.assertEqual(self.check().returncode, 1)
         (self.proc / "meminfo").write_text(MEMINFO_46G)
         self.assertIn("CHANGED memory: ok again", self.check().stdout)
+
+    def stalled_holder(self):
+        """A live process in a heavy slot since an hour ago, with no cpu in the fake /proc, as lane-heavy records it."""
+        slots = self.tmp / "slots"
+        slots.mkdir(mode=0o700, exist_ok=True)
+        p = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        f = open(slots / "heavy.0", "w")
+        self.addCleanup(f.close)
+        fcntl.flock(f, fcntl.LOCK_EX)
+        (slots / "heavy.0.holder").write_text(f"pid={p.pid}\nsince={int(time.time()) - 3600}\nname=proj/probe\n")
+        return p, f
+
+    def test_a_stalled_slot_holder_wakes_once_and_is_not_killed(self):
+        self.check()
+        p, f = self.stalled_holder()
+        peek = self.check("--peek")
+        self.assertIn("CHANGED heavy:", peek.stdout, peek.stderr)
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"CHANGED heavy: heavy.0 proj/probe pid {p.pid} is stalled (almost no cpu); see "
+                      "`~/.agents/bin/lane-heavy --status`; nothing is killed", r.stdout)
+        self.assertEqual(self.check().returncode, 1)   # said once while it stays so
+        self.assertIsNone(p.poll())
+        f.close()                                      # the slot is given back
+        self.assertEqual(self.check().returncode, 1)
 
     def test_runner_offline_wakes(self):
         self.machine_conf('COORDINATORS=""\nRUNNER_REPOS="o/r"\n')

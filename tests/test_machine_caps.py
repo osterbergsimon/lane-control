@@ -1,5 +1,6 @@
 """lane-heavy and lane-room against stubbed systemd and a fake /proc; only temp dirs, and no real load."""
 import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
+import fcntl
 import os
 import re
 import shutil
@@ -104,7 +105,8 @@ class Machine(unittest.TestCase):
         self.stub("nproc", f"#!/usr/bin/env sh\necho {cores}\n")
         (self.proc / "meminfo").write_text(f"MemTotal: {mem_gb * 1048576} kB\nMemAvailable: 1048576 kB\n")
         names = ("LANE_RESERVE_GB LANE_HEAVY_SLOTS LANE_HEAVY_MEM_GB LANE_CI_SLOTS LANE_CI_MEM_GB LANE_CI_CPU_PCT "
-                 "LANE_ROOM_MIN_MEM_GB LANE_ROOM_MAX_LOAD LANE_ROOM_MAX_AGENTS LANE_ROOM_SAMPLES").split()
+                 "LANE_ROOM_MIN_MEM_GB LANE_ROOM_MAX_LOAD LANE_ROOM_MAX_AGENTS LANE_ROOM_SAMPLES "
+                 "LANE_LIGHT_SLOTS LANE_LIGHT_MEM_GB LANE_HEAVY_STALL_MIN").split()
         show = "; ".join(f'echo "{n}=${n}"' for n in names) + '; echo "presence=$LANE_PRESENCE,$LANE_PRESENCE_WHY,$LANE_OWNER_AWAY"'
 
         r = subprocess.run(["bash", "-c", f". {LIMITS}; {show}"], env=self.env, capture_output=True, text=True)
@@ -558,6 +560,263 @@ class HeavyTests(Machine):
         self.assertIn("without the machine-wide limit", r.stderr)
 
 
+class HolderTests(Machine):
+    """Who holds a slot, and which holder stalled (lc-651b: a hung probe held 1 of 2 slots for 4h45m)."""
+
+    def repo(self):
+        """A project `proj` with a worktree `my-lane`, as Orca makes one per lane."""
+        main, wt = self.dir / "proj", self.dir / "workspaces" / "my-lane"
+        main.mkdir()
+        git = ["git", "-C", str(main), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "x"], ["worktree", "add", "-q", str(wt)]):
+            subprocess.run([*git, *args], check=True, capture_output=True, env=self.env)
+        return main, wt
+
+    def hold(self, *flags, cwd=None, release="release", prelude=""):
+        """A job that holds its slot until `release` exists; returns it once it runs."""
+        started, done = self.dir / f"{release}.started", self.dir / release
+        p = subprocess.Popen([str(HEAVY), *flags, "sh", "-c",
+                              f'{prelude}touch "{started}"; until [ -e "{done}" ]; do sleep 0.05; done'],
+                             env=self.env, cwd=cwd or self.dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.reap, p)
+        self.addCleanup(done.touch)
+        self.wait_for(started.exists, "the job never started")
+        return p
+
+    def wait_for(self, what, why):
+        end = time.monotonic() + TIMEOUT
+        while not what():
+            self.assertLess(time.monotonic(), end, why)
+            time.sleep(0.02)
+
+    def record(self, slot="heavy.0"):
+        f = self.dir / "state" / f"{slot}.holder"
+        return dict(l.split("=", 1) for l in f.read_text().splitlines())
+
+    def age(self, minutes, slot="heavy.0"):
+        """As if the holder took its slot `minutes` ago (and any cpu mark was made then)."""
+        d = self.dir / "state"
+        r = self.record(slot)
+        since = int(time.time()) - minutes * 60
+        r["since"] = str(since)
+        (d / f"{slot}.holder").write_text("".join(f"{k}={v}\n" for k, v in r.items()))
+        mark = d / f"{slot}.cpu"
+        if mark.exists():
+            pid, _, _, ticks = mark.read_text().split()
+            mark.write_text(f"{pid} {since} {since} {ticks}\n")
+
+    def fake(self, pid, ppid, cpu_s=0.0, session=None, comm="a (job) x"):
+        """/proc/<pid>/stat of a fake process that has used cpu_s seconds of cpu."""
+        f = ["0"] * 53
+        f[1], f[2], f[3], f[4], f[6] = str(pid), f"({comm})", "S", str(ppid), str(session or pid)
+        f[14] = str(int(cpu_s * os.sysconf("SC_CLK_TCK")))
+        d = self.proc / str(pid)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "stat").write_text(" ".join(f[1:]) + "\n")
+
+    def status(self):
+        return self.heavy("--status")
+
+    def test_nothing_held(self):
+        r = self.status()
+        self.assertEqual((r.returncode, r.stdout), (0, "lane-heavy: no slot is held\n"), r.stderr)
+
+    def test_a_holder_is_recorded_with_its_project_lane_pid_and_start(self):
+        _, wt = self.repo()
+        (wt / "sub").mkdir()
+        before = int(time.time())
+        p = self.hold(cwd=wt / "sub")
+        r = self.record()
+        self.assertEqual((r["pid"], r["name"]), (str(p.pid), "proj/my-lane"))
+        self.assertTrue(before <= int(r["since"]) <= int(time.time()), r)
+        s = self.status()
+        self.assertEqual(s.returncode, 0, s.stderr)
+        self.assertRegex(s.stdout, rf"^heavy\.0 ok proj/my-lane pid {p.pid}, running 0m, cpu 0s\n$")
+        (self.dir / "release").touch()
+        p.communicate(timeout=TIMEOUT)
+        self.assertEqual(list((self.dir / "state").glob("*.holder")) + list((self.dir / "state").glob("*.cpu")), [])
+        self.assertIn("no slot is held", self.status().stdout)
+
+    def test_the_main_checkout_a_plain_folder_and_a_ci_job_have_names_too(self):
+        main, _ = self.repo()
+        plain = self.dir / "a folder\x1b[2J"
+        plain.mkdir()
+        for cwd, want, slot, extra in (
+                (main, "proj", "heavy.0", {}), (plain, "a_folder__2J", "heavy.0", {}),
+                (plain, "owner/repo:test", "ci-heavy.0",
+                 {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "owner/repo", "GITHUB_JOB": "test"})):
+            env, self.env = self.env, dict(self.env, **extra)
+            p = self.hold(cwd=cwd, release=f"r-{want.replace('/', '-')}")
+            self.assertEqual(self.record(slot)["name"], want)
+            self.assertIn(f"{slot} ok {want} pid {p.pid},", self.status().stdout)
+            (self.dir / f"r-{want.replace('/', '-')}").touch()
+            p.communicate(timeout=TIMEOUT)
+            self.env = env
+
+    def test_a_holder_with_near_zero_cpu_is_stalled_and_is_not_killed(self):
+        _, wt = self.repo()
+        p = self.hold(cwd=wt)
+        self.fake(40001, p.pid, cpu_s=1)   # the hung probe: 4h45m on about 1 s of cpu
+        self.age(285)
+        s = self.status()
+        self.assertEqual(s.returncode, 3, s.stdout + s.stderr)
+        self.assertIn(f"heavy.0 STALLED proj/my-lane pid {p.pid}, running 4h45m, cpu 1s: ", s.stdout)
+        self.assertIn("under 1 s of cpu a minute for 4h45m", s.stdout)
+        self.assertIsNone(p.poll())
+        self.assertEqual(self.status().returncode, 3)   # still, at the next look
+
+    def test_the_stall_window_is_a_setting_20_minutes_by_default(self):
+        self.hold()
+        for window, minutes, want in ((None, 19, 0), (None, 20, 3), (60, 59, 0), (60, 60, 3)):
+            settings = dict(LANE_HEAVY_SLOTS=1, LANE_HEAVY_MEM_GB=3)
+            if window:
+                settings["LANE_HEAVY_STALL_MIN"] = window
+            self.write_limits(**settings)
+            self.age(minutes)
+            self.assertEqual(self.status().returncode, want, (window, minutes))
+
+    def test_a_job_that_worked_and_then_hung_is_stalled_from_the_next_look_and_ok_when_it_works_again(self):
+        p = self.hold()
+        self.fake(40001, p.pid, cpu_s=100)
+        # a grandchild whose parent is gone still counts: it is in the session the job leads
+        self.fake(40002, 1, cpu_s=500, session=40001)
+        self.fake(40003, 1, cpu_s=9000)   # nobody's of ours
+        self.age(180)
+        s = self.status()
+        self.assertEqual(s.returncode, 0, s.stdout)   # 600 s in 180 min: it worked since it began
+        self.assertIn("cpu 600s", s.stdout)
+        mark = self.dir / "state" / "heavy.0.cpu"
+        pid, since, _, ticks = mark.read_text().split()
+        mark.write_text(f"{pid} {since} {int(time.time()) - 30 * 60} {ticks}\n")   # that look was 30 min ago
+        self.assertEqual(self.status().returncode, 3)
+        self.fake(40002, 1, cpu_s=560, session=40001)
+        s = self.status()
+        self.assertEqual(s.returncode, 0, s.stdout)
+
+    def test_cpu_that_leaves_the_tree_does_not_read_as_a_stall(self):
+        p = self.hold()
+        self.fake(40001, p.pid, cpu_s=900)
+        self.assertEqual(self.status().returncode, 0)
+        mark = self.dir / "state" / "heavy.0.cpu"
+        pid, since, _, ticks = mark.read_text().split()
+        mark.write_text(f"{pid} {since} {int(time.time()) - 30 * 60} {ticks}\n")
+        self.fake(40001, p.pid, cpu_s=3)
+        self.assertEqual(self.status().returncode, 0)
+
+    def test_a_real_idle_job_is_read_from_the_real_proc(self):
+        self.env["LANE_PROC_DIR"] = "/proc"
+        p = self.hold()
+        self.age(25)
+        s = self.status()
+        self.assertEqual(s.returncode, 3, s.stdout + s.stderr)
+        self.assertIn("heavy.0 STALLED", s.stdout)
+        self.assertIsNone(p.poll())
+
+    def test_the_record_of_a_killed_holder_is_ignored(self):
+        p = self.hold()
+        p.send_signal(signal.SIGKILL)
+        p.wait(timeout=TIMEOUT)
+        self.assertTrue((self.dir / "state" / "heavy.0.holder").exists())
+        s = self.status()
+        self.assertEqual((s.returncode, s.stdout), (0, "lane-heavy: no slot is held\n"))
+
+    def test_a_slot_held_without_a_record_is_still_listed(self):
+        state = self.dir / "state"
+        state.mkdir(mode=0o700)
+        (state / "heavy.0.holder").write_text("pid=999999999\nsince=1\nname=gone/lane\n")
+        with open(state / "heavy.0", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)   # as the sandbox broker holds one
+            s = self.status()
+        self.assertEqual(s.returncode, 0, s.stderr)
+        self.assertEqual(s.stdout, "heavy.0 held (no record: a sandboxed lane or an older lane-heavy)\n")
+
+    def test_status_takes_no_more_arguments(self):
+        r = self.heavy("--status", "make")
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+
+    def test_a_waiter_is_told_where_to_look(self):
+        self.hold()
+        p = self.start("true")
+        self.assertIn("lane-heavy --status", p.stderr.readline())
+        (self.dir / "release").touch()
+        p.communicate(timeout=TIMEOUT)
+
+
+class LightTests(Machine):
+    """--light: worktree setup (uv sync, npm ci) never waits behind builds (lc-651b)."""
+    hold, wait_for, record = HolderTests.hold, HolderTests.wait_for, HolderTests.record
+
+    def setUp(self):
+        super().setUp()
+        self.write_limits(LANE_HEAVY_SLOTS=1, LANE_HEAVY_MEM_GB=3, LANE_HEAVY_POLL_SECS=0.05, LANE_LIGHT_SLOTS=1,
+                          LANE_LIGHT_MEM_GB=2)
+
+    def test_a_light_job_never_waits_behind_builds(self):
+        self.hold()
+        r = self.heavy("--light", "sh", "-c", "exit 7")
+        self.assertEqual((r.returncode, r.stderr), (7, ""))
+        self.assertIn("MemoryMax=2G", self.job_lines()[-1])
+
+    def test_a_build_never_waits_behind_light_work(self):
+        p = self.hold("--light")
+        self.assertEqual(self.record("light.0")["pid"], str(p.pid))
+        r = self.heavy("true")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("MemoryMax=3G", self.job_lines()[-1])
+        s = self.heavy("--status")
+        self.assertIn("light.0 ok ", s.stdout)
+
+    def test_light_jobs_wait_behind_light_jobs(self):
+        self.hold("--light")
+        p = self.start("--light", "--", "true")
+        self.assertIn("all 1 light slot(s) on this machine are busy", p.stderr.readline())
+        self.assertIsNone(p.poll())
+        (self.dir / "release").touch()
+        self.assertEqual(p.wait(timeout=TIMEOUT), 0)
+
+    def test_a_build_inside_a_light_job_takes_a_build_slot(self):
+        r = self.heavy("--light", str(HEAVY), "sh", "-c", 'echo "$LANE_HEAVY_HOLDS_SLOT"')
+        self.assertEqual((r.returncode, r.stdout), (0, "1\n"), r.stderr)
+        self.assertEqual([re.search(r"MemoryMax=(\d+)G", l).group(1) for l in self.job_lines()], ["2", "3"])
+
+    def test_a_light_call_inside_a_job_runs_inside_it(self):
+        for outer, held in ((["--light"], "light"), ([], "1")):
+            r = self.heavy(*outer, str(HEAVY), "--light", "sh", "-c", 'echo "$LANE_HEAVY_HOLDS_SLOT"')
+            self.assertEqual((r.returncode, r.stdout), (0, f"{held}\n"), r.stderr)
+        self.assertEqual(len(self.job_lines()), 2)
+
+    def test_in_ci_light_is_a_ci_job(self):
+        self.env["GITHUB_ACTIONS"] = "true"
+        r = self.heavy("--light", "true")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--slice=ci.slice", self.job_lines()[-1])
+
+    def test_an_oom_in_a_light_job_names_the_light_setting(self):
+        (self.stubs / "scope-result").write_text("ActiveState=failed\nResult=oom-kill\n")
+        r = self.heavy("--light", "sh", "-c", "exit 137")
+        self.assertIn("2G limit", r.stderr)
+        self.assertIn("LANE_LIGHT_MEM_GB", r.stderr)
+
+    def test_an_older_lane_limits_beside_it_still_runs_light_work(self):
+        d = self.dir / "old"
+        d.mkdir()
+        shutil.copy(HEAVY.resolve(), d / "lane-heavy")
+        (d / "lane-limits.sh").write_text(
+            f'LANE_HEAVY_SLOTS=1 LANE_HEAVY_MEM_GB=3 LANE_HEAVY_POLL_SECS=0.05 LANE_STATE_DIR={self.dir}/state\n'
+            'LANE_PROC_DIR=${LANE_PROC_DIR:-/proc}\n')
+        r = subprocess.run([str(d / "lane-heavy"), "--light", "true"], env=self.env, capture_output=True, text=True,
+                           timeout=TIMEOUT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_light_defaults(self):
+        self.write_limits()
+        for mem, want in ((64, 4), (16, 2), (4, 1)):
+            seen = self.limits_seen(12, mem)
+            self.assertEqual((seen["LANE_LIGHT_SLOTS"], seen["LANE_LIGHT_MEM_GB"], seen["LANE_HEAVY_STALL_MIN"]),
+                             (3, want, 20), mem)
+
+
 class RoomTests(Machine):
     def room(self):
         return subprocess.run([str(ROOM)], env=self.env, capture_output=True, text=True, timeout=TIMEOUT)
@@ -703,7 +962,8 @@ class LimitsTests(Machine):
                                                     "LANE_HEAVY_MEM_GB": 18, "LANE_CI_SLOTS": 2, "LANE_CI_MEM_GB": 16,
                                                     "LANE_CI_CPU_PCT": 400, "LANE_ROOM_MIN_MEM_GB": 8,
                                                     "LANE_ROOM_MAX_LOAD": 18, "LANE_ROOM_MAX_AGENTS": 12,
-                                                    "LANE_ROOM_SAMPLES": 5})
+                                                    "LANE_ROOM_SAMPLES": 5, "LANE_LIGHT_SLOTS": 3,
+                                                    "LANE_LIGHT_MEM_GB": 4, "LANE_HEAVY_STALL_MIN": 20})
         self.assertEqual((self.presence, self.stderr), ("day,day,", ""))
         small = self.limits_seen(2, 4)
         self.assertEqual(small["LANE_HEAVY_SLOTS"], 1)
@@ -822,7 +1082,7 @@ class ContentTests(unittest.TestCase):
     def test_every_setting_is_documented(self):
         text = LIMITS.read_text()
         names = set(re.findall(r"^lane_(?:setting|seconds) (LANE_[A-Z_]+) ", text, re.M)) | {"LANE_CI_SLICE"}
-        self.assertEqual(len(names), 13)
+        self.assertEqual(len(names), 16)
         unset = re.search(r"^unset (LANE_.*?)\n\n", text, re.M | re.S).group(1)
         self.assertEqual(set(re.findall(r"LANE_[A-Z_]+", unset)), names)   # none comes from the environment
         example = EXAMPLE.read_text()
@@ -844,6 +1104,25 @@ class ContentTests(unittest.TestCase):
 
     def test_the_brief_sends_heavy_work_through_the_gate(self):
         self.assertIn("lane-heavy COMMAND", (ROOT / "orchestrators" / "orca-cotal" / "templates" / "lane-brief.md").read_text())
+
+    def test_probes_under_the_gate_run_under_timeout(self):
+        # lc-651b: a probe with no timeout hung for 4h45m in 1 of 2 slots
+        native = ROOT / "orchestrators" / "native-orca"
+        for f in (native / "templates" / "lane-brief.md", native / "skills" / "native-orca-lanes" / "SKILL.md"):
+            t = " ".join(f.read_text().split())
+            self.assertIn("A probe or diagnostic under `lane-heavy` always runs under `timeout`", t, f.name)
+            self.assertIn("`~/.agents/bin/lane-heavy timeout -k 30 15m <probe>`", t, f.name)
+
+    def test_the_docs_send_worktree_setup_to_the_light_class(self):
+        for f in (ROOT / "core" / "machine.md", ROOT / "orchestrators" / "native-orca" / "setup.md"):
+            t = " ".join(f.read_text().split())
+            for needle in ("`~/.agents/bin/lane-heavy --light", "never waits behind builds"):
+                self.assertIn(needle, t, f.name)
+
+    def test_the_machine_watcher_points_at_the_status(self):
+        t = " ".join((ROOT / "orchestrators" / "native-orca" / "personas" / "machine-coordinator.md").read_text().split())
+        for needle in ("`CHANGED heavy:`", "`~/.agents/bin/lane-heavy --status`", "Never kill a slot holder yourself"):
+            self.assertIn(needle, t, needle)
 
     def test_the_header_states_what_a_killed_gate_leaves_behind(self):
         header = HEAVY.read_text().split("\nset -u")[0]
