@@ -13,8 +13,6 @@
   project-setup --check <dir> | <git-url|dir> <host>
   project-setup <dir> --suggest-tiers <provider> [--gateway URL] [--gateway-key-env NAME]
 
-The other orchestrator, run by Cotal agents: --orchestrator orca-cotal (orchestrators/orca-cotal/docs/orca.md).
-
 Native Orca (docs/superpowers/specs/2026-11-19-native-orca-setup-design.md, section 11): the same onboarding (an
 adapting agent and a reviewer, committed only on the owner's yes; the role files go to .lane-control/additions/ and
 AGENTS.lane-control.md gets the lane-control and native-orca sections, AGENTS.md one pointer line to it), then the
