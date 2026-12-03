@@ -2,13 +2,15 @@
 import json
 import subprocess
 
+PAGES = 20  # of 100 rows, newest first: a cut list lacks only the oldest
 DONE_STATES = {"succeeded", "failed", "cancelled", "canceled", "completed", "abandoned", "stopped", "released"}
 
 
-def rows(orca: str) -> list:
-    """Every worker row of `worker-list --json`, all pages. Raises RuntimeError with Orca's own message."""
-    found, cursor = [], None
-    for _ in range(20):  # 100 rows a page, newest first: a cut list lacks only the oldest
+def rows(orca: str, say=None) -> list:
+    """Every worker row of `worker-list --json`, all pages. Raises RuntimeError with Orca's own message. `say` is told
+    when rows are missing: the list was cut, or Orca scoped it to the calling terminal's Run."""
+    found, cursor, scope = [], None, None
+    for _ in range(PAGES):
         cmd = [orca, "orchestration", "worker-list", "--json"] + (["--cursor", cursor] if cursor else [])
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -20,9 +22,13 @@ def rows(orca: str) -> list:
             raise RuntimeError(f"orca-ide orchestration worker-list: {msg if isinstance(msg, str) else msg[0]}")
         res = data.get("result") or {}
         found += [w for w in res.get("workers") or [] if isinstance(w, dict)]
-        cursor = res.get("nextCursor")
+        cursor, scope = res.get("nextCursor"), (res.get("scope") or {}).get("source")
         if not cursor:
             break
+    if say and cursor:
+        say(f"Orca's worker list is cut at {PAGES} pages")
+    if say and scope == "bound":
+        say("Orca's worker list holds only the Run bound to this terminal")
     return found
 
 

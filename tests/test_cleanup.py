@@ -331,6 +331,13 @@ class MachineWideTests(Stubs):
         self.assertIn("'Use global'", off[0])
         self.assertIn("check", [w for _, w, _ in lines])
 
+    def test_rules_off_and_project_off_together_are_one_line(self):
+        rows = [row("l1", "a", "r-a", cause="rules-off"), row("l2", "b", "r-b", cause="project-off")]
+        (detail,) = [d for _, w, d in self.machine(rows) if w == "off"]
+        self.assertIn("no cleanup rule is on for a and cleanup is off for b", detail)
+        self.assertIn("'Use global'", detail)
+        self.assertEqual(detail.count("("), detail.count(")"))
+
     def test_all_on_is_exists(self):
         lines = self.machine([row("lane-1", action="delete", reason="merged")])
         self.assertEqual([w for _, w, _ in lines], ["exists"])

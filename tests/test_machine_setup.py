@@ -132,7 +132,8 @@ if cmd == "orchestration worker-list":  # Orca's rows, newest first, paged by --
     size = state.get("worker_page", 100)
     start = int(opt("--cursor", "0"))
     rows = state.get("workers", [])
-    out({"workers": rows[start:start + size], "nextCursor": str(start + size) if start + size < len(rows) else None})
+    out({"workers": rows[start:start + size], "nextCursor": str(start + size) if start + size < len(rows) else None,
+         "scope": {"source": state.get("worker_scope", "all")}})
 if cmd == "repo list": out({"repos": state["repos"]})
 if cmd == "repo add":
     r = {"id": "repo-%d" % (len(state["repos"]) + 1), "path": opt("--path"), "kind": opt("--kind", "git")}
@@ -1174,6 +1175,18 @@ class LaneSweepTests(MachineTest):
         self.worker(path)
         self.assertEqual(self.sweep().stdout, "nothing found\n")
 
+    def test_a_cut_or_run_scoped_worker_list_is_said(self):
+        self.stale()
+        r = self.sweep()
+        self.assertNotIn("worker list", r.stderr)
+        self.state["worker_scope"] = "bound"
+        self.orca(self.state)
+        self.assertIn("only the Run bound to this terminal", self.sweep().stderr)
+        self.state.update(worker_scope="all", worker_page=1)
+        for _ in range(21):
+            self.worker(self.tmp / "wt" / "another")
+        self.assertIn("cut at 20 pages", self.sweep().stderr)
+
     def test_when_orcas_workers_cannot_be_read_the_lane_is_reported(self):
         path = self.stale()
         self.worker(path)
@@ -1207,22 +1220,32 @@ class LaneSweepTests(MachineTest):
                 self.preview(path, cause=cause)
                 self.assertIn(f"REMOVED {path} (#7 merged", self.sweep("--apply").stdout)
 
-    def test_a_merged_lane_orcas_rules_took_is_left_to_orca(self):
-        cases = [{"reason": "merged", "cause": "recently-active"}, {"reason": "merged", "action": "delete"},
-                 {"reason": "orchestration-worker", "cause": "agent-running"},
-                 {"reason": "unchanged", "action": "delete"}, {"reason": "inactive", "cause": "rules-off"},
-                 {"cause": "unchanged"}, {"cause": "pinned"}, {"cause": "ignored-files"}]
+    def test_a_merged_lane_orca_will_remove_is_left_to_it_and_wakes_nobody(self):
         path = self.merged()
-        for ev in cases:
+        for ev in ({"reason": "merged", "cause": "recently-active"}, {"reason": "merged", "action": "delete"},
+                   {"reason": "orchestration-worker", "cause": "agent-running"},
+                   {"reason": "unchanged", "action": "delete"}):
             with self.subTest(ev=ev):
                 self.preview(path, **ev)
                 for args in ((), ("--apply",)):
                     r = self.sweep(*args)
-                    self.assertEqual(r.returncode, 10, r.stderr)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertRegex(r.stdout, rf"^MERGED-KEEP {path} \(#7 merged; kept: left to Orca's cleanup: "
-                                     rf"reason {ev.get('reason', 'none')}, cause {ev.get('cause', 'none')}\)")
+                                     rf"reason {ev['reason']}, cause {ev.get('cause', 'none')}\)\nnothing found\n")
+                self.assertEqual(self.sweep("--precheck").returncode, 1)
         self.assertEqual(self.removed(), [])
         self.assertNotIn(["terminal", "close"], [c[:2] for c in self.orca_calls()])
+
+    def test_a_merged_lane_orca_keeps_for_the_owner_is_a_finding(self):
+        path = self.merged()
+        for ev in ({"reason": "merged", "cause": "ignored-files"}, {"cause": "pinned"}, {"cause": "waiting"}):
+            with self.subTest(ev=ev):
+                self.preview(path, **ev)
+                r = self.sweep("--apply")
+                self.assertEqual(r.returncode, 10, r.stderr)
+                self.assertIn(f"MERGED-KEEP {path} (#7 merged; kept: left to Orca's cleanup: reason "
+                              f"{ev.get('reason', 'none')}, cause {ev['cause']})", r.stdout)
+        self.assertEqual(self.removed(), [])
 
     def test_a_merged_lane_is_kept_when_the_preview_cannot_say(self):
         path = self.merged()
@@ -1238,18 +1261,42 @@ class LaneSweepTests(MachineTest):
                       r.stdout)
         self.assertEqual(self.removed(), [])
 
-    def test_the_sweep_only_previews_cleanup(self):
-        self.merged()
+    def test_the_preview_is_read_once_a_sweep_and_nothing_else_of_cleanup_runs(self):
+        self.merged("one")
+        self.merged("two")
+        path, head = self.lane("open")
+        self.pr("open", "open", head, number=9)
         self.sweep("--apply")
         calls = [c for c in self.orca_calls() if "cleanup" in c]
         self.assertEqual(calls, [["workspace", "cleanup", "preview"]])
+        self.assertEqual(len(self.removed()), 3)
 
-    def test_an_open_pr_lane_needs_no_preview(self):
+    def test_an_open_pr_lane_orcas_preview_keeps_is_not_removed(self):
         path, head = self.lane("open")
         self.pr("open", "open", head)
+        for ev in ({"cause": "pinned"}, {"reason": "unchanged", "cause": "ignored-files"},
+                   {"reason": "orchestration-worker", "action": "delete"}):
+            with self.subTest(ev=ev):
+                self.preview(path, **ev)
+                for args in ((), ("--apply",)):
+                    r = self.sweep(*args)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # it waits on the owner: information
+                    self.assertIn(f"PR-KEEP {path} (#7 open; kept: left to Orca's cleanup: ", r.stdout)
         del self.state["cleanup_rows"]
         self.orca(self.state)
-        self.assertIn(f"PR-REMOVED {path}", self.sweep("--apply").stdout)
+        self.assertIn("kept: cannot tell", self.sweep("--apply").stdout)
+        self.assertEqual(self.removed(), [])
+
+    def test_a_pinned_worktree_is_never_removed_even_with_cleanup_off(self):
+        for state in ("open", "merged"):
+            with self.subTest(state=state):
+                path, head = self.lane(f"pin-{state}")
+                self.pr(f"pin-{state}", state, head)
+                self.preview(path, cause="rules-off")  # Orca's preview names no pin then
+                self.state["worktrees"][-1]["isPinned"] = True
+                self.orca(self.state)
+                self.assertIn(f"kept: pinned in Orca", self.sweep("--apply").stdout)
+        self.assertEqual(self.removed(), [])
 
     def test_precheck_wakes_only_on_new_findings(self):
         path, _ = self.lane("old", hours_ago=7, activity_h=7)

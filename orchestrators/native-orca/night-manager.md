@@ -32,8 +32,8 @@ lane-control checkout; `<lc>` below means that path. Keep every step short: you 
    takes (`<lc>/core/scripts/night-precheck --checked <name>`, with ` improve` or ` wrapup` after the name for those
    lines) all the same, so it is not due again and the next run, an hour on, does not start for nothing,
    and put the line in your record (step 6) for the owner. Then send it one message:
-   "night manager: For the coordinator of <checkout> (<name>); if you are not it, ignore this and reply nothing. Check-in (owner away). You have been idle <n> min. Check your lanes (workers done, stuck or
-   waiting), CI on your PRs (failures and finished runs to act on) and merge trains, and act on what is ready. If
+   "night manager: For the coordinator of <checkout> (<name>); if you are not it, ignore this and reply nothing. Check-in (owner away). You have been idle <n> min. Check your lanes,
+   CI on your PRs (failures and finished runs to act on) and merge trains, and act on what is ready. If
    nothing needs doing, reply 'nothing' in one line."
    Then run `<lc>/core/scripts/night-precheck --checked <name>`, so it is not due again for two hours.
    For a `DUE <name> improve` line send this instead: "night manager: For the coordinator of <checkout> (<name>); if you are not it, ignore this and reply nothing. Improve mode is on for your project and you
@@ -48,9 +48,8 @@ lane-control checkout; `<lc>` below means that path. Keep every step short: you 
    When `waited` is 12 or more, add that line to what you tell the machine coordinator once: the owner should know.
 4. **Runners and coordinators not found.** Send each `OFFLINE` line and each `UNFOUND` line to the machine coordinator. Never restart a runner yourself.
 5. **Lanes.** Before sending the check-ins, run `<lc>/core/scripts/lane-sweep --stuck-hours 2` (report only,
-   never `--apply`) and add each `STUCK` line (a lane with no live worker: Orca tells a coordinator when its own stops)
-   whose `owner=` is a coordinator you check in on to that coordinator's check-in. Send nothing else from it: the lane
-   sweep automation routes the rest, once each.
+   never `--apply`) and add each `STUCK` line whose `owner=` is a coordinator you check in on to that coordinator's
+   check-in. Send nothing else from it: the lane sweep automation routes the rest, once each.
 6. **Record.** If you sent anything, add one dated line to `notes.md` in your folder: whom you checked in on and
    what you routed. Then end; you do not wait for replies.
 

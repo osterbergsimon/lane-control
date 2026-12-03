@@ -2241,10 +2241,13 @@ class LaneCloseContentTests(unittest.TestCase):
 
     def test_the_fallback_is_triggered_by_the_lanes_own_preview_row_not_by_the_rule(self):
         for name, t in self.texts().items():
-            self.assertIn("a row whose `evaluation.reason` is not `merged`", t, name)
-            for cause in ("rules-off", "project-off", "unchanged", "no-rule-matched"):
-                self.assertIn(f"`{cause}`", t, (name, cause))
-            self.assertIn("`reason: merged`", t, name)
+            # the sweep's own rule (core/cleanup.py): a rule's row is Orca's, the fallback is for rows no rule took
+            self.assertIn("a row with an `evaluation.reason` (`merged`, `orchestration-worker`, `unchanged`", t, name)
+            self.assertIn("leave it to Orca", t, name)
+            self.assertIn("no reason and cause `rules-off`, `project-off` or `no-rule-matched`", t, name)
+            self.assertIn("any other row", t, name)
+            self.assertNotIn("a row whose `evaluation.reason` is not `merged`", t, name)
+            self.assertNotIn("tell the owner once to turn the rule on", t, name)  # setup and doctor do
             self.assertIn("Delete released orchestration worker workspaces", t, name)
             self.assertIn("recommended", t, name)
             self.assertIn("does not wait for a merge", t, name)
@@ -2890,7 +2893,13 @@ class ParkingTests(unittest.TestCase):
     def test_the_sweeps_texts_leave_to_orca_what_orca_does(self):
         """EASE-4 (lc-cnm, lc-93i)."""
         night = flat(ROOT / "orchestrators" / "native-orca" / "night-manager.md")
-        self.assertIn("a lane with no live worker", night)
+        self.assertNotIn("workers done, stuck or waiting", night)  # Orca tells a coordinator about its workers
+        self.assertLess(len(night.split()), 1243)
+        remote = flat(ROOT / "orchestrators" / "native-orca" / "remote.md")
+        self.assertIn("not tested across hosts, with an OpenCode worker, nor that it wakes an idle coordinator", remote)
+        for name in ("docs/orca-cleanup.md", "docs/getting-started.md"):
+            self.assertNotIn("a row whose reason is not `merged`", flat(ROOT / name), name)
+            self.assertNotIn("`evaluation.reason` other than `merged`", flat(ROOT / name), name)
         how = self.read("docs", "how-it-fits.md")
         for gone in ("pending, lc-cnm", "pending, lc-93i", "Not built yet:** today `--apply`"):
             self.assertNotIn(gone, how, gone)

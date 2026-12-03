@@ -408,8 +408,8 @@ If a wake seems lost, run `orca-ide orchestration check`; never loop on it. Befo
 `orca-ide orchestration worker-show --dispatch <dispatch>`, which says what Orca knows of the worker.
 What catches a report that is lost or never sent: the night manager's idle check on the coordinator's machine (while
 the owner is away or it is night), Orca's "Worker stopped without reporting" notice where the build has it
-([overlap audit](../../docs/research/2026-11-25-orca-overlap.md), row 10; seen to reach the coordinator on one machine,
-not tested across hosts), and otherwise the owner.
+([overlap audit](../../docs/research/2026-11-25-orca-overlap.md), row 10; seen live reaching a coordinator on one machine;
+not tested across hosts, with an OpenCode worker, nor that it wakes an idle coordinator), and otherwise the owner.
 
 Canary 2026-11-21 (scratch servers in containers, a plain shell terminal as the coordinator on the side that
 started the lane, a haiku worker on the other; docs/research/2026-11-21-orca-newer.md, Canary results):

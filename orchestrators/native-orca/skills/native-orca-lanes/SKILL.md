@@ -273,10 +273,10 @@ workspace cleanup run`, which is the owner's.
 
 Then read the lane's own row in `orca-ide workspace cleanup preview --json` (read-only; the row whose `path` is the
 lane's worktree):
-- `reason: merged`, whatever its keep cause (`recently-active`, `agent-running`, ...): leave it to Orca.
-- a row whose `evaluation.reason` is not `merged` (cause `rules-off`, `project-off`, `unchanged` or `no-rule-matched`):
-  close it with the fallback below. With `rules-off` or `project-off`, tell the owner once to turn the rule on there,
-  or on the project's own 'Workspace cleanup' page; with the rule on, Orca's PR cache has not seen the merge commit.
+- a row with an `evaluation.reason` (`merged`, `orchestration-worker`, `unchanged`, ...), whatever its cause: leave it
+  to Orca.
+- no reason and cause `rules-off`, `project-off` or `no-rule-matched`: close it with the fallback below.
+- any other row (`pinned`, `waiting`, ...): leave it and tell the owner its cause.
 
 The rule "Delete released orchestration worker workspaces" in the same list is recommended; setup reports it and the
 owner switches it on. It does not wait for a merge to the main branch: it takes a released worker's workspace once its

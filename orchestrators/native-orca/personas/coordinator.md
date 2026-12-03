@@ -159,11 +159,11 @@ You plan, decide and check; lanes do the work, including the waiting.
 - Orca removes a merged lane's worktree: its own rule "Delete merged workspaces" (Settings -> Workspace Cleanup ->
   Cleanup rules), once the lane's worker is released and its reviewer stopped. You never change Orca's settings and
   never run `workspace cleanup run`. After the merge read the lane's own row in `orca-ide workspace cleanup preview
-  --json`: `reason: merged` is left to Orca; a row whose `evaluation.reason` is not `merged` (cause `rules-off`,
-  `project-off`, `unchanged` or `no-rule-matched`) is closed by the fallback below. The rule "Delete released
-  orchestration worker workspaces" is recommended and does not wait for a merge to the main branch, and `lane-sweep
-  --apply` removes a parked lane's worktree when its open PR holds its HEAD: never count on an unmerged lane's
-  worktree (`native-orca-lanes`, section 7, Parking).
+  --json`: a row with an `evaluation.reason` (`merged`, `orchestration-worker`, `unchanged`, ...): leave it to Orca; no
+  reason and cause `rules-off`, `project-off` or `no-rule-matched`: the fallback below; any other row: leave it and tell
+  the owner. The rule "Delete released orchestration worker workspaces" is recommended and does not wait for a merge to
+  the main branch, and `lane-sweep --apply` removes a parked lane's worktree when its open PR holds its HEAD: never
+  count on an unmerged lane's worktree (`native-orca-lanes`, section 7, Parking).
 - Parking (stopping a lane without a merge): the branch on origin is the lane. Orca's cleanup or `lane-sweep --apply`
   may remove the worktree, and Orca can release a finished worker by itself, so check that everything is pushed as soon
   as you decide to park, before you release or stop anything, and resume in a new worktree made from that branch,
