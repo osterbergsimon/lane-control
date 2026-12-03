@@ -1,6 +1,7 @@
 """Checks on the persona, skill and tier-table content that project-setup installs."""
 import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
 import getpass
+import json
 import os
 import re
 import shutil
@@ -3641,6 +3642,80 @@ class LessonsStoreContentTests(unittest.TestCase):
         script = (ROOT / "core" / "scripts" / "lane-lessons").read_text()
         self.assertIn(f'PIN = "{self.PIN}"', script)
         self.assertIn("(getting-started.md#a-lessons-store-optional)", flat(ROOT / "docs" / "how-it-fits.md"))
+
+class OrcaPluginContentTests(unittest.TestCase):
+    """OB-2 (lc-06ka, owner 2026-12-03): the Orca plugin asks for the least that works, its docs say so and leave the
+    install to the owner, and the lane-control words it reads are still the ones lane-control says."""
+    PLUGIN = NATIVE_DIR / "plugin"
+    INSTALL = "orca-ide plugin install ~/.local/share/lane-control/current/orchestrators/native-orca/plugin"
+
+    def source(self, name):
+        return (self.PLUGIN / "src" / name).read_text()
+
+    def test_the_manifest_asks_for_these_and_nothing_more(self):
+        m = json.loads((self.PLUGIN / "orca-plugin.json").read_text())
+        self.assertEqual(m["execution"], "trusted-worker")
+        self.assertEqual([c["kind"] for c in m["capabilities"]], ["workspace:read", "agent:launch"])
+        self.assertEqual(sorted(m["contributes"]), ["commands", "panels"])
+        self.assertEqual([(c["title"], c["when"]) for c in m["contributes"]["commands"]],
+                         [("lane-control: start a coordinator", "workspace")])
+        self.assertNotIn("publisher", m)
+
+    def test_its_readme_says_the_access_what_it_runs_and_that_the_owner_installs_it(self):
+        t = flat(self.PLUGIN / "README.md")
+        for needle in (self.INSTALL, "`lane-control: start a coordinator`", "so you do it yourself, in your own terminal",
+                       "`--approve <fingerprint>`", "No agent runs it for you", "with your user account's access",
+                       "`workspace:read`", "`agent:launch`", "It writes no file", "never passes `--force` or `--yes`",
+                       "`lane-control coordinator status <main checkout>`", "`lane-control coordinator start <main checkout>`",
+                       "`lane-control budget state --project <name>`", "`lane-control onboard`",
+                       "`orca-ide orchestration worker-list --full`", "--template worker-panel"):
+            self.assertIn(needle, t, needle)
+        for rel in ("README.md", "../../../docs/getting-started.md"):
+            self.assertNotIn("plugin enable", (self.PLUGIN / rel).read_text(), rel)
+
+    def test_the_guide_has_a_short_section_and_the_index_links_the_readme(self):
+        raw = (ROOT / "docs" / "getting-started.md").read_text()
+        section = raw.split("## Start a coordinator from Orca (optional plugin)\n", 1)[1].split("\n## ", 1)[0]
+        text = " ".join(section.split())
+        for needle in (self.INSTALL, "in your own terminal", "`--approve <fingerprint>`",
+                       "`lane-control: start a coordinator`", "your user account's access",
+                       "(../orchestrators/native-orca/plugin/README.md)"):
+            self.assertIn(needle, text, needle)
+        self.assertLess(len(section.strip().splitlines()), 20)
+        linked, broken = linked_files(ROOT, self.PLUGIN / "README.md")
+        self.assertEqual(broken, [])
+        linked, _ = linked_files(ROOT, ROOT / "docs" / "README.md")
+        self.assertIn("orchestrators/native-orca/plugin/README.md", linked)
+
+    def test_the_public_onboarding_prompt_names_the_repo_the_setup_docs_clone(self):
+        url = re.search(r"git clone (https://github\.com/\S+/lane-control) ",
+                        (ROOT / "orchestrators" / "orca-cotal" / "setup.md").read_text())
+        self.assertIsNotNone(url)
+        public = f"{url.group(1)}/blob/main/ONBOARDING.md"
+        self.assertIn(f"PUBLIC_ONBOARDING = '{public}'", self.source("lanecontrol.ts"))
+        self.assertIn(f"`Read {public} and follow it`", (self.PLUGIN / "README.md").read_text())
+
+    def test_the_forms_it_runs_exist(self):
+        F = load_script("lc_frontdoor_ob2", ROOT / "core" / "frontdoor.py")
+        code = self.source("lanecontrol.ts")
+        for form in (("coordinator", "status"), ("coordinator", "start"), ("budget", "state")):
+            self.assertIn(form, F.ROUTES)
+            self.assertIn(f"['{form[0]}', '{form[1]}', ", code)
+
+    def test_the_words_it_reads_are_the_words_lane_control_says(self):
+        code = self.source("lanecontrol.ts")
+        pause = (ROOT / "core" / "scripts" / "project-pause").read_text()
+        setup = (ROOT / "orchestrators" / "orca-cotal" / "scripts" / "project-setup").read_text()
+        not_set_up = re.search(r"NOT_SET_UP = /(.+)/\n", code).group(1)
+        self.assertIn(not_set_up, setup)
+        # the status line: its shape in project-pause, matched by the plugin's own expression for every state word
+        self.assertIn("""print(f"{p['project']}: {state} (sessions running: {names}""", pause)
+        status = re.compile(re.search(r"const STATUS = /(.+)/\n", code).group(1))
+        for word in ("running", "resting", "paused", "stopped", "cannot tell"):
+            self.assertIn(f'"{word}"', pause, word)
+            self.assertEqual(status.match(f"demo: {word} (sessions running: none)").group(2), word)
+        self.assertIn("cannot tell if it runs", pause)
+        self.assertIn("cannot tell if it runs", code)
 
 
 if __name__ == "__main__":

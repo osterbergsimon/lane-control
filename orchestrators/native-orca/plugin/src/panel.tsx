@@ -1,0 +1,219 @@
+// The sidebar panel: this project's coordinator, lanes and budget. Read only, apart from the start button.
+// No build step: Orca strips the types and compiles the JSX when the panel loads.
+import {
+  atom,
+  Badge,
+  Button,
+  Callout,
+  Code,
+  EmptyState,
+  Heading,
+  IconButton,
+  List,
+  ListItem,
+  on,
+  plugin,
+  read,
+  Row,
+  set,
+  Spinner,
+  Stack,
+  Text,
+  type PanelContext
+} from 'orca'
+
+import type { ProjectState, StartResult } from './protocol.ts'
+
+/** null until the worker first answers for the focused workspace. */
+const project = atom<ProjectState | null>(null)
+const failure = atom<string | null>(null)
+const reading = atom(false)
+const starting = atom(false)
+const outcome = atom<StartResult | null>(null)
+
+let asked = 0
+let focused: string | null | undefined
+let terminals = ''
+
+async function load(): Promise<void> {
+  const mine = ++asked
+  set(reading, true)
+  try {
+    const answer = await plugin.request('project.state', undefined, { timeoutMs: 120_000 })
+    if (mine !== asked) return // a later read answers for what is in focus now
+    set(project, answer)
+    set(failure, null)
+  } catch (error) {
+    if (mine === asked) set(failure, error instanceof Error ? error.message : String(error))
+  }
+  if (mine === asked) set(reading, false)
+}
+
+function again(): void {
+  set(outcome, null)
+  void load()
+}
+
+function otherProject(): void {
+  set(project, null)
+  set(failure, null)
+  again()
+}
+
+async function start(workspaceId: string): Promise<void> {
+  set(starting, true)
+  set(outcome, null)
+  let result: StartResult
+  try {
+    result = await plugin.request('coordinator.start', { workspaceId }, { timeoutMs: 120_000 })
+  } catch (error) {
+    result = { ok: false, did: 'nothing', message: error instanceof Error ? error.message : String(error) }
+  }
+  set(starting, false)
+  if (focused !== undefined && focused !== workspaceId) return
+  set(outcome, result)
+  await load()
+}
+
+/** Runs once before the first render. Nothing polls: the panel reads when the focus moves, when terminals open or
+ * close in it, after a start, and when asked. */
+export function setup(ctx: PanelContext): void {
+  focused = undefined
+  terminals = ''
+  ctx.subscriptions.push(
+    plugin.on('project.changed', () => {
+      if (!read(starting)) void load() // a start from here reads again when it is answered
+    }),
+    on('workspace.changed', ({ context }) => {
+      const now = context?.workspaceId ?? null
+      const open = (context?.terminals ?? []).map((t) => t.id).join(' ') // titles change with every spinner
+      const [before, were] = [focused, terminals]
+      focused = now
+      terminals = open
+      if (before === undefined) return // what is in focus as the panel opens: already being read
+      if (now !== before) otherProject()
+      else if (open !== were) void load()
+    })
+  )
+  void load()
+}
+
+function Refresh() {
+  return <IconButton icon="refresh" label="Read the project again" variant="ghost" size="sm" disabled={read(reading)} onPress={again} />
+}
+
+function Outcome() {
+  const result = read(outcome)
+  if (!result) return null
+  return (
+    <Callout tone={result.ok ? 'success' : 'warning'} title={result.ok ? 'Done' : 'Nothing was started'}>
+      <Text size="xs">{result.message}</Text>
+    </Callout>
+  )
+}
+
+const COORDINATOR = {
+  running: { tone: 'success', word: 'running' },
+  stopped: { tone: 'neutral', word: 'not running' },
+  unknown: { tone: 'warning', word: 'cannot tell' }
+} as const
+
+function SetUp({ state }: { state: Extract<ProjectState, { kind: 'set-up' }> }) {
+  const { state: how, detail } = state.coordinator
+  return (
+    <Stack gap="md">
+      <Row justify="between">
+        <Heading level={2}>{state.name}</Heading>
+        <Refresh />
+      </Row>
+      <Row justify="between">
+        <Row gap="xs">
+          <Text>Coordinator</Text>
+          <Badge tone={COORDINATOR[how].tone}>{COORDINATOR[how].word}</Badge>
+        </Row>
+        <Button size="sm" icon="play" disabled={how === 'running' || read(starting)} onPress={() => start(state.workspaceId)}>
+          Start coordinator
+        </Button>
+      </Row>
+      {detail ? <Text muted size="xs">{detail}</Text> : null}
+      {read(starting) ? <Spinner label="Starting" /> : null}
+      <Outcome />
+      <Heading level={3}>Lanes</Heading>
+      {state.lanes.length ? (
+        <List label="Lanes">
+          {state.lanes.map((lane) => (
+            <ListItem
+              key={`${lane.name} ${lane.branch}`}
+              icon="branch"
+              title={lane.name}
+              description={[
+                lane.worker,
+                lane.outcome,
+                lane.others ? `${lane.others} more worker${lane.others > 1 ? 's' : ''}` : null
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            />
+          ))}
+        </List>
+      ) : state.lanesNote ? null : (
+        <Text muted size="xs">No lanes in Orca's worker list.</Text>
+      )}
+      {state.lanesNote ? <Text tone="warning" size="xs">{state.lanesNote}</Text> : null}
+      <Heading level={3}>Budget</Heading>
+      <Code block>{state.budget.join('\n')}</Code>
+    </Stack>
+  )
+}
+
+export default function Panel() {
+  const state = read(project)
+  const wrong = read(failure)
+  if (wrong)
+    return (
+      <Stack gap="md">
+        <Callout tone="danger" title="The panel could not read the project">
+          <Text size="xs">{wrong}</Text>
+        </Callout>
+        <Outcome />
+        <Row><Refresh /></Row>
+      </Stack>
+    )
+  if (!state) return <Spinner label="Reading the project" />
+  if (state.kind === 'set-up') return <SetUp state={state} />
+  if (state.kind === 'no-workspace') return <EmptyState icon="folder" title="No workspace open" description="Open a project to see its coordinator." />
+  if (state.kind === 'remote')
+    return (
+      <EmptyState
+        icon="globe"
+        title={`${state.name} is on another host`}
+        description={`This panel handles projects on this computer. For ${state.hostId}: lane-control coordinator status <project> --on <host>.`}
+      />
+    )
+  if (state.kind === 'error')
+    return (
+      <Stack gap="md">
+        <Callout tone="danger" title={`${state.name}: lane-control could not say`}>
+          <Text size="xs">{state.message}</Text>
+        </Callout>
+        <Outcome />
+        <Row><Refresh /></Row>
+      </Stack>
+    )
+  const launched = read(outcome)?.did === 'onboarding'
+  return (
+    <Stack gap="md">
+      <Row justify="between">
+        <Heading level={2}>{state.name}</Heading>
+        <Refresh />
+      </Row>
+      <EmptyState icon="rocket" title="lane-control is not set up here" description={`${state.why} Starting a coordinator opens an agent in this workspace that walks you through the setup.`}>
+        <Button icon="play" disabled={launched || read(starting)} onPress={() => start(state.workspaceId)}>
+          Start a coordinator
+        </Button>
+      </EmptyState>
+      {read(starting) ? <Spinner label="Starting" /> : null}
+      <Outcome />
+    </Stack>
+  )
+}
