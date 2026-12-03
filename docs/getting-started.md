@@ -223,9 +223,34 @@ report` alone looks now, read only, so the automation still passes on what it fi
 
 ## 4. Set up a first project
 
-`lane-control project setup` onboards one repo. You need the repo cloned, with a remote on GitHub, and its beads set up
-(a new project with no beads yet starts one with `bd init`; where beads lives and how it is backed up:
-[core/issues.md](../core/issues.md), "Where beads lives").
+The short way is one line. Open the project's folder in Orca (a new project can be an empty folder), start a Claude
+Code or OpenCode session there, and give it the line this prints:
+
+```bash
+lane-control onboard
+```
+
+It prints `Read <path>/ONBOARDING.md and follow it.` ([ONBOARDING.md](../ONBOARDING.md)). On a machine without
+lane-control yet, point the session at `ONBOARDING.md` at the root of the lane-control repo on GitHub instead. The
+session:
+
+1. installs what is missing,
+2. asks you at most four questions,
+3. gives you one block to paste into a terminal: the steps that ask you yes or no, such as the commit of the adapted
+   files and Claude's folder question,
+4. ends once the project's coordinator runs.
+
+The coordinator then brings you the project's own decisions, starting from the session's suggestions: a remote repo,
+beads, what to build first.
+
+The rest of this step is the manual way, and the reference for what the onboarding runs. `lane-control project setup`
+with no repo sets up the git repo of the folder you are in: native Orca, Claude, the default tiers. Its rare options (a
+box, a gateway, Orca + Cotal, the adapting agents) are listed by `lane-control project setup --help --advanced`.
+
+`lane-control project setup` onboards one repo. You need the repo cloned, with a remote on GitHub. Beads come from
+setup: a project with none is offered new ones in a private `<project>-beads` repo. Never run `bd init` in the project
+itself, because bd 1.x commits `.beads` there. Where beads lives and how it is backed up:
+[core/issues.md](../core/issues.md), "Where beads lives".
 
 ```bash
 git clone <project repo URL> ~/code/<project>
@@ -317,7 +342,11 @@ In order, roughly:
    GitHub repo ... now? This publishes beads data to GitHub (private). [y/N]`. Stop agents that write to beads first.
    Yes to both creates the private repo, copies the folder there, pushes it and links `.beads` to it; the old folder
    is kept beside it. No to either changes nothing, and beads stays local with no off-machine copy (the setup says so).
-   With no beads and a private beads repo already on GitHub it offers `Restore beads: ...? [y/N]` instead.
+   With no beads and a private beads repo already on GitHub it offers `Restore beads: ...? [y/N]` instead. With no
+   beads and no beads repo yet, it offers `This project has no beads. Start them: ...? [y/N]`. Yes creates the private
+   repo (`<origin owner>/<project>-beads`, or your gh account's when there is no GitHub origin) and runs `bd init` in a
+   new checkout of it at `~/code/<project>-beads`. Both are pushed, and the project's `.beads` is a git-ignored link to
+   it, so nothing about beads is committed in the project.
 3. On a project not onboarded yet, an adapting agent (Claude) writes the project's lane files, and a reviewer checks
    them. Then it asks `Commit these files and run the Orca setup? [y/N]`. Answer `y`; on no, or without a terminal,
    nothing more runs and it exits 3. An onboarded project says `adapt: exists` and skips this.

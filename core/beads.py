@@ -651,6 +651,98 @@ def adopt_layout(repo: Path, state: BeadsState, slug: tuple[str, str], yes) -> l
     return out
 
 
+# --- a new project: new beads in the layout ------------------------------------------------------------------------
+
+def new_slug(repo: Path) -> tuple[str, str] | None:
+    """(owner, name) for a project whose origin is not on GitHub (a brand-new one has none): the account gh is signed
+    in to and `<folder name>-beads`. None when gh cannot say."""
+    p = _run(["gh", "api", "user", "--jq", ".login"], timeout=30)
+    login = p.stdout.strip() if p.returncode == 0 else ""
+    return (login, f"{repo.name}-beads") if _SLUG.fullmatch(f"{login}/{repo.name}-beads") else None
+
+
+def repo_missing(slug: tuple[str, str]) -> bool:
+    """True only when GitHub says the repo does not exist for this sign-in; out of reach or anything else is not
+    'missing' (nothing is ever created on a guess)."""
+    p = _run(["gh", "repo", "view", f"{slug[0]}/{slug[1]}"], timeout=30)
+    return p.returncode != 0 and "Could not resolve to a Repository" in p.stderr
+
+
+def _prefix(name: str) -> str:
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9-]", "-", name.lower())).strip("-") or "issue"
+
+
+def start_new(repo: Path, slug: tuple[str, str], yes) -> list[tuple[str, str, str]]:
+    """A project with no beads whose beads repo is not on GitHub (a new project; OB-1, lc-y098): on the owner's yes,
+    the private GitHub repo, the beads repo at ~/code/<name> with `bd init` run there (bd 1.x commits what it makes
+    in the repo it runs in: there, never in the project), its git and Dolt pushes, then the project's `.beads` linked to
+    it and git-ignored (uncommitted .git/info/exclude). `yes` is `question -> bool`, or None without a terminal (the plan
+    is said, nothing changes). [] when this is not the case: beads already here, a tool or the gh sign-in missing, or
+    the repo exists or cannot be read; restore() speaks for those."""
+    if (repo / ".beads").exists() or (repo / ".beads").is_symlink():
+        return []
+    owner, name = slug
+    full = f"{owner}/{name}"
+    dest = Path.home() / "code" / name
+
+    def stop(why: str):
+        return [_line("broken", f"cannot start beads: {why} Nothing in the project was changed.")]
+
+    if any(not shutil.which(t) for t in ("bd", "gh", "git")) or _run(["gh", "auth", "status"], timeout=30).returncode:
+        return []  # GitHub cannot be asked: restore says what is needed
+    if not repo_missing(slug):
+        return []
+    if dest.exists() or dest.is_symlink():
+        return stop(f"{dest} already exists, so it was not touched (never overwritten): move it away, or pass "
+                    "--beads-repo OWNER/NAME for another name.")
+    plan = (f"create the private GitHub repo {full}, start beads in a new beads repo at {dest} (bd init there, pushed "
+            f"with its Dolt database to git+https://github.com/{full}.git) and link {repo}/.beads to it; nothing is "
+            "committed in the project")
+    if yes is None:
+        return [_line("would", f"{plan}. Run project-setup in a terminal to do it on your yes; nothing was changed.")]
+    if not yes(f"This project has no beads. Start them: {plan}? This publishes beads data to GitHub (private). [y/N] "):
+        return [_line("skipped", "no beads started at your answer; nothing was changed")]
+    out: list[tuple[str, str, str]] = []
+    retry = f"To try again delete the GitHub repo {full} and {dest}, then re-run."
+    p = _run(["gh", "repo", "create", full, "--private"], timeout=120)
+    if p.returncode != 0:
+        return stop(f"`gh repo create {full} --private` failed: {(p.stderr.strip() or p.stdout.strip())[-200:]}.")
+    out.append(_line("created", f"private GitHub repo {full}"))
+    try:
+        dest.mkdir(parents=True)
+        for cmd in (["git", "init", "-q", "-b", "main"],
+                    ["git", "remote", "add", "origin", f"https://github.com/{full}.git"],
+                    ["bd", "init", "--prefix", _prefix(repo.name), "--non-interactive", "--skip-hooks", "--skip-agents",
+                     "--quiet"]):
+            p = _run(cmd, cwd=dest, timeout=300)
+            if p.returncode != 0:
+                raise RuntimeError(f"`{' '.join(cmd[:2])}` failed in {dest}: "
+                                   f"{(p.stderr.strip() or p.stdout.strip())[-200:]}.")
+        if not (dest / ".beads").is_dir():
+            raise RuntimeError(f"bd init made no .beads folder in {dest}.")
+        out.append(_line("created", f"{dest}/.beads (bd init in the beads repo)"))
+        err = _git_sync(dest, first=True)  # first: Dolt refuses to push to a git remote with no branches
+        if err:
+            raise RuntimeError(err)
+        for cmd in (["bd", "dolt", "remote", "add", "origin", f"git+https://github.com/{full}.git"], ["bd", "dolt", "push"]):
+            p = _run(cmd, cwd=dest, timeout=300)
+            if p.returncode != 0:
+                raise RuntimeError(f"`{' '.join(cmd[:4])}` failed: {(p.stderr.strip() or p.stdout.strip())[-250:]}. "
+                                   f"{_credentials_hint()}")
+        err = _git_sync(dest)
+        if err:
+            raise RuntimeError(err)
+        out.append(_line("created", f"pushed {full}: git history and the Dolt database"))
+        (repo / ".beads").symlink_to(dest / ".beads")
+    except (RuntimeError, OSError) as e:
+        return out + stop(f"{e} {retry}")
+    if _run(["bd", "where"], cwd=repo, timeout=30).returncode != 0:
+        (repo / ".beads").unlink()
+        return out + stop(f"bd does not find the database through the link, so the link was removed. {retry}")
+    out.append(_line("created", f"{repo}/.beads links to {dest}/.beads"))
+    return out + _ensure_ignored(repo)
+
+
 # --- restore on a new machine or a host -------------------------------------------------------------------------------
 
 SIGN_IN = ("gh is not signed in here: run `gh auth login` yourself and accept its offer to set up git (or run `gh auth "
@@ -702,7 +794,8 @@ def restore(repo: Path, slug: tuple[str, str], yes) -> list[tuple[str, str, str]
     if _run(["gh", "repo", "view", full], timeout=30).returncode != 0:
         return stop(f"the beads repo {full} was not found on GitHub for this sign-in (or GitHub could not be reached). It "
                     "is never created empty here, since one was expected: check the name (--beads-repo OWNER/NAME) and, on a "
-                    "box, that the token can read it. A new project with no beads yet can start one with `bd init`.")
+                    "box, that the token can read it. A new project with no beads yet: run project-setup in a terminal, which offers to "
+                    "start them in that repo (never run `bd init` in the project: bd 1.x commits .beads there).")
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     try:
         ls = subprocess.run(["git", "ls-remote", url], capture_output=True, text=True, timeout=60, env=env)

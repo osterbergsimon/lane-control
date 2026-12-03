@@ -49,6 +49,10 @@ case "$1 $2 $3" in
     exit 0 ;;
 esac
 case "$1" in
+  init)
+    mkdir -p .beads && echo "prefix: $3" > .beads/config.yaml
+    git add .beads >/dev/null 2>&1; git -c user.name=bd -c user.email=bd@example.invalid commit -qm "bd init" >/dev/null 2>&1
+    exit 0 ;;
   where) echo "$PWD/.beads"; echo "  database: $PWD/.beads/embeddeddolt"; exit 0 ;;
   memories|list) cat "$PWD/.beads/stub-db" 2>/dev/null; exit 0 ;;
 esac
@@ -63,7 +67,11 @@ GH_STUB = """
 echo "$*" >> "$GH_LOG"
 case "$1 $2" in
   "auth status") [ -z "$GH_NOT_SIGNED_IN" ] && exit 0; echo "You are not logged in" >&2; exit 1 ;;
-  "repo view") [ -n "$GH_EXISTS" ] && exit 0; echo "Could not resolve to a Repository" >&2; exit 1 ;;
+  "repo view")
+    [ -n "$GH_EXISTS" ] && exit 0
+    [ -n "$GH_DOWN" ] && { echo "error connecting to api.github.com" >&2; exit 1; }
+    echo "GraphQL: Could not resolve to a Repository with the name '$3'. (repository)" >&2; exit 1 ;;
+  "api user") [ -n "$GH_NOT_SIGNED_IN" ] && exit 1; echo "acme"; exit 0 ;;
   "repo create")
     [ "$GH_FAIL" = create ] && { echo "gh: create failed" >&2; exit 1; }
     n="${3#*/}"; git init -q --bare -b main "$GH_REMOTES/$n.git"; exit 0 ;;
@@ -109,6 +117,7 @@ class BeadsCase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         for k in ("BD_FAIL", "BD_FAIL_IN", "BD_DOLT_REMOTE", "BD_VERSION", "GH_NOT_SIGNED_IN", "GH_EXISTS", "GH_FAIL",
+                  "GH_DOWN",
                   "CLAUDE_CONFIG_DIR"):
             os.environ.pop(k, None)
         self.repo = self.home / "code" / "widget"
@@ -1080,6 +1089,97 @@ class RestoreTests(BeadsCase):
         self.assertEqual(self.problems(lines), "")
         self.assertNotIn("repo clone", " ".join(self.gh_calls()))
         self.assertEqual(beads.inspect(self.repo2).kind, "link")
+
+
+class StartNewTests(BeadsCase):
+    """OB-1 (lc-y098): a new project with no beads and no beads repo on GitHub gets new beads in the layout, on the
+    owner's yes: `bd init` runs in the new beads repo (bd 1.x commits what it makes there), never in the project, so
+    nothing about beads is committed into the project; `.beads` in the project is the git-ignored link."""
+    slug = ("acme", "widget-beads")
+
+    def setUp(self):
+        super().setUp()
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "init")
+        self.dest = self.home / "code" / "widget-beads"
+        self.asked = []
+
+    def start(self, answer=True):
+        def ask(q):
+            self.asked.append(q)
+            return answer
+        return beads.start_new(self.repo, self.slug, ask if answer is not None else None)
+
+    def problems(self, lines):
+        return " ".join(d for _, w, d in lines if w in beads.PROBLEMS)
+
+    def test_starts_beads_in_the_private_beads_repo_and_links_it(self):
+        lines = self.start()
+        self.assertEqual(self.problems(lines), "", lines)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("acme/widget-beads", self.asked[0])
+        self.assertIn("repo create acme/widget-beads --private", self.gh_calls())
+        init = [c for c in self.bd_log.read_text().splitlines() if " :: init" in c]
+        self.assertEqual(len(init), 1)
+        self.assertTrue(init[0].startswith(f"{self.dest} :: init --prefix widget "), init)  # in the beads repo
+        self.assertIn("--skip-hooks", init[0])
+        self.assertIn("--skip-agents", init[0])
+        state = beads.inspect(self.repo)
+        self.assertEqual((state.kind, state.ignored), ("link", True))
+        self.assertEqual(state.beads_repo, self.dest.resolve())
+        self.assertEqual(git(self.repo, "ls-files"), "")  # nothing about beads in the project's git
+        self.assertEqual(git(self.repo, "rev-list", "--count", "HEAD").strip(), "1")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertIn("git+https://github.com/acme/widget-beads.git", self.bd_log.read_text())  # its Dolt remote
+        self.assertTrue(any(c.endswith("dolt push") for c in self.bd_calls()))
+        remote = self.remotes / "widget-beads.git"
+        self.assertIn(".beads/config.yaml", git(remote, "ls-tree", "-r", "--name-only", "main"))  # pushed
+
+    def test_without_a_terminal_it_only_says_what_it_would_do(self):
+        lines = self.start(None)
+        self.assertEqual([w for _, w, _ in lines], ["would"])
+        self.assertIn("project-setup in a terminal", lines[0][2])
+        self.assertFalse(self.dest.exists() or (self.repo / ".beads").exists())
+        self.assertNotIn("repo create", " ".join(self.gh_calls()))
+
+    def test_a_no_changes_nothing(self):
+        lines = self.start(False)
+        self.assertEqual([w for _, w, _ in lines], ["skipped"])
+        self.assertFalse(self.dest.exists() or (self.repo / ".beads").exists())
+        self.assertNotIn("repo create", " ".join(self.gh_calls()))
+
+    def test_a_beads_repo_that_exists_is_for_restore_not_for_a_new_start(self):
+        os.environ["GH_EXISTS"] = "1"
+        self.assertEqual(self.start(), [])
+        self.assertEqual(self.asked, [])
+        self.assertFalse(beads.repo_missing(self.slug))
+
+    def test_github_out_of_reach_is_not_called_missing(self):
+        os.environ["GH_DOWN"] = "1"
+        self.assertFalse(beads.repo_missing(self.slug))
+        self.assertEqual(self.start(), [])
+
+    def test_a_project_that_has_beads_gets_nothing_new(self):
+        (self.repo / ".beads").mkdir()
+        self.assertEqual(self.start(), [])
+
+    def test_a_destination_already_there_stops_before_anything_is_created(self):
+        self.dest.mkdir()
+        lines = self.start()
+        self.assertIn(str(self.dest), self.problems(lines))
+        self.assertNotIn("repo create", " ".join(self.gh_calls()))
+
+    def test_not_signed_in_leaves_it_to_restore_which_says_what_is_needed(self):
+        os.environ["GH_NOT_SIGNED_IN"] = "1"
+        self.assertEqual(self.start(), [])
+        self.assertFalse(self.dest.exists())
+
+    def test_a_project_with_no_github_origin_gets_the_signed_in_owners_name(self):
+        git(self.repo, "remote", "remove", "origin")
+        with self.assertRaises(ValueError):
+            beads.beads_repo_slug(self.repo, None)
+        self.assertEqual(beads.new_slug(self.repo), ("acme", "widget-beads"))  # gh's signed-in account
+        os.environ["GH_NOT_SIGNED_IN"] = "1"
+        self.assertIsNone(beads.new_slug(self.repo))
 
 
 if __name__ == "__main__":

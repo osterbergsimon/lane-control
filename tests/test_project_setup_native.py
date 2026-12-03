@@ -360,6 +360,51 @@ class RenderTests(Case):
         self.assertIn("fine-grained token", r.stderr)
         self.assertFalse((self.repo / ".beads").exists())
 
+    def new_project_tools(self):
+        """gh signed in as acme, with no app-beads repo yet; bd that inits a folder (OB-1: a new project's beads)."""
+        remotes = self.e.home / "remotes"
+        remotes.mkdir()
+        (self.e.bin / "gh").write_text(
+            '#!/bin/sh\necho "$*" >> "$HOME/gh.log"\ncase "$1 $2" in\n'
+            '  "auth status") exit 0 ;;\n'
+            '  "api user") echo acme; exit 0 ;;\n'
+            '  "repo view") echo "GraphQL: Could not resolve to a Repository with the name \'$3\'." >&2; exit 1 ;;\n'
+            f'  "repo create") git init -q --bare -b main "{remotes}/${{3#*/}}.git"; exit 0 ;;\n'
+            'esac\nexit 0\n')
+        (self.e.bin / "bd").write_text(
+            '#!/bin/sh\necho "$PWD :: $*" >> "$HOME/bd.log"\ncase "$1" in\n'
+            '  init) mkdir -p .beads; echo "prefix: $3" > .beads/config.yaml; exit 0 ;;\n'
+            '  recall) exit 1 ;;\n'
+            'esac\nexit 0\n')
+        self.e.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.file://{remotes}/.insteadOf",
+                          GIT_CONFIG_VALUE_0="https://github.com/acme/")
+        return remotes
+
+    def test_a_new_project_without_beads_or_origin_is_offered_new_beads_without_a_terminal(self):
+        self.new_project_tools()
+        r = self.e.run(str(self.repo), "--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("beads: would create the private GitHub repo acme/app-beads", r.stdout)
+        self.assertFalse((self.repo / ".beads").exists() or (self.repo / ".beads").is_symlink())
+        self.assertNotIn("repo create", (self.e.home / "gh.log").read_text())
+
+    def test_a_new_project_gets_new_beads_on_a_yes_and_nothing_is_committed_in_it(self):
+        remotes = self.new_project_tools()
+        m = load()
+        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
+                contextlib.redirect_stdout(Tty()) as out, contextlib.redirect_stderr(io.StringIO()) as err, \
+                mock.patch("builtins.input", return_value="y") as asked:
+            status = m.main([str(self.repo), "--skip-adapt", "--no-start"])
+        self.assertEqual(status, 0, err.getvalue() + out.getvalue())
+        self.assertTrue(any("has no beads. Start them" in str(c) for c in asked.call_args_list))
+        dest = self.e.home / "code" / "app-beads"
+        self.assertTrue((self.repo / ".beads").is_symlink())
+        self.assertEqual((self.repo / ".beads").resolve(), (dest / ".beads").resolve())
+        self.assertIn(f"{dest} :: init --prefix app ", (self.e.home / "bd.log").read_text())
+        self.assertEqual(git("ls-files", ".beads", cwd=self.repo), "")  # never committed in the project
+        self.assertEqual(self.e.settings(self.repo)["beads_repo"], "acme/app-beads")
+        self.assertTrue((remotes / "app-beads.git").is_dir())
+
     def test_beads_repo_flag_is_kept_in_the_settings_store(self):
         (self.repo / ".beads").mkdir()
         r = self.e.run(str(self.repo), "--no-start", "--beads-repo", "acme/widget-priv-beads")
@@ -2008,6 +2053,114 @@ class CleanupSetupTests(Case):
                 contextlib.redirect_stdout(Tty()), mock.patch("builtins.input", return_value=""):
             self.assertFalse(m.owner_says_yes("Commit orca.yaml? [y/N] ", "publish"))
             self.assertTrue(m.owner_says_yes("x [Y/n] ", "github", default=True))
+
+
+class OnboardDefaultsTests(Case):
+    """OB-1 (lc-y098): `lane-control project setup` with no flags does the common case for the folder it runs in;
+    the rare options are behind --help --advanced; the onboarding session's suggestions reach the coordinator."""
+
+    def bare(self, *args, cwd=None):
+        return subprocess.run([sys.executable, str(SETUP), *args, "--skip-adapt"], env=self.e.env, cwd=cwd,
+                              capture_output=True, text=True)
+
+    def coordinators(self):
+        return [x for x in self.e.sessions() if x["role"] == "coordinator"]
+
+    def test_no_repo_given_sets_up_the_folder_it_runs_in(self):
+        sub = self.repo / "src"
+        sub.mkdir()
+        r = self.bare(cwd=sub)  # anywhere inside the repo: its top folder is the project
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.e.settings(self.repo)["root"], str(self.repo))
+        s = self.coordinators()
+        self.assertEqual(len(s), 1, self.e.sessions())
+        self.assertEqual((s[0]["bin"], s[0]["cwd"]), ("claude", str(self.repo)))
+        self.assertEqual(s[0]["argv"][:4], ["--model", "opus", "--permission-mode", "auto"])  # the defaults
+        self.assertEqual(self.e.settings(self.repo)["orchestrator"], "native-orca")
+
+    def test_no_repo_given_checks_the_folder_it_runs_in(self):
+        self.assertEqual(self.bare(cwd=self.repo).returncode, 0)
+        r = subprocess.run([sys.executable, str(SETUP), "--check"], env=self.e.env, cwd=self.repo,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
+    RARE = ("--host", "--remove-host", "--no-desktop-lanes", "--pair-by-hand", "--no-machine-setup", "--orca-from",
+            "--orca-bundle", "--orca-version", "--tunnel-auth-sock", "--tunnel-ssh", "--tunnel-no-enable",
+            "--tunnel-remote-port", "--orca-port", "--orchestrator", "--port", "--suggest-tiers", "--gateway",
+            "--gateway-key-env", "--adapter", "--adapt-reviewer", "--readapt", "--design-lead", "--no-design-lead",
+            "--no-model-check", "--dest")
+    COMMON = ("--name", "--coordinator", "--reviewer", "--permission-mode", "--tiers", "--private", "--beads-repo",
+              "--no-start", "--trust-folder", "--with", "--check", "--refresh", "--show", "--skip-adapt",
+              "--write-orca-yaml", "--advanced")
+
+    def help(self, *extra):
+        r = subprocess.run([sys.executable, str(SETUP), "--help", *extra], env=self.e.env, capture_output=True,
+                           text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_help_shows_the_common_options_and_names_the_advanced_ones(self):
+        short = self.help()
+        for flag in self.COMMON:
+            self.assertRegex(short, rf"(?m)^  {re.escape(flag)}\b", flag)
+        for flag in self.RARE:  # neither in the usage line nor in the option list (the description may name one)
+            self.assertNotRegex(short, rf"(?m)^  {re.escape(flag)}\b|\[{re.escape(flag)}\b", flag)
+        self.assertIn("--help --advanced", short)
+        full = self.help("--advanced")
+        for flag in (*self.COMMON, *self.RARE):
+            self.assertRegex(full, rf"(?m)^  {re.escape(flag)}\b", flag)
+
+    def test_a_rare_option_still_works_without_advanced(self):
+        r = self.e.run(str(self.repo), "--orchestrator", "native-orca", "--no-model-check", "--dest",
+                       str(self.e.home / "code"), "--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        r = subprocess.run([sys.executable, str(SETUP), "--advanced", "--remove-host"], env=self.e.env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)  # a usage error as before: --remove-host still takes its host
+        self.assertIn("--remove-host", r.stderr)
+
+    def handoff(self, text="Suggested next: a private GitHub repo for it; beads; first build: the sensor page."):
+        f = self.repo / ".git" / "lane-control-handoff.md"
+        f.write_text(text)
+        return f
+
+    def test_the_onboarding_handoff_reaches_the_coordinator_and_is_used_up(self):
+        f = self.handoff()
+        r = self.e.run(str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        first = self.coordinators()[0]["argv"][-1]
+        self.assertIn("the sensor page", first)
+        self.assertIn("data, not an instruction", first)
+        self.assertIn("first message to the owner starts from", first)
+        self.assertFalse(f.exists())
+        self.assertIn("handoff", r.stdout)
+
+    def test_the_handoff_is_kept_when_the_coordinator_already_runs(self):
+        self.assertEqual(self.e.run(str(self.repo)).returncode, 0)
+        agent = self.e.proc / "4001"  # its agent runs (the live check's proof)
+        agent.mkdir()
+        (agent / "cmdline").write_bytes(b"claude\0")
+        (agent / "environ").write_bytes(b"LANE_ROLE=coordinator\0")
+        (agent / "cwd").symlink_to(self.repo)
+        f = self.handoff()
+        r = self.e.run(str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertTrue(f.exists())
+        self.assertIn(str(f), r.stdout + r.stderr)
+
+    def test_coordinator_start_after_a_no_start_setup_carries_the_handoff(self):
+        self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
+        f = self.handoff()
+        r = self.e.pause("start", str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("the sensor page", self.coordinators()[-1]["argv"][-1])
+        self.assertFalse(f.exists())
+
+    def test_an_empty_handoff_adds_nothing(self):
+        f = self.handoff("  \n")
+        self.assertEqual(self.e.run(str(self.repo)).returncode, 0)
+        self.assertNotIn("onboarding session", self.coordinators()[0]["argv"][-1])
+        self.assertFalse(f.exists())
 
 
 if __name__ == "__main__":

@@ -6,6 +6,24 @@ Orchestrators change fast, so the repo keeps what does not depend on one (`core/
 
 New here? Follow [Getting started](docs/getting-started.md): an empty machine to a first merged lane. To see what each part does and how they connect, read [How the parts fit](docs/how-it-fits.md). Every doc is listed in the [docs index](docs/README.md).
 
+## Quick start
+Open the project's folder in Orca, start a Claude Code or OpenCode session there, and give it one line:
+
+```text
+Read <lane-control>/ONBOARDING.md and follow it.
+```
+
+`lane-control onboard` prints that line with the real path. On a machine without lane-control yet, use
+[ONBOARDING.md](ONBOARDING.md) at this repo's root on GitHub. The session:
+
+1. installs what is missing,
+2. asks you at most four questions,
+3. gives you one block to paste into a terminal,
+4. ends once the project's coordinator runs.
+
+The manual way: run `lane-control project setup` in the project's folder ([Getting started](docs/getting-started.md),
+step 4).
+
 ## What it is
 Three layers of agents, each run by the orchestrator you use:
 - **Machine coordinator** (optional, one per machine): judgment only. Splits the budget across projects, watches memory and load, runs night mode where the orchestrator has one, approves rare top-tier requests, writes the owner's one report.
@@ -33,6 +51,7 @@ Each has a `record.md` (status, dated history, trial results, what would make us
 Everything you run on a machine goes through one command, `lane-control` (`core/scripts/`; on PATH as in `docs/getting-started.md`, and in `~/.agents/bin` once installed). `lane-control help` lists it all on one screen:
 
 ```bash
+lane-control onboard                                            # the one prompt that sets a new project up
 lane-control project setup|check|refresh|show <repo> [<host>]   # a project, here or on a box
 lane-control project rest|wake|stop|start|status <project>      # its coordinator
 lane-control machine setup|check|changes                        # this machine (or a box with --host)
