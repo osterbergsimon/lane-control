@@ -846,6 +846,20 @@ class LaneList(Spawn):
         self.assertNotIn("shop-1", r.stdout)
         self.assertEqual(r.stderr, "")
 
+    def test_list_reads_every_page_of_the_full_worker_list_wherever_orca_puts_the_cursor(self):
+        # lc-dqem: Orca 1.4.286 gives `worker-list --full` its cursor in result.page, not at the top
+        self.lanes()
+        st = self.state()
+        newer = [{"dispatchId": f"ctx_other{i}", "workspace": "repo-x::/nonexistent"} for i in range(100)]
+        st["workers"] = newer + st["workers"]  # every lane of this project is on the second page
+        for shape in ("page", "top"):
+            with self.subTest(cursor=shape):
+                self.e.set_state(**{**st, "worker_full_cursor": shape})
+                r = self.spawn("lane", "list", "app")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                for name in ("app-7-login", "app-9-cache", "app-11-docs"):
+                    self.assertIn(name, r.stdout)
+
     def test_status_gives_each_lane_in_full_and_names_its_reviewer_as_such(self):
         self.lanes()
         r = self.spawn("lane", "status", "app")
