@@ -113,7 +113,7 @@ class Machine(unittest.TestCase):
         (self.proc / "meminfo").write_text(f"MemTotal: {mem_gb * 1048576} kB\nMemAvailable: 1048576 kB\n")
         names = ("LANE_RESERVE_GB LANE_HEAVY_SLOTS LANE_HEAVY_MEM_GB LANE_CI_SLOTS LANE_CI_MEM_GB LANE_CI_CPU_PCT "
                  "LANE_ROOM_MIN_MEM_GB LANE_ROOM_MAX_LOAD LANE_ROOM_MAX_AGENTS LANE_ROOM_SAMPLES "
-                 "LANE_LIGHT_SLOTS LANE_LIGHT_MEM_GB LANE_HEAVY_STALL_MIN").split()
+                 "LANE_LIGHT_SLOTS LANE_LIGHT_MEM_GB LANE_HEAVY_STALL_MIN LANE_HEAVY_MAX_CPU_PRESSURE").split()
         show = "; ".join(f'echo "{n}=${n}"' for n in names) + '; echo "presence=$LANE_PRESENCE,$LANE_PRESENCE_WHY,$LANE_OWNER_AWAY"'
 
         r = subprocess.run(["bash", "-c", f". {LIMITS}; {show}"], env=self.env, capture_output=True, text=True)
@@ -716,6 +716,8 @@ class HolderTests(Machine):
 
     def test_a_real_idle_job_is_read_from_the_real_proc(self):
         self.env["LANE_PROC_DIR"] = "/proc"
+        with open(self.limits, "a") as f:
+            f.write("LANE_HEAVY_MAX_CPU_PRESSURE=0\n")   # the real machine may be saturated beside a real CI job
         p = self.hold()
         self.age(25)
         s = self.status()
@@ -838,9 +840,11 @@ class LightTests(Machine):
 
     def test_light_defaults(self):
         self.write_limits()
-        for mem, want in ((64, (2, 2)), (16, (1, 2)), (4, (1, 1))):
+        # one slot on any machine; builds x memory, then CI: on 4G CI keeps its last 1G and the builds give the 1G
+        for mem, want in ((64, (1, 2, 2, 18, 14)), (16, (1, 2, 1, 8, 2)), (4, (1, 1, 1, 1, 1))):
             seen = self.limits_seen(12, mem)
-            self.assertEqual((seen["LANE_LIGHT_SLOTS"], seen["LANE_LIGHT_MEM_GB"]), want, mem)
+            self.assertEqual(tuple(seen[f"LANE_{n}"] for n in ("LIGHT_SLOTS", "LIGHT_MEM_GB", "HEAVY_SLOTS",
+                                                               "HEAVY_MEM_GB", "CI_MEM_GB")), want, mem)
             self.assertEqual(seen["LANE_HEAVY_STALL_MIN"], 20)
 
     def test_a_light_job_is_held_to_one_cpu_and_a_build_is_not(self):
@@ -877,6 +881,127 @@ class LightTests(Machine):
         self.assertNotIn("build slot", r.stderr)
         self.assertIn("CPUQuota=100%", self.job_lines()[-1])
         self.assertNotIn("MemoryMax", self.job_lines()[-1])
+
+
+class PressureTests(Machine):
+    """No new build slot while the cpu is saturated and a CI job runs (owner 2026-12-04): CI's timing tests failed at
+    a load of 3.5 times the cores while memory looked fine."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_limits(LANE_HEAVY_SLOTS=2, LANE_HEAVY_MEM_GB=3, LANE_HEAVY_POLL_SECS=0.02)
+
+    def pressure(self, avg60):
+        d = self.proc / "pressure"
+        d.mkdir(exist_ok=True)
+        (d / "next").write_text(f"some avg10=0.00 avg60={avg60:.2f} avg300=0.00 total=1\n"
+                                "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+        os.replace(d / "next", d / "cpu")   # a waiter polling beside us never reads half a file
+
+    def ci_job(self, name="ci"):
+        self.env["LANE_HEAVY_CI"] = "1"
+        try:
+            return self.holder(name)
+        finally:
+            del self.env["LANE_HEAVY_CI"]
+
+    def process(self, pid, comm):
+        (self.proc / str(pid)).mkdir()
+        (self.proc / str(pid) / "comm").write_text(comm + "\n")
+
+    def waiter(self, *args):
+        marker = self.dir / "waiter.ran"
+        return self.start(*args, "sh", "-c", f"touch {marker}"), marker
+
+    def assert_runs_at_once(self, *args, **env):
+        r = subprocess.run([str(HEAVY), *args, "true"], env={**self.env, **env}, capture_output=True, text=True,
+                           timeout=TIMEOUT)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+
+    def test_a_new_build_waits_while_the_cpu_is_saturated_and_a_ci_job_runs(self):
+        running, release = self.holder("build")
+        self.ci_job()
+        self.pressure(63.5)
+        p, marker = self.waiter()
+        said = p.stderr.readline()
+        for needle in ("CPU pressure", "some avg60 63.50", "over 50", "a CI job runs", "waiting for a turn"):
+            self.assertIn(needle, said)
+        self.assert_waits(p, marker)
+        self.assertIsNone(running.poll())            # a running job is never stopped
+        self.pressure(49.9)
+        self.assertEqual(p.wait(timeout=TIMEOUT), 0)
+        self.assertTrue(marker.exists())
+        release.touch()
+        self.assertEqual(running.wait(timeout=TIMEOUT), 0)
+
+    assert_waits = HeavyTests.assert_waits
+
+    def test_the_waiter_starts_when_the_ci_job_ends(self):
+        _, release = self.ci_job()
+        self.pressure(90)
+        p, marker = self.waiter()
+        self.assertIn("CPU pressure", p.stderr.readline())
+        self.assert_waits(p, marker)
+        release.touch()                              # the pressure stays high
+        self.assertEqual(p.wait(timeout=TIMEOUT), 0)
+        self.assertTrue(marker.exists())
+
+    def test_pressure_alone_or_a_ci_job_alone_holds_nothing(self):
+        self.pressure(99)
+        self.assert_runs_at_once()                   # saturated, but no CI job
+        self.ci_job()
+        self.pressure(50)
+        self.assert_runs_at_once()                   # a CI job, and not over the limit
+        (self.proc / "pressure" / "cpu").write_text("junk\n")
+        self.assert_runs_at_once()
+        (self.proc / "pressure" / "cpu").unlink()    # a kernel without pressure figures
+        self.assert_runs_at_once()
+
+    def test_a_github_runners_job_counts_as_a_ci_job(self):
+        # a self-hosted runner's job need not go through lane-heavy; its worker process lasts as long as the job
+        self.pressure(80)
+        self.process(700, "Runner.Listener")         # an idle runner
+        self.assert_runs_at_once()
+        self.process(701, "Runner.Worker")
+        p, marker = self.waiter()
+        self.assertIn("a CI job runs", p.stderr.readline())
+        self.assert_waits(p, marker)
+        shutil.rmtree(self.proc / "701")
+        self.assertEqual(p.wait(timeout=TIMEOUT), 0)
+
+    def test_ci_and_light_jobs_are_not_held(self):
+        self.ci_job()
+        self.pressure(99)
+        self.assert_runs_at_once(LANE_HEAVY_CI="1")
+        self.assert_runs_at_once("--light")
+
+    def test_the_limit_is_a_setting_and_0_turns_the_guard_off(self):
+        self.ci_job()
+        self.pressure(63)
+        for limit in (80, 0):
+            self.write_limits(LANE_HEAVY_SLOTS=2, LANE_HEAVY_MEM_GB=3, LANE_HEAVY_MAX_CPU_PRESSURE=limit)
+            self.assert_runs_at_once()
+        self.write_limits(LANE_HEAVY_SLOTS=2, LANE_HEAVY_MEM_GB=3, LANE_HEAVY_POLL_SECS=0.02,
+                          LANE_HEAVY_MAX_CPU_PRESSURE=60)
+        p, _ = self.waiter()
+        self.assertIn("over 60", p.stderr.readline())
+
+    def test_a_waiter_for_a_busy_slot_says_when_the_pressure_is_what_holds_it(self):
+        self.write_limits(LANE_HEAVY_SLOTS=1, LANE_HEAVY_MEM_GB=3, LANE_HEAVY_POLL_SECS=0.02)
+        _, release = self.holder("build")
+        p, marker = self.waiter()
+        self.assertIn("all 1 heavy-work slot(s) on this machine are busy", p.stderr.readline())
+        self.ci_job()
+        self.pressure(70)
+        release.touch()
+        said = p.stderr.readline()
+        for needle in ("CPU pressure", "some avg60 70.00", "still waiting"):
+            self.assertIn(needle, said)
+        self.assert_waits(p, marker)                 # over many polls, and it says it once
+        self.pressure(10)
+        _, err = p.communicate(timeout=TIMEOUT)
+        self.assertEqual((p.returncode, err), (0, ""))
+        self.assertTrue(marker.exists())
 
 
 class RoomTests(Machine):
@@ -1021,11 +1146,12 @@ class LimitsTests(Machine):
     def test_defaults_follow_the_machine_when_the_file_is_absent(self):
         self.limits.unlink()
         self.assertEqual(self.limits_seen(12, 64), {"LANE_RESERVE_GB": 10, "LANE_HEAVY_SLOTS": 2,
-                                                    "LANE_HEAVY_MEM_GB": 16, "LANE_CI_SLOTS": 2, "LANE_CI_MEM_GB": 16,
+                                                    "LANE_HEAVY_MEM_GB": 18, "LANE_CI_SLOTS": 2, "LANE_CI_MEM_GB": 14,
                                                     "LANE_CI_CPU_PCT": 400, "LANE_ROOM_MIN_MEM_GB": 8,
                                                     "LANE_ROOM_MAX_LOAD": 18, "LANE_ROOM_MAX_AGENTS": 12,
-                                                    "LANE_ROOM_SAMPLES": 5, "LANE_LIGHT_SLOTS": 2,
-                                                    "LANE_LIGHT_MEM_GB": 2, "LANE_HEAVY_STALL_MIN": 20})
+                                                    "LANE_ROOM_SAMPLES": 5, "LANE_LIGHT_SLOTS": 1,
+                                                    "LANE_LIGHT_MEM_GB": 2, "LANE_HEAVY_STALL_MIN": 20,
+                                                    "LANE_HEAVY_MAX_CPU_PRESSURE": 50})
         self.assertEqual((self.presence, self.stderr), ("day,day,", ""))
         small = self.limits_seen(2, 4)
         self.assertEqual(small["LANE_HEAVY_SLOTS"], 1)
@@ -1038,9 +1164,9 @@ class LimitsTests(Machine):
 
     def test_lanes_light_work_ci_and_the_reserve_fit_memory_by_day_and_night_or_away(self):
         self.limits.unlink()
-        self.assertEqual(self.sizing(), (2, 10, 10, 400))           # the owner's 46G example, day
+        self.assertEqual(self.sizing(), (2, 12, 8, 400))            # the owner's 46G example, day
         self.env["LANE_HOUR"] = "02"
-        self.assertEqual(self.sizing(), (3, 6, 14, 800))            # night: one more slot, CI gets more
+        self.assertEqual(self.sizing(), (3, 8, 12, 800))            # night: one more slot, CI gets more
         self.assertEqual(self.presence, "away,night,1")
         for mem in (4, 8, 16, 32, 46, 64, 128):
             for hour in ("12", "02"):
@@ -1050,27 +1176,31 @@ class LimitsTests(Machine):
                         + s["LANE_LIGHT_SLOTS"] * s["LANE_LIGHT_MEM_GB"])
                 reserve = min(10, mem // 4)
                 self.assertLessEqual(used + reserve - reserve // 5 * (hour == "02"), mem, (mem, hour))
+                if mem == 46:   # the light slot comes out of CI: the desktop keeps what it had without light work
+                    self.assertEqual(mem - used, 8 if hour == "02" else 12, hour)
 
-    def test_the_light_pool_comes_out_of_the_lanes_share(self):
-        self.write_limits(LANE_LIGHT_SLOTS=4, LANE_LIGHT_MEM_GB=3)   # 12G of the 24G lanes' share
-        self.assertEqual(self.sizing(), (2, 6, 10, 400))
+    def test_the_light_pool_comes_out_of_cis_share_and_then_the_builds(self):
+        self.write_limits(LANE_LIGHT_SLOTS=3)                        # 6G of CI's 10G: builds keep theirs
+        self.assertEqual(self.sizing(), (2, 12, 4, 400))
+        self.write_limits(LANE_LIGHT_SLOTS=4, LANE_LIGHT_MEM_GB=3)   # 12G: CI keeps 1G, the builds give 3G
+        self.assertEqual(self.sizing(), (2, 10, 1, 400))
         self.write_limits(LANE_LIGHT_MEM_GB=0)                       # no limit: nothing to count
         self.assertEqual(self.sizing(), (2, 12, 10, 400))
-        self.write_limits(LANE_LIGHT_SLOTS=3, LANE_LIGHT_MEM_GB=8)   # nothing would be left for builds
-        self.assertEqual(self.sizing(), (2, 10, 10, 400))
+        self.write_limits(LANE_LIGHT_SLOTS=5, LANE_LIGHT_MEM_GB=8)   # 40G: nothing would be left for builds
+        self.assertEqual(self.sizing(), (2, 12, 8, 400))
         self.assertIn("LANE_LIGHT_SLOTS", self.stderr)
         seen = self.limits_seen(12, 46)
-        self.assertEqual((seen["LANE_LIGHT_SLOTS"], seen["LANE_LIGHT_MEM_GB"]), (2, 2))
+        self.assertEqual((seen["LANE_LIGHT_SLOTS"], seen["LANE_LIGHT_MEM_GB"]), (1, 2))
 
     def test_a_fresh_away_file_counts_and_a_stale_one_does_not(self):
         self.limits.unlink()
         away = Path(self.env["LANE_AWAY_FILE"])
         away.touch()
-        self.assertEqual(self.sizing(), (3, 6, 14, 800))
+        self.assertEqual(self.sizing(), (3, 8, 12, 800))
         self.assertEqual(self.presence, "away,owner away,1")
         old = time.time() - 15 * 3600
         os.utime(away, (old, old))
-        self.assertEqual(self.sizing(), (2, 10, 10, 400))
+        self.assertEqual(self.sizing(), (2, 12, 8, 400))
         self.assertEqual(self.presence, "day,day,")
 
     def test_owner_away_is_never_a_stopped_budget(self):
@@ -1089,7 +1219,7 @@ class LimitsTests(Machine):
 
     def test_a_reserve_not_below_memory_falls_back_and_says_so(self):
         self.write_limits(LANE_RESERVE_GB=46)
-        self.assertEqual(self.sizing(), (2, 10, 10, 400))
+        self.assertEqual(self.sizing(), (2, 12, 8, 400))
         self.assertIn("LANE_RESERVE_GB", self.stderr)
         self.write_limits(LANE_RESERVE_GB=4)                           # smaller than the default is the owner's call
         self.assertEqual(self.limits_seen(12, 46)["LANE_RESERVE_GB"], 4)
@@ -1099,11 +1229,11 @@ class LimitsTests(Machine):
         self.limits.unlink()
         stopped = Path(self.env["LANE_BUDGET_STOPPED_FILE"])
         stopped.touch()
-        self.assertEqual(self.sizing(), (3, 6, 14, 800))
+        self.assertEqual(self.sizing(), (3, 8, 12, 800))
         self.assertEqual(self.presence, "away,budget stopped,")
         old = time.time() - 61 * 60                                    # its writer stopped touching it
         os.utime(stopped, (old, old))
-        self.assertEqual(self.sizing(), (2, 10, 10, 400))
+        self.assertEqual(self.sizing(), (2, 12, 8, 400))
         Path(self.env["LANE_AWAY_FILE"]).touch()                       # the owner's word is named first
         stopped.touch()
         self.sizing()
@@ -1111,14 +1241,14 @@ class LimitsTests(Machine):
 
     def test_the_file_can_branch_on_presence_and_move_the_reserve(self):
         self.limits.write_text('[ "$LANE_PRESENCE" = away ] && LANE_HEAVY_SLOTS=4\nLANE_RESERVE_GB=16\n')
-        self.assertEqual(self.sizing(), (2, 8, 7, 400))             # 30G past the reserve: 20 for lanes (4 of it light), 10 - 3 CI
+        self.assertEqual(self.sizing(), (2, 10, 5, 400))            # 20G lanes, CI 10 - 3 - 2 light
         self.env["LANE_HOUR"] = "23"
-        self.assertEqual(self.sizing(), (4, 4, 13, 800))
+        self.assertEqual(self.sizing(), (4, 5, 11, 800))
 
     def test_settings_come_from_the_file_not_the_environment(self):
         self.limits.unlink()
         self.env.update(LANE_HEAVY_SLOTS="7", LANE_CI_MEM_GB="99", LANE_CI_SLICE="other.slice")
-        self.assertEqual(self.sizing(), (2, 10, 10, 400))
+        self.assertEqual(self.sizing(), (2, 12, 8, 400))
         self.env["LANE_HEAVY_CI"] = "1"
         self.assertEqual(self.heavy("true").returncode, 0)
         self.assertIn("--slice=ci.slice", self.job_lines()[-1])
@@ -1157,7 +1287,7 @@ class ContentTests(unittest.TestCase):
     def test_every_setting_is_documented(self):
         text = LIMITS.read_text()
         names = set(re.findall(r"^lane_(?:setting|seconds) (LANE_[A-Z_]+) ", text, re.M)) | {"LANE_CI_SLICE"}
-        self.assertEqual(len(names), 16)
+        self.assertEqual(len(names), 17)
         unset = re.search(r"^unset (LANE_.*?)\n\n", text, re.M | re.S).group(1)
         self.assertEqual(set(re.findall(r"LANE_[A-Z_]+", unset)), names)   # none comes from the environment
         example = EXAMPLE.read_text()
@@ -1213,8 +1343,16 @@ class ContentTests(unittest.TestCase):
 
     def test_machine_md_says_where_light_memory_comes_from(self):
         t = " ".join((ROOT / "core" / "machine.md").read_text().split())
-        for needle in ("light 2 x 2G", "out of the lanes' share"):
+        for needle in ("day 2 x 12G lanes + light 2G + CI 8G", "night or away 3 x 8G lanes + light 2G + CI 12G",
+                       "out of CI's share", "owner 2026-12-04"):
             self.assertIn(needle, t)
+
+    def test_the_cpu_pressure_guard_is_documented(self):
+        header = " ".join(" ".join(l.lstrip("# ") for l in HEAVY.read_text().split("\nset -u")[0].splitlines()).split())
+        machine = " ".join((ROOT / "core" / "machine.md").read_text().split())
+        for t in (header, machine):
+            for needle in ("/proc/pressure/cpu", "LANE_HEAVY_MAX_CPU_PRESSURE", "Runner.Worker"):
+                self.assertIn(needle, t)
 
     def test_the_header_states_what_a_killed_gate_leaves_behind(self):
         header = HEAVY.read_text().split("\nset -u")[0]

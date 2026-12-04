@@ -1373,7 +1373,7 @@ class CiPresenceTests(MachineTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         slice_, cpu, mem = self.expected()
         self.assertEqual(slice_, "ci.slice")
-        self.assertEqual(mem, 10)  # 46G, day: the owner's numbers (HEAVY-1)
+        self.assertEqual(mem, 8)  # 46G, day: CI's 10G less the light slot (owner 2026-12-04)
         self.assertEqual(self.sets(), [["--user", "set-property", "--runtime", "ci.slice", f"CPUQuota={cpu}%",
                                         f"MemoryMax={mem}G"]])
         self.assertIn("day", r.stdout)
@@ -1382,17 +1382,17 @@ class CiPresenceTests(MachineTest):
         night = {"LANE_HOUR": "2"}
         self.run_script("ci-presence", env=night)
         _, cpu, mem = self.expected(night)
-        self.assertEqual(mem, 14)
-        self.assertEqual(self.sets()[-1][-2:], [f"CPUQuota={cpu}%", "MemoryMax=14G"])
+        self.assertEqual(mem, 12)
+        self.assertEqual(self.sets()[-1][-2:], [f"CPUQuota={cpu}%", "MemoryMax=12G"])
         self.assertGreater(cpu, self.expected()[1])
         (self.conf_dir / "away").touch()
         self.run_script("ci-presence")
-        self.assertEqual(self.sets()[-1][-1], "MemoryMax=14G")
+        self.assertEqual(self.sets()[-1][-1], "MemoryMax=12G")
 
     def test_budget_stopped_gives_away_limits(self):
         (self.conf_dir / "budget-stopped").touch()
         r = self.run_script("ci-presence")
-        self.assertEqual(self.sets()[-1][-1], "MemoryMax=14G")
+        self.assertEqual(self.sets()[-1][-1], "MemoryMax=12G")
         self.assertIn("budget stopped", r.stdout)
 
     def test_limits_file_override(self):
