@@ -114,7 +114,7 @@ import modelenv  # noqa: E402
 ROLE = "machine-coordinator"
 TITLE = "machine coordinator"
 PERSONA = ROOT / "orchestrators" / "native-orca" / "personas" / f"{ROLE}.md"
-LC = install.stable(ROOT)  # the path the persona, automations and timer name: .../lane-control/current when installed
+LC = install.named(ROOT)  # the path the persona, automations and timer name: .../lane-control/current when installed
 
 
 def ask(question: str):

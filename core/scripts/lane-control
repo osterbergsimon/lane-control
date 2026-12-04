@@ -41,8 +41,8 @@
         ssh must not multiplex (ControlPath=none); this user must run at most one Orca server, and nothing of an older
         slot (the pin is named); on a box with orcad.service, the user manager's SHELL must be the login shell; and
         no Orca automation may name a lane-control path that is not the installed `current` (a flat copy, one sha's
-        tree, a checkout, a gone path). When Orca's workspace cleanup rules are off, one line says where to turn them
-        on. It reads only: Orca's automations through `automations list` and its cleanup preview, never Orca's
+        tree, a checkout, a gone path); a worker whose report is in and whose agent still runs is named, to be
+        released. When Orca's workspace cleanup rules are off, one line says where to turn them on. It reads only: Orca's automations through `automations list` and its cleanup preview, never Orca's
         settings or a unit.
   lane-control prune [--apply]
         the trees that are not current, that no running process uses (cwd, open file or command line) and that no
@@ -160,7 +160,10 @@ def cmd_update(a) -> int:
             return 1
         print(f"install: would {'keep' if sha == before else 'install'} {I.short(sha)}"
               + (f" (current {I.short(before)})" if before and sha != before else ""))
-        tree, verb = src, "would"  # the plan is made by the version to install, naming the stable path
+        tree, verb = src, "would"  # the plan is made by the checkout's scripts, naming the stable path
+        print(f"plan: made by the scripts in {src} as they are on disk"
+              + (f", not by {version}'s" if a.version and sha != I.resolve(src, "HEAD") else "")
+              + " (only an install runs another version's)")
     else:
         try:
             state, sha, before = I.install(src, version)
@@ -481,8 +484,27 @@ def doctor(a) -> dict:
     tunnels(out)
     runtime(out)
     automations(out)
+    idle_workers(out)
     cleanup_rules(out)
     return out
+
+
+def idle_workers(out: dict) -> None:
+    """Workers on this machine whose report is in (a finished state) and whose agent still runs, its terminal not
+    released: each holds memory for nothing (lc-sqpx). Read only; None when Orca's worker list cannot be read."""
+    W = _load("lc_orcaworkers", "core/orcaworkers.py")
+    try:
+        rows = W.rows(_load("lc_machineconf", "core/machineconf.py").orca_cli())
+    except RuntimeError:
+        out["idle_workers"] = None
+        return
+    idle = [str(w.get("dispatchId")) for w in rows if w.get("host") in (None, "", "local")
+            and str(w.get("state") or "").lower() in W.DONE_STATES - {"released"}
+            and w.get("liveness") == "live" and w.get("terminalState") != "released"]
+    out["idle_workers"] = idle
+    if idle:
+        out["todo"].append(f"{len(idle)} worker(s) reported and still run, holding memory: {', '.join(idle)}; their "
+                           "coordinator releases each (orca-ide orchestration worker-release --dispatch <id>)")
 
 
 def cmd_doctor(a) -> int:

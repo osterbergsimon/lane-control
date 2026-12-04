@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -35,6 +36,7 @@ def load():
 
 SESSION = """#!/usr/bin/env python3
 import json, os, sys
+import time
 home = os.environ["HOME"]
 name = os.path.basename(sys.argv[0])
 with open(os.environ["STUB_LOG"], "a") as log:
@@ -315,9 +317,9 @@ class RenderTests(Case):
         self.assertEqual((add / "coordinator.md").read_text(), "## First turn\nRead docs/plan.md first.\n")
 
     def test_an_older_render_is_replaced_and_the_projects_own_files_are_kept(self):
-        # EASE-2 migration: the coordinator's render becomes a few lines that send a running session to its files
-        # (it still reads that path until its next start); the other roles' go; project.md, additions and the
-        # store stay as they are.
+        # EASE-2 migration: each role's render becomes a few lines that send a running session to its files (it
+        # still reads that path): the coordinator's until its next start, a worker's until a refresh a day later
+        # (review r1 m5); project.md, additions and the store stay as they are.
         self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
         own = {".lane-control/project.md": "facts\n", ".lane-control/additions/coordinator.md": "Read docs/a.md.\n",
                ".lane-control/additions/reviewer.md": "Check the migrations.\n"}
@@ -335,8 +337,11 @@ class RenderTests(Case):
         self.assertIn(str(self.repo / ".lane-control" / "settings.md"), moved)
         self.assertIn("persona coordinator: moved", r.stdout)
         for role in ROLES[1:]:
-            self.assertFalse(self.lane(role).exists(), role)
-            self.assertIn(f"persona {role}: removed", r.stdout)
+            text = self.lane(role).read_text()
+            self.assertTrue(text.startswith("<!-- lane-control: moved -->\n"), role)
+            self.assertIn(f"/personas/{role}.md`", text)
+            self.assertIn(f".lane-control/additions/{role}.md`", text)
+            self.assertIn(f"persona {role}: moved", r.stdout)
         for rel, text in own.items():
             self.assertEqual((self.repo / rel).read_text(), text, rel)
         after = json.loads((self.e.store(self.repo) / "settings.json").read_text())
@@ -346,6 +351,16 @@ class RenderTests(Case):
         r = self.e.run(str(self.repo), "--refresh", adapt=True)  # once moved, it stays as it is until a start
         self.assertNotIn("persona coordinator: moved", r.stdout)
         self.assertEqual(self.lane("coordinator").read_text(), moved)
+        self.assertTrue(all(self.lane(role).exists() for role in ROLES[1:]))  # a worker from before may still run
+        day_ago = time.time() - 25 * 3600
+        for role in ROLES:
+            os.utime(self.lane(role), (day_ago, day_ago))
+        r = self.e.run(str(self.repo), "--refresh", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        for role in ROLES[1:]:
+            self.assertFalse(self.lane(role).exists(), role)
+            self.assertIn(f"persona {role}: removed", r.stdout)
+        self.assertEqual(self.lane("coordinator").read_text(), moved)  # the coordinator's go at its start
 
     def test_a_role_file_that_is_no_render_is_left_alone(self):
         self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
@@ -359,6 +374,9 @@ class RenderTests(Case):
         self.lane("coordinator").write_text("---\nname: coordinator\nrole: coordinator\n---\nold\n")
         (self.repo / ".lane-control" / "settings.md").unlink()
         (self.repo / ".lane-control" / "project.md").write_text("facts\n")
+        (self.repo / ".lane-control" / "additions").mkdir(exist_ok=True)
+        for role in ("debugger", "design-reviewer"):  # review r1 n1: every role's additions are in the plan
+            (self.repo / ".lane-control" / "additions" / f"{role}.md").write_text("own\n")
 
         def files():
             return {p: p.read_bytes() for p in [*self.repo.rglob("*"), *self.e.home.rglob("*")]
@@ -367,7 +385,9 @@ class RenderTests(Case):
         r = self.e.run(str(self.repo), "--refresh", "--dry-run", adapt=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         for needle in ("settings: would create", "persona coordinator: would be moved", "kept: as it is .lane-control/project.md",
-                       "skill native-orca-lanes: exists", "dry-run: done"):
+                       "skill native-orca-lanes: exists", "dry-run: done",
+                       "kept: as it is .lane-control/additions/debugger.md",
+                       "kept: as it is .lane-control/additions/design-reviewer.md"):
             self.assertIn(needle, r.stdout, needle)
         self.assertEqual(files(), before)
         self.assertEqual(self.e.run(str(self.repo), "--dry-run", adapt=True).returncode, 2)  # only with --refresh

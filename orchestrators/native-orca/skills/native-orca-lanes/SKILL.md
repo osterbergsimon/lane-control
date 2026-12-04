@@ -233,7 +233,8 @@ From review tier B up, and whenever the owner asks, a reviewer runs before you c
 2. Give it the issue, the branch, its base and the exact commit, never the lane's report.
 3. The reviewer writes each finding under the heading `### <ID> [blocker|major|minor|nit] <title>`. Give the whole
    `###` block of every `blocker` and `major` finding, word for word, not your summary, to a fresh worker on the
-   lane's branch (section 7, Parking, step 3); a fresh reviewer reviews its commit. At most two rounds, and the cap
+   lane's branch (section 7, Parking, step 3), never a message to a finished one; a fresh reviewer reviews its commit,
+   given also the commit reviewed last and those findings. At most two rounds, and the cap
    has one ending (below). When the lane disputes a finding, ask the owner at once, with why; the owner decides. Scope
    is frozen once a reviewer starts: a new ask, from the owner or anyone, becomes a new lane, never an addition to
    this one; a fix round fixes findings only.

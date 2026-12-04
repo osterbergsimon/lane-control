@@ -195,7 +195,7 @@ def _hooks():
 
 HOOKS = _hooks()
 HEALTH = _boxhealth()  # a listening port is not proof (BOX-1, lc-l78): --check reads units, sockets, runtimes, SHELL
-LC = INSTALL.stable(HERE)  # the path personas and ~/.agents/bin name: .../lane-control/current when installed
+LC = INSTALL.named(HERE)  # the path personas and ~/.agents/bin name: .../lane-control/current when installed
 TREE = HERE  # the installed tree it points at (what a box is sent)
 LC_SHA = None  # its sha; None for a plain copy that is neither a checkout nor an install
 GENERATED = DOC.GENERATED  # the generated coordination's own file, at the repo root; AGENTS.md only points to it
@@ -1007,13 +1007,16 @@ def link_skill(home: Path, name: str) -> str:
     link, target = home / ".agents" / "skills" / name, LC / SKILL_DIRS[name]
     if state != "exists":
         link.parent.mkdir(parents=True, exist_ok=True)
-        if link.is_dir() and not link.is_symlink():
-            shutil.rmtree(link)
-        tmp = link.parent / f".{name}.{os.getpid()}.tmp"
+        tmp, aside = (link.parent / f".{name}.{os.getpid()}.{x}" for x in ("tmp", "old"))
         if tmp.is_symlink() or tmp.exists():
             tmp.unlink()
-        tmp.symlink_to(target)
+        tmp.symlink_to(target)  # the link first; the copy goes only once the link is in its place (review r1 n2)
+        copy = link.is_dir() and not link.is_symlink()
+        if copy:
+            os.rename(link, aside)
         os.replace(tmp, link)
+        if copy:
+            shutil.rmtree(aside)
     for agent_dir in (home / ".claude" / "skills", Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
                       / "opencode" / "skills"):
         a = agent_dir / name
@@ -2913,8 +2916,8 @@ def refuse_tracked(repo: Path, roles) -> None:
 
 
 def moved_text(repo: Path, role: str) -> str:
-    """The few lines that replace an older version's rendered persona of the coordinator: a session started with it
-    (its LANE_PERSONA names that file) is sent to the files it now reads, until its next start."""
+    """The few lines that replace an older version's rendered persona of a role: a session started with it (its
+    LANE_PERSONA or its spec names that file) is sent to the files it now reads."""
     files = ", ".join(f"`{f}`" for f in persona_files(repo, role))
     return (f"{MOVED}\nYour persona is no longer this file. Read these now, in full and in this order, and follow them "
             f"(each is read in place, so they are always current): {files}.\n")
@@ -2929,18 +2932,21 @@ def rendered_by_us(f: Path, role: str) -> bool:
     return text.startswith((f"---\nname: {role}\nrole: {role}\n", MOVED))
 
 
+MOVED_KEPT = 24 * 3600  # a worker's moved lines stay this long: one started before the update may still reread them
+
+
 def old_renders(repo: Path) -> list:
-    """(role, file, what to do) for each rendered persona an older version left in .lane-control/: the coordinator's
-    becomes the moved lines (its running session may still read it), the others go."""
+    """(role, file, what to do) for each rendered persona an older version left in .lane-control/: it becomes the
+    moved lines (a running session may still read it). The coordinator's go at its next start (drop_moved), a
+    worker's at the first refresh a day later (review r1 m5)."""
     out = []
     for role in NATIVE_ROLES:
         f = repo / ADAPTED / f"{role}.md"
         if f.is_symlink() or not f.is_file() or tracked(repo, f) or not rendered_by_us(f, role):
             continue
-        if role == "coordinator":
-            if f.read_text() != moved_text(repo, role):
-                out.append((role, f, "moved"))
-        else:
+        if f.read_text() != moved_text(repo, role):
+            out.append((role, f, "moved"))
+        elif role != "coordinator" and time.time() - f.stat().st_mtime > MOVED_KEPT:
             out.append((role, f, "removed"))
     return out
 
@@ -2953,7 +2959,7 @@ def persona_plan(repo: Path, project: str, pins: dict, mode: str, attached: tupl
     out = [("settings", state, str(f))]
     out += [(f"persona {role}", "would be " + what, f"{f.relative_to(repo)} (now read in place from "
              f"{LC / PERSONAS_REL / (role + '.md')})") for role, f, what in old_renders(repo)]
-    for name in (PROJECT_MD, f"{ADDITIONS}/coordinator.md", f"{ADDITIONS}/reviewer.md"):
+    for name in (PROJECT_MD, *(f"{ADDITIONS}/{role}.md" for role in NATIVE_ROLES)):
         if (repo / name).is_file():
             out.append(("kept", "as it is", name))
     a = load_anchor()
@@ -2988,8 +2994,9 @@ def native_personas(repo: Path, project: str, pins: dict, mode: str, tier_text: 
         else:
             f.unlink()
         say(f"persona {role}", what, f"{f.relative_to(repo)}: an older version's render"
-            + (" (now a few lines that send a running session to its files; gone at its next start)"
-               if what == "moved" else ""))
+            + (" (now a few lines that send a running session to its files; gone at "
+               + ("its next start)" if role == "coordinator" else "a refresh a day from now)") if what == "moved"
+               else ", sent to its files a day ago"))
     persona_anchor(repo, project)
     record_version(repo, before)
     return ["coordinator"] if extras_changed else []

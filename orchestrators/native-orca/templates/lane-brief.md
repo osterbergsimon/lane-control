@@ -40,15 +40,14 @@ You work in this Orca worktree only (branch <BRANCH>, from <BASE>).
    filed: none | <issue ids>
    agents-md: none | <one line the next agent would need that AGENTS.md lacks; never commit it yourself>
    ```
-   Then end your turn. A follow-up comes as a new Task: answer it the same way.
+   Then end your turn: your coordinator releases you. Another round goes to a fresh worker.
    If Orca refuses the report, do not send it again unchanged. `missing_task_id` or `missing_dispatch_id`: the call
    lacked `--task-id` or `--dispatch-id`; send it again with both exactly as in your first message.
    `worker_identity_changed`: this dispatch can no longer take your report (for example Orca's runtime restarted);
    a report is accepted from this terminal only, so never send it from another one. Push your branch, write the
    report in your terminal, and end your turn: your coordinator reads the branch.
-7. Review findings <PARENT> sends you: fix every one, commit, push, and report again in the same shape. In a fix
-   round run only the test files your fix touches and the project's content checks (AGENTS.md names them), not the
-   full suite: CI on the PR is the full gate before merge. A finding
-   you judge wrong: say why in one line instead of complying; never agree just to end the round. Scope is frozen
-   once a reviewer starts: do only what the findings say; anything else you are asked or notice is a new lane, so
-   say it in "Also noticed" and do not do it.
+7. A fix round: your spec carries review findings. Fix every one, commit, push, and report in the same shape. Run
+   only the test files your fix touches and the project's content checks (AGENTS.md names them), not the full suite:
+   CI on the PR is the full gate before merge. A finding you judge wrong: say why in one line instead of complying;
+   never agree just to end the round. Scope is frozen once a reviewer starts: do only what the findings say; anything
+   else you are asked or notice is a new lane, so say it in "Also noticed" and do not do it.

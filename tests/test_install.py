@@ -430,7 +430,10 @@ class UpdateTests(Scratch):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse((self.root / "current").exists())
         self.assertIn(f"install: would install {self.sha[:12]}", r.stdout)
-        calls = self.calls()
+        self.assertIn(f"plan: made by the scripts in {self.src} as they are on disk (", r.stdout)  # review r1 n1
+        r1 = self.cli("update", "--from", str(self.src), "--dry-run", "--version", self.one)
+        self.assertIn(f"as they are on disk, not by {self.one}'s", r1.stdout)
+        calls = self.calls()[:3]
         self.assertEqual([c[0] for c in calls], ["project-setup", "project-setup", "machine-setup"])  # no reread
         self.assertTrue(all("--dry-run" in c[2] for c in calls), calls)
         self.assertIn("would tell each running coordinator", r.stdout)
@@ -584,6 +587,26 @@ class DoctorPruneTests(Scratch):
         self.assertEqual(d["skills"]["native-orca-lanes"], "dangling")
         self.assertIn("skill native-orca-lanes links into the installed tree, where it is missing",
                       self.cli("doctor", "--no-ssh").stdout)
+
+    def test_doctor_names_idle_workers_whose_report_is_in(self):
+        # lc-sqpx (review r1 n3): a worker that reported and still runs holds memory: release it
+        self.cli("install", "--from", str(self.src))
+        workers = [{"dispatchId": "d-idle", "state": "succeeded", "liveness": "live", "terminalState": "open"},
+                   {"dispatchId": "d-gone", "state": "succeeded", "liveness": "live", "terminalState": "released"},
+                   {"dispatchId": "d-busy", "state": "running", "liveness": "live"},
+                   {"dispatchId": "d-box", "state": "failed", "liveness": "live", "host": "box"}]
+        (self.tmp / "orca-stub").write_text(
+            "#!/bin/sh\ncase \"$1 $2\" in\n"
+            f"  'orchestration worker-list') echo '{json.dumps({'ok': True, 'result': {'workers': workers}})}';;\n"
+            "  *) echo '{\"ok\": true, \"result\": {\"automations\": []}}';;\nesac\n")
+        r = self.cli("doctor", "--no-ssh")
+        todo = [l for l in r.stdout.splitlines() if "reported and still run" in l]
+        self.assertEqual(len(todo), 1, r.stdout)
+        self.assertIn("d-idle", todo[0])
+        self.assertIn("orca-ide orchestration worker-release --dispatch <id>", todo[0])
+        for other in ("d-gone", "d-busy", "d-box"):
+            self.assertNotIn(other, todo[0])
+        self.assertEqual(json.loads(self.cli("doctor", "--json", "--no-ssh").stdout)["idle_workers"], ["d-idle"])
 
     def test_doctor_on_a_desktop_that_only_drives_boxes_names_no_skills(self):
         self.cli("install", "--from", str(self.src))  # m8: no project and no lane skill here

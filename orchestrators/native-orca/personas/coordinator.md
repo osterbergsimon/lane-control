@@ -240,7 +240,8 @@ worktree>`), its persona (settings.md names both) at the start of its spec.
 - Give it the issue, the branch, its base and the exact commit, never the lane's report.
 - The reviewer writes each finding under the heading `### <ID> [blocker|major|minor|nit] <title>`.
 - Must fix: `blocker` and `major`. Give the whole `###` block of each of them, word for word, not your summary, to a
-  fresh worker on the lane's branch; it fixes, commits and reports, and a fresh reviewer reviews the new commit. At
+  fresh worker on the lane's branch, never a message to a finished one; it fixes, commits and reports, and a fresh
+  reviewer reviews the new commit, given also the commit reviewed last and those findings. At
   most two rounds, and the cap has one ending (below). When the lane disputes a finding, ask the owner at once, with
   why; the owner decides.
 - The ending: when the second round's review still holds a `blocker` or `major` (a design `BLOCK` or a hold, or a

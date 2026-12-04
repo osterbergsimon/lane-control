@@ -342,6 +342,23 @@ class Restart(Spawn):
         self.assertEqual(len(self.started()), n)
         self.assertFalse([c for c in self.e.calls() if c.startswith("orca terminal send")])
 
+    def test_reread_from_a_checkout_names_the_installed_persona(self):
+        # review r1 m4: something installed is what every session reads, wherever the command runs from
+        self.setup_project()
+        env = self.env()
+        data = Path(env.get("XDG_DATA_HOME") or Path(env["HOME"]) / ".local" / "share") / "lane-control"
+        if not (data / "current").exists():
+            sha = "a" * 40
+            (data / sha).mkdir(parents=True)
+            (data / sha / ".lane-control-sha").write_text(sha + "\n")
+            (data / "current").symlink_to(sha)
+        r = self.spawn("coordinator", "reread", str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        (m,) = self.sent()
+        self.assertIn(f"`{data / 'current' / 'orchestrators' / 'native-orca' / 'personas' / 'coordinator.md'}`",
+                      m["body"])
+        self.assertNotIn(str(ROOT / "orchestrators"), m["body"])
+
     def test_reread_outside_an_orca_terminal_sends_nothing_and_says_so(self):
         # review r1 m1: Orca sends only from its own terminals; update names the coordinator it could not tell
         self.setup_project()

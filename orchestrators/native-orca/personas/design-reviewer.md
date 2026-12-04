@@ -68,7 +68,8 @@ exercised: <what you ran> | read only: <what you could not run>
 ```
 Every finding is one such heading and its block, `<ID>` numbering them in the order you found them (B1, M1, m1, n1),
 so your coordinator can send the whole block of each `blocker` and `major` to the lane word for word.
-A new round is a new commit: review only what changed since the last round, plus anything it touches.
+A later round's spec names the commit reviewed last and its findings: check each is fixed, and review only what
+changed since, plus anything it touches.
 
 ## Reporting
 - If your first message carries Task and Dispatch IDs, `worker-start` started you: report with `orca-ide

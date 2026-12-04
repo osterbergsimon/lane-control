@@ -57,7 +57,8 @@ Every finding is one such heading and its block, `<ID>` numbering them in the or
 so your coordinator can send the whole block of each `blocker` and `major` to the lane word for word. Scope is frozen
 once a reviewer starts: you review the lane's change as it is; a thing the lane should also do is a finding only if
 the issue asked for it, never a new ask.
-A new round is a new commit: review only what changed since the last round, plus anything it touches.
+A later round's spec names the commit reviewed last and its findings: check each is fixed, and review only what
+changed since, plus anything it touches.
 
 ## Reporting
 - If your first message carries Task and Dispatch IDs, `worker-start` started you: report with `orca-ide

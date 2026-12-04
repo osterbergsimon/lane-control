@@ -261,6 +261,12 @@ def stable(here: Path) -> Path:
     return here
 
 
+def named(here: Path) -> Path:
+    """The path a session is told to read lane-control from: .../current whenever something is installed (what every
+    session reads, even when the command runs from a checkout), else stable(here)."""
+    return data_root() / "current" if installed() else stable(here)
+
+
 class Use:
     """The tree a run of project-setup or machine-setup uses: `tree` (real folder), `stable` (the path personas, hooks
     and links name), `sha` (None when lane-control runs from a plain copy that is neither a checkout nor an install),
