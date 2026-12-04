@@ -94,9 +94,26 @@ def away_denies_record(checkout: Path, harness: str = "") -> Path:
 
 
 def read_session(checkout: Path, role: str, harness: str) -> "str | None":
-    """The recorded session id, or None when there is none (or it is not an id). An unreadable record raises."""
+    """The recorded session id, or None when there is none (or it is not an id). An unreadable record raises. A
+    sandboxed session writes its record's folder (SRT-5): the record is read without following a link, only from a
+    plain file, at most 4 KiB."""
+    import stat
+    p = session_record(checkout, role, harness)
     try:
-        text = session_record(checkout, role, harness).read_text().strip()
-    except (FileNotFoundError, UnicodeDecodeError):
+        fd = os.open(str(p), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        if e.errno == 40:  # ELOOP: a link at the name, never followed
+            return None
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
+            return None
+        text = os.read(fd, 4097).decode().strip()
+    except UnicodeDecodeError:
+        return None
+    finally:
+        os.close(fd)
     return text if SESSION_ID.fullmatch(text) else None

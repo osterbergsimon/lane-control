@@ -50,9 +50,11 @@ says whether model-env, which sets the auto-mode classifier model explicitly, st
 4. Unless --no-start, the machine coordinator starts in an Orca terminal titled `machine coordinator`. It is skipped
    when its agent is proven to run (project-setup's session_state, never the title alone: a titled terminal with no
    agent is `recorded but dead` and a new one starts) and when that cannot be told (`cannot tell`). It starts as
-   `env LANE_ROLE=machine-coordinator LANE_PERSONA=... claude --model <model>
+   `env LANE_ROLE=machine-coordinator LANE_PERSONA=... <lane-srt> claude --model <model>
    --permission-mode auto --name "machine coordinator"` (Claude's --name keeps the session
-   and terminal title, so peers find it by SendMessage). Claude's first-start folder question: --trust-folder answers
+   and terminal title, so peers find it by SendMessage): under lane-srt (SRT-5, docs/sandbox.md), with its role set
+   outside, unless the owner opted out (`lane-control sandbox off`: then without `<lane-srt>`); when lane-srt cannot
+   start an agent here nothing starts, and the step is printed. Claude's first-start folder question: --trust-folder answers
    yes; otherwise it is asked in a terminal, as project-setup does.
 5. Orca automations in that folder (fresh sessions, each precheck runs first and costs nothing; Claude on the
    automation model above, or on a machine without Claude --automation-provider opencode, the default when the machine coordinator runs on OpenCode:
@@ -621,6 +623,10 @@ def start_step(harness: str, model: str, mode: str, folder: Path, persona: Path,
     drop_moved(folder)
     if harness == "claude":
         cmd += ["--name", TITLE]
+    try:
+        cmd = ps.sandboxed(cmd, folder, ROLE)  # SRT-5: under lane-srt, unless the owner opted out
+    except ps.Fail as e:
+        raise Fail(str(e)) from None
     made = orca("terminal", "create", "--worktree", f"path:{folder}", "--title", TITLE, "--command", shlex.join(cmd))
     say(TITLE, "created", f"{harness}/{model} in {folder}")
     return "created " + str((made.get("terminal") or {}).get("handle") or "")

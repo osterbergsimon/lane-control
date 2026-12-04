@@ -438,6 +438,8 @@ def machine_status(folder: "str | None") -> int:
             str(t.get("handle")) for t in s.found) + "): lane-control coordinator start machine starts it")
     else:
         say(ms.TITLE, "not running", f"({f}): lane-control coordinator start machine starts it")
+    P = mps.load_srtpolicy()  # SRT-5: the machine's opt-out and MCP allows, as lane-srt reads them for this folder
+    say(ms.TITLE, "sandbox", P.status_line(P.project_of(f)))
     return 0
 
 

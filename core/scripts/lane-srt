@@ -45,6 +45,11 @@ what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come aft
 - Fails closed: a missing bwrap, socat, rg, node or pinned srt, a policy file that cannot be read, or a run from the
   home folder refuses with the exact step, and the agent does not start. The owner's opt-out
   (`lane-control sandbox off [--project p]`) runs the agent plainly, said on one line.
+- MCP servers (SRT-5): only the role's extras and the names the policy allows (`lane-control sandbox mcp allow`), from
+  what no sandbox writes; Claude with --strict-mcp-config, one --mcp-config, one --settings (a given one read here and
+  merged under lane-srt's) and --no-chrome; OpenCode with every other server it has switched off by name in its inline
+  config. A start with a lane role (LANE_ROLE and LANE_PERSONA set outside: a coordinator's, which `lane-control
+  coordinator start` starts through lane-srt) writes its session record.
 - `--version`, `-v`, `--help`, `-h` and `models` alone (Orca's probes) run plainly."""
 import fcntl
 import hashlib
@@ -61,6 +66,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / "core"))
 import gitrecords as G  # noqa: E402
+import harnesses as H  # noqa: E402
 import srt as S  # noqa: E402
 import srtpolicy as P  # noqa: E402
 
@@ -146,7 +152,7 @@ def where(cwd: Path) -> dict:
     if not found:
         return out
     out.update(worktree=found["worktree"], gitdir=found["gitdir"], common=found["common"], project=found["project"],
-               untrusted=found["untrusted"])
+               untrusted=found["untrusted"], main=found["main"])
     if out["untrusted"]:
         return out
     main = found["main"]
@@ -207,17 +213,8 @@ def orca_reads(env: dict, args: list) -> list:
 
 
 def srt_package() -> "tuple[str | None, str]":
-    """The pinned srt package dir, or (None, the step)."""
-    given = os.environ.get("LANE_SRT_PKG")
-    pkg = Path(given) if given else S.pinned_prefix() / "node_modules" / "@anthropic-ai" / "sandbox-runtime"
-    try:
-        v = json.loads((pkg / "package.json").read_text()).get("version")
-    except (OSError, ValueError):
-        return None, (f"srt {S.VERSION} is not installed in {P.tilde(str(S.pinned_prefix()))}: run "
-                      "`lane-control machine setup` (it installs the pinned srt)")
-    if v != S.VERSION:
-        return None, f"{P.tilde(str(pkg))} is srt {v}, the pin is {S.VERSION}: run `lane-control machine setup`"
-    return str(pkg), ""
+    """The pinned srt package dir, or (None, the step) (core/srtpolicy.py, which a coordinator's start asks too)."""
+    return P.srt_package()
 
 
 # What srt leaves in the worktree while it runs (its placeholders for the files it denies there, and lane-srt's own
@@ -458,6 +455,105 @@ def local_settings_off(args: list) -> list:
     return out if given else ["--setting-sources", "user,project", *out]
 
 
+CLAUDE_MCP_FLAGS = ("--mcp-config",)  # takes one or more values (Claude Code's <configs...>)
+
+
+def claude_flags(args: list) -> "tuple[list, list, list, list]":
+    """(args without them, --mcp-config values, --settings values, --plugin-dir values) of Claude's command line
+    (SRT-5). lane-srt gives Claude one --settings (its own over what was given, read outside: a file named there may lie
+    where no sandbox reads, the coordinator's extras in its settings store) and one --mcp-config with
+    --strict-mcp-config; --chrome (Claude in Chrome, a browser driver) is dropped, --no-chrome added."""
+    out, mcp, sets, plugins = [], [], [], []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        flag, eq, val = a.partition("=")
+        if a in ("--strict-mcp-config", "--chrome", "--no-chrome"):
+            i += 1
+            continue
+        if flag == "--mcp-config":
+            if eq:
+                mcp.append(val)
+                i += 1
+                continue
+            i += 1
+            while i < len(args) and not args[i].startswith("-"):
+                mcp.append(args[i])
+                i += 1
+            continue
+        if flag == "--settings":
+            if eq:
+                sets.append(val)
+            elif i + 1 < len(args):
+                sets.append(args[i + 1])
+                i += 1
+            i += 1
+            continue
+        if flag == "--plugin-dir":
+            plugins.append(val if eq else (args[i + 1] if i + 1 < len(args) else ""))
+        out.append(a)
+        i += 1
+    return out, mcp, sets, plugins
+
+
+def merged_settings(given: list, ours: dict) -> "tuple[dict, list]":
+    """One --settings for Claude: every given one (a JSON text or a file, read outside), then ours over them; the
+    permission denies of all of them kept. (settings, problems)."""
+    merged, bad = {}, []
+    for v in given:
+        text = v if v.lstrip().startswith("{") else P.read_small(v)
+        try:
+            d = json.loads(text) if text is not None else None
+        except ValueError:
+            d = None
+        if not isinstance(d, dict):
+            bad.append(f"--settings {'<json>' if v.lstrip().startswith('{') else P.tilde(v)} cannot be read")
+            continue
+        merged.update(d)
+    denies = []
+    for d in (merged, ours):
+        perm = d.get("permissions") if isinstance(d.get("permissions"), dict) else {}
+        denies += [x for x in perm.get("deny", []) if isinstance(x, str)]
+    out = {**merged, **ours}
+    perm = {**(merged.get("permissions") if isinstance(merged.get("permissions"), dict) else {}),
+            **ours.get("permissions", {})}
+    perm["deny"] = list(dict.fromkeys(denies))
+    out["permissions"] = perm
+    return out, bad
+
+
+def extras_reads(plugins: list) -> list:
+    """A coordinator's extras folder its launcher names (--plugin-dir <settings store>/extras/coordinator/plugin):
+    read only inside. Lies in a settings store, which no sandbox writes; nothing else there is read."""
+    out = []
+    base = os.path.realpath(P.config_dir() / "projects")
+    for d in plugins:
+        r = os.path.realpath(d) if d else ""
+        parts = Path(r).parts
+        if r.startswith(base + "/") and len(parts) >= 3 and parts[-3:-1] == ("extras", "coordinator"):
+            out.append(r)
+    return out
+
+
+def session_dir(wt: Path) -> "Path | None":
+    """For a start with a lane role (LANE_ROLE and LANE_PERSONA set outside, as a coordinator's launcher sets them):
+    the folder its persona hook or plugin records its session id in (core/harnesses/__init__.py session_record), made
+    here, outside, so the sandbox can write it: the idle signal and the coordinator's liveness check read it. Its parent
+    no sandbox writes; a link at the name is removed, never followed."""
+    role = os.environ.get("LANE_ROLE") or ""
+    if role not in H.ROLES or not os.environ.get("LANE_PERSONA"):
+        return None
+    d = H.session_record(wt, role, "claude").parent
+    try:
+        d.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if d.is_symlink():
+            d.unlink()
+        d.mkdir(exist_ok=True, mode=0o700)
+    except OSError:
+        return None
+    return d if d.is_dir() and not d.is_symlink() else None
+
+
 def record_terminal(handle: str, folder: Path, agent: str) -> None:
     """For the relay, outside every sandbox: this terminal's Orca (its user data path and CLI), so each send goes to
     the Orca the terminal belongs to, never the first lane's (r2 M3); and what its role is taken from (SRT-6): the start
@@ -632,6 +728,7 @@ def main(argv: list) -> int:
     missing = [t for t in (*S.tools(), "node") if not S.which(t)]
     if missing:
         return refuse(f"{', '.join(missing)} not on PATH; the owner's step: {S.install_line(missing)}")
+    layout = 2
     if agent in ("opencode", "opencode2"):
         # Without --standalone OpenCode 2 hands its work to the machine's background service, whose tools run outside
         # (probed); --server names a server outside. (A --server spelled inside a prompt's text is refused too.)
@@ -640,6 +737,26 @@ def main(argv: list) -> int:
                           "own (--standalone)")
         if "--standalone" not in args and has_standalone(real):
             args = ["--standalone", *args]
+        layout = 2 if agent == "opencode2" or "--standalone" in args else 1  # its MCP layout: mcp.servers.<n> in 2
+    # SRT-5: the MCP servers this launch loads (the role's extras, the names the policy allows), from what no sandbox
+    # writes; Claude's --settings and --mcp-config given are read here, outside
+    role = os.environ.get("LANE_ROLE") or ""
+    given, sets, plugins, bad = {}, [], [], []
+    if agent == "claude":
+        args, mcp_vals, sets, plugins = claude_flags(args)
+        given, bad = P.given_mcp(mcp_vals)
+    else:
+        try:
+            given = P.opencode_servers(json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT") or "{}"))
+        except ValueError:
+            given = {}
+    main_co = loc.get("main")
+    store = None
+    if main_co:
+        import extras as E
+        store = E.store_for(main_co)
+    folders = [str(x) for x in dict.fromkeys([main_co, wt]) if x]
+    mcp = P.launch_mcp(policy, agent, loc["project"], store, role, wt, folders, given)
 
     env = P.agent_env(os.environ, agent)  # r1 m4: only what an agent needs, never the owner's other tokens
     handle = os.environ.get("ORCA_TERMINAL_HANDLE") or ""
@@ -665,7 +782,7 @@ def main(argv: list) -> int:
     except (OSError, ValueError, AttributeError):
         names = absent(wt)
     port = endpoint_port(dict(os.environ))
-    read_extra = [str(INSIDE), *install_root(real), *orca_reads(dict(os.environ), args)]
+    read_extra = [str(INSIDE), *install_root(real), *orca_reads(dict(os.environ), args), *extras_reads(plugins)]
     exe = os.path.realpath(sys.executable)
     if (exe + "/").startswith(str(home) + "/"):
         read_extra.append(str(Path(exe).parent.parent))
@@ -683,7 +800,11 @@ def main(argv: list) -> int:
            # r4: a folder in no known checkout: its own .git, if it has one, stays read only (no git setup, and the
            # owner's git there obeys it)
            "own_git": str(wt / ".git") if not loc["common"] and os.path.lexists(wt / ".git") else None,
-           "outbox": str(outbox) if outbox else None, "read_extra": read_extra}
+           "outbox": str(outbox) if outbox else None, "read_extra": read_extra, "mcp": mcp,
+           "opencode_layout": layout}
+    sessions = session_dir(wt)
+    if sessions:
+        ctx["sessions"] = str(sessions)
     try:
         r = P.render(policy, agent, ctx)
     except P.PolicyError as e:
@@ -696,6 +817,9 @@ def main(argv: list) -> int:
     stamp = time.strftime("%Y%m%dT%H%M%S")
     vlog = P.violations_dir(loc["project"] or "none") / f"{stamp}-{agent}-{tag}.jsonl"
     env.update(r["env"])
+    for n in r["mcp_env"]:  # what the allowed servers read from the environment: the owner named them (an extra's
+        if n in os.environ:  # --env, or ${NAME} in the owner's own definition)
+            env[n] = os.environ[n]
     # srt keeps its bridge sockets in TMPDIR (a long path breaks them) and sets its own inside: the inner start sets
     # the agent's from this one
     env["LANE_SRT_TMPDIR"] = env.pop("TMPDIR")
@@ -730,7 +854,11 @@ def main(argv: list) -> int:
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({**given, **extra, "permission": perm}, separators=(",", ":"))
     agent_args = list(args)
     if r["claude"] is not None:
-        agent_args = ["--settings", json.dumps(r["claude"], separators=(",", ":")), *agent_args]
+        settings_json, worse = merged_settings(sets, r["claude"])
+        if bad or worse:  # never a start with less than what its launcher gave, nor more than the policy allows
+            return refuse("; ".join(bad + worse))
+        agent_args = ["--settings", json.dumps(settings_json, separators=(",", ":")), "--strict-mcp-config",
+                      "--mcp-config", r["claude_mcp"], "--no-chrome", *agent_args]
         if not os.path.lexists(wt / ".claude" / "settings.local.json"):
             agent_args = local_settings_off(agent_args)
     inner = [sys.executable, str(INSIDE / "start"), *(["--hook-port", port] if port else []), "--", real, *agent_args]
@@ -738,6 +866,8 @@ def main(argv: list) -> int:
             f", no project: {wt} is no checkout of a project set up here, so no git setup")
     say(f"{agent} under srt {S.VERSION} (policy {P.tilde(str(P.policy_path()))}{proj}); what it refuses: "
         f"lane-control sandbox blocked")
+    say(f"MCP servers: {', '.join(r['mcp_names']) or 'none'} (the role's extras and `lane-control sandbox mcp "
+        f"allow`; every other one of yours stays off)")
     for n in r["notes"]:
         say(n)
     run = os.environ.get("LANE_SRT_RUN")  # tests: a stub in place of node + srt-run.mjs

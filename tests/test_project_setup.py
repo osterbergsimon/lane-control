@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from setup_fixture import ROOT, SCRIPT, STUB, Env, Tty, git, in_order, load, store_key
+from setup_fixture import ROOT, SCRIPT, STUB, Env, Tty, git, in_order, load, sandbox_off, store_key
 
 
 class GitHelperTests(unittest.TestCase):
@@ -2226,7 +2226,9 @@ class RunTests(unittest.TestCase):
         repo = self.e.repo()
         r = self.e.run(str(repo), "--name", "Shop")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("sandbox", (r.stdout + r.stderr).replace(str(ROOT), "").lower())  # the checkout path may hold the word
+        out = "\n".join(l for l in (r.stdout + r.stderr).splitlines()  # SRT-5: the start's own srt line is said
+                         if not l.startswith("session coordinator: sandbox "))
+        self.assertNotIn("sandbox", out.replace(str(ROOT), "").lower())  # the checkout path may hold the word
 
     def test_any_opencode_pin_is_taken_with_no_own_model_step(self):
         # owner 2026-11-24: no refusal by model or harness; the owner's flag is the choice
@@ -2794,6 +2796,7 @@ class SettingsStoreTests(unittest.TestCase):
 
     def test_xdg_config_home_moves_the_store(self):
         xdg = self.e.home / "xdg"
+        sandbox_off(xdg)  # the owner's opt-out moves with it (SRT-5)
         self.run_setup(env_extra={"XDG_CONFIG_HOME": str(xdg)})
         self.assertTrue((xdg / "lane-control" / "projects" / store_key(self.repo) / "settings.json").is_file())
         self.assertFalse(self.store.exists())

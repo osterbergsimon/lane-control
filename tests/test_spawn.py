@@ -1013,7 +1013,9 @@ class Machine(Spawn):
         self.assertIn("machine coordinator: created", r.stdout)
         self.assertIn("machine coordinator: mode auto", r.stdout)  # review m7: the mode it used, said
         self.assertIn("--permission-mode auto", " ".join(self.machine()[0]["argv"]))
-        self.assertIn("machine coordinator: running", self.spawn("coordinator", "status", "machine").stdout)
+        status = self.spawn("coordinator", "status", "machine").stdout
+        self.assertIn("machine coordinator: running", status)
+        self.assertIn("machine coordinator: sandbox sandbox: off (off: machine, the owner's opt-out)", status)  # SRT-5
         r = self.spawn("coordinator", "start", "machine")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("nothing was started", r.stdout)

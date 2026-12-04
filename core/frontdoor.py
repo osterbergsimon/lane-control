@@ -80,6 +80,8 @@ ROUTES = {
     ("sandbox", "show"): ("sandbox-policy", ["show"], "[--project p] [--json]", "the srt policy in force"),
     ("sandbox", "mask"): ("sandbox-policy", ["mask"], "on|off", "logins as srt's sentinels"),
     ("sandbox", "walk"): ("sandbox-policy", ["walk"], "<seconds>|default [--project p]", "a start's look for repos"),
+    ("sandbox", "mcp"): ("sandbox-policy", ["mcp"], "allow|deny|drop <name> [--project p]",
+                         "an MCP server (allow: a person)"),
     ("sandbox", "relay"): ("lane-relay", [], "[stop|status]", "relays sandboxed agents' Orca verbs"),
     ("lessons", "search"): ("lane-lessons", ["search"], "<words...>", "notes in the lessons store"),
     ("lessons", "read"): ("lane-lessons", ["read"], "<path>", "one note a search found"),
@@ -167,7 +169,7 @@ Exit 0 when something changed, 1 when nothing did.
 SCREEN = {"project": ((("rest", "wake"), "<project>", "leave it alone; wake: undo"),),
           "sandbox": ((("selftest", "inspect", "close"), "[<lane>]", "the bwrap lanes: suite, clone, end"),
                       (("allow", "deny"), "<item> [--write] [--project p]", "srt: deny wins"),
-                      (("blocked", "show", "off", "on", "mask", "walk", "relay"), "...",
+                      (("blocked", "show", "off", "on", "mask", "walk", "mcp", "relay"), "...",
                        "srt: refused, policy, opt-out"))}
 
 

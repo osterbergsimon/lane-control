@@ -39,6 +39,16 @@ def store_key(repo):
     return f"{Path(repo).name}-{hashlib.sha256(str(Path(repo).resolve()).encode()).hexdigest()[:10]}"
 
 
+def sandbox_off(config_home) -> None:
+    """The owner's opt-out (`lane-control sandbox off`) in a scratch home's lane-control config: a coordinator starts
+    there as before SRT-5, without lane-srt, which a scratch home cannot run (no pinned srt, no bwrap). The start
+    through lane-srt, and its refusal when lane-srt cannot run, are tested in tests/test_srt_mcp.py."""
+    d = Path(config_home) / "lane-control"
+    d.mkdir(parents=True, exist_ok=True)
+    policy = json.loads((ROOT / "core" / "templates" / "sandbox-policy.json").read_text())
+    (d / "sandbox-policy.json").write_text(json.dumps({**policy, "sandbox": "off"}, indent=2) + "\n")
+
+
 class Env:
     """Temp HOME with the stub orca and fake harness binaries first on PATH."""
 
@@ -71,6 +81,7 @@ class Env:
         self.env = {**os.environ, **testhome.env_for(self.home), "PATH": ":".join([str(self.bin), *sorted(tools)]),
                     "STUB_LOG": str(self.log), "STUB_STATE": str(self.state),
                     "GIT_CONFIG_GLOBAL": str(self.home / ".gitconfig")}
+        sandbox_off(self.env["XDG_CONFIG_HOME"])  # a coordinator starts plainly here (SRT-5: tests/test_srt_mcp.py)
         # The store and the install are under the temp HOME (env_for), never a real XDG dir (INST-1 review M1). Tests
         # run from a lane worktree or CI's detached merge, so they say yes to switching the scratch install
         # (LANE_CONTROL_SWITCH).
