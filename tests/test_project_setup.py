@@ -2506,7 +2506,7 @@ class RunTests(unittest.TestCase):
         self.opencode2()
         r = self.e.run(str(repo), "--coordinator", oc, "--permission-mode", "bypassPermissions")
         self.assertEqual(r.returncode, 0, r.stderr)
-        text = (repo / ".lane-control" / "coordinator.md").read_text()
+        text = (repo / ".lane-control" / "settings.md").read_text()
         self.assertIn("`bypassPermissions`", text)
         self.assertIn(str(self.e.store(repo) / "lanes.tsv"), text)
         self.assertNotIn("{{", text)
@@ -2521,17 +2521,15 @@ class RunTests(unittest.TestCase):
         self.opencode2()
         r = self.e.run(str(repo), "--reviewer", "opencode/gateway/glm-5", "--no-start")
         self.assertEqual(r.returncode, 0, r.stderr)
-        text = (repo / ".lane-control" / "reviewer.md").read_text()
-        self.assertIn("agent: opencode", text)
-        self.assertIn("model: gateway/glm-5", text)
-        self.assertNotIn("{{", text)
-        coord = (repo / ".lane-control" / "coordinator.md").read_text()
-        self.assertIn(str(repo / ".lane-control" / "reviewer.md"), coord)
+        text = (repo / ".lane-control" / "settings.md").read_text()  # the reviewer's pin and persona, named there
+        self.assertIn("Reviewers: opencode/gateway/glm-5 by default", text)
+        self.assertIn("orchestrators/native-orca/personas/<role>.md` (reviewer, design-reviewer, debugger)", text)
+        self.assertFalse((repo / ".lane-control" / "reviewer.md").exists())
 
     def test_the_coordinator_routes_ui_itself(self):
         repo = self.e.repo()
         self.assertEqual(self.e.run(str(repo), "--no-start").returncode, 0)
-        coord = " ".join((repo / ".lane-control" / "coordinator.md").read_text().split())
+        coord = " ".join((ROOT / "orchestrators" / "native-orca" / "personas" / "coordinator.md").read_text().split())
         self.assertNotIn("route UI work and UI reviews through it", coord)
         self.assertNotIn("design lead's review", coord)
         self.assertIn("Frontend work runs as ordinary lanes", coord)
@@ -2584,10 +2582,12 @@ class RefreshTests(unittest.TestCase):
         oc2.chmod(0o755)
         self.setup_project("--coordinator", "opencode/gw/m", "--reviewer", "opencode/gw/m",
                            "--permission-mode", "default")
-        self.persona().write_text(self.persona().read_text() + "stale\n")
+        settings = self.repo / ".lane-control" / "settings.md"
+        settings.write_text(settings.read_text() + "stale\n")
         r = self.refresh()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("permission mode is `default`", self.persona().read_text())
+        self.assertIn("permission mode is `default`", settings.read_text())
+        self.assertNotIn("stale", settings.read_text())
 
     def test_abbreviated_flags_are_refused_not_ignored(self):
         self.setup_project()
@@ -2874,7 +2874,7 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(self.e.run(str(self.repo), "--refresh", "--name", "B", adapt=True).returncode, 0)
         self.assertEqual(self.e.settings(self.repo)["name"], "B")
         self.e.run(str(self.repo), "--refresh", adapt=True)
-        self.assertIn("B coordinator;", (self.repo / ".lane-control" / "coordinator.md").read_text())
+        self.assertIn("the session `B coordinator`", (self.repo / ".lane-control" / "settings.md").read_text())
 
     def test_refresh_name_on_a_project_never_set_up_stores_nothing(self):
         r = self.e.run(str(self.repo), "--refresh", "--name", "Z", adapt=True)
@@ -2903,7 +2903,7 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(st["models"]["coordinator"], "claude/sonnet")
         self.assertEqual((st["name"], st["root"], st["permission_mode"]), ("Shop", str(self.repo), "auto"))
         self.assertFalse((self.repo / ".cotal").exists())
-        self.assertIn(str(self.store / "lanes.tsv"), (self.repo / ".lane-control" / "coordinator.md").read_text())
+        self.assertIn(str(self.store / "lanes.tsv"), (self.repo / ".lane-control" / "settings.md").read_text())
 
     def test_show_prints_the_store_and_writes_nothing(self):
         self.run_setup("--private", "shot*.png")
@@ -2923,10 +2923,10 @@ class SettingsStoreTests(unittest.TestCase):
         st = self.e.settings(self.repo)
         self.assertEqual((st["models"]["coordinator"], st["permission_mode"], st["name"], st["private"]),
                          ("claude/sonnet", "bypassPermissions", "Shop", ["shot*.png"]))
-        text = (self.repo / ".lane-control" / "coordinator.md").read_text()
+        text = (self.repo / ".lane-control" / "settings.md").read_text()
         self.assertIn("model: sonnet", text)
         self.assertIn("permission mode is `bypassPermissions`", text)
-        self.assertIn("Shop coordinator;", text)
+        self.assertIn("the session `Shop coordinator`", text)
         self.assertFalse((self.repo / ".lane-control" / "design-lead.md").exists())
 
     def test_refresh_takes_the_permission_mode_from_the_store(self):
@@ -2935,7 +2935,7 @@ class SettingsStoreTests(unittest.TestCase):
         (self.store / "settings.json").write_text(json.dumps({**st, "permission_mode": "bypassPermissions"}))
         r = self.e.run(str(self.repo), "--refresh", adapt=True)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("permission mode is `bypassPermissions`", (self.repo / ".lane-control" / "coordinator.md").read_text())
+        self.assertIn("permission mode is `bypassPermissions`", (self.repo / ".lane-control" / "settings.md").read_text())
 
 class TierChoiceTests(unittest.TestCase):
     """The project's tier table: --tiers, else the defaults, decided once and never asked."""
@@ -3128,7 +3128,7 @@ class AttachedRepoTests(unittest.TestCase):
         shown = self.e.run(str(self.repo), "--show", adapt=True)
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertIn(f"attached repo: {self.plugins}", shown.stdout)
-        persona = self.repo / ".lane-control" / "coordinator.md"
+        persona = self.repo / ".lane-control" / "settings.md"
         persona.write_text("stale\n")
         refreshed = self.e.run(str(self.repo), "--refresh", adapt=True)
         self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
@@ -3169,12 +3169,12 @@ class AttachedRepoTests(unittest.TestCase):
 
     def test_the_coordinator_persona_names_the_attached_repo_and_one_without_has_no_placeholder(self):
         self.setup("--with", str(self.plugins))
-        text = (self.repo / ".lane-control" / "coordinator.md").read_text()
+        text = (self.repo / ".lane-control" / "settings.md").read_text()  # EASE-2: the project's values
         self.assertIn(str(self.plugins), text)
         self.assertNotIn("{{", text)
         other = self.e.repo("solo")
         r = self.e.run(str(other))
         self.assertEqual(r.returncode, 0, r.stderr)
-        solo = (other / ".lane-control" / "coordinator.md").read_text()
-        self.assertNotIn("attached repos", solo)
+        solo = (other / ".lane-control" / "settings.md").read_text()
+        self.assertNotIn("Attached repos", solo)
         self.assertNotIn("{{", solo)

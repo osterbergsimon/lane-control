@@ -4,6 +4,7 @@
   lane-control coordinator start <project>|machine [--force [--yes]] [--on <host>]
   lane-control coordinator restart <project> [--wait SECONDS] [--on <host>]
   lane-control coordinator status <project>|machine [--on <host>]
+  lane-control coordinator reread <project>|machine
   lane-control lane new <project> <issue> [--tier swift|standard|deep] [--note "<text>"]
   lane-control lane list|status <project>
 
@@ -29,6 +30,10 @@ coordinator restart  closes a coordinator only on its own answer. It sends the r
                    starts it (project-pause start); one line per step. Refused, with nothing sent, while a lane of its
                    Run runs here or on a box, under `cannot tell`, or outside an Orca terminal.
 coordinator status  running, resting, paused, recorded but dead or cannot tell (project-pause status).
+coordinator reread  tells a running coordinator, by Orca message to its Run (the machine coordinator: to its terminal),
+                   to reread its persona files, which are read in place; lane-control update runs it for each. Works
+                   from an agent session too: it asks for nothing else. Not running: says so (it reads them at start).
+                   Outside an Orca terminal, or when it cannot tell, it sends nothing, says so and exits 1.
 --on <host>        runs the box's own lane-control there over ssh (as project-setup <repo> <host> does), so the box's
                    coordinator starts on the box; <project> is then the box's folder or name. restart sends its
                    message from an Orca terminal only, and an ssh session is none: there it refuses and changes
@@ -260,8 +265,12 @@ def restart(target: str, wait: float) -> int:
     if not state.live:
         say("restart", "not running", f"{title} is not running, so there is nothing to stop: starting it")
         return script("project-pause", "start", str(repo))
+    why = ps.agent_caller(place)
+    if why:  # one line: what the owner runs, where (lc-85bq)
+        raise ps.Fail(f"restart is for a person at a terminal, and {why}: the owner runs `lane-control coordinator "
+                      f"restart {p['project']}` in an Orca terminal. A changed persona needs no restart: `lane-control "
+                      f"coordinator reread {p['project']}` tells it. Nothing was sent or started")
     me = in_orca_terminal("restart asks the coordinator")
-    person(place, "restart")
     rid, term = coordinator_address(repo, p, place)
     lanes = busy(place, repo, rid)
     if lanes:
@@ -348,16 +357,67 @@ def restart(target: str, wait: float) -> int:
     return rc
 
 
+REREAD_SUBJECT = "lane-control updated: reread your persona"  # the coordinator persona names it (Messages)
+
+
+def reread_body(files: list, sha: str) -> str:
+    return (f"lane-control {sha + ' ' if sha else ''}is in place. Your persona files changed in place: reread them "
+            "now, in full and in this order: " + ", ".join(f"`{f}`" for f in files) + ". Nothing else is asked: "
+            "carry on with what you were doing.")
+
+
+def installed_sha() -> str:
+    try:
+        return ps.INSTALL.short(ps.INSTALL.installed()) if ps.INSTALL.installed() else ""
+    except Exception:  # noqa: BLE001 (a note only)
+        return ""
+
+
+def reread(target: str) -> int:
+    """Tells a running coordinator, by Orca message to its own Run, to reread its persona files (lane-control update
+    runs it after the refresh). Works from an agent session too: it asks nothing but a reread. Not running: nothing to
+    tell (it reads them at its start)."""
+    repo, p, place = native(target)
+    title = ps.session_title("coordinator", p["project"])
+    state = live_coordinator(repo, p, place)
+    if not state.live and not state.doubt:
+        say("reread", "not running", f"{title}: it reads its persona files at its next start")
+        return 0
+    in_orca_terminal(f"reread tells {title}")
+    rid, _ = coordinator_address(repo, p, place)
+    files = ps.persona_files(repo)
+    place.jrun("orchestration", "send", "--to", f"run:{rid}", "--type", "handoff", "--subject", REREAD_SUBJECT,
+               "--body", reread_body(files, installed_sha()))
+    say("reread", "sent", f"{title} (run:{rid})")
+    return 0
+
+
+def machine_reread(folder: "str | None") -> int:
+    """The same for the machine coordinator, by Orca message to its terminal (it has no Run of its own)."""
+    ms, f = machine(folder)
+    ms.LC = ps.LC
+    mps, s = machine_state(ms, f)
+    if not s.live:
+        say("reread", "not running" if not s.doubt else "cannot tell",
+            f"{ms.TITLE}: it reads its persona files at its next start" if not s.doubt else
+            f"{ms.TITLE}: {s.doubt}; nothing was sent: tell it in its terminal to reread its persona")
+        return 1 if s.doubt else 0
+    in_orca_terminal(f"reread tells {ms.TITLE}")
+    handle = s.live.get("handle")
+    try:
+        mps.Place().jrun("orchestration", "send", "--to", str(handle), "--type", "handoff", "--subject",
+                         REREAD_SUBJECT, "--body", reread_body(ms.persona_files(f), installed_sha()))
+    except mps.Fail as e:  # the machine module's own Fail: said like ours (review r1 m1)
+        raise ps.Fail(f"{e}. Nothing was sent") from None
+    say("reread", "sent", f"{ms.TITLE} ({handle})")
+    return 0
+
+
 # --- the machine coordinator -----------------------------------------------------------------------------------------
 
 def machine(folder: "str | None"):
     ms = _module("machine_setup", HERE / "machine-setup")
-    try:
-        conf = ms.machineconf.load()
-    except (ms.machineconf.ConfError, OSError, ValueError):
-        conf = {}
-    f = Path(os.path.expanduser(folder or conf.get("MACHINE_COORDINATOR_FOLDER") or "~/machine-coordinator")).resolve()
-    return ms, f
+    return ms, ms.machineconf.coordinator_folder(folder)
 
 
 def machine_state(ms, folder: Path):
@@ -383,15 +443,18 @@ def machine_status(folder: "str | None") -> int:
 
 def machine_start(folder: "str | None", force: bool, yes: bool, mode: str) -> int:
     ms, f = machine(folder)
-    persona = f / ".lane-control" / f"{ms.ROLE}.md"
+    persona = ms.persona_files(f)
     pin = ms.persona_pin(f)
     if not pin:
-        raise ps.Fail(f"no rendered persona with a model in {persona}: run lane-control machine setup first")
+        raise ps.Fail(f"no settings.md with a model in {f / '.lane-control'}: run lane-control machine setup first")
+    if not persona[1].is_file():
+        raise ps.Fail(f"no {persona[1]} yet (set up by an older version): run lane-control machine refresh --folder "
+                      f"{f} first (lane-control update does it)")
     try:
         harness, model = ms.harness_model(pin)
         ms.harnesses.load_harness(harness).start_command(ms.ROLE, persona, model, mode)
     except (ms.SystemExit2, ValueError) as e:
-        raise ps.Fail(f"{persona}: {e}: run lane-control machine setup") from None
+        raise ps.Fail(f"{persona[1]}: {e}: run lane-control machine setup") from None
     if force:
         ps.add_orca_cli_to_path()
         ps.ORCA = ps.orca_cli()
@@ -687,7 +750,8 @@ def parser() -> argparse.ArgumentParser:
     c = group.add_parser("coordinator", help="a project's coordinator, or the machine coordinator", allow_abbrev=False)
     cv = c.add_subparsers(dest="verb", required=True)
     for verb, what in (("start", "start it unless it runs (live check)"),
-                       ("restart", "on its own 'ready to stop': stop, then start"), ("status", "whether it runs")):
+                       ("restart", "on its own 'ready to stop': stop, then start"), ("status", "whether it runs"),
+                       ("reread", "tell it by Orca message to reread its persona files")):
         v = cv.add_parser(verb, help=what, description=what, prog=f"lane-control coordinator {verb}", allow_abbrev=False)
         v.add_argument("project", help="the project's folder or name" + ("" if verb == "restart" else ", or machine"))
         v.add_argument("--on", metavar="HOST", help="run the box's own lane-control there over ssh")
@@ -748,6 +812,8 @@ def main(argv=None) -> int:
             if a.project == "machine":
                 if a.verb == "restart":
                     raise Usage("restart is for a project's coordinator; the machine coordinator: start or status")
+                if a.verb == "reread":
+                    return machine_reread(a.folder)
                 return machine_status(a.folder) if a.verb == "status" else machine_start(
                     a.folder, a.force, a.yes, a.permission_mode)
             if getattr(a, "folder", None) or getattr(a, "permission_mode", "auto") != "auto":
@@ -757,6 +823,8 @@ def main(argv=None) -> int:
                 return project_start(a.project, a.force, a.yes)
             if a.verb == "status":
                 return script("project-pause", "status", a.project)
+            if a.verb == "reread":
+                return reread(a.project)
             return restart(a.project, a.wait)
         if a.verb == "new":
             return lane_new(a.project, a.issue, a.tier, a.note)

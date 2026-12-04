@@ -109,8 +109,9 @@ Enter, y or yes turns it on, anything else leaves it off; without a terminal it 
 - **Run and tasks:** the coordinator makes a run and its tasks (with dependencies), then starts every ready task
   itself: a run never schedules work.
 - **Workers:** `orca-ide orchestration worker-start` starts a worker in its own worktree and branch, with its brief as
-  the first message. Reusing a kept-open terminal is much faster than a fresh one; release a worker after its
-  merge.
+  the first message. Release a worker as soon as its report is in and its work is pushed; a fix or review round
+  gets a fresh worker, never a follow-up message to a finished one (owner 2026-12-04: idle workers filled the
+  machine's memory).
 - **Messages:** `send`, `ask`, `reply` and `check` (a coordinator never uses `check --wait`: waits are lane work).
   A message reaches the agent as a one-line prompt in its composer telling it to run `check`; the content shows only
   after it does. If a worker that also coordinates its own run seems not to get a reply, nudge it to run `check`
@@ -153,9 +154,9 @@ A self-hosted gateway with any models behind it is first class, and nothing is r
 2026-11-24, `core/model-routing.md`, "Sandbox per tier"); each project's own tier table says which models it uses.
 0. A host set up before this change still has the old copies: `~/.agents/bin/lane-tier`, the lane skills and the
    rendered personas there refuse an OpenCode tier until they are refreshed. Update the host's lane-control checkout and
-   install it (`git pull && scripts/lane-control install`), run `core/scripts/lane-control project refresh <repo>` from
-   it for each project (it links the lane tools, reinstalls the skills and re-renders the personas), then restart the
-   coordinator (`core/scripts/lane-control project stop <repo>`, then `start <repo>`), so it reads the new persona. The
+   run its own `scripts/lane-control update` in an Orca terminal (the old install's `lane-control` has no `update`):
+   it installs, then refreshes every project (the lane tools and skills become
+   links, settings.md is written, the personas are read in place), and the running coordinators are told to reread. The
    suggestion below warns while the installed lane-tier is not the checkout's.
 1. OpenCode's own config on the machine that runs the agents (`~/.config/opencode/opencode.json`) names the gateway
    as a provider, with the key as a reference to an environment variable, never the key itself:

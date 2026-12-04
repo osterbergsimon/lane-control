@@ -90,6 +90,8 @@ if st.get("down"):
     out({}, False)
 if a[:2] == ["automations", "list"]:
     out({"automations": st.get("automations", [])})
+if a[:2] == ["orchestration", "worker-list"]:  # real 1.4.286 rows: dispatchId, host, liveness, state, terminalState
+    out({"workers": st.get("workers", []), "scope": {"source": "all"}, "nextCursor": None})
 if a[:2] == ["environment", "list"]:
     out({"environments": [{"name": n} for n in st.get("environments", [])]})
 if a[:1] == ["status"]:
@@ -409,7 +411,9 @@ class DoctorTests(Env):
         self.assertTrue(a2 and "itself, not current" in a2[0] and "orca-ide automations edit a2" in a2[0], todo)
         self.assertFalse(any("(a3)" in t for t in todo))
         calls = [json.loads(x) for x in self.olog.read_text().splitlines()]
-        self.assertEqual({tuple(c[:3]) for c in calls if c[0] != "automations"}, {("workspace", "cleanup", "preview")})
+        # reads only, and exactly these: doctor never edits an automation, a workspace or a worker
+        self.assertEqual({tuple(c[:3]) for c in calls if c[0] != "automations"},
+                         {("workspace", "cleanup", "preview"), ("orchestration", "worker-list", "--json")})
         self.assertEqual({tuple(c[:2]) for c in calls if c[0] == "automations"}, {("automations", "list")})
 
     def test_orca_not_answering_is_said_and_is_not_a_todo(self):

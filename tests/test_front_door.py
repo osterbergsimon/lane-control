@@ -386,7 +386,7 @@ class Onboard(unittest.TestCase):
     def test_the_help_screen_names_it(self):
         t = self.run_([self.cli, "help"]).stdout
         self.assertRegex(t, r"\n  lane-control onboard\b")
-        self.assertLessEqual(len(t.splitlines()), 62)
+        self.assertLessEqual(len(t.splitlines()), 63)
         self.assertEqual(self.run_([self.cli, "onboard", "--help"]).returncode, 0)
 
     def test_the_real_tree_has_its_onboarding_file(self):

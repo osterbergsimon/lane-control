@@ -1,0 +1,1 @@
+../../../../core/templates/away-innovation.md

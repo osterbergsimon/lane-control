@@ -14,20 +14,28 @@
 // Installed once per user ($XDG_CONFIG_HOME/opencode/plugins/) or once per project (<checkout>/.opencode/plugins/);
 // with both present OpenCode loads both, and the persona is still added once per request (a copy skips a request
 // that already carries the persona text).
-// The persona file is read on every call, so a refreshed persona is picked up at once. A missing or unreadable file
+// The persona files are read on every call, so an updated persona is picked up at once. A missing or unreadable file
 // adds nothing; the plugin never throws into OpenCode. OpenCode's TUI also loads plugins; it has no session hooks,
 // and the plugin does nothing there.
 import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 
+// LANE_PERSONA is one file or several joined by ":" (the shared persona in the installed tree, then the project's
+// settings.md and its own files): each is read in place, in that order; a missing or unreadable one is skipped.
 function persona() {
-  try {
-    const text = readFileSync(process.env.LANE_PERSONA, "utf8");
-    return text.trim() ? text : null;
-  } catch {
-    return null;
+  const parts = [];
+  const files = String(process.env.LANE_PERSONA || "").split(":").filter(Boolean);
+  for (const [i, f] of files.entries()) {
+    try {
+      const text = readFileSync(f, "utf8");
+      if (text.trim()) parts.push(text);
+    } catch {
+      // skipped, never breaking the session; the first file is the persona itself, so its loss is said
+      if (i === 0) parts.push(`[lane-control] Your persona ${f} cannot be read: stop and run lane-control doctor; what follows is not your whole persona.\n`);
+    }
   }
+  return parts.length ? parts.join("\n") : null;
 }
 
 let recorded = "";

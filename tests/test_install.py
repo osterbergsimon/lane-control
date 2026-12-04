@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from stubs.orca_rows import automation
+
 ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "core" / "scripts" / "lane-control"
 
@@ -366,6 +368,187 @@ class PolicyTests(Scratch):
         self.assertNotEqual(two, self.one)
 
 
+STUB = """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+name = Path(sys.argv[0]).name
+with open(os.environ["UPDATE_LOG"], "a") as f:
+    f.write(json.dumps([name, str(Path(sys.argv[0]).resolve().parent.parent.parent), sys.argv[1:]]) + "\\n")
+print(f"{name}: did {' '.join(sys.argv[1:])}")
+sys.exit(1 if any(a in os.environ.get("UPDATE_FAIL", "-") for a in sys.argv[1:]) else 0)
+"""
+
+
+class UpdateTests(Scratch):
+    """EASE-2: `lane-control update` installs, refreshes every project and the machine coordinator with the new tree's
+    own scripts, and tells the running coordinators to reread; --dry-run writes nothing. The tree's scripts are stubs
+    here that record how they were run (the real refresh has its own tests, and a scratch-HOME run proves the move)."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("project-setup", "machine-setup", "lane-spawn"):
+            f = self.src / "core" / "scripts" / name
+            f.write_text(STUB)
+            f.chmod(0o755)
+        git("add", "-A", cwd=self.src)
+        git("commit", "-qm", "scripts", cwd=self.src)
+        self.sha = git("rev-parse", "HEAD", cwd=self.src)
+        self.log = self.tmp / "update.log"
+        self.env["UPDATE_LOG"] = str(self.log)
+        self.a, self.b = self.tmp / "code" / "a", self.tmp / "code" / "b"
+        self.a.mkdir(parents=True)
+        self.b.mkdir()
+        for key, root in (("a-1", self.a), ("b-2", self.b), ("gone-3", self.tmp / "gone")):
+            d = self.home / ".config" / "lane-control" / "projects" / key
+            d.mkdir(parents=True)
+            (d / "settings.json").write_text(json.dumps({"root": str(root), "lane_control": self.one}))
+        self.mc = self.home / "machine-coordinator"
+        (self.mc / ".lane-control").mkdir(parents=True)
+        (self.mc / ".lane-control" / "settings.md").write_text("---\nagent: claude\nmodel: opus\n---\n")
+
+    def calls(self):
+        return [json.loads(l) for l in self.log.read_text().splitlines()] if self.log.exists() else []
+
+    def test_update_installs_refreshes_every_project_and_the_machine_and_tells_the_coordinators(self):
+        r = self.cli("update", "--from", str(self.src))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(os.readlink(self.root / "current"), self.sha)
+        current = str((self.root / "current").resolve())
+        calls = self.calls()
+        self.assertTrue(all(tree == current for _, tree, _ in calls), calls)  # the new tree's own scripts
+        self.assertEqual([c[0::2] for c in calls], [
+            ["project-setup", [str(self.a), "--refresh"]], ["project-setup", [str(self.b), "--refresh"]],
+            ["machine-setup", ["--refresh", "--folder", str(self.mc.resolve())]],
+            ["lane-spawn", ["coordinator", "reread", str(self.a)]], ["lane-spawn", ["coordinator", "reread", str(self.b)]],
+            ["lane-spawn", ["coordinator", "reread", "machine", "--folder", str(self.mc.resolve())]]])
+        out = r.stdout
+        self.assertIn(f"install: installed {self.sha}", out)
+        self.assertIn(f"project {self.a}:\n  project-setup: did {self.a} --refresh", out)
+        self.assertIn(f"project {self.tmp / 'gone'}:\n  skipped: not on this machine", out)
+        self.assertIn(f"update: did {self.sha[:12]}; 2 project(s) refreshed", out.splitlines()[-1])
+
+    def test_dry_run_installs_nothing_and_asks_each_script_for_its_plan(self):
+        r = self.cli("update", "--from", str(self.src), "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((self.root / "current").exists())
+        self.assertIn(f"install: would install {self.sha[:12]}", r.stdout)
+        self.assertIn(f"plan: made by the scripts in {self.src} as they are on disk (", r.stdout)  # review r1 n1
+        r1 = self.cli("update", "--from", str(self.src), "--dry-run", "--version", self.one)
+        self.assertIn(f"as they are on disk, not by {self.one}'s", r1.stdout)
+        calls = self.calls()[:3]
+        self.assertEqual([c[0] for c in calls], ["project-setup", "project-setup", "machine-setup"])  # no reread
+        self.assertTrue(all("--dry-run" in c[2] for c in calls), calls)
+        self.assertIn("would tell each running coordinator", r.stdout)
+        self.assertTrue(r.stdout.rstrip().endswith("nothing was written"), r.stdout)
+
+    def test_a_failed_refresh_is_named_exits_1_and_that_coordinator_is_not_told(self):
+        self.env["UPDATE_FAIL"] = str(self.b)
+        r = self.cli("update", "--from", str(self.src))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"failed: {self.b}", r.stdout.splitlines()[-1])
+        rereads = [c[2] for c in self.calls() if c[2][:2] == ["coordinator", "reread"]]
+        self.assertIn(["coordinator", "reread", str(self.a)], rereads)
+        self.assertNotIn(["coordinator", "reread", str(self.b)], rereads)
+
+    def test_no_machine_coordinator_is_named_with_the_one_command_that_adopts_one(self):
+        shutil.rmtree(self.mc)
+        r = self.cli("update", "--from", str(self.src))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("lane-control machine refresh --folder <its folder>", r.stdout)
+        self.assertNotIn("machine-setup", [c[0] for c in self.calls()])
+
+
+    def test_the_documented_first_move_works_from_an_install_that_has_no_update(self):
+        # review r1 M2: on a machine set up before, `lane-control` on PATH is the old tree's, which has no `update`; the
+        # doc's first move runs the checkout's own command, so it works there. The lines are the doc's, as written.
+        doc = (ROOT / "docs" / "getting-started.md").read_text()
+        block = doc.split("cd ~/code/lane-control && git pull\n", 1)[1].split("```", 1)[0]
+        lines = [l.split("#", 1)[0].strip() for l in block.splitlines() if l.strip()]
+        self.assertEqual(lines, ["scripts/lane-control update --dry-run", "scripts/lane-control update"])
+        for rel in ("core/scripts/lane-control", *(f"core/{f.name}" for f in (ROOT / "core").glob("*.py"))):
+            shutil.copyfile(ROOT / rel, self.src / rel)
+        (self.src / "core" / "scripts" / "lane-control").chmod(0o755)
+        (self.src / "scripts" / "lane-control").symlink_to("../core/scripts/lane-control")
+        git("add", "-A", cwd=self.src)
+        git("commit", "-qm", "the front door", cwd=self.src)
+        new = git("rev-parse", "HEAD", cwd=self.src)
+        self.assertEqual(self.cli("install", "--from", str(self.src), "--version", self.one).returncode, 0)
+        old = self.home / ".local" / "bin"  # the old tree's front door, first on PATH: it knows no `update`
+        old.mkdir(parents=True, exist_ok=True)
+        (old / "lane-control").write_text("#!/bin/sh\necho 'lane-control: no command `update`.' >&2\nexit 2\n")
+        (old / "lane-control").chmod(0o755)
+        env = {**self.env, "PATH": f"{old}:{self.env['PATH']}"}
+        for line in lines:
+            r = subprocess.run(line.split(), cwd=self.src, env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, line + "\n" + r.stdout + r.stderr)
+        self.assertEqual(os.readlink(self.root / "current"), new)
+        self.assertIn(["project-setup", [str(self.a), "--refresh"]], [c[0::2] for c in self.calls()])
+
+    def test_a_coordinator_that_could_not_be_told_is_named_and_update_exits_1(self):
+        # review r1 m1: a reread that sent nothing leaves that coordinator on its old persona: said in the last line
+        self.env["UPDATE_FAIL"] = "reread"
+        r = self.cli("update", "--from", str(self.src))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        last = r.stdout.splitlines()[-1]
+        self.assertIn(f"not told to reread: {self.a}, {self.b}, machine coordinator", last)
+        self.assertIn("lane-control coordinator reread <project>|machine", last)
+        self.assertIn("in an Orca terminal", last)
+
+    def test_a_machine_coordinator_in_a_folder_of_its_own_is_found_from_its_automations(self):
+        # review r1 m2: an older setup never noted the folder; its automations name it
+        shutil.rmtree(self.mc)
+        mc = self.tmp / "code" / "mc"
+        (mc / ".lane-control").mkdir(parents=True)
+        (mc / ".lane-control" / "machine-coordinator.md").write_text("---\nname: machine-coordinator\n---\nold\n")
+        rows = [automation("o1", "orca-update", self.tmp / "elsewhere"),  # as real Orca 1.4.286 lists them (r2 M1)
+                automation("s1", "lane sweep", self.tmp / "no-coordinator-here"),
+                automation("n1", "night-manager", mc)]
+        (self.tmp / "orca-stub").write_text(
+            f"#!/bin/sh\necho '{json.dumps({'ok': True, 'result': {'automations': rows}})}'\n")
+        r = self.cli("update", "--from", str(self.src))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(["machine-setup", ["--refresh", "--folder", str(mc.resolve())]], [c[0::2] for c in self.calls()])
+        self.assertIn(f"machine coordinator {mc.resolve()} (found from its automations):", r.stdout)
+
+    def test_a_machine_coordinator_not_found_is_named_in_the_last_line(self):
+        # review r2 M1: a skipped machine coordinator is said where the owner looks, not only in its own block
+        shutil.rmtree(self.mc)
+        r = self.cli("update", "--from", str(self.src))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        last = r.stdout.splitlines()[-1]
+        self.assertIn(f"machine coordinator not found (not in {self.mc}", last)
+        self.assertIn("lane-control machine refresh --folder <its folder>", last)
+
+    def test_a_box_names_each_project_not_refreshed_at_the_new_sha(self):
+        # review r2 m2: the box's tree is at the new sha after one project's refresh; the other project there is not
+        b = self.home / ".config" / "lane-control" / "boxes"
+        b.mkdir(parents=True)
+        (b / "box.json").write_text(json.dumps({"host": "box", "lane_control": self.sha, "repos": ["~/a", "~/b"],
+                                                "refreshed": {"~/a": self.sha, "~/b": "0" * 40}}))
+        r = self.cli("update", "--from", str(self.src))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"box box: ~/a at {self.sha[:12]} already", r.stdout)
+        self.assertIn("box box: not moved by update (~/b has 000000000000): lane-control project refresh ~/b box",
+                      r.stdout)
+        self.assertNotIn("refresh ~/a box", r.stdout)
+        self.assertIn("boxes not moved: box", r.stdout.splitlines()[-1])
+
+    def test_a_box_is_named_as_not_moved_with_the_command_for_each_of_its_projects(self):
+        # review r1 m7: update moves this machine only; each box behind is said plainly, with what to run
+        b = self.home / ".config" / "lane-control" / "boxes"
+        b.mkdir(parents=True)
+        (b / "box.json").write_text(json.dumps({"host": "user@box", "lane_control": "0" * 40,
+                                                "repos": ["~/code/app"]}))
+        (b / "two.json").write_text(json.dumps({"host": "two", "lane_control": "1" * 40}))
+        r = self.cli("update", "--from", str(self.src))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("box user@box: not moved by update (~/code/app has 000000000000): lane-control project refresh "
+                      "~/code/app user@box", r.stdout)
+        self.assertIn("box two: not moved by update (it has 111111111111): lane-control project refresh "
+                      "<repo on the host> two", r.stdout)
+        self.assertIn("boxes not moved: user@box, two", r.stdout.splitlines()[-1])
+
+
 class DoctorPruneTests(Scratch):
     def store(self, name, **st):
         d = self.home / ".config" / "lane-control" / "projects" / name
@@ -380,7 +563,7 @@ class DoctorPruneTests(Scratch):
         r = self.cli("doctor", "--no-ssh")
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("todo: /p/b: lane-control", r.stdout)
-        self.assertIn("run project-setup /p/b --refresh", r.stdout)
+        self.assertIn("run lane-control update (or project-setup /p/b --refresh)", r.stdout)
         self.assertNotIn("todo: /p/a", r.stdout)
         self.assertIn("lane-heavy link", r.stdout)
         import json
@@ -398,6 +581,58 @@ class DoctorPruneTests(Scratch):
         r = self.cli("doctor", "--no-ssh")
         self.assertIn("its persona hook is /old/checkout/core/harnesses/persona-hook.sh", r.stdout)
         self.assertIn("not the installed tree", r.stdout)
+
+    def test_doctor_wants_each_skill_as_a_link_into_current(self):
+        # EASE-2: a skill is read in place; a copy (an older setup's) or a link elsewhere is named with the fix
+        self.cli("install", "--from", str(self.src))
+        skills = self.home / ".agents" / "skills"
+        skills.mkdir(parents=True)
+        lanes = self.root / "current" / "orchestrators" / "native-orca" / "skills" / "native-orca-lanes"
+        lanes.mkdir(parents=True)
+        (lanes / "SKILL.md").write_text("x\n")
+        (skills / "native-orca-lanes").symlink_to(lanes)
+        (skills / "away-improve").mkdir()
+        (skills / "component-gallery").symlink_to("/old/checkout/core/skills/component-gallery")
+        import json
+        d = json.loads(self.cli("doctor", "--json", "--no-ssh").stdout)
+        self.assertEqual(d["skills"], {"native-orca-lanes": "ok", "away-improve": "copy",
+                                       "component-gallery": "link elsewhere"})
+        r = self.cli("doctor", "--no-ssh")
+        self.assertIn("skill away-improve is a copy, not a link into the installed tree: run lane-control update",
+                      r.stdout)
+        self.assertIn("skill component-gallery links to /old/checkout/core/skills/component-gallery", r.stdout)
+
+    def test_doctor_names_a_skill_link_whose_target_is_gone(self):
+        # review r1 m3: a link into current that points at nothing is not "ok"
+        self.cli("install", "--from", str(self.src))
+        skills = self.home / ".agents" / "skills"
+        skills.mkdir(parents=True)
+        (skills / "native-orca-lanes").symlink_to(self.root / "current" / "orchestrators" / "native-orca" / "skills" /
+                                                  "native-orca-lanes")  # this scratch tree has no such folder
+        d = json.loads(self.cli("doctor", "--json", "--no-ssh").stdout)
+        self.assertEqual(d["skills"]["native-orca-lanes"], "dangling")
+        self.assertIn("skill native-orca-lanes links into the installed tree, where it is missing",
+                      self.cli("doctor", "--no-ssh").stdout)
+
+    def test_doctor_names_idle_workers_whose_report_is_in(self):
+        # lc-sqpx (review r1 n3): a worker that reported and still runs holds memory: release it
+        self.cli("install", "--from", str(self.src))
+        workers = [{"dispatchId": "d-idle", "state": "succeeded", "liveness": "live", "terminalState": "open"},
+                   {"dispatchId": "d-gone", "state": "succeeded", "liveness": "live", "terminalState": "released"},
+                   {"dispatchId": "d-busy", "state": "running", "liveness": "live"},
+                   {"dispatchId": "d-box", "state": "failed", "liveness": "live", "host": "box"}]
+        (self.tmp / "orca-stub").write_text(
+            "#!/bin/sh\ncase \"$1 $2\" in\n"
+            f"  'orchestration worker-list') echo '{json.dumps({'ok': True, 'result': {'workers': workers}})}';;\n"
+            "  *) echo '{\"ok\": true, \"result\": {\"automations\": []}}';;\nesac\n")
+        r = self.cli("doctor", "--no-ssh")
+        todo = [l for l in r.stdout.splitlines() if "reported and still run" in l]
+        self.assertEqual(len(todo), 1, r.stdout)
+        self.assertIn("d-idle", todo[0])
+        self.assertIn("orca-ide orchestration worker-release --dispatch <id>", todo[0])
+        for other in ("d-gone", "d-busy", "d-box"):
+            self.assertNotIn(other, todo[0])
+        self.assertEqual(json.loads(self.cli("doctor", "--json", "--no-ssh").stdout)["idle_workers"], ["d-idle"])
 
     def test_doctor_on_a_desktop_that_only_drives_boxes_names_no_skills(self):
         self.cli("install", "--from", str(self.src))  # m8: no project and no lane skill here

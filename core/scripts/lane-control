@@ -14,6 +14,15 @@
         <sha>" or "exists <sha>". Old trees are kept:
         running lanes may use them. No network: the commit must be in the checkout (git fetch there first).
         The checkout is --from, else the one this script is in, else the one the last install came from.
+  lane-control update [--version <sha|tag|branch>] [--from <checkout>] [--dry-run]
+        the one command after a change to lane-control: install (as above), then, with the new tree's own scripts,
+        refresh every project in the settings stores on this machine (project refresh: its settings.md, skill links
+        and hooks; the personas are read in place from `current`, so every project moves at once) and the machine
+        coordinator (machine refresh, in the folder machine setup noted, else the one its automations run in), then
+        tell each running coordinator by Orca message to reread its persona files (coordinator reread; run it in an
+        Orca terminal; never typed into a terminal). It prints what it did, one block per project, and a line per box
+        it did not move with what to run there. Exit 1 when a refresh failed or a coordinator was not told (the last
+        line names them). --dry-run installs and writes nothing: it says per project what would change.
   lane-control status
         the current sha, the checkout's sha, and whether they differ.
   lane-control onboard [--json]
@@ -32,17 +41,17 @@
         ssh must not multiplex (ControlPath=none); this user must run at most one Orca server, and nothing of an older
         slot (the pin is named); on a box with orcad.service, the user manager's SHELL must be the login shell; and
         no Orca automation may name a lane-control path that is not the installed `current` (a flat copy, one sha's
-        tree, a checkout, a gone path). When Orca's workspace cleanup rules are off, one line says where to turn them
-        on. It reads only: Orca's automations through `automations list` and its cleanup preview, never Orca's
-        settings or a unit.
+        tree, a checkout, a gone path); a worker whose report is in and whose agent still runs is named, to be
+        released. When Orca's workspace cleanup rules are off, one line says where to turn them on. It reads only:
+        Orca's automations, its worker list and its cleanup preview, never Orca's settings or a unit.
   lane-control prune [--apply]
         the trees that are not current, that no running process uses (cwd, open file or command line) and that no
         hook, persona, unit, plugin or ~/.agents/bin link names: listed, and removed only with --apply (under the
         install lock). With no valid `current` it removes nothing. A flat copy from before the versioned install is
         named in a note, never removed.
 
-After an install, run `lane-control project refresh <project>` for each project: its personas and skills are rendered
-from the tree, and the project records the sha it was set up with."""
+After a change to lane-control, run `lane-control update`: it installs and refreshes every project and the machine
+coordinator in one go."""
 import argparse
 import importlib.util
 import json
@@ -108,8 +117,149 @@ def cmd_install(a) -> int:
     print(f"{path}: {state}")
     if line:
         print(line)
-    print("next: project-setup --refresh <project> for each project set up on this machine")
+    print("next: lane-control update (it also installs) refreshes every project and tells running coordinators")
     return 0
+
+
+def indented(text: str) -> None:
+    for line in text.splitlines():
+        print(f"  {line}")
+
+
+def tree_script(tree: Path, name: str) -> list:
+    return [sys.executable, str(tree / "core" / "scripts" / name)]
+
+
+def child(cmd: list):
+    """A script of the new tree, its output indented under the block it belongs to; no terminal (nothing asks)."""
+    import subprocess
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=900,
+                           env={**os.environ, F.ENV: "1"})
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"  failed: {e}")
+        return 1
+    indented(r.stdout)
+    indented(r.stderr)
+    return r.returncode
+
+
+def cmd_update(a) -> int:
+    """install, refresh every project and the machine coordinator with the new tree's own scripts, tell the running
+    coordinators to reread (or, with --dry-run, say per project what would change and write nothing)."""
+    src = checkout(a.from_)
+    if src is None:
+        print("lane-control: no checkout to install from: give --from <checkout of lane-control>", file=sys.stderr)
+        return 2
+    version = a.version or "HEAD"
+    before = I.installed()
+    if a.dry_run:
+        sha = I.resolve(src, version)
+        if sha is None:
+            print(f"lane-control: {version} is not a commit in {src}", file=sys.stderr)
+            return 1
+        print(f"install: would {'keep' if sha == before else 'install'} {I.short(sha)}"
+              + (f" (current {I.short(before)})" if before and sha != before else ""))
+        tree, verb = src, "would"  # the plan is made by the checkout's scripts, naming the stable path
+        print(f"plan: made by the scripts in {src} as they are on disk"
+              + (f", not by {version}'s" if a.version and sha != I.resolve(src, "HEAD") else "")
+              + " (only an install runs another version's)")
+    else:
+        try:
+            state, sha, before = I.install(src, version)
+        except I.InstallError as e:
+            print(f"lane-control: {e}", file=sys.stderr)
+            return 1
+        print(f"install: {state} {sha}" + (f" (was {I.short(before)})" if before and before != sha else ""))
+        links = I.link_tools(I.data_root() / "current")
+        changed = [n for n, s in links.items() if s != "exists"]
+        print(f"links: {'updated ' + ', '.join(changed) if changed else 'exist'} in {I.bin_dir()}")
+        tree, verb = I.data_root() / "current", "did"
+    dry = ["--dry-run"] if a.dry_run else []
+    failed, refreshed = [], []
+    for root, _ in I.projects():
+        print(f"project {root}:")
+        if not Path(root).is_dir():
+            print("  skipped: not on this machine")
+            continue
+        if child([*tree_script(tree, "project-setup"), root, "--refresh", *dry]) == 0:
+            refreshed.append(root)
+        else:
+            failed.append(root)
+    mc, found = machine_folder()
+    machine = has_machine_coordinator(mc)
+    print(f"machine coordinator {mc}" + (" (found from its automations)" if found else "") + ":")
+    if not machine:
+        print("  skipped: no machine coordinator there (once: lane-control machine refresh --folder <its folder>; "
+              "update finds it after that)")
+    elif child([*tree_script(tree, "machine-setup"), "--refresh", "--folder", str(mc), *dry]) != 0:
+        failed.append("machine coordinator")
+    print("coordinators:")
+    untold = []
+    if a.dry_run:
+        print("  would tell each running coordinator by Orca message to reread its persona files "
+              "(lane-control coordinator reread)")
+    else:
+        for root in refreshed:
+            if child([*tree_script(tree, "lane-spawn"), "coordinator", "reread", root]) != 0:
+                untold.append(root)
+        if machine and "machine coordinator" not in failed:
+            if child([*tree_script(tree, "lane-spawn"), "coordinator", "reread", "machine", "--folder", str(mc)]) != 0:
+                untold.append("machine coordinator")
+    behind = []
+    for host, box_sha, repos in I.boxes(with_repos=True):  # each project there at the sha its last refresh sent
+        late = [(repo, at) for repo, at in repos or [("<repo on the host>", box_sha)] if at != sha]
+        for repo in [r for r, at in repos if at == sha]:
+            print(f"box {host}: {repo} at {I.short(sha)} already")
+        if not late:
+            if not repos:
+                print(f"box {host}: at {I.short(sha)} already")
+            continue
+        behind.append(host)
+        for repo, at in late:
+            has = (f"{repo} has" if repos else "it has") + f" {I.short(at) if at else 'no recorded sha'}"
+            print(f"box {host}: not moved by update ({has}): lane-control project refresh {repo} {host}, then in an "
+                  f"Orca terminal on {host}: lane-control coordinator reread <project>")
+    print(f"update: {verb} {I.short(sha)}; {len(refreshed)} project(s) "
+          + ("refreshed" if not a.dry_run else "checked")
+          + (f"; failed: {', '.join(failed)}" if failed else "")
+          + (f"; not told to reread: {', '.join(untold)} (each still reads its old persona: run lane-control "
+             "coordinator reread <project>|machine in an Orca terminal)" if untold else "")
+          + (f"; boxes not moved: {', '.join(behind)} (the box lines above say what to run)" if behind else "")
+          + ("" if machine else f"; machine coordinator not found (not in {mc}, nor in a folder lane-control's "
+             "automations run in: once, lane-control machine refresh --folder <its folder>)")
+          + ("; nothing was written" if a.dry_run else ""))
+    return 1 if failed or untold else 0
+
+
+def has_machine_coordinator(folder: Path) -> bool:
+    own = folder / ".lane-control"
+    return (own / "settings.md").is_file() or (own / "machine-coordinator.md").is_file()
+
+
+def machine_folder() -> tuple:
+    """(the machine coordinator's folder, found from Orca's automations): the noted or configured one; when that has
+    no machine coordinator, the folder lane-control's automations (night manager, lane sweep, machine check) run in,
+    if one of them has one (an older setup never noted a folder of the owner's own). Orca is only read."""
+    mconf = _load("lc_machineconf", "core/machineconf.py")
+    mc = mconf.coordinator_folder()
+    if has_machine_coordinator(mc):
+        return mc, False
+    import subprocess
+    try:
+        r = subprocess.run([mconf.orca_cli(), "automations", "list", "--json"], capture_output=True, text=True,
+                           timeout=60, stdin=subprocess.DEVNULL)
+        rows = json.loads(r.stdout)["result"]["automations"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return mc, False
+    for x in rows if isinstance(rows, list) else []:
+        if not isinstance(x, dict):
+            continue
+        name = " ".join(re.sub(r"[-_\s]+", " ", str(x.get("name") or "")).lower().split())
+        where = mconf.automation_folder(x)
+        if name in OURS and where and has_machine_coordinator(Path(where)):
+            return Path(where).resolve(), True
+    return mc, False
 
 
 def cmd_status(a) -> int:
@@ -122,7 +272,7 @@ def cmd_status(a) -> int:
         print("state: not installed: run lane-control install")
         return 1
     if head and head != cur:
-        print("state: differ: run lane-control install, then project-setup --refresh <project>")
+        print("state: differ: run lane-control update")
         return 1
     print("state: same" if head else "state: no checkout to compare")
     return 0
@@ -156,9 +306,9 @@ def cmd_onboard(a) -> int:
     return 0
 
 
-SKILLS = {"native-orca-lanes": "orchestrators/native-orca/skills/native-orca-lanes/SKILL.md",
-          "component-gallery": "core/skills/component-gallery/SKILL.md",
-          "away-improve": "orchestrators/native-orca/skills/away-improve/SKILL.md"}
+SKILLS = {"native-orca-lanes": "orchestrators/native-orca/skills/native-orca-lanes",  # each a link into current
+          "component-gallery": "core/skills/component-gallery",
+          "away-improve": "orchestrators/native-orca/skills/away-improve"}
 
 
 def project_todos(root: str, sha, cur) -> list:
@@ -169,7 +319,7 @@ def project_todos(root: str, sha, cur) -> list:
     out = []
     if cur and sha != cur:
         out.append(f"{root}: lane-control {I.short(cur)} installed, project set up with {I.short(sha)}: "
-                   f"run project-setup {root} --refresh")
+                   f"run lane-control update (or project-setup {root} --refresh)")
     hook = r / ".claude" / "settings.local.json"
     try:
         text = hook.read_text() if hook.is_file() else ""
@@ -311,20 +461,21 @@ def doctor(a) -> dict:
         out["links"][n] = state
         if cur and state != "link":
             out["todo"].append(f"{f}: {state}, not a link into {stable}: run lane-control install")
-    lane_skills = any((I.home() / ".agents" / "skills" / n).exists() for n in SKILLS)
+    lane_skills = any((I.home() / ".agents" / "skills" / n).exists() or (I.home() / ".agents" / "skills" / n).is_symlink()
+                      for n in SKILLS)
     for n, rel in SKILLS.items():
         if not (out["projects"] or lane_skills):  # a desktop that only drives boxes has no skills of its own (m8)
             break
-        f = I.home() / ".agents" / "skills" / n / "SKILL.md"
-        try:
-            same = f.read_text() == (stable / rel).read_text()
-        except OSError:
-            same = None if f.is_file() else False
-        out["skills"][n] = "ok" if same else "missing" if not f.is_file() else "differs" if same is False else "unknown"
+        f = I.home() / ".agents" / "skills" / n
+        link = os.readlink(f) if f.is_symlink() else None
+        ours = link in [str(s / rel) for s in names]
+        out["skills"][n] = (("ok" if (f / "SKILL.md").is_file() else "dangling") if ours else
+                            "link elsewhere" if link else "copy" if f.exists() else "missing")
         if cur and out["skills"][n] != "ok":
-            why = {"missing": "is missing", "differs": "differs from the installed tree"}.get(out["skills"][n],
-                                                                                            "cannot be read")
-            out["todo"].append(f"skill {n} {why}: run project-setup <project> --refresh")
+            why = {"missing": "is missing", "copy": "is a copy, not a link into the installed tree",
+                   "dangling": "links into the installed tree, where it is missing (no SKILL.md there)"}.get(
+                out["skills"][n], f"links to {link}, not into {stable}")
+            out["todo"].append(f"skill {n} {why}: run lane-control update")
     for host, sent in I.boxes():
         there = None if a.no_ssh else I.box_doctor(host)
         b = {"host": host, "sent": sent, "current": there and there.get("current"),
@@ -342,8 +493,27 @@ def doctor(a) -> dict:
     tunnels(out)
     runtime(out)
     automations(out)
+    idle_workers(out)
     cleanup_rules(out)
     return out
+
+
+def idle_workers(out: dict) -> None:
+    """Workers on this machine whose report is in (a finished state) and whose agent still runs, its terminal not
+    released: each holds memory for nothing (lc-sqpx). Read only; None when Orca's worker list cannot be read."""
+    W = _load("lc_orcaworkers", "core/orcaworkers.py")
+    try:
+        rows = W.rows(_load("lc_machineconf", "core/machineconf.py").orca_cli())
+    except RuntimeError:
+        out["idle_workers"] = None
+        return
+    idle = [str(w.get("dispatchId")) for w in rows if w.get("host") in (None, "", "local")
+            and str(w.get("state") or "").lower() in W.DONE_STATES - {"released"}
+            and w.get("liveness") == "live" and w.get("terminalState") != "released"]
+    out["idle_workers"] = idle
+    if idle:
+        out["todo"].append(f"{len(idle)} worker(s) reported and still run, holding memory: {', '.join(idle)}; their "
+                           "coordinator releases each (orca-ide orchestration worker-release --dispatch <id>)")
 
 
 def cmd_doctor(a) -> int:
@@ -412,16 +582,16 @@ def cmd_prune(a) -> int:
     return 0
 
 
-INSTALL_HELP = (("install [--version <sha>] [--from <checkout>]", "lay a commit's tree as current"),
+INSTALL_HELP = (("install|update [--version <sha>] [--dry-run]", "as current; update: refresh all too"),
                 ("status", "the current sha and the checkout's"),
                 ("doctor [--json] [--no-ssh]", "what to fix here and on each box"),
                 ("prune [--apply]", "remove unused trees (a dry run)"))
-INSTALL_CMDS = ("install", "status", "doctor", "prune", "onboard")
+INSTALL_CMDS = ("install", "update", "status", "doctor", "prune", "onboard")
 
 
 def help_screen() -> str:
     """Everything on one screen, grouped, within 100 columns."""
-    out = ["lane-control: one front door for lane-control on this machine", "",
+    out = ["lane-control: one front door for lane-control on this machine",
            f"  {'lane-control onboard':<{F.WIDTH}} one prompt that sets a project up"]
     for g, what in F.GROUPS.items():
         out.append(what[0].upper() + what[1:])
@@ -496,6 +666,10 @@ def main(argv=None) -> int:
     p = sub.add_parser("install", help="lay a commit's tree and switch current to it")
     p.add_argument("--version", help="a sha, tag or branch in the checkout (default HEAD)")
     p.add_argument("--from", dest="from_", metavar="CHECKOUT")
+    p = sub.add_parser("update", help="install, refresh every project and the machine coordinator, tell coordinators")
+    p.add_argument("--version", help="a sha, tag or branch in the checkout (default HEAD)")
+    p.add_argument("--from", dest="from_", metavar="CHECKOUT")
+    p.add_argument("--dry-run", action="store_true", help="install and write nothing; say per project what would change")
     p = sub.add_parser("status", help="the current sha against the checkout's")
     p.add_argument("--from", dest="from_", metavar="CHECKOUT")
     p = sub.add_parser("doctor", help="installed sha against each project, the links, skills and boxes")
@@ -506,8 +680,8 @@ def main(argv=None) -> int:
     p = sub.add_parser("onboard", help="the one prompt that onboards a project, and its file")
     p.add_argument("--json", action="store_true", help="{\"prompt\": ..., \"path\": ...}")
     a = ap.parse_args(argv)
-    return {"install": cmd_install, "status": cmd_status, "doctor": cmd_doctor, "prune": cmd_prune,
-            "onboard": cmd_onboard}[a.cmd](a)
+    return {"install": cmd_install, "update": cmd_update, "status": cmd_status, "doctor": cmd_doctor,
+            "prune": cmd_prune, "onboard": cmd_onboard}[a.cmd](a)
 
 
 if __name__ == "__main__":

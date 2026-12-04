@@ -250,6 +250,23 @@ def old_copies() -> bool:
 MOVES = "this machine moves to the install: personas, hooks and ~/.agents/bin now point at {current}, not at {here}"
 
 
+def stable(here: Path) -> Path:
+    """The path to name for this tree, without installing anything: .../current when it is the installed current tree
+    (what use() names too), else the folder itself. Persona files and hooks are read through it, so an update moves
+    them for every session at once."""
+    here = Path(here).resolve()
+    cur = data_root() / "current"
+    if tree_sha(here) and cur.resolve() == here:
+        return cur
+    return here
+
+
+def named(here: Path) -> Path:
+    """The path a session is told to read lane-control from: .../current whenever something is installed (what every
+    session reads, even when the command runs from a checkout), else stable(here)."""
+    return data_root() / "current" if installed() else stable(here)
+
+
 class Use:
     """The tree a run of project-setup or machine-setup uses: `tree` (real folder), `stable` (the path personas, hooks
     and links name), `sha` (None when lane-control runs from a plain copy that is neither a checkout nor an install),
@@ -304,6 +321,28 @@ def use(here: Path, root: Path = None, ask=None) -> Use:
     elif before and before != sha:
         notes.append(f"current was {short(before)}, now {short(sha)}")
     return Use(root / sha, root / "current", sha, state, notes, dirty=bool(dirty_note))
+
+
+def plan_use(here: Path, root: Path = None) -> tuple:
+    """(state, detail) of what use(here) would do, read only: the line a dry run prints for it."""
+    here, root = Path(here).resolve(), root or data_root()
+    if tree_sha(here):
+        return "exists", f"{tree_sha(here)} (this installed tree)"
+    if not is_checkout(here):
+        return "none", f"({here} is neither a git checkout nor an install: used as it is)"
+    head, cur = resolve(here), installed(root)
+    if not head:
+        return "would fail", f"({here} has no commit to install)"
+    if head == cur:
+        return "exists", f"{head} at {root / 'current'}"
+    why = switch_refusal(here, head, cur)
+    if why and os.environ.get("LANE_CONTROL_SWITCH") != "1":
+        if not cur:
+            return "would fail", f"({why}, and no lane-control is installed yet)"
+        return "would be kept", (f"{short(cur)}, asked first in a terminal: {why}; a yes installs {short(head)} and "
+                                 "moves current for every project")
+    return "would be installed", (f"({short(head)} from {here}: current moves from {short(cur) if cur else 'none'} "
+                                  f"to {short(head)} for every project, as lane-control update does)")
 
 
 # --- a box ------------------------------------------------------------------------------------------------------------
@@ -382,14 +421,17 @@ def projects(with_dirty: bool = False) -> list:
     return out
 
 
-def boxes() -> list:
-    """(host, sha last sent) for each box project-setup sent a tree to."""
+def boxes(with_repos: bool = False) -> list:
+    """(host, sha last sent[, (repo, sha its last refresh sent) for each repo on it project-setup was run for]) for each
+    box project-setup sent a tree to. A record from before the per-repo sha gives each repo the box's sha."""
     import json
     out = []
     for f in sorted((config_home() / "lane-control" / "boxes").glob("*.json")):
         try:
             b = json.loads(f.read_text())
-            out.append((b["host"], b.get("lane_control")))
+            at = b.get("refreshed") if isinstance(b.get("refreshed"), dict) else {}
+            repos = [(r, at.get(r, b.get("lane_control"))) for r in b.get("repos") or [] if isinstance(r, str)]
+            out.append((b["host"], b.get("lane_control"), repos)[:3 if with_repos else 2])
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return out

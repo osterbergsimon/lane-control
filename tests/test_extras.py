@@ -973,7 +973,7 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("You write database migrations.",
                       (self.repo / ".lane-control" / "personas" / "migrations.md").read_text())
-        coord = (self.repo / ".lane-control" / "coordinator.md").read_text()
+        coord = (self.repo / ".lane-control" / "settings.md").read_text()  # EASE-2: the project's values
         self.assertIn("# Extras for this project", coord)
         self.assertIn("lane prepare", coord)
         store = X.store_for(self.repo)
@@ -1042,11 +1042,11 @@ class RefreshTests(unittest.TestCase):
     def test_no_extras_changes_nothing_for_an_existing_project(self):
         exclude = self.repo / ".git" / "info" / "exclude"
         before = exclude.read_text()
-        coord = (self.repo / ".lane-control" / "coordinator.md").read_text()
+        coord = (self.repo / ".lane-control" / "settings.md").read_text()
         r = self.e.run(str(self.repo), "--refresh", adapt=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertNotIn("extras:", r.stdout)
-        self.assertEqual((self.repo / ".lane-control" / "coordinator.md").read_text(), coord)
+        self.assertEqual((self.repo / ".lane-control" / "settings.md").read_text(), coord)
         self.assertEqual(exclude.read_text(), before)
         self.assertFalse((self.e.home / ".local" / "state" / "lane-control" / "extras").exists())
 
