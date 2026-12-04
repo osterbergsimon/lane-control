@@ -849,14 +849,15 @@ def custom_command(agent: str) -> str:
     return f"{launcher()} {ORCA_AGENTS[agent][1]}"
 
 
-def orca_overrides() -> "dict | None":
+def orca_overrides(user_data: "str | None" = None) -> "dict | None":
     """Orca's agentCmdOverrides (Settings -> Agents -> <agent> -> custom command), read only: each profile's database
-    and its -wal are copied to a temp dir and the copy is read. None when it cannot be read; DIFFER for an agent
-    whose profiles disagree."""
+    and its -wal are copied to a temp dir and the copy is read. user_data: that Orca's user data folder (the relay
+    passes a terminal's own; default this environment's). None when it cannot be read; DIFFER for an agent whose
+    profiles disagree."""
     import shutil
     import sqlite3
-    ud = Path(os.environ.get("ORCA_USER_DATA_PATH") or Path(os.environ.get("XDG_CONFIG_HOME") or home() / ".config")
-              / "orca")
+    ud = Path(user_data or os.environ.get("ORCA_USER_DATA_PATH") or
+              Path(os.environ.get("XDG_CONFIG_HOME") or home() / ".config") / "orca")
     per = []
     for db in sorted((ud / "profiles").glob("*/profile-state.db")):
         found = {}
@@ -889,9 +890,9 @@ def orca_overrides() -> "dict | None":
     return out
 
 
-def orca_steps() -> list:
+def orca_steps(user_data: "str | None" = None) -> list:
     """Per agent: (agent, label, want, state): state set | not set | set to something else | cannot tell."""
-    ov = orca_overrides()
+    ov = orca_overrides(user_data)
     out = []
     for agent, (label, _) in ORCA_AGENTS.items():
         want = custom_command(agent)
@@ -904,6 +905,10 @@ def orca_steps() -> list:
 
 
 # ---- the gh token inside (D8): the owner's one step, said by `sandbox check` ----
+
+# gh takes a token from these before any config dir; none of them reaches the sandbox (agent_env), so the check runs
+# without them (r1 m4: the owner's GH_TOKEN made it say `logged in` with an empty dedicated dir).
+GH_ENV_DROP = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST")
 
 def gh_step(policy: "dict | None" = None, run=None) -> "tuple[str, str]":
     """(state, todo) for gh and git push inside: `logged in` when the policy's dedicated gh dir (D8) holds a login gh
@@ -931,7 +936,8 @@ def gh_step(policy: "dict | None" = None, run=None) -> "tuple[str, str]":
     run = run or subprocess.run
     try:
         r = run([exe, "auth", "status", "--hostname", "github.com"], capture_output=True, text=True, timeout=30,
-                stdin=subprocess.DEVNULL, env={**os.environ, "GH_CONFIG_DIR": d, "GH_NO_UPDATE_NOTIFIER": "1"},
+                stdin=subprocess.DEVNULL, env={**{k: v for k, v in os.environ.items() if k not in GH_ENV_DROP},
+                                               "GH_CONFIG_DIR": d, "GH_NO_UPDATE_NOTIFIER": "1"},
                 cwd=d)
     except (OSError, subprocess.TimeoutExpired):
         return "cannot tell (gh auth status did not answer)", ""

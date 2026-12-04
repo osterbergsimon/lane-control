@@ -9,7 +9,11 @@ CLI; it prints what Orca answered and exits with its status. The verbs and their
 worker-list, worker-read, worker-show, run-current) only where the relay finds this terminal is a coordinator's (from
 the settings store, never from anything said here). --from is ignored (the relay fixes it to this terminal). A body or
 spec file is read here, inside, so only what the sandbox can read can be sent. Every other command and flag is refused
-here; the relay checks it all again."""
+here; the relay checks it all again.
+
+A send the relay has not answered in time stays queued (it is sent when the relay runs). Any other verb is withdrawn
+then: its message file removed, so it never runs later with nobody reading its answer; when the relay has already
+taken it, this waits for its answer instead (r1 M4)."""
 import json
 import os
 import sys
@@ -92,7 +96,37 @@ def main(argv: list) -> int:
     os.rename(tmp, final)
     res = os.path.join(box, f"{mid}.result.json")
     wait = max(WAIT, LONG.get(verb, 0.0))
-    end = time.time() + wait
+    r = wait_result(res, wait)
+    if r is None and verb != "send":
+        # r1 M4: a verb the shim gives up on is withdrawn, never run later with nobody reading its answer (a check
+        # marks the mail it returns as handled); when the relay has already taken it, its answer is owed: wait for it
+        try:
+            os.unlink(final)
+        except FileNotFoundError:
+            r = wait_result(res, LONG.get(verb, 120.0) + 30)
+            if r is None:
+                out("the relay took it and has not answered: it may have run. Look before you run it again "
+                    "(`orca orchestration worker-list`; after a check, `orca orchestration check --all` shows mail "
+                    "already marked handled).")
+                return 3
+        else:
+            out(f"not run: the relay did not take it in {int(wait)}s (is it running? the owner runs "
+                "`lane-control sandbox relay`). It is withdrawn: run it again when the relay runs.")
+            return 3
+    if r is None:
+        out(f"queued, not answered yet: the relay has not answered in {int(wait)}s (is it running? the owner runs "
+            "`lane-control sandbox relay`). It sends it when it runs: do not send it again.")
+        return 3
+    if r.get("stdout"):
+        sys.stdout.write(r["stdout"])
+    if r.get("stderr"):
+        sys.stderr.write(r["stderr"])
+    return int(r.get("rc", 1))
+
+
+def wait_result(res: str, seconds: float) -> "dict | None":
+    """The relay's answer, read and removed, or None after seconds."""
+    end = time.time() + seconds
     while time.time() < end:
         if os.path.exists(res):
             try:
@@ -105,16 +139,9 @@ def main(argv: list) -> int:
                 os.unlink(res)
             except OSError:
                 pass
-            if r.get("stdout"):
-                sys.stdout.write(r["stdout"])
-            if r.get("stderr"):
-                sys.stderr.write(r["stderr"])
-            return int(r.get("rc", 1))
+            return r if isinstance(r, dict) else {"rc": 1, "stderr": "the relay's answer was not readable\n"}
         time.sleep(0.25)
-    out(f"queued, not answered yet: the relay has not answered in {int(wait)}s (is it running? the owner runs "
-        "`lane-control sandbox relay`). It runs the command when it runs: do not send it again.")
-    return 3
-
+    return None
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

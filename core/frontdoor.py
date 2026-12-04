@@ -80,7 +80,7 @@ ROUTES = {
     ("sandbox", "show"): ("sandbox-policy", ["show"], "[--project p] [--json]", "the srt policy in force"),
     ("sandbox", "mask"): ("sandbox-policy", ["mask"], "on|off", "logins as srt's sentinels"),
     ("sandbox", "walk"): ("sandbox-policy", ["walk"], "<seconds>|default [--project p]", "a start's look for repos"),
-    ("sandbox", "relay"): ("lane-relay", [], "[stop|status]", "the send-only relay: run or stop it"),
+    ("sandbox", "relay"): ("lane-relay", [], "[stop|status]", "relays sandboxed agents' Orca verbs"),
     ("lessons", "search"): ("lane-lessons", ["search"], "<words...>", "notes in the lessons store"),
     ("lessons", "read"): ("lane-lessons", ["read"], "<path>", "one note a search found"),
     ("lessons", "add"): ("lane-lessons", ["add"], "--topic F --title T ...", "a coordinator: one new note"),
