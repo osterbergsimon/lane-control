@@ -25,6 +25,8 @@ TIMEOUT = 20
 SYSTEMD_RUN = """#!/usr/bin/env sh
 echo "$*" >> "$STUB_DIR/systemd-run.log"
 limit=1073741824
+cpu=100000
+[ -e "$STUB_DIR/no-cpu" ] && cpu=max
 expand=1
 case "$*" in *--expand-environment=no*)
   [ -e "$STUB_DIR/old-systemd" ] && { echo "unrecognized option" >&2; exit 1; }
@@ -33,7 +35,7 @@ esac
 [ -e "$STUB_DIR/old-systemd" ] && [ ! -e "$STUB_DIR/old-expands" ] && expand=
 case "$*" in *-probe*)
   [ -e "$STUB_DIR/no-scope" ] && exit 1
-  if [ -n "$expand" ]; then echo "\\$ $limit"; else echo "\\$\\$ $limit"; fi
+  if [ -n "$expand" ]; then echo "\\$ $limit $cpu"; else echo "\\$\\$ $limit $cpu"; fi
   exit 0 ;;
 esac
 while [ "$1" != "--" ]; do shift; done
@@ -51,6 +53,11 @@ case "$*" in
 esac
 exit 0
 """
+
+
+def started_at(pid):
+    """When the process began: field 22 of its stat, ticks since boot."""
+    return Path(f"/proc/{pid}/stat").read_text().rpartition(") ")[2].split()[19]
 
 
 class Machine(unittest.TestCase):
@@ -630,6 +637,7 @@ class HolderTests(Machine):
         r = self.record()
         self.assertEqual((r["pid"], r["name"]), (str(p.pid), "proj/my-lane"))
         self.assertTrue(before <= int(r["since"]) <= int(time.time()), r)
+        self.assertEqual(r["start"], started_at(p.pid))
         s = self.status()
         self.assertEqual(s.returncode, 0, s.stderr)
         self.assertRegex(s.stdout, rf"^heavy\.0 ok proj/my-lane pid {p.pid}, running 0m, cpu 0s\n$")
@@ -643,7 +651,7 @@ class HolderTests(Machine):
         plain = self.dir / "a folder\x1b[2J"
         plain.mkdir()
         for cwd, want, slot, extra in (
-                (main, "proj", "heavy.0", {}), (plain, "a_folder__2J", "heavy.0", {}),
+                (main, "proj", "heavy.0", {}), (plain, "a_folder__2J", "heavy.0", {}), ("/", "-", "heavy.0", {}),
                 (plain, "owner/repo:test", "ci-heavy.0",
                  {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "owner/repo", "GITHUB_JOB": "test"})):
             env, self.env = self.env, dict(self.env, **extra)
@@ -661,8 +669,10 @@ class HolderTests(Machine):
         self.age(285)
         s = self.status()
         self.assertEqual(s.returncode, 3, s.stdout + s.stderr)
-        self.assertIn(f"heavy.0 STALLED proj/my-lane pid {p.pid}, running 4h45m, cpu 1s: ", s.stdout)
-        self.assertIn("under 1 s of cpu a minute for 4h45m", s.stdout)
+        self.assertIn(f"heavy.0 NO-CPU proj/my-lane pid {p.pid}, running 4h45m, cpu 1s: "
+                      "no CPU seen in its tree for 4h45m (under 1 s a minute)", s.stdout)
+        self.assertIn("a daemon outside it", s.stdout)   # review m1: it claims only what it measured
+        self.assertNotIn("STALLED", s.stdout)
         self.assertIsNone(p.poll())
         self.assertEqual(self.status().returncode, 3)   # still, at the next look
 
@@ -710,7 +720,7 @@ class HolderTests(Machine):
         self.age(25)
         s = self.status()
         self.assertEqual(s.returncode, 3, s.stdout + s.stderr)
-        self.assertIn("heavy.0 STALLED", s.stdout)
+        self.assertIn("heavy.0 NO-CPU", s.stdout)
         self.assertIsNone(p.poll())
 
     def test_the_record_of_a_killed_holder_is_ignored(self):
@@ -730,6 +740,23 @@ class HolderTests(Machine):
             s = self.status()
         self.assertEqual(s.returncode, 0, s.stderr)
         self.assertEqual(s.stdout, "heavy.0 held (no record: a sandboxed lane or an older lane-heavy)\n")
+
+    def test_a_record_whose_pid_is_another_process_now_names_nobody(self):
+        # review m2: after a SIGKILLed gate its pid can be used again while a holder with no record has the slot
+        state = self.dir / "state"
+        state.mkdir(mode=0o700)
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        started = started_at(other.pid)
+        with open(state / "heavy.0", "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            for start in ("", f"start={int(started) - 1}\n"):
+                (state / "heavy.0.holder").write_text(f"pid={other.pid}\n{start}since=1\nname=gone/lane\n")
+                s = self.status()
+                self.assertEqual(s.stdout, "heavy.0 held (no record: a sandboxed lane or an older lane-heavy)\n", start)
+            (state / "heavy.0.holder").write_text(f"pid={other.pid}\nstart={started}\nsince=1\nname=gone/lane\n")
+            self.assertIn(f"gone/lane pid {other.pid},", self.status().stdout)
 
     def test_status_takes_no_more_arguments(self):
         r = self.heavy("--status", "make")
@@ -811,10 +838,45 @@ class LightTests(Machine):
 
     def test_light_defaults(self):
         self.write_limits()
-        for mem, want in ((64, 4), (16, 2), (4, 1)):
+        for mem, want in ((64, (2, 2)), (16, (1, 2)), (4, (1, 1))):
             seen = self.limits_seen(12, mem)
-            self.assertEqual((seen["LANE_LIGHT_SLOTS"], seen["LANE_LIGHT_MEM_GB"], seen["LANE_HEAVY_STALL_MIN"]),
-                             (3, want, 20), mem)
+            self.assertEqual((seen["LANE_LIGHT_SLOTS"], seen["LANE_LIGHT_MEM_GB"]), want, mem)
+            self.assertEqual(seen["LANE_HEAVY_STALL_MIN"], 20)
+
+    def test_a_light_job_is_held_to_one_cpu_and_a_build_is_not(self):
+        # review M2: only a cap keeps `lane-heavy --light cargo build` from being one more full build
+        self.assertEqual(self.heavy("--light", "true").returncode, 0)
+        self.assertIn("CPUQuota=100%", self.job_lines()[-1])
+        self.assertEqual(self.heavy("true").returncode, 0)
+        self.assertNotIn("CPUQuota", self.job_lines()[-1])
+
+    def test_light_work_the_host_cannot_cap_takes_a_build_slot(self):
+        (self.stubs / "no-cpu").touch()   # systemd runs the scope, but the cpu controller is not delegated
+        self.hold()
+        p = self.start("--light", "true")
+        self.assertIn("it takes a build slot", p.stderr.readline())
+        self.assertIn("all 1 heavy-work slot(s) on this machine are busy", p.stderr.readline())
+        self.assertIsNone(p.poll())
+        (self.dir / "release").touch()
+        self.assertEqual(p.wait(timeout=TIMEOUT), 0)
+        self.assertIn("MemoryMax=3G", self.job_lines()[-1])
+        self.assertNotIn("CPUQuota", self.job_lines()[-1])
+
+    def test_light_work_with_no_scope_at_all_takes_a_build_slot_and_runs(self):
+        (self.stubs / "no-scope").touch()
+        r = self.heavy("--light", "sh", "-c", 'echo "$LANE_HEAVY_HOLDS_SLOT"')
+        self.assertEqual((r.returncode, r.stdout), (0, "1\n"), r.stderr)
+        self.assertIn("it takes a build slot", r.stderr)
+
+    def test_light_work_with_no_memory_limit_still_has_its_cpu_cap(self):
+        self.write_limits(LANE_LIGHT_SLOTS=1, LANE_LIGHT_MEM_GB=0)
+        self.stub("systemd-run", SYSTEMD_RUN.replace("limit=1073741824", "limit=max"))
+        r = self.heavy("--light", "true")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no memory limit: LANE_LIGHT_MEM_GB is 0", r.stderr)
+        self.assertNotIn("build slot", r.stderr)
+        self.assertIn("CPUQuota=100%", self.job_lines()[-1])
+        self.assertNotIn("MemoryMax", self.job_lines()[-1])
 
 
 class RoomTests(Machine):
@@ -959,11 +1021,11 @@ class LimitsTests(Machine):
     def test_defaults_follow_the_machine_when_the_file_is_absent(self):
         self.limits.unlink()
         self.assertEqual(self.limits_seen(12, 64), {"LANE_RESERVE_GB": 10, "LANE_HEAVY_SLOTS": 2,
-                                                    "LANE_HEAVY_MEM_GB": 18, "LANE_CI_SLOTS": 2, "LANE_CI_MEM_GB": 16,
+                                                    "LANE_HEAVY_MEM_GB": 16, "LANE_CI_SLOTS": 2, "LANE_CI_MEM_GB": 16,
                                                     "LANE_CI_CPU_PCT": 400, "LANE_ROOM_MIN_MEM_GB": 8,
                                                     "LANE_ROOM_MAX_LOAD": 18, "LANE_ROOM_MAX_AGENTS": 12,
-                                                    "LANE_ROOM_SAMPLES": 5, "LANE_LIGHT_SLOTS": 3,
-                                                    "LANE_LIGHT_MEM_GB": 4, "LANE_HEAVY_STALL_MIN": 20})
+                                                    "LANE_ROOM_SAMPLES": 5, "LANE_LIGHT_SLOTS": 2,
+                                                    "LANE_LIGHT_MEM_GB": 2, "LANE_HEAVY_STALL_MIN": 20})
         self.assertEqual((self.presence, self.stderr), ("day,day,", ""))
         small = self.limits_seen(2, 4)
         self.assertEqual(small["LANE_HEAVY_SLOTS"], 1)
@@ -974,28 +1036,41 @@ class LimitsTests(Machine):
         s = self.limits_seen(12, mem_gb)
         return (s["LANE_HEAVY_SLOTS"], s["LANE_HEAVY_MEM_GB"], s["LANE_CI_MEM_GB"], s["LANE_CI_CPU_PCT"])
 
-    def test_lanes_ci_and_the_reserve_fit_memory_by_day_and_night_or_away(self):
+    def test_lanes_light_work_ci_and_the_reserve_fit_memory_by_day_and_night_or_away(self):
         self.limits.unlink()
-        self.assertEqual(self.sizing(), (2, 12, 10, 400))           # the owner's 46G example, day
+        self.assertEqual(self.sizing(), (2, 10, 10, 400))           # the owner's 46G example, day
         self.env["LANE_HOUR"] = "02"
-        self.assertEqual(self.sizing(), (3, 8, 14, 800))            # night: one more slot, CI gets more
+        self.assertEqual(self.sizing(), (3, 6, 14, 800))            # night: one more slot, CI gets more
         self.assertEqual(self.presence, "away,night,1")
-        for mem in (16, 32, 46, 64, 128):
+        for mem in (4, 8, 16, 32, 46, 64, 128):
             for hour in ("12", "02"):
                 self.env["LANE_HOUR"] = hour
-                slots, job, ci, _ = self.sizing(mem)
+                s = self.limits_seen(12, mem)
+                used = (s["LANE_HEAVY_SLOTS"] * s["LANE_HEAVY_MEM_GB"] + s["LANE_CI_MEM_GB"]
+                        + s["LANE_LIGHT_SLOTS"] * s["LANE_LIGHT_MEM_GB"])
                 reserve = min(10, mem // 4)
-                self.assertLessEqual(slots * job + ci + reserve - reserve // 5 * (hour == "02"), mem, (mem, hour))
+                self.assertLessEqual(used + reserve - reserve // 5 * (hour == "02"), mem, (mem, hour))
+
+    def test_the_light_pool_comes_out_of_the_lanes_share(self):
+        self.write_limits(LANE_LIGHT_SLOTS=4, LANE_LIGHT_MEM_GB=3)   # 12G of the 24G lanes' share
+        self.assertEqual(self.sizing(), (2, 6, 10, 400))
+        self.write_limits(LANE_LIGHT_MEM_GB=0)                       # no limit: nothing to count
+        self.assertEqual(self.sizing(), (2, 12, 10, 400))
+        self.write_limits(LANE_LIGHT_SLOTS=3, LANE_LIGHT_MEM_GB=8)   # nothing would be left for builds
+        self.assertEqual(self.sizing(), (2, 10, 10, 400))
+        self.assertIn("LANE_LIGHT_SLOTS", self.stderr)
+        seen = self.limits_seen(12, 46)
+        self.assertEqual((seen["LANE_LIGHT_SLOTS"], seen["LANE_LIGHT_MEM_GB"]), (2, 2))
 
     def test_a_fresh_away_file_counts_and_a_stale_one_does_not(self):
         self.limits.unlink()
         away = Path(self.env["LANE_AWAY_FILE"])
         away.touch()
-        self.assertEqual(self.sizing(), (3, 8, 14, 800))
+        self.assertEqual(self.sizing(), (3, 6, 14, 800))
         self.assertEqual(self.presence, "away,owner away,1")
         old = time.time() - 15 * 3600
         os.utime(away, (old, old))
-        self.assertEqual(self.sizing(), (2, 12, 10, 400))
+        self.assertEqual(self.sizing(), (2, 10, 10, 400))
         self.assertEqual(self.presence, "day,day,")
 
     def test_owner_away_is_never_a_stopped_budget(self):
@@ -1014,7 +1089,7 @@ class LimitsTests(Machine):
 
     def test_a_reserve_not_below_memory_falls_back_and_says_so(self):
         self.write_limits(LANE_RESERVE_GB=46)
-        self.assertEqual(self.sizing(), (2, 12, 10, 400))
+        self.assertEqual(self.sizing(), (2, 10, 10, 400))
         self.assertIn("LANE_RESERVE_GB", self.stderr)
         self.write_limits(LANE_RESERVE_GB=4)                           # smaller than the default is the owner's call
         self.assertEqual(self.limits_seen(12, 46)["LANE_RESERVE_GB"], 4)
@@ -1024,11 +1099,11 @@ class LimitsTests(Machine):
         self.limits.unlink()
         stopped = Path(self.env["LANE_BUDGET_STOPPED_FILE"])
         stopped.touch()
-        self.assertEqual(self.sizing(), (3, 8, 14, 800))
+        self.assertEqual(self.sizing(), (3, 6, 14, 800))
         self.assertEqual(self.presence, "away,budget stopped,")
         old = time.time() - 61 * 60                                    # its writer stopped touching it
         os.utime(stopped, (old, old))
-        self.assertEqual(self.sizing(), (2, 12, 10, 400))
+        self.assertEqual(self.sizing(), (2, 10, 10, 400))
         Path(self.env["LANE_AWAY_FILE"]).touch()                       # the owner's word is named first
         stopped.touch()
         self.sizing()
@@ -1036,14 +1111,14 @@ class LimitsTests(Machine):
 
     def test_the_file_can_branch_on_presence_and_move_the_reserve(self):
         self.limits.write_text('[ "$LANE_PRESENCE" = away ] && LANE_HEAVY_SLOTS=4\nLANE_RESERVE_GB=16\n')
-        self.assertEqual(self.sizing(), (2, 10, 7, 400))            # 30G past the reserve: 20 for lanes, 10 - 3 CI
+        self.assertEqual(self.sizing(), (2, 8, 7, 400))             # 30G past the reserve: 20 for lanes (4 of it light), 10 - 3 CI
         self.env["LANE_HOUR"] = "23"
-        self.assertEqual(self.sizing(), (4, 5, 13, 800))
+        self.assertEqual(self.sizing(), (4, 4, 13, 800))
 
     def test_settings_come_from_the_file_not_the_environment(self):
         self.limits.unlink()
         self.env.update(LANE_HEAVY_SLOTS="7", LANE_CI_MEM_GB="99", LANE_CI_SLICE="other.slice")
-        self.assertEqual(self.sizing(), (2, 12, 10, 400))
+        self.assertEqual(self.sizing(), (2, 10, 10, 400))
         self.env["LANE_HEAVY_CI"] = "1"
         self.assertEqual(self.heavy("true").returncode, 0)
         self.assertIn("--slice=ci.slice", self.job_lines()[-1])
@@ -1121,8 +1196,25 @@ class ContentTests(unittest.TestCase):
 
     def test_the_machine_watcher_points_at_the_status(self):
         t = " ".join((ROOT / "orchestrators" / "native-orca" / "personas" / "machine-coordinator.md").read_text().split())
-        for needle in ("`CHANGED heavy:`", "`~/.agents/bin/lane-heavy --status`", "Never kill a slot holder yourself"):
+        for needle in ("`CHANGED heavy:`", "`~/.agents/bin/lane-heavy --status`", "no CPU seen in its tree",
+                       "Never kill a slot holder yourself"):
             self.assertIn(needle, t, needle)
+
+    def test_light_is_said_to_be_for_installs_only(self):
+        native = ROOT / "orchestrators" / "native-orca"
+        for f in (native / "templates" / "lane-brief.md", native / "skills" / "native-orca-lanes" / "SKILL.md"):
+            self.assertIn("`--light` is for dependency installs and fetches only", " ".join(f.read_text().split()), f.name)
+
+    def test_the_header_states_what_light_work_holds_and_may_use(self):
+        lines = HEAVY.read_text().split("\nset -u")[0].splitlines()
+        header = " ".join(" ".join(l.lstrip("# ") for l in lines).split())
+        for needle in ("held to one cpu", "the light slot stays taken"):   # review M2, m3
+            self.assertIn(needle, header)
+
+    def test_machine_md_says_where_light_memory_comes_from(self):
+        t = " ".join((ROOT / "core" / "machine.md").read_text().split())
+        for needle in ("light 2 x 2G", "out of the lanes' share"):
+            self.assertIn(needle, t)
 
     def test_the_header_states_what_a_killed_gate_leaves_behind(self):
         header = HEAVY.read_text().split("\nset -u")[0]

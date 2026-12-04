@@ -1692,18 +1692,20 @@ class MachineCheckTests(BudgetTest):
         f = open(slots / "heavy.0", "w")
         self.addCleanup(f.close)
         fcntl.flock(f, fcntl.LOCK_EX)
-        (slots / "heavy.0.holder").write_text(f"pid={p.pid}\nsince={int(time.time()) - 3600}\nname=proj/probe\n")
+        started = Path(f"/proc/{p.pid}/stat").read_text().rpartition(") ")[2].split()[19]
+        (slots / "heavy.0.holder").write_text(
+            f"pid={p.pid}\nstart={started}\nsince={int(time.time()) - 3600}\nname=proj/probe\n")
         return p, f
 
-    def test_a_stalled_slot_holder_wakes_once_and_is_not_killed(self):
+    def test_a_slot_holder_with_no_cpu_wakes_once_and_is_not_killed(self):
         self.check()
         p, f = self.stalled_holder()
         peek = self.check("--peek")
         self.assertIn("CHANGED heavy:", peek.stdout, peek.stderr)
         r = self.check()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"CHANGED heavy: heavy.0 proj/probe pid {p.pid} is stalled (almost no cpu); see "
-                      "`~/.agents/bin/lane-heavy --status`; nothing is killed", r.stdout)
+        self.assertIn(f"CHANGED heavy: heavy.0 proj/probe pid {p.pid} shows no CPU in its tree; look at "
+                      "`~/.agents/bin/lane-heavy --status` first; nothing is killed", r.stdout)
         self.assertEqual(self.check().returncode, 1)   # said once while it stays so
         self.assertIsNone(p.poll())
         f.close()                                      # the slot is given back
