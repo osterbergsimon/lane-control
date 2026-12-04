@@ -22,10 +22,12 @@ what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come aft
 - Outside, lane-srt writes only where no sandbox writes (the state folder), or makes a folder that never follows a
   link (r3 B1; docs/sandbox.md, 'What lane-srt and the relay write outside').
 - Outside, lane-srt runs no git and reads no git config value (r4): which project and checkout a folder is comes from
-  the settings store and the main checkout's own worktree entries, an index is read as data (core/gitrecords.py). A
+  the settings store and the main checkout's own worktree entries (core/gitrecords.py); no index is parsed (r5). A
   folder that is no known project's checkout gets no git setup and no project (said on its one line).
-- Started in the main checkout, an agent gets its .git read only (r2 M4); a worktree whose index holds a repo of its
-  own that the project's .gitmodules does not name is refused (r2 M2: git status outside would obey its config).
+- Started in the main checkout, an agent gets its .git read only (r2 M4); a folder holding a repo of its own (a `.git`
+  below it, found on disk) that the project does not name is refused (r2 M2, r5 B1: git status outside would obey its
+  config), and so is a folder holding a known project's checkout (r5 M1: its sandbox would write that checkout's git
+  records).
 - Orca's status hook (curl --noproxy to 127.0.0.1:<port>) reaches Orca through srt's proxy: the port is allowed and
   a forwarder inside listens on it (core/srt-inside/start).
 - Reporting: inside, `orca` and `orca-ide` are a shim that writes `orchestration send` into this terminal's outbox;
@@ -128,8 +130,8 @@ def where(cwd: Path) -> dict:
     B2). A folder in no known checkout: itself, no git dir, no project. The beads repo is taken from the main
     checkout's .beads link, never a lane's (a lane cannot write the main checkout)."""
     out = {"worktree": Path(os.path.realpath(cwd)), "gitdir": None, "common": None, "project": None, "beads": None,
-           "untrusted": ""}
-    found = G.locate(cwd, G.known_checkouts(P.config_dir()))
+           "untrusted": "", "checkouts": G.known_checkouts(P.config_dir())}
+    found = G.locate(cwd, out["checkouts"])
     if not found:
         return out
     out.update(worktree=found["worktree"], gitdir=found["gitdir"], common=found["common"], project=found["project"],
@@ -224,15 +226,11 @@ def absent(wt: Path) -> list:
 
 
 def tracked_names(gitdir: "Path | None", common: "Path | None", names: list) -> "set | None":
-    """Which of names the worktree's index records (a file, or a folder holding one), read as data, never by git (r4);
-    None when the index cannot be read."""
+    """Which of names the worktree's index may record (a file, or a folder holding one), never by git (r4) and never by
+    parsing it (r5): core/gitrecords.py tracked_maybe. None when it cannot say: then nothing is removed."""
     if not gitdir or not names:
         return set()
-    try:
-        paths = [p for _, p in G.index_paths(gitdir, common)]
-    except (OSError, ValueError):
-        return None
-    return {n for n in names if any(p == n or p.startswith(n + "/") for p in paths)}
+    return G.tracked_maybe(gitdir, common, names)
 
 
 def clear_leftovers(wt: Path, gitdir: "Path | None" = None, common: "Path | None" = None) -> list:
@@ -287,22 +285,32 @@ def make_claude_dir(wt: Path) -> None:
 
 
 def nested_repos(loc: dict) -> "list | str":
-    """Gitlinks in this worktree's index whose folder holds a repo (a .git) and that the main checkout's .gitmodules
-    does not name (r2 M2): git status outside, Orca's own included, goes into such a repo and obeys its config
-    (core.fsmonitor, filters): code an agent wrote would run outside. The index and .gitmodules are read as data,
-    never by git (r4); an index that cannot be read is said (a str), and the start refused."""
-    wt, gitdir, common = loc["worktree"], loc["gitdir"], loc["common"]
-    if not gitdir:
-        return []
+    """The folders below the worktree that hold a repo of their own (a `.git`, folder or file) that the project does not
+    name (r2 M2, r5 B1): git status outside, Orca's own included, goes into a gitlink's repo and obeys its config
+    (core.fsmonitor, filters), so code an agent wrote would run outside. Found on disk, never from the index (a sandbox
+    writes a lane's index; a gitlink with no `.git` on disk runs nothing). The project names its submodules (the main
+    checkout's `.gitmodules`, which a lane cannot write) and its own linked worktrees kept below (the main checkout's
+    entries, each agreeing with its `.git`); a folder that is no known checkout names none. A walk that cannot look at
+    all of it is said (a str), and the start refused."""
+    wt, common = loc["worktree"], loc["common"]
+    allowed = set()
+    if common:
+        allowed |= G.gitmodules_paths(common.parent / ".gitmodules")
+        for lwt, _, why in G.linked_worktrees(common):
+            if not why and wt in lwt.parents:
+                allowed.add(str(lwt.relative_to(wt)))
     try:
-        entries = G.index_paths(gitdir, common)
-    except (OSError, ValueError) as e:
-        return f"its index cannot be read as git's ({e})"
-    links = [p for mode, p in entries if mode & 0o170000 == G.GITLINK and os.path.lexists(wt / p / ".git")]
-    if not links:
-        return []
-    named = G.gitmodules_paths(common.parent / ".gitmodules") if common else set()
-    return list(dict.fromkeys(x for x in links if x not in named))
+        return G.nested_gits(wt, P.GUARD_BUDGET, allowed)
+    except G.WalkError as e:
+        return str(e)
+
+
+def checkouts_below(loc: dict) -> list:
+    """The known projects' main checkouts below the start folder (r5 M1): a sandbox there writes their `.git` (their
+    worktree entries, which name the project of a later start) and their files, so such a start is refused, whatever
+    is on disk below now (a checkout whose `.git` is gone included)."""
+    wt = loc["worktree"]
+    return [(main, name) for main, name in loc["checkouts"] if wt in main.parents]
 
 
 def fresh_dir(p: Path) -> None:
@@ -459,6 +467,10 @@ def main(argv: list) -> int:
     if loc["untrusted"]:  # r1 B2: never take the project (its opt-out, its allows) from a file an agent could write
         return refuse(f"this worktree's git records disagree ({loc['untrusted']}); the owner checks "
                       f"`git worktree list` in the main checkout and repairs or removes it")
+    below = checkouts_below(loc)
+    if below:  # r5 M1: before the opt-out, so no project (its opt-out, its allows) is ever taken from what it wrote
+        return refuse(f"{wt} holds the checkout of {', '.join(f'project {n} ({m})' for m, n in below)}: a sandbox "
+                      f"here would write its git records; start agents in that checkout or another project folder")
     try:
         policy = P.load()
     except P.PolicyError as e:
@@ -467,6 +479,14 @@ def main(argv: list) -> int:
     if st == "off":
         return plain(real, args, f"sandbox off ({who}, the owner's opt-out; `lane-control sandbox on` undoes it): "
                                  f"{agent} runs unsandboxed")
+    links = nested_repos(loc)
+    if isinstance(links, str):
+        return refuse(f"lane-srt could not look at every folder in {wt} for a repo of its own: {links}; start agents "
+                      f"in a smaller project folder")
+    if links:  # r2 M2, r5 B1: refused at the start; one made during a run is the owner's to look at (docs/sandbox.md)
+        return refuse(f"{wt} holds a repo of its own that the project does not name ({', '.join(links)}): git status "
+                      f"outside, Orca's included, would obey its config if the index named it. The owner looks at it, "
+                      f"then removes the folder's .git (and git rm --cached <path> if the index names it)")
     pkg, step = srt_package()
     if not pkg:
         return refuse(step)
@@ -499,13 +519,6 @@ def main(argv: list) -> int:
     oc_keys = None
     if agent in ("opencode", "opencode2"):
         oc_keys = opencode_data(loc["project"], policy, real)
-    links = nested_repos(loc)
-    if isinstance(links, str):
-        return refuse(f"this worktree's index cannot be read: {links}; the owner looks at it (git status there)")
-    if links:  # r2 M2: refused at the start; one made during a run is the owner's to look at (docs/sandbox.md)
-        return refuse(f"this worktree's index holds a repo of its own that the project's .gitmodules does not name "
-                      f"({', '.join(links)}): git status outside, Orca's included, would obey its config. The owner "
-                      f"looks at it, then removes it: git rm --cached <path> and the folder's .git")
     make_claude_dir(wt)
     hold_worktree(wt, loc["gitdir"], loc["common"])
     try:

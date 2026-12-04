@@ -1,22 +1,26 @@
-"""git's records read as plain data, never by running git (SRT-3 r4, lc-a0jb.11; docs/sandbox.md, 'Which project it is').
+"""git's records read as plain data, never by running git (SRT-3 r4, r5, lc-a0jb.11; docs/sandbox.md, 'Which project it
+is').
 
 lane-srt runs outside every sandbox, in folders a sandbox writes. git run there obeys the folder's config (core.fsmonitor
 runs a command, core.excludesFile names a file, a .git file names any repo), and in a folder that is no known checkout
 all of that is the agent's. So outside, lane-srt runs no git and reads no git config value: which checkout a folder is
 comes from the settings store (the project's main checkout, kept where no sandbox writes) and from the main checkout's
-own `.git/worktrees/<id>/` entries (no sandbox writes those either), and what an index holds is read from its bytes.
+own `.git/worktrees/<id>/` entries (no sandbox writes those either). An index is never parsed (r5: a sandbox writes a
+lane's index, and a second reading of git's format let a gitlink hide): nested repos are found on disk.
 
 - known_checkouts(config_dir): [(main checkout, project name)] from the settings store.
 - locate(cwd, checkouts): which known checkout cwd lies in (main or linked worktree), or None.
-- index_paths(gitdir): every path an index records, with its mode (a gitlink is 0o160000); never runs git.
+- linked_worktrees(common): the linked worktrees a main checkout's own entries name, and whether each agrees.
+- nested_gits(root, folders, allowed): every folder below root that holds a `.git`, from a walk that follows no link.
+- tracked_maybe(gitdir, common, names): which names an index may record (for srt's placeholders only).
 - gitmodules_paths(file): the `path` values of a .gitmodules, read as text (a value it cannot read is not named)."""
+import errno
 import hashlib
 import json
 import os
-import struct
+import stat
+import time
 from pathlib import Path
-
-GITLINK = 0o160000
 
 
 def known_checkouts(config_dir: Path) -> list:
@@ -43,17 +47,9 @@ def known_checkouts(config_dir: Path) -> list:
 
 
 def _read(p: Path, limit: int = 4096) -> "str | None":
-    """A small record file's text, never through a link."""
-    try:
-        fd = os.open(str(p), os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return None
-    try:
-        return os.read(fd, limit).decode(errors="replace")
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
+    """A small record file's text, never through a link nor from a FIFO or a device (r5 m1)."""
+    data = _read_regular(p, limit)
+    return None if data is None else data.decode(errors="replace")
 
 
 def _within(cwd: Path, top: Path) -> bool:
@@ -78,138 +74,171 @@ def locate(cwd: Path, checkouts: list) -> "dict | None":
             continue
         cands = [{"worktree": main, "gitdir": common, "common": common, "project": name, "main": main,
                   "untrusted": ""}]
-        try:
-            entries = sorted(os.scandir(common / "worktrees"), key=lambda e: e.name)
-        except OSError:
-            entries = []
-        for e in entries:
-            if not e.is_dir(follow_symlinks=False):
-                continue
-            entry = Path(e.path)
-            g = _read(entry / "gitdir")
-            if not g or not g.strip():
-                continue
-            g = g.strip()
-            wt = Path(os.path.realpath(g if os.path.isabs(g) else entry / g)).parent
-            if not _within(cwd, wt):
-                continue
-            cand = {"worktree": wt, "gitdir": entry, "common": common, "project": name, "main": main,
-                    "untrusted": ""}
-            dotgit = _read(wt / ".git")
-            cd = _read(entry / "commondir")
-            back = None
-            if dotgit and dotgit.startswith("gitdir:"):
-                v = dotgit[len("gitdir:"):].strip()
-                back = Path(os.path.realpath(v if os.path.isabs(v) else wt / v))
-            if (wt / ".git").is_symlink() or back != entry:
-                cand["untrusted"] = f"{wt}/.git does not name {entry}, the main checkout's entry for it"
-            elif cd is not None and Path(os.path.realpath(entry / cd.strip())) != common:
-                cand["untrusted"] = f"{entry}/commondir does not name {common}"
-            cands.append(cand)
+        for wt, entry, why in linked_worktrees(common):
+            if _within(cwd, wt):
+                cands.append({"worktree": wt, "gitdir": entry, "common": common, "project": name, "main": main,
+                              "untrusted": why})
         for c in cands:
             if _within(cwd, c["worktree"]) and (best is None or len(str(c["worktree"])) > len(str(best["worktree"]))):
                 best = c
     return best
 
 
-# ---- the index, read as data ----
+# ---- nested repos, found on disk (r5 B1: never from an index, whose format a sandbox writes) ----
 
-class IndexError_(ValueError):
-    pass
-
-
-def _varint(data: bytes, off: int) -> "tuple[int, int]":
-    """git's offset varint (index v4's prefix length)."""
-    c = data[off]
-    off += 1
-    val = c & 0x7F
-    while c & 0x80:
-        val += 1
-        c = data[off]
-        off += 1
-        val = (val << 7) + (c & 0x7F)
-    return val, off
+WALK_SECONDS = 5.0  # a walk that takes longer refuses the start
+WALK_ENTRIES = 400000  # names looked at; more refuses the start
+WALK_DEPTH = 128  # folders deep; deeper refuses the start
 
 
-def _entries(data: bytes, hs: int) -> list:
-    if len(data) < 12 + hs or data[:4] != b"DIRC":
-        raise IndexError_("not an index")
-    ver, n = struct.unpack(">II", data[4:12])
-    if ver not in (2, 3, 4):
-        raise IndexError_(f"index version {ver}")
-    off, prev, out = 12, b"", []
-    end = len(data) - hs
-    for _ in range(n):
-        start = off
-        if off + 40 + hs + 2 > end:
-            raise IndexError_("truncated entry")
-        mode = struct.unpack(">I", data[off + 24:off + 28])[0]
-        off += 40 + hs
-        flags = struct.unpack(">H", data[off:off + 2])[0]
-        off += 2
-        if flags & 0x4000:
-            if ver < 3:
-                raise IndexError_("extended flags in a v2 index")
-            off += 2
-        if ver == 4:
-            strip, off = _varint(data, off)
-            nul = data.index(b"\0", off, end)
-            if strip > len(prev):
-                raise IndexError_("bad prefix")
-            name = prev[:len(prev) - strip] + data[off:nul]
-            off = nul + 1
-        else:
-            nul = data.index(b"\0", off, end)
-            name = data[off:nul]
-            total = nul - start
-            off = start + total + (8 - total % 8)
-            if off > end or any(data[nul:off]):
-                raise IndexError_("bad padding")
-        prev = name
-        out.append((mode, name.decode(errors="surrogateescape")))
-    while off < end:  # extensions: each a 4-byte signature and a 4-byte size
-        if off + 8 > end:
-            raise IndexError_("truncated extension")
-        size = struct.unpack(">I", data[off + 4:off + 8])[0]
-        off += 8 + size
-    if off != end:
-        raise IndexError_("bad extensions")
+class WalkError(Exception):
+    """The walk could not look at every folder below the root: the start is refused, never taken as 'no repo'."""
+
+
+def nested_gits(root: Path, folders: int, allowed: "set | frozenset" = frozenset()) -> list:
+    """Every folder below root (relative paths) that holds a `.git` (a folder, a file, a link or anything else so named,
+    any case), but for those in allowed; root's own `.git` is not one. git status outside goes into such a repo when the
+    index names it (a gitlink) and obeys its config (core.fsmonitor): a gitlink with no `.git` on disk runs nothing, so
+    the folders on disk are what counts, never what an index says (r5 B1: an index is the sandbox's to write, in a
+    format git keeps changing). The walk opens each folder from its parent's descriptor with O_NOFOLLOW|O_DIRECTORY
+    (a link is never followed, at the root or below, nor raced in between), never opens a file (a FIFO or a device is
+    only a name here) and never goes into a `.git`. Raises WalkError when it cannot look at all of it: more than
+    `folders` folders, WALK_ENTRIES names, WALK_DEPTH deep or WALK_SECONDS long, or a folder it cannot open or list."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
+    deadline = time.monotonic() + WALK_SECONDS
+    count = {"folders": 0, "entries": 0}
+    found = []
+
+    def visit(fd: int, rel: str, depth: int) -> None:
+        count["folders"] += 1
+        if count["folders"] > folders:
+            raise WalkError(f"it holds more than {folders} folders")
+        if depth > WALK_DEPTH:
+            raise WalkError(f"{rel} is more than {WALK_DEPTH} folders deep")
+        try:
+            with os.scandir(fd) as it:
+                entries = [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
+        except OSError as e:
+            raise WalkError(f"{rel or '.'} cannot be listed ({e.strerror})")
+        count["entries"] += len(entries)
+        if count["entries"] > WALK_ENTRIES:
+            raise WalkError(f"it holds more than {WALK_ENTRIES} names")
+        if time.monotonic() > deadline:
+            raise WalkError(f"looking took more than {WALK_SECONDS:g} s")
+        subs = []
+        for name, is_dir in sorted(entries):
+            if name.lower() == ".git":
+                if rel and rel not in allowed:
+                    found.append(rel)
+                continue  # never into a git dir (root's own included)
+            if is_dir:
+                subs.append(name)
+        for name in subs:
+            sub = f"{rel}/{name}" if rel else name
+            try:
+                cfd = os.open(name, flags, dir_fd=fd)
+            except OSError as e:
+                if e.errno == errno.ENOENT:
+                    continue  # gone since it was listed
+                raise WalkError(f"{sub} cannot be opened ({e.strerror})")
+            try:
+                visit(cfd, sub, depth + 1)
+            finally:
+                os.close(cfd)
+
+    try:
+        top = os.open(str(root), flags)
+    except OSError as e:
+        raise WalkError(f"{root} cannot be opened ({e.strerror})")
+    try:
+        visit(top, "", 0)
+    finally:
+        os.close(top)
+    return found
+
+
+def linked_worktrees(common: Path) -> list:
+    """[(worktree, entry, why)]: each linked worktree the main checkout's `.git/worktrees/<id>/` names (its `gitdir`
+    names `<worktree>/.git`); why is "" when the worktree's own `.git` file names that entry back and the entry's
+    `commondir` names common (r1 B2), else what disagrees."""
+    out = []
+    try:
+        entries = sorted(os.scandir(common / "worktrees"), key=lambda e: e.name)
+    except OSError:
+        return out
+    for e in entries:
+        if not e.is_dir(follow_symlinks=False):
+            continue
+        entry = Path(e.path)
+        g = _read(entry / "gitdir")
+        if not g or not g.strip():
+            continue
+        g = g.strip()
+        wt = Path(os.path.realpath(g if os.path.isabs(g) else entry / g)).parent
+        dotgit = _read(wt / ".git")
+        cd = _read(entry / "commondir")
+        back = None
+        if dotgit and dotgit.startswith("gitdir:"):
+            v = dotgit[len("gitdir:"):].strip()
+            back = Path(os.path.realpath(v if os.path.isabs(v) else wt / v))
+        why = ""
+        if (wt / ".git").is_symlink() or back != entry:
+            why = f"{wt}/.git does not name {entry}, the main checkout's entry for it"
+        elif cd is not None and Path(os.path.realpath(entry / cd.strip())) != common:
+            why = f"{entry}/commondir does not name {common}"
+        out.append((wt, entry, why))
     return out
 
 
-def read_index(path: Path) -> list:
-    """[(mode, path)] of one index file, read through no link; raises IndexError_ (or OSError) when it is not one.
-    The object id is 20 bytes (SHA-1) or 32 (SHA-256): the trailing checksum says which, else (index.skipHash) the
-    size that parses whole."""
-    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as f:
-        data = f.read()
-    sizes = [hs for hs, h in ((20, hashlib.sha1), (32, hashlib.sha256))
-             if len(data) > hs and h(data[:-hs]).digest() == data[-hs:]] or [20, 32]
-    err = None
-    for hs in sizes:
-        try:
-            return _entries(data, hs)
-        except (IndexError_, ValueError, struct.error, IndexError) as e:
-            err = e
-    raise IndexError_(f"{path}: {err}")
-
-
-def index_paths(gitdir: Path, common: "Path | None" = None) -> list:
-    """[(mode, path)] of a worktree's index (gitdir/index) and any split-index base beside it (sharedindex.*, all of
-    them: what it holds may only be more). No index: []. Raises IndexError_ when one cannot be read as an index."""
-    out = []
-    idx = Path(gitdir) / "index"
-    if os.path.lexists(idx):
-        out += read_index(idx)
+def tracked_maybe(gitdir: Path, common: "Path | None", names: list) -> "set | None":
+    """Which of names this worktree's index may record, for the removal of srt's placeholders only (a name it may
+    record is kept): a name is taken as recorded when its bytes, followed by a NUL or a '/', are anywhere in the index
+    or a split-index base beside it (an index of version 2 or 3 holds every path whole). None, and nothing is removed,
+    for anything else: an index that is not a regular file of at most INDEX_MAX bytes (opened O_NONBLOCK|O_NOFOLLOW,
+    so a FIFO never hangs), or not version 2 or 3 (v4 shortens paths). No index: nothing recorded. The index is never
+    parsed (r5 m1)."""
+    files = []
+    if os.path.lexists(Path(gitdir) / "index"):
+        files.append(Path(gitdir) / "index")
     for d in dict.fromkeys([Path(gitdir), *([Path(common)] if common else [])]):
         try:
-            shared = sorted(p for p in d.iterdir() if p.name.startswith("sharedindex."))
+            files += sorted(p for p in d.iterdir() if p.name.startswith("sharedindex."))
         except OSError:
-            shared = []
-        for p in shared:
-            out += read_index(p)
-    return out
+            pass
+    blobs = []
+    for f in files:
+        data = _read_regular(f, INDEX_MAX)
+        if data is None or len(data) < 12 or data[:4] != b"DIRC" or data[4:8] not in (b"\0\0\0\x02", b"\0\0\0\x03"):
+            return None
+        blobs.append(data)
+    return {n for n in names if any(n.encode() + b"\0" in b or n.encode() + b"/" in b for b in blobs)}
+
+
+INDEX_MAX = 64 << 20
+
+
+def _read_regular(p: Path, limit: int) -> "bytes | None":
+    """A regular file's bytes, at most limit of them, never through a link nor from a FIFO or a device; None else."""
+    try:
+        fd = os.open(str(p), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return None
+        chunks, n = [], 0
+        while n <= limit:
+            b = os.read(fd, min(1 << 20, limit + 1 - n))
+            if not b:
+                break
+            chunks.append(b)
+            n += len(b)
+        return None if n > limit else b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def gitmodules_paths(path: Path) -> set:

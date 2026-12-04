@@ -1153,6 +1153,150 @@ json.dump({{"value": v, "text": open(v).read() if v else None, "link": bool(v) a
         r = self.lane_srt("claude", cwd=lane)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def crafted_index(self, gitdir: Path, oid: str, pad: bool) -> None:
+        """r5 B1, the review's craft: git (20-byte ids) reads one gitlink `sub` and an extension it skips; a reader that
+        takes 32-byte ids (the trailing SHA-256 says so, or a non-zero byte in git's padding fails the 20-byte reading
+        first) reads an entry named \\x01 and one extension, ending exactly."""
+        import hashlib
+        import struct
+        size = 0x01000000
+        total = 92 + size + 20
+        d = bytearray(total)
+        d[0:12] = b"DIRC" + struct.pack(">II", 3, 1)
+        d[12:52] = struct.pack(">10I", 0, 0, 0, 0, 0, 0, 0o160000, 0, 0, 0)
+        d[52:72] = bytes.fromhex(oid)
+        d[72:74] = struct.pack(">H", 3)
+        d[74:77] = b"sub"
+        if pad:
+            d[78:84] = b"\x01" * 6
+        d[84:88] = b"AAAA"
+        d[88:92] = struct.pack(">I", size)
+        d[92:96] = b"XXXX"
+        d[96:100] = struct.pack(">I", (total - 32) - 100)
+        if not pad:
+            d[-32:] = hashlib.sha256(bytes(d[:-32])).digest()
+        (gitdir / "index").write_bytes(bytes(d))
+
+    def test_r5_b1_a_crafted_index_never_hides_a_nested_repo(self):
+        # r5 B1, probed: inside a lane the agent made `sub` (a repo whose core.fsmonitor is its script) and wrote an
+        # index git reads as a gitlink `sub` but gitrecords read otherwise; the next start ran, and Orca's git status
+        # outside ran the script. Now the folders on disk count: any `.git` below that the project does not name.
+        self.tools("bwrap", "socat", "rg", "node")
+        lane = self.linked()
+        env = self.gitenv()
+        escaped = self.home / "escaped.txt"
+        sub = lane / "sub"
+        subprocess.run(["git", "init", "-q", str(sub)], check=True, env=env)
+        subprocess.run(["git", "-C", str(sub), "commit", "-q", "--allow-empty", "-m", "n"], check=True, env=env)
+        write_exec(sub / "mon.sh", f"#!/bin/sh\necho hook ran >> {escaped}\n")
+        subprocess.run(["git", "-C", str(sub), "config", "core.fsmonitor", str(sub / "mon.sh")], check=True, env=env)
+        oid = subprocess.run(["git", "-C", str(sub), "rev-parse", "HEAD"], check=True, env=env, capture_output=True,
+                             text=True).stdout.strip()
+        entry = self.wt / ".git" / "worktrees" / "lane"
+        for pad in (False, True):
+            self.crafted_index(entry, oid, pad)
+            ls = subprocess.run(["git", "-C", str(lane), "ls-files", "--stage"], env=env, capture_output=True,
+                                text=True).stdout
+            self.assertIn(f"160000 {oid} 0\tsub", ls)  # git's own reading: a gitlink
+            escaped.unlink(missing_ok=True)
+            r = self.lane_srt("claude", cwd=lane)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("holds a repo of its own", r.stderr)
+            self.assertIn("(sub)", r.stderr)
+            self.assertFalse(self.out.exists())  # the agent never started
+            self.assertFalse(escaped.exists())  # and lane-srt ran no git there
+        # no index at all, a .git file, any case: the folder on disk is what counts
+        (entry / "index").unlink()
+        shutil.rmtree(sub)
+        for make in (lambda d: (d / ".git").write_text("gitdir: /x\n"), lambda d: (d / ".Git").mkdir()):
+            d = lane / "deep" / "er"
+            shutil.rmtree(lane / "deep", ignore_errors=True)
+            d.mkdir(parents=True)
+            make(d)
+            r = self.lane_srt("claude", cwd=lane)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("(deep/er)", r.stderr)
+        shutil.rmtree(lane / "deep")
+        self.assertEqual(self.lane_srt("claude", cwd=lane).returncode, 0)
+        # the main checkout's own linked worktree kept inside it is the project's
+        inner = self.wt / ".wt" / "in"
+        subprocess.run(["git", "-C", str(self.wt), "worktree", "add", "-q", "-b", "in", str(inner)], check=True,
+                       env=self.env)
+        r = self.lane_srt("claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (inner / ".git").write_text(f"gitdir: {self.wt / '.git' / 'worktrees' / 'lane'}\n")  # names another entry
+        r = self.lane_srt("claude")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("(.wt/in)", r.stderr)
+
+    def test_r5_b1_a_folder_too_large_to_look_at_is_refused(self):
+        self.tools("bwrap", "socat", "rg", "node")
+        for i in range(P.GUARD_BUDGET + 1):
+            (self.wt / "many" / f"d{i}").mkdir(parents=True)
+        r = self.lane_srt("claude")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn(f"more than {P.GUARD_BUDGET} folders", r.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_r5_major_m1_a_folder_holding_a_known_checkout_is_refused_and_its_opt_out_never_taken(self):
+        # r5 M1, probed: started in ~/code (over ~/code/proj, a project set up here) the sandbox wrote
+        # proj/.git/worktrees/same naming ~/code/.git, and a .git file there naming it: the next start was proj's
+        # (its allows; its opt-out would run the agent unsandboxed)
+        self.tools("bwrap", "socat", "rg", "node")
+        code = self.home / "code"
+        r = self.lane_srt("claude", cwd=code)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn(f"holds the checkout of project proj ({self.wt})", r.stderr)
+        self.assertFalse(self.out.exists())
+        pol = P.defaults()
+        P.layer(pol, "proj")["sandbox"] = "off"
+        P.save(pol)
+        for start in (code, code / "steer"):  # what that sandbox wrote, in the folder or one beside the checkout
+            start.mkdir(exist_ok=True)
+            entry = self.wt / ".git" / "worktrees" / start.name
+            entry.mkdir(parents=True, exist_ok=True)
+            (entry / "gitdir").write_text(f"{start / '.git'}\n")
+            (entry / "commondir").write_text("../..\n")
+            (entry / "HEAD").write_text("ref: refs/heads/main\n")
+            (start / ".git").write_text(f"gitdir: {entry}\n")
+        r = self.lane_srt("claude", cwd=code)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn("PLAIN", r.stdout)
+        self.assertNotIn("sandbox off", r.stderr)
+        self.assertIn("holds the checkout of project proj", r.stderr)
+        # a known checkout whose .git is gone is refused the same: the sandbox could make one
+        shutil.rmtree(self.wt / ".git" / "worktrees")
+        (code / ".git").unlink()
+        shutil.move(str(self.wt / ".git"), str(self.home / "aside.git"))
+        r = self.lane_srt("claude", cwd=code)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("holds the checkout of project proj", r.stderr)
+
+    def test_r5_minor_m1_a_fifo_or_a_huge_index_never_hangs_the_start(self):
+        # r5 m1, probed: `mv index x; mkfifo index` inside a lane hung the next start with no line; a large index was
+        # read whole. Now no index is parsed: a FIFO is never opened for reading, a large one never read; the
+        # placeholders a killed run left stay (lane-srt cannot say which are tracked)
+        self.tools("bwrap", "socat", "rg", "node")
+        lane = self.linked()
+        self.assertEqual(self.lane_srt("claude", cwd=lane).returncode, 0)  # a run starts ... and is killed
+        (lane / ".bashrc").write_text("")
+        index = self.wt / ".git" / "worktrees" / "lane" / "index"
+        index.unlink(missing_ok=True)
+        os.mkfifo(index)
+        os.mkfifo(self.wt / ".gitmodules")
+        r = subprocess.run([sys.executable, str(SCRIPTS / "lane-srt"), "claude"], cwd=str(lane), env=self.env,
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((lane / ".bashrc").exists())
+        index.unlink()
+        with open(index, "wb") as f:
+            f.write(b"DIRC\0\0\0\x02")
+            f.truncate((64 << 20) + 1)
+        r = subprocess.run([sys.executable, str(SCRIPTS / "lane-srt"), "claude"], cwd=str(lane), env=self.env,
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((lane / ".bashrc").exists())
+
     def test_r2_m3_git_inside_ignores_the_sandboxs_placeholders(self):
         self.tools("bwrap", "socat", "rg", "node")
         seen = self.tmp / "seen.json"
@@ -1449,8 +1593,8 @@ if "models" in sys.argv:
         self.assertIn(str(self.wt / ".git"), fs["denyWrite"])
 
 class GitRecordsTests(unittest.TestCase):
-    """core/gitrecords.py reads an index as data: the same paths and modes as `git ls-files --stage`, for each index
-    version, a split index and a SHA-256 repo; never by running git."""
+    """core/gitrecords.py: nested repos are found on disk by a walk that follows no link and opens no file (r5 B1, m1);
+    no index is parsed."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -1462,67 +1606,87 @@ class GitRecordsTests(unittest.TestCase):
         import gitrecords
         self.G = gitrecords
 
-    def repo(self, name, *init):
-        r = self.tmp / name
-        subprocess.run(["git", "init", "-q", *init, str(r)], check=True, env=self.env)
-        for i, f in enumerate(("a.txt", "dir/b.txt", "dir/sub/c.txt", "zz-long-name-" + "x" * 40 + ".txt")):
-            (r / f).parent.mkdir(parents=True, exist_ok=True)
-            (r / f).write_text(f"{i}\n")
-        sub = self.tmp / f"{name}-sub"
-        subprocess.run(["git", "init", "-q", *init, str(sub)], check=True, env=self.env)
-        subprocess.run(["git", "-C", str(sub), "commit", "-q", "--allow-empty", "-m", "s"], check=True, env=self.env)
-        shutil.copytree(sub, r / "nested")
-        subprocess.run(["git", "-C", str(r), "add", "-A"], check=True, env=self.env, capture_output=True)
-        (r / "new.txt").write_text("n\n")
-        subprocess.run(["git", "-C", str(r), "add", "-N", "new.txt"], check=True, env=self.env)  # extended flags
-        return r
+    def test_r5_b1_every_git_below_is_found_whatever_it_is_and_the_roots_own_is_not(self):
+        r = self.tmp / "wt"
+        (r / ".git").mkdir(parents=True)
+        (r / ".git" / "x" / ".git").mkdir(parents=True)  # never into a git dir
+        (r / "a" / ".git").mkdir(parents=True)
+        (r / "b").mkdir()
+        (r / "b" / ".git").write_text("gitdir: /elsewhere\n")
+        (r / "c").mkdir()
+        (r / "c" / ".git").symlink_to("/nonexistent")
+        (r / "d" / "e").mkdir(parents=True)
+        os.mkfifo(r / "d" / "e" / ".git")
+        (r / "f").mkdir()
+        (r / "f" / ".GIT").mkdir()
+        (r / "named" / ".git").mkdir(parents=True)
+        self.assertEqual(self.G.nested_gits(r, 100, {"named"}), ["a", "b", "c", "d/e", "f"])
 
-    def same(self, r):
-        out = subprocess.run(["git", "-C", str(r), "ls-files", "--stage", "-z"], capture_output=True, text=True,
-                             check=True, env=self.env).stdout
-        want = sorted((int(rec.split(" ")[0], 8), rec.split("\t", 1)[1]) for rec in out.split("\0") if rec)
-        got = sorted(self.G.index_paths(r / ".git", r / ".git"))
-        self.assertEqual(got, want)
-        self.assertIn((self.G.GITLINK, "nested"), got)
+    def test_r5_b1_a_link_is_never_followed_nor_a_fifo_opened(self):
+        r = self.tmp / "wt"
+        r.mkdir()
+        other = self.tmp / "other"
+        (other / "in" / ".git").mkdir(parents=True)
+        (r / "link").symlink_to(other)
+        os.mkfifo(r / "fifo")
+        self.assertEqual(self.G.nested_gits(r, 100), [])
+        with self.assertRaises(self.G.WalkError):
+            self.G.nested_gits(r / "link", 100)  # the root itself is never a link
 
-    def test_each_index_version(self):
-        for v in ("2", "3", "4"):
-            r = self.repo(f"v{v}")
-            subprocess.run(["git", "-C", str(r), "update-index", "--index-version", v], check=True, env=self.env)
-            self.same(r)
+    def test_r5_b1_a_walk_that_cannot_see_everything_refuses(self):
+        r = self.tmp / "wt"
+        for i in range(5):
+            (r / f"d{i}").mkdir(parents=True)
+        with self.assertRaises(self.G.WalkError):
+            self.G.nested_gits(r, 3)  # the folder budget
+        self.assertEqual(self.G.nested_gits(r, 6), [])
+        deep = r / "/".join(["x"] * (self.G.WALK_DEPTH + 2))
+        deep.mkdir(parents=True)
+        with self.assertRaises(self.G.WalkError):
+            self.G.nested_gits(r, 10000)
+        shutil.rmtree(r / "x")
+        with mock.patch.object(self.G, "WALK_SECONDS", -1):
+            with self.assertRaises(self.G.WalkError):
+                self.G.nested_gits(r, 100)
+        with mock.patch.object(self.G, "WALK_ENTRIES", 2):
+            with self.assertRaises(self.G.WalkError):
+                self.G.nested_gits(r, 100)
+        if os.geteuid() != 0:
+            (r / "d0").chmod(0)
+            self.addCleanup((r / "d0").chmod, 0o755)
+            with self.assertRaises(self.G.WalkError):  # a folder it cannot list may hide one
+                self.G.nested_gits(r, 100)
 
-    def test_a_split_index(self):
-        r = self.repo("split")
-        subprocess.run(["git", "-C", str(r), "update-index", "--split-index"], check=True, env=self.env)
-        (r / "more.txt").write_text("m\n")
-        subprocess.run(["git", "-C", str(r), "add", "more.txt"], check=True, env=self.env)
-        self.assertTrue(list((r / ".git").glob("sharedindex.*")))
-        got = dict((p, m) for m, p in self.G.index_paths(r / ".git", r / ".git"))
-        self.assertIn("more.txt", got)
-        self.assertEqual(got["nested"], self.G.GITLINK)
-
-    def test_a_sha256_repo(self):
-        r = self.repo("s256", "--object-format=sha256")
-        self.same(r)
-
-    def test_what_is_no_index_is_refused_and_a_link_never_followed(self):
-        d = self.tmp / "g"
-        d.mkdir()
-        (d / "index").write_bytes(b"DIRC\0\0\0\x02\0\0\0\x05" + b"\0" * 30)
-        with self.assertRaises(ValueError):
-            self.G.index_paths(d)
-        (d / "index").unlink()
-        self.assertEqual(self.G.index_paths(d), [])
-        r = self.repo("linked")
-        (d / "index").symlink_to(r / ".git" / "index")
-        with self.assertRaises(OSError):
-            self.G.index_paths(d)
+    def test_r5_minor_m1_tracked_maybe_reads_no_fifo_and_no_large_file_and_says_none_when_unsure(self):
+        r = self.tmp / "repo"
+        subprocess.run(["git", "init", "-q", str(r)], check=True, env=self.env)
+        (r / ".zshrc").write_text("")
+        subprocess.run(["git", "-C", str(r), "add", ".zshrc"], check=True, env=self.env)
+        g = r / ".git"
+        self.assertEqual(self.G.tracked_maybe(g, g, [".zshrc", ".bashrc"]), {".zshrc"})
+        subprocess.run(["git", "-C", str(r), "update-index", "--index-version", "4"], check=True, env=self.env)
+        self.assertIsNone(self.G.tracked_maybe(g, g, [".zshrc"]))  # v4 shortens paths: unsure
+        (g / "index").unlink()
+        self.assertEqual(self.G.tracked_maybe(g, g, [".zshrc"]), set())
+        os.mkfifo(g / "index")
+        self.assertIsNone(self.G.tracked_maybe(g, g, [".zshrc"]))  # never opened for reading
+        (g / "index").unlink()
+        with open(g / "index", "wb") as f:
+            f.write(b"DIRC\0\0\0\x02")
+            f.truncate(self.G.INDEX_MAX + 1)
+        self.assertIsNone(self.G.tracked_maybe(g, g, [".zshrc"]))
+        (g / "index").unlink()
+        (g / "index").symlink_to(self.tmp / "nowhere")
+        self.assertIsNone(self.G.tracked_maybe(g, g, [".zshrc"]))
 
     def test_gitmodules_paths_as_text(self):
         f = self.tmp / ".gitmodules"
         f.write_text('[submodule "a"]\n\tpath = lib/a\n\turl = x\n[submodule "b"]\n  path = "b c"\n'
                      '[core]\n\tpath = not-a-submodule\n[submodule "q"]\n\tpath = "odd\\"name"\n')
         self.assertEqual(self.G.gitmodules_paths(f), {"lib/a", "b c"})
+        f.unlink()
+        os.mkfifo(f)
+        self.assertEqual(self.G.gitmodules_paths(f), set())  # a FIFO never hangs it (r5 m1)
 
 
 class StartTests(HomeCase):

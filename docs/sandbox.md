@@ -84,9 +84,9 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
 - **Fails closed**: no bwrap, socat, rg, node or pinned srt, a policy file that does not parse, a start from the home
   folder or from a folder that holds or lies inside what the sandbox protects (r1 m2: the policy, lane-control's state
   and data, Orca's, an agent's config, `~/.local/bin`, `~/.agents`), a worktree whose git records disagree (r1 B2,
-  below), or a worktree whose index holds a repo of its own (a gitlink with a `.git`) that the main checkout's
-  `.gitmodules` does not name (r2 M2, "What it does not cover yet"): one `lane-srt: refused:` line with the step, and
-  the agent does not start.
+  below), a folder holding a known project's checkout (r5 M1, below), or a folder holding a repo of its own (any
+  `.git` below it, found on disk) that the project does not name (r2 M2, r5 B1, "What it does not cover yet"), or one
+  too large to look through: one `lane-srt: refused:` line with the step, and the agent does not start.
 - srt puts empty placeholders in the worktree for the names it denies there (`.bashrc`, `.gitconfig`, `.gitmodules`,
   `.mcp.json`, `.vscode`, `opencode.json`, ...). Inside, git ignores them (r2 m3): in a known project's checkout the
   start inside (core/srt-inside/start) gives git `core.excludesFile` through `GIT_CONFIG_*`, a file in the agent's
@@ -182,7 +182,7 @@ write lies where no sandbox writes, or is made so that no link is followed:
 | the outbox, the TMPDIR, the cache root, OpenCode's database folder, `log`, `shell`, `tool-output`, Claude's folder for the worktree (folders) | the state folder, `~/.cache/lane-agents-tmp/<project>/`, `~/.cache/lane-agents/`, `~/.local/share/lane-agents/<project>/`, `~/.local/share/opencode/`, `~/.claude/projects/` | made in a folder no sandbox writes |
 | the cache's subfolders (`npm`, `uv`, ...), Claude's `memory/` for the worktree (folders) | the project's cache root, Claude's folder for the worktree (a sandbox writes them) | a link at the name is removed first; mkdir never follows one |
 | the worktree's `.claude` (a folder) | the worktree | made only when no such name is there, link or not |
-| the removal of the empty placeholders a killed run left | the worktree | never through a link at the name or in any folder between it and the worktree (r3 n1) |
+| the removal of the empty placeholders a killed run left | the worktree | never through a link at the name or in any folder between it and the worktree (r3 n1); never a name the index may record (its bytes followed by a NUL or `/` anywhere in an index of version 2 or 3); nothing at all when the index is not a regular file under 64 MiB of version 2 or 3 (r5 m1) |
 
 Nothing outside opens a project's OpenCode database (r3 M1, "OpenCode's database"): the start inside makes it and
 writes the keys into it.
@@ -192,8 +192,12 @@ How lane-srt holds the rest:
   (`core.fsmonitor` runs a command, `core.excludesFile` names a file, a `.git` file names any repo), and in a folder
   that is no known checkout all of it is the agent's: before, a repo the agent made there ran its `core.fsmonitor` at
   the next start (lane-srt's own `git ls-files`), named the project (its opt-out, its allows), and handed in any file
-  of yours as the excludes. What lane-srt needs of git it reads as plain data, from what no sandbox writes, in
-  core/gitrecords.py: the index's bytes (which names are tracked, which are gitlinks), a `.gitmodules` as text.
+  of yours as the excludes. What lane-srt needs of git it reads as plain data in core/gitrecords.py: the settings
+  store, the main checkout's own worktree entries and `.gitmodules` (no sandbox writes them), and the folders on
+  disk. **No index is parsed** (r5 B1): a sandbox writes a lane's index, and a second reading of git's format (32-byte
+  ids where git takes 20) hid a gitlink git still went into. Nested repos are found by a walk of the folder at each
+  start ("What it does not cover yet"); every record file is read only when it is a regular file under a size cap,
+  opened without following a link and without blocking (r5 m1: a FIFO there hung the start).
 - **Which project it is** comes from the project's settings store (`~/.config/lane-control/projects/<key>/settings.json`,
   written by project-setup: the main checkout's path and the project's name). Started in that main checkout, it is the
   main checkout; in a linked worktree, it is found from the main checkout's own `.git/worktrees/<id>/gitdir`, which
@@ -205,6 +209,10 @@ How lane-srt holds the rest:
   up here, so no git setup`), takes the machine's policy and opt-out only, gives git inside no excludes, and makes the
   folder's own `.git`, when it has one at the start, read only. A repo the agent makes there is its own: your git
   there runs what it put in it (as for a nested repo, "What it does not cover yet").
+- **A folder that holds a known project's checkout** (`~/code` over `~/code/proj`) is refused (r5 M1), before the
+  opt-out is read, whether that checkout's `.git` is there or not: a sandbox there writes the checkout's `.git`, and a
+  worktree entry it made there (naming the folder, or a new one beside the checkout) would make the next start that
+  project's, its allows and its opt-out with it. Start agents in the checkout or a worktree of it.
 - **The beads repo** comes from the main checkout's `.beads` link (a lane cannot write the main checkout), never a
   lane's own, and must be a git repo outside the protected paths.
 - **srt 0.0.83 binds the denied home's read carve-outs back after its writable ones**, read only: a readable folder
@@ -368,9 +376,15 @@ install).
   command, and **Orca runs one by itself** at its next status refresh, with nobody typing git (probed by the review,
   with Orca 1.4.286's own call, `-c core.quotePath=false -c core.checkStat=default status --porcelain=v2
   --untracked-files=no --`). lane-srt cannot stop it: bwrap cannot deny a name that is not there yet, and the
-  nested repo's git dir can be anywhere the agent writes. What lane-srt does: it refuses the next start in a worktree
-  whose index holds such a repo (a gitlink with its own `.git` that the main checkout's `.gitmodules` does not name),
-  with the step to remove it. What is left, probed here with git 2.54 (a nested repo with `core.fsmonitor`, and one
+  nested repo's git dir can be anywhere the agent writes. What lane-srt does: at each start it walks the folder
+  (core/gitrecords.py `nested_gits`: each folder opened from its parent's descriptor with `O_NOFOLLOW`, so no link is
+  followed; no file opened, so a FIFO or a device is only a name; never into a `.git`) and refuses the start when a
+  folder below holds a `.git` of any kind (folder, file, link, any case) that the project does not name: the main
+  checkout's `.gitmodules` paths and its own linked worktrees kept below it (each agreeing with its entry). A folder
+  that is no known checkout names none. It goes by the folders on disk, never the index (r5 B1): a gitlink with no
+  `.git` on disk runs nothing, and the index is the sandbox's to write. A walk that cannot look at all of it (more than
+  20000 folders, 400000 names, 128 deep or 5 s, or a folder it cannot open or list) refuses the start too, never takes
+  it as "no repo". What is left, probed here with git 2.54 (a nested repo with `core.fsmonitor`, and one
   with a clean filter, against Orca's calls):
   - **The one global setting**: `git config --global diff.ignoreSubmodules all`. It closes Orca's routine status
     refresh and every plain `git status` and `git diff` outside: git no longer goes into any submodule. Its cost:
