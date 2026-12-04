@@ -60,12 +60,13 @@ class PersonaHookTests(TempDirTest):
             r = self.hook(env)
             self.assertEqual((r.returncode, r.stdout), (0, ""), env.get("LANE_ROLE"))
 
-    def test_hook_silent_missing_file(self):
-        # Review Focus 2: the session still starts, without a persona and without noise.
+    def test_hook_missing_file_is_one_line(self):
+        # Review Focus 2: the session still starts; EASE-2 r1 m3: with one line that says its persona is missing.
         (self.t / "a-dir.md").mkdir()
         for path in (self.t / "missing.md", self.t / "a-dir.md"):
             r = self.hook(clean_env(LANE_ROLE="coordinator", LANE_PERSONA=str(path)))
-            self.assertEqual((r.returncode, r.stdout), (0, ""), path)
+            self.assertEqual((r.returncode, r.stdout.count("\n"), r.stdout.split(" cannot be read")[0]),
+                             (0, 2, f"[lane-control] Your persona {path}"), path)
 
     def test_hook_records_own_session(self):
         # Review M4: the marked session says which transcript is the coordinator's.
@@ -132,6 +133,18 @@ class PersonaHookTests(TempDirTest):
         self.assertNotIn("missing.md", head)
         self.assertLessEqual(len(r.stdout), self.CLAUDE_HOOK_CAP)
 
+    def test_hook_says_when_the_shared_persona_cannot_be_read(self):
+        # review r1 m3: the first listed file is the persona itself; without it the session is told to stop and check
+        settings = self.t / "settings.md"
+        settings.write_text("project: shop\n")
+        gone = self.t / "current" / "coordinator.md"
+        r = self.hook(clean_env(LANE_ROLE="coordinator", LANE_PERSONA=f"{gone}:{settings}"))
+        self.assertEqual(r.returncode, 0)
+        first, _, rest = r.stdout.partition("\n")
+        self.assertIn(f"[lane-control] Your persona {gone} cannot be read", first)
+        self.assertIn("stop and run lane-control doctor", first)
+        self.assertIn("project: shop", rest)
+
     def test_hook_exit_zero_always(self):
         unreadable = self.t / "secret.md"
         unreadable.write_text(PERSONA_TEXT)
@@ -141,7 +154,7 @@ class PersonaHookTests(TempDirTest):
                       stdin='{"hook_event_name": "SessionStart", "source": "compact"}')
         self.assertEqual(r.returncode, 0)
         if os.geteuid() != 0:  # root reads anything
-            self.assertEqual(r.stdout, "")
+            self.assertTrue(r.stdout.startswith(f"[lane-control] Your persona {unreadable} cannot be read"), r.stdout)
         r = subprocess.run([str(HOOK)], stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            env=clean_env(LANE_ROLE="coordinator", LANE_PERSONA=str(self.persona)), timeout=10)
         self.assertEqual((r.returncode, r.stdout), (0, PERSONA_TEXT))
@@ -1061,6 +1074,16 @@ console.log(JSON.stringify(out));
         out = self.run_plugin(self.plugin_env(LANE_ROLE="coordinator", LANE_PERSONA=listed))
         self.assertEqual(out["compaction"], [{"type": "text", "text": PERSONA_TEXT + "\n" + "project: shop\n"}])
 
+    def test_plugin_says_when_the_shared_persona_cannot_be_read(self):
+        settings = self.t / "settings.md"
+        settings.write_text("project: shop\n")
+        gone = self.t / "current" / "coordinator.md"
+        out = self.run_plugin(self.plugin_env(LANE_ROLE="coordinator", LANE_PERSONA=f"{gone}:{settings}"))
+        text = out["compaction"][0]["text"]
+        self.assertTrue(text.startswith(f"[lane-control] Your persona {gone} cannot be read"), text)
+        self.assertIn("stop and run lane-control doctor", text.splitlines()[0])
+        self.assertIn("project: shop", text)
+
     def test_plugin_silent_without_markers(self):
         envs = ({}, {"LANE_ROLE": "coordinator"}, {"LANE_PERSONA": str(self.persona)})
         for env in (self.plugin_env(**e) for e in envs):
@@ -1116,11 +1139,13 @@ console.log(JSON.stringify({ registered: hooks.context.length, turn: turn.system
         self.assertEqual(out["compaction"], [part])
         self.assertEqual(out["next"], [{"type": "text", "text": "base"}, part])
 
-    def test_plugin_silent_missing_file(self):
+    def test_plugin_missing_file_is_one_line(self):
         (self.t / "a-dir.md").mkdir()
         for path in (self.t / "missing.md", self.t / "a-dir.md"):
             out = self.run_plugin(self.plugin_env(LANE_ROLE="coordinator", LANE_PERSONA=str(path)))
-            self.assertEqual((out["turn"], out["compaction"]), ([{"type": "text", "text": "base"}], []))
+            (part,) = out["compaction"]
+            self.assertTrue(part["text"].startswith(f"[lane-control] Your persona {path} cannot be read"), part)
+            self.assertEqual(part["text"].count("\n"), 1)
 
 
 @unittest.skipUnless(NODE, "node is not installed")

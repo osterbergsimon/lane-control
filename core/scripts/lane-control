@@ -457,10 +457,11 @@ def doctor(a) -> dict:
             break
         f = I.home() / ".agents" / "skills" / n
         link = os.readlink(f) if f.is_symlink() else None
-        out["skills"][n] = ("ok" if link in [str(s / rel) for s in names] else "link elsewhere" if link else
-                            "copy" if f.exists() else "missing")
+        out["skills"][n] = (("ok" if (f / "SKILL.md").is_file() else "dangling") if link in [str(s / rel) for s in names]
+                            else "link elsewhere" if link else "copy" if f.exists() else "missing")
         if cur and out["skills"][n] != "ok":
-            why = {"missing": "is missing", "copy": "is a copy, not a link into the installed tree"}.get(
+            why = {"missing": "is missing", "copy": "is a copy, not a link into the installed tree",
+                   "dangling": "links into the installed tree, where it is missing (no SKILL.md there)"}.get(
                 out["skills"][n], f"links to {link}, not into {stable}")
             out["todo"].append(f"skill {n} {why}: run lane-control update")
     for host, sent in I.boxes():

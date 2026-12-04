@@ -25,13 +25,14 @@ import { isAbsolute, join } from "node:path";
 // settings.md and its own files): each is read in place, in that order; a missing or unreadable one is skipped.
 function persona() {
   const parts = [];
-  for (const f of String(process.env.LANE_PERSONA || "").split(":")) {
-    if (!f) continue;
+  const files = String(process.env.LANE_PERSONA || "").split(":").filter(Boolean);
+  for (const [i, f] of files.entries()) {
     try {
       const text = readFileSync(f, "utf8");
       if (text.trim()) parts.push(text);
     } catch {
-      // skipped: never break the session
+      // skipped, never breaking the session; the first file is the persona itself, so its loss is said
+      if (i === 0) parts.push(`[lane-control] Your persona ${f} cannot be read: stop and run lane-control doctor; what follows is not your whole persona.\n`);
     }
   }
   return parts.length ? parts.join("\n") : null;

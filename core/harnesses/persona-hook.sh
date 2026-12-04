@@ -5,7 +5,9 @@
 #
 # It prints $LANE_PERSONA only when LANE_ROLE and LANE_PERSONA are both set. LANE_PERSONA is one file or several
 # joined by ':' (the shared persona in the installed tree, then the project's settings.md and its own files), each
-# read in place at every start, so an update is seen at the next one; a file that is missing or unreadable is skipped.
+# read in place at every start, so an update is seen at the next one; a file that is missing or unreadable is skipped,
+# and when that is the first (the persona itself) the output starts with one line telling the session to stop and run
+# lane-control doctor.
 # The env vars are the marker: a worker started in the same checkout does not have them, so it never gets this persona
 # (core/reliability.md 11). It never fails the session and always exits 0.
 #
@@ -35,15 +37,21 @@ record_session
 
 files=""
 names=""
+lost=""
 rest=$LANE_PERSONA:
 while [ -n "$rest" ]; do
     f=${rest%%:*}
     rest=${rest#*:}
+    if [ -n "$f" ] && [ -z "$files$lost" ] && ! { [ -f "$f" ] && [ -r "$f" ]; }; then
+        lost="[lane-control] Your persona $f cannot be read: stop and run lane-control doctor; what follows is not your whole persona."
+    fi
     [ -n "$f" ] && [ -f "$f" ] && [ -r "$f" ] || continue
     files="$files$f
 "
     names="${names:+$names, }$f"
 done
+[ -n "$files$lost" ] || exit 0
+[ -z "$lost" ] || printf '%s\n\n' "$lost"
 [ -n "$files" ] || exit 0
 
 all() {
@@ -66,7 +74,7 @@ case "$names" in
 *", "*) header="$header Read these files now, in full and in this order, before anything else, and follow them: $names" ;;
 *) header="$header Read the whole file now, before anything else, and follow it: $names" ;;
 esac
-budget=$((9400 - ${#header}))
+budget=$((9400 - ${#header} - ${#lost}))
 printf '%s\n\n' "$header"
 [ "$budget" -gt 0 ] && all | head -c "$budget" 2>/dev/null | sed '$d'
 exit 0

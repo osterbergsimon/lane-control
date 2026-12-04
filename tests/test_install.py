@@ -558,8 +558,10 @@ class DoctorPruneTests(Scratch):
         self.cli("install", "--from", str(self.src))
         skills = self.home / ".agents" / "skills"
         skills.mkdir(parents=True)
-        (skills / "native-orca-lanes").symlink_to(self.root / "current" / "orchestrators" / "native-orca" / "skills" /
-                                                  "native-orca-lanes")
+        lanes = self.root / "current" / "orchestrators" / "native-orca" / "skills" / "native-orca-lanes"
+        lanes.mkdir(parents=True)
+        (lanes / "SKILL.md").write_text("x\n")
+        (skills / "native-orca-lanes").symlink_to(lanes)
         (skills / "away-improve").mkdir()
         (skills / "component-gallery").symlink_to("/old/checkout/core/skills/component-gallery")
         import json
@@ -570,6 +572,18 @@ class DoctorPruneTests(Scratch):
         self.assertIn("skill away-improve is a copy, not a link into the installed tree: run lane-control update",
                       r.stdout)
         self.assertIn("skill component-gallery links to /old/checkout/core/skills/component-gallery", r.stdout)
+
+    def test_doctor_names_a_skill_link_whose_target_is_gone(self):
+        # review r1 m3: a link into current that points at nothing is not "ok"
+        self.cli("install", "--from", str(self.src))
+        skills = self.home / ".agents" / "skills"
+        skills.mkdir(parents=True)
+        (skills / "native-orca-lanes").symlink_to(self.root / "current" / "orchestrators" / "native-orca" / "skills" /
+                                                  "native-orca-lanes")  # this scratch tree has no such folder
+        d = json.loads(self.cli("doctor", "--json", "--no-ssh").stdout)
+        self.assertEqual(d["skills"]["native-orca-lanes"], "dangling")
+        self.assertIn("skill native-orca-lanes links into the installed tree, where it is missing",
+                      self.cli("doctor", "--no-ssh").stdout)
 
     def test_doctor_on_a_desktop_that_only_drives_boxes_names_no_skills(self):
         self.cli("install", "--from", str(self.src))  # m8: no project and no lane skill here
