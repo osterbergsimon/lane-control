@@ -1,0 +1,8 @@
+{
+  "name": "lane-control-srt-pin",
+  "private": true,
+  "description": "The srt lane-control pins (core/srt.py VERSION): npm ci --ignore-scripts installs exactly this tree.",
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83"
+  }
+}

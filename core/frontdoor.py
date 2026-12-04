@@ -27,8 +27,8 @@ MODES = ("--check", "--refresh", "--show", "--remove-host")  # project-setup's f
 
 # (group, verb): (script in core/scripts/, the arguments it puts before the rest, usage, one line for the help)
 ROUTES = {
-    ("project", "setup"): ("project-setup", [], "<repo> [<host>]", "set a project up, here or on a box"),
-    ("project", "check"): ("project-setup", ["--check"], "<repo> [<host>]", "what setup needs; changes nothing"),
+    ("project", "setup"): ("project-setup", [], "[<repo>] [<host>]", "set one up (default: this folder)"),
+    ("project", "check"): ("project-setup", ["--check"], "[<repo>] [<host>]", "what setup needs; changes nothing"),
     ("project", "refresh"): ("project-setup", ["--refresh"], "<repo> [<host>]", "render personas, skills again"),
     ("project", "show"): ("project-setup", ["--show"], "<repo> [<host>]", "print the project's settings"),
     ("project", "remove-host"): ("project-setup", ["--remove-host"], "<host>", "undo a box's desktop lanes"),
@@ -63,7 +63,8 @@ ROUTES = {
     ("sandbox", "selftest"): ("lane-sandbox", ["selftest"], "", "the adversarial suite; a skip fails"),
     ("sandbox", "inspect"): ("lane-sandbox", ["inspect"], "<lane>", "its clone: dirty, unpushed"),
     ("sandbox", "close"): ("lane-sandbox", ["close"], "<lane> [--discard|--done]", "end a sandboxed lane"),
-    ("sandbox", "check"): ("lane-sandbox", ["check"], "<lane> --sha S -- <cmd>", "rerun a check, sandboxed"),
+    ("sandbox", "check"): ("lane-sandbox", ["check"], "[<lane> --sha S -- <cmd>]",
+                           "srt readiness; a lane: rerun check"),
     ("lessons", "search"): ("lane-lessons", ["search"], "<words...>", "notes in the lessons store"),
     ("lessons", "read"): ("lane-lessons", ["read"], "<path>", "one note a search found"),
     ("lessons", "add"): ("lane-lessons", ["add"], "--topic F --title T ...", "a coordinator: one new note"),
@@ -85,7 +86,7 @@ GROUPS = {"project": "a project and its coordinator",
           "lessons": "the lessons store, where this machine names one (LESSONS_STORE)",
           "budget": "the budget: each step now, the thresholds, the one way to set a ceiling",
           "ratchet": "the ratchet, unattended improvement (presence is lane-away)",
-          "sandbox": "the OpenCode lane sandbox: selftest, inspect, close, check"}
+          "sandbox": "the OpenCode lane sandbox, and srt readiness (check with no lane)"}
 ALIASES = {"improve": "ratchet"}  # the name before the owner's rename (2026-11-26): works, and says the new one
 OLD = ("project-setup", "project-pause", "machine-setup", "machine-check", "lane-improve")
 # scripts only their forms run (lc-wja, lc-7c6, lc-3lm0, lc-vlt6): no old name to hint at (budget-state is run by
@@ -128,6 +129,13 @@ Run it only on the owner's own word, typed in your terminal. Runs budget-ceiling
   --project <name>  that project's own ceiling, not the budget's
   --note <text>     why, for the file's dated note
   --budget <name>   which budget, when the config names more than one ceiling file""",
+    ("sandbox", "check"): """With no lane: srt readiness, read only (SRT-2, docs/sandbox.md): bwrap, socat and rg on
+PATH, user namespaces, the pinned srt, a real srt launch and the srt probe suite; it prints what to do
+for each step that is not ready, and turns nothing on. Runs sandbox-probe check [--json] [--log FILE].
+Exit 0 ready, 1 not ready.
+
+With a lane (the OpenCode lane sandbox): reruns a check command in that lane's sandbox at a sha.
+Runs lane-sandbox check <lane> --sha <sha> -- <command>.""",
     ("machine", "report"): """What the machine check automation would find now (budget steps, memory, runners, a
 coordinator Orca cannot find), read only: nothing is recorded, so the automation still finds those
 changes and passes them on to the machine coordinator. Runs machine-check --peek.
@@ -147,6 +155,9 @@ def route(argv: list):
         return None
     script, first = ROUTES[(canonical(argv[0]), argv[1])][:2]
     rest = argv[2:]
+    if (canonical(argv[0]), argv[1]) == ("sandbox", "check") and (rest[:1] == [] or (
+            rest[0].startswith("-") and "--sha" not in rest and "--" not in rest)):
+        return "sandbox-probe", ["check", *rest]  # no lane: srt readiness (SRT-2); a lane: the bwrap sandbox's check
     if script == "machine-check" and rest == ["--last"]:
         return script, rest  # what the last check found: --last alone (machine-check takes one of the two)
     return script, [*first, *rest]

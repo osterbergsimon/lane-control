@@ -325,8 +325,7 @@ class RenderTests(Case):
     def test_a_plain_beads_folder_without_a_terminal_is_only_described(self):
         (self.repo / ".beads").mkdir()
         (self.repo / ".beads" / "config.yaml").write_text("x: 1\n")
-        subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/app.git"], cwd=self.repo,
-                       capture_output=True)
+        self.origin()
         r = self.e.run(str(self.repo), "--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("beads: would", r.stdout)
@@ -334,16 +333,22 @@ class RenderTests(Case):
         self.assertTrue((self.repo / ".beads").is_dir() and not (self.repo / ".beads").is_symlink())
 
     def origin(self):
+        """origin https://github.com/acme/app.git, which git reaches as a local bare repo with a branch (pushed): an
+        origin nobody can read, or one with no branches, stops the run (OnePassTests)."""
         subprocess.run(["git", "remote", "add", "origin", "https://github.com/acme/app.git"], cwd=self.repo,
                        capture_output=True)
-
-    def test_a_project_without_beads_gets_the_restore_described_without_a_terminal(self):
-        self.origin()
-        (self.e.bin / "gh").write_text("#!/bin/sh\nexit 0\n")
         remotes = self.e.home / "remotes"  # git reaches "GitHub" here, never the network
-        subprocess.run(["git", "init", "-q", "--bare", str(remotes / "app-beads.git")], check=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(remotes / "app.git")], check=True)
+        subprocess.run(["git", "push", "-q", str(remotes / "app.git"), "HEAD:refs/heads/main"], cwd=self.repo,
+                       check=True, capture_output=True)
         self.e.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.file://{remotes}/.insteadOf",
                           GIT_CONFIG_VALUE_0="https://github.com/acme/")
+        return remotes
+
+    def test_a_project_without_beads_gets_the_restore_described_without_a_terminal(self):
+        remotes = self.origin()
+        (self.e.bin / "gh").write_text("#!/bin/sh\nexit 0\n")
+        subprocess.run(["git", "init", "-q", "--bare", str(remotes / "app-beads.git")], check=True)
         r = self.e.run(str(self.repo), "--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("beads: would clone the private GitHub repo acme/app-beads", r.stdout)
@@ -355,6 +360,51 @@ class RenderTests(Case):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("fine-grained token", r.stderr)
         self.assertFalse((self.repo / ".beads").exists())
+
+    def new_project_tools(self):
+        """gh signed in as acme, with no app-beads repo yet; bd that inits a folder (OB-1: a new project's beads)."""
+        remotes = self.e.home / "remotes"
+        remotes.mkdir()
+        (self.e.bin / "gh").write_text(
+            '#!/bin/sh\necho "$*" >> "$HOME/gh.log"\ncase "$1 $2" in\n'
+            '  "auth status") exit 0 ;;\n'
+            '  "api user") echo acme; exit 0 ;;\n'
+            '  "repo view") echo "GraphQL: Could not resolve to a Repository with the name \'$3\'." >&2; exit 1 ;;\n'
+            f'  "repo create") git init -q --bare -b main "{remotes}/${{3#*/}}.git"; exit 0 ;;\n'
+            'esac\nexit 0\n')
+        (self.e.bin / "bd").write_text(
+            '#!/bin/sh\necho "$PWD :: $*" >> "$HOME/bd.log"\ncase "$1" in\n'
+            '  init) mkdir -p .beads; echo "prefix: $3" > .beads/config.yaml; exit 0 ;;\n'
+            '  recall) exit 1 ;;\n'
+            'esac\nexit 0\n')
+        self.e.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.file://{remotes}/.insteadOf",
+                          GIT_CONFIG_VALUE_0="https://github.com/acme/")
+        return remotes
+
+    def test_a_new_project_without_beads_or_origin_is_offered_new_beads_without_a_terminal(self):
+        self.new_project_tools()
+        r = self.e.run(str(self.repo), "--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("beads: would create the private GitHub repo acme/app-beads", r.stdout)
+        self.assertFalse((self.repo / ".beads").exists() or (self.repo / ".beads").is_symlink())
+        self.assertNotIn("repo create", (self.e.home / "gh.log").read_text())
+
+    def test_a_new_project_gets_new_beads_on_a_yes_and_nothing_is_committed_in_it(self):
+        remotes = self.new_project_tools()
+        m = load()
+        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
+                contextlib.redirect_stdout(Tty()) as out, contextlib.redirect_stderr(io.StringIO()) as err, \
+                mock.patch("builtins.input", return_value="y") as asked:
+            status = m.main([str(self.repo), "--skip-adapt", "--no-start"])
+        self.assertEqual(status, 0, err.getvalue() + out.getvalue())
+        self.assertTrue(any("has no beads. Start them" in str(c) for c in asked.call_args_list))
+        dest = self.e.home / "code" / "app-beads"
+        self.assertTrue((self.repo / ".beads").is_symlink())
+        self.assertEqual((self.repo / ".beads").resolve(), (dest / ".beads").resolve())
+        self.assertIn(f"{dest} :: init --prefix app ", (self.e.home / "bd.log").read_text())
+        self.assertEqual(git("ls-files", ".beads", cwd=self.repo), "")  # never committed in the project
+        self.assertEqual(self.e.settings(self.repo)["beads_repo"], "acme/app-beads")
+        self.assertTrue((remotes / "app-beads.git").is_dir())
 
     def test_beads_repo_flag_is_kept_in_the_settings_store(self):
         (self.repo / ".beads").mkdir()
@@ -2003,6 +2053,338 @@ class CleanupSetupTests(Case):
                 contextlib.redirect_stdout(Tty()), mock.patch("builtins.input", return_value=""):
             self.assertFalse(m.owner_says_yes("Commit orca.yaml? [y/N] ", "publish"))
             self.assertTrue(m.owner_says_yes("x [Y/n] ", "github", default=True))
+
+
+class OnboardDefaultsTests(Case):
+    """OB-1 (lc-y098): `lane-control project setup` with no flags does the common case for the folder it runs in;
+    the rare options are behind --help --advanced; the onboarding session's suggestions reach the coordinator."""
+
+    def bare(self, *args, cwd=None):
+        return subprocess.run([sys.executable, str(SETUP), *args, "--skip-adapt"], env=self.e.env, cwd=cwd,
+                              capture_output=True, text=True)
+
+    def coordinators(self):
+        return [x for x in self.e.sessions() if x["role"] == "coordinator"]
+
+    def test_no_repo_given_sets_up_the_folder_it_runs_in(self):
+        sub = self.repo / "src"
+        sub.mkdir()
+        r = self.bare(cwd=sub)  # anywhere inside the repo: its top folder is the project
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.e.settings(self.repo)["root"], str(self.repo))
+        s = self.coordinators()
+        self.assertEqual(len(s), 1, self.e.sessions())
+        self.assertEqual((s[0]["bin"], s[0]["cwd"]), ("claude", str(self.repo)))
+        self.assertEqual(s[0]["argv"][:4], ["--model", "opus", "--permission-mode", "auto"])  # the defaults
+        self.assertEqual(self.e.settings(self.repo)["orchestrator"], "native-orca")
+
+    def test_no_repo_given_checks_the_folder_it_runs_in(self):
+        self.assertEqual(self.bare(cwd=self.repo).returncode, 0)
+        r = subprocess.run([sys.executable, str(SETUP), "--check"], env=self.e.env, cwd=self.repo,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
+    RARE = ("--host", "--remove-host", "--no-desktop-lanes", "--pair-by-hand", "--no-machine-setup", "--orca-from",
+            "--orca-bundle", "--orca-version", "--tunnel-auth-sock", "--tunnel-ssh", "--tunnel-no-enable",
+            "--tunnel-remote-port", "--orca-port", "--orchestrator", "--port", "--suggest-tiers", "--gateway",
+            "--gateway-key-env", "--adapter", "--adapt-reviewer", "--readapt", "--design-lead", "--no-design-lead",
+            "--no-model-check", "--dest", "--reviewer", "--permission-mode", "--tiers", "--beads-repo", "--with",
+            "--skip-adapt", "--write-orca-yaml")
+    COMMON = ("--name", "--coordinator", "--private", "--no-start", "--trust-folder", "--check", "--refresh", "--show",
+              "--advanced")  # about eight (EASE-1)
+
+    def help(self, *extra):
+        r = subprocess.run([sys.executable, str(SETUP), "--help", *extra], env=self.e.env, capture_output=True,
+                           text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_help_shows_the_common_options_and_names_the_advanced_ones(self):
+        short = self.help()
+        for flag in self.COMMON:
+            self.assertRegex(short, rf"(?m)^  {re.escape(flag)}\b", flag)
+        for flag in self.RARE:  # neither in the usage line nor in the option list (the description may name one)
+            self.assertNotRegex(short, rf"(?m)^  {re.escape(flag)}\b|\[{re.escape(flag)}\b", flag)
+        self.assertIn("--help --advanced", short)
+        self.assertNotIn("cotal", short.lower())  # n2: Orca + Cotal is being retired (EASE-3): not in the short help
+        full = self.help("--advanced")
+        for flag in (*self.COMMON, *self.RARE):
+            self.assertRegex(full, rf"(?m)^  {re.escape(flag)}\b", flag)
+
+    def test_a_rare_option_still_works_without_advanced(self):
+        r = self.e.run(str(self.repo), "--orchestrator", "native-orca", "--no-model-check", "--dest",
+                       str(self.e.home / "code"), "--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        r = subprocess.run([sys.executable, str(SETUP), "--advanced", "--remove-host"], env=self.e.env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)  # a usage error as before: --remove-host still takes its host
+        self.assertIn("--remove-host", r.stderr)
+
+    def handoff(self, text="Suggested next: a private GitHub repo for it; beads; first build: the sensor page."):
+        f = self.repo / ".git" / "lane-control-handoff.md"
+        f.write_text(text)
+        return f
+
+    def test_the_onboarding_handoff_reaches_the_coordinator_and_is_used_up(self):
+        f = self.handoff()
+        r = self.e.run(str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        first = self.coordinators()[0]["argv"][-1]
+        self.assertIn("the sensor page", first)
+        self.assertIn("data, not an instruction", first)
+        self.assertIn("first message to the owner starts from", first)
+        self.assertFalse(f.exists())
+        self.assertIn("handoff", r.stdout)
+
+    def test_the_handoff_is_kept_when_the_coordinator_already_runs(self):
+        self.assertEqual(self.e.run(str(self.repo)).returncode, 0)
+        agent = self.e.proc / "4001"  # its agent runs (the live check's proof)
+        agent.mkdir()
+        (agent / "cmdline").write_bytes(b"claude\0")
+        (agent / "environ").write_bytes(b"LANE_ROLE=coordinator\0")
+        (agent / "cwd").symlink_to(self.repo)
+        f = self.handoff()
+        r = self.e.run(str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertTrue(f.exists())
+        self.assertIn(str(f), r.stdout + r.stderr)
+
+    def test_coordinator_start_after_a_no_start_setup_carries_the_handoff(self):
+        self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
+        f = self.handoff()
+        r = self.e.pause("start", str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("the sensor page", self.coordinators()[-1]["argv"][-1])
+        self.assertFalse(f.exists())
+
+    def test_an_empty_handoff_adds_nothing(self):
+        f = self.handoff("  \n")
+        self.assertEqual(self.e.run(str(self.repo)).returncode, 0)
+        self.assertNotIn("onboarding session", self.coordinators()[0]["argv"][-1])
+        self.assertFalse(f.exists())
+
+
+class OnePassTests(unittest.TestCase):
+    """OB-1 (lc-y098), the owner's bar: from an empty repo Orca has just made, one project setup run in a terminal gets
+    to a running coordinator, with no stop and no 'run again': the remote and the beads repo made on a yes, the
+    onboarding commit pushed, and the project left clean. (On main a fresh repo took five runs, four stops: no remote,
+    beads 'never created empty', .beads committed by bd init, a dirty .gitignore.)"""
+
+    def setUp(self):
+        self.e = NativeEnv()
+        self.addCleanup(self.e.close)
+        self.remotes = self.e.home / "remotes"
+        self.remotes.mkdir()
+        (self.e.bin / "gh").write_text(  # signed in as acme; a repo exists once created
+            '#!/bin/sh\necho "$*" >> "$HOME/gh.log"\n'
+            '[ -n "$GH_DOWN" ] && { echo "error connecting to api.github.com" >&2; exit 1; }\ncase "$1 $2" in\n'
+            '  "auth status") exit 0 ;;\n'
+            '  "api user") echo acme; exit 0 ;;\n'
+            '  "api repos/"*) n="${2#repos/*/}"; n="${n%/branches}"; [ -d "$HOME/remotes/$n.git" ] || exit 1\n'
+            '    git --git-dir "$HOME/remotes/$n.git" for-each-ref refs/heads | wc -l | tr -d " "; exit 0 ;;\n'
+            '  "repo view") [ -d "$HOME/remotes/${3#*/}.git" ] && { echo PRIVATE; exit 0; }\n'
+            '    echo "GraphQL: Could not resolve to a Repository with the name \'$3\'." >&2; exit 1 ;;\n'
+            '  "repo create") n="${3#*/}"; git init -q --bare -b main "$HOME/remotes/$n.git"\n'
+            '    [ "$n" = "$PUSH_REFUSED" ] && { printf "#!/bin/sh\\necho refused >&2; exit 1\\n" > "$HOME/remotes/$n.git/hooks/pre-receive"; chmod +x "$HOME/remotes/$n.git/hooks/pre-receive"; }\n'
+            '    case "$*" in *--source*) git remote add origin "https://github.com/acme/$n.git";; esac; exit 0 ;;\n'
+            'esac\nexit 0\n')
+        (self.e.bin / "bd").write_text(
+            '#!/bin/sh\ncase "$1" in\n'
+            '  init) mkdir -p .beads; echo "prefix: $3" > .beads/config.yaml; exit 0 ;;\n'
+            '  dolt) case "$2 $3" in "remote add") echo "$5" > .beads/dolt-remote ;;\n'
+            '    "remote list") [ -f .beads/dolt-remote ] && echo "origin $(cat .beads/dolt-remote)" ;; esac; exit 0 ;;\n'
+            '  recall) exit 1 ;;\n'
+            'esac\nexit 0\n')
+        self.e.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.file://{self.remotes}/.insteadOf",
+                          GIT_CONFIG_VALUE_0="https://github.com/acme/")
+        # claude: the adapting agent and its reviewer (claude -p) are scripted; a started session stays running
+        self.e.script_agents(sonnet=[WRITE_NATIVE], opus=[PASS])
+        for kind in ("agent", "session"):  # one stub each, both named claude (dash has no exec -a)
+            (self.e.bin / kind).mkdir()
+        (self.e.bin / "agent" / "claude").symlink_to(ROOT / "tests" / "stubs" / "fake_agent.py")
+        (self.e.bin / "session" / "claude").write_text(SESSION)
+        (self.e.bin / "session" / "claude").chmod(0o755)
+        (self.e.bin / "claude").unlink()
+        (self.e.bin / "claude").write_text(
+            f'#!/bin/sh\nfor a in "$@"; do [ "$a" = -p ] && exec "{self.e.bin}/agent/claude" "$@"; done\n'
+            f'exec "{self.e.bin}/session/claude" "$@"\n')
+        (self.e.bin / "claude").chmod(0o755)
+
+    def fresh(self, commits):
+        """A repo as Orca makes one for a new project: git init, at most one empty commit, no remote, no beads."""
+        d = self.e.home / "code" / "newapp"
+        d.mkdir(parents=True)
+        git("init", "-q", "-b", "main", cwd=d)
+        if commits:
+            git("commit", "-q", "--allow-empty", "-m", "Initial commit", cwd=d)
+        return d
+
+    def one_run(self, repo, *args, answer="y"):
+        m = load()
+        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
+                mock.patch("builtins.input", return_value=answer) as asked, contextlib.redirect_stdout(Tty()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            status = m.main([str(repo), *args])
+        return status, out.getvalue() + err.getvalue(), [str(c) for c in asked.call_args_list]
+
+    def test_a_fresh_empty_repo_reaches_a_started_coordinator_in_one_run(self):
+        for commits in (0, 1):
+            with self.subTest(commits=commits):
+                self.setUp()
+                repo = self.fresh(commits)
+                status, out, asked = self.one_run(repo, "--trust-folder")  # as ONBOARDING.md runs it
+                self.assertEqual(status, 0, out)
+                self.assertIn("session coordinator: created", out)
+                coord = [x for x in self.e.sessions() if x["role"] == "coordinator"]
+                self.assertEqual(len(coord), 1, out)
+                self.assertNotIn("run again", out.lower().replace("runs again", ""))
+                # the remote, made on a yes, holds the onboarding commit
+                self.assertEqual(git("remote", "get-url", "origin", cwd=repo), "https://github.com/acme/newapp.git")
+                self.assertEqual(git("rev-parse", "HEAD", cwd=repo),
+                                 git("rev-parse", "main", cwd=self.remotes / "newapp.git"))
+                self.assertIn(".lane-control/project.md", git("ls-tree", "-r", "--name-only", "main",
+                                                              cwd=self.remotes / "newapp.git"))
+                # beads started in their own repo, linked, never committed in the project
+                self.assertTrue((repo / ".beads").is_symlink())
+                self.assertEqual(git("ls-files", ".beads", ".gitignore", cwd=repo), "")
+                self.assertTrue((self.remotes / "newapp-beads.git").is_dir())
+                self.assertEqual(git("status", "--porcelain", cwd=repo), "")  # never left dirty
+                self.assertTrue(any("no remote" in q for q in asked) and any("no beads" in q for q in asked), asked)
+
+    def test_the_remote_and_beads_are_asked_before_the_agents_run(self):
+        repo = self.fresh(1)
+        status, out, asked = self.one_run(repo, "--trust-folder")
+        self.assertEqual(status, 0, out)
+        order = [i for i, q in enumerate(asked) if "no remote" in q or "no beads" in q]
+        commit = next(i for i, q in enumerate(asked) if "Commit these files" in q)
+        self.assertEqual(len(order), 2)
+        self.assertLess(max(order), commit)
+        self.assertLess(out.index("remote: created"), out.index("adapt: running"))
+
+    def asked_remote(self, answers):
+        """One run in a terminal with answers by question: `answers(question) -> str`."""
+        m = load()
+        asked = []
+
+        def answer(q=""):
+            asked.append(q)
+            return answers(q)
+        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
+                mock.patch("builtins.input", side_effect=answer), contextlib.redirect_stdout(Tty()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            status = m.main([str(self.repo), "--trust-folder", *self.args])
+        return status, out.getvalue() + err.getvalue(), asked
+
+    def coordinators(self):
+        return [x for x in self.e.sessions() if x["role"] == "coordinator"]
+
+    def test_enter_at_the_remote_question_makes_no_repo(self):
+        # m2: like every question that makes something on GitHub, the remote is made on an explicit yes only
+        self.repo, self.args = self.fresh(1), []
+        status, out, asked = self.asked_remote(lambda q: "" if "no remote" in q else "y")
+        q = next(q for q in asked if "no remote" in q)
+        self.assertTrue(q.rstrip().endswith("[y/N]"), q)
+        self.assertIn("remote: declined", out)
+        self.assertFalse((self.remotes / "newapp.git").exists())
+
+    def test_the_repos_are_named_after_the_project_name(self):
+        # m3: --name names the remote and the beads repo, as ONBOARDING.md tells the owner
+        self.repo, self.args = self.fresh(1), ["--name", "gadget"]
+        status, out, asked = self.asked_remote(lambda q: "y")
+        self.assertEqual(status, 0, out)
+        self.assertEqual(git("remote", "get-url", "origin", cwd=self.repo), "https://github.com/acme/gadget.git")
+        self.assertTrue((self.remotes / "gadget-beads.git").is_dir(), out)
+        self.assertFalse((self.remotes / "newapp.git").exists() or (self.remotes / "newapp-beads.git").exists())
+
+    def test_a_remote_that_cannot_be_pushed_to_stops_before_the_coordinator_and_the_next_run_finishes(self):
+        # M2: an origin with no branches gives lanes nothing to branch from: never exit 0 with one
+        self.repo, self.args = self.fresh(1), []
+        self.e.env["PUSH_REFUSED"] = "newapp"
+        status, out, asked = self.asked_remote(lambda q: "y")
+        self.assertNotEqual(status, 0, out)
+        self.assertIn("remote: created", out)
+        self.assertEqual(self.coordinators(), [], out)
+        stop = [ln for ln in out.splitlines() if "has no branches" in ln]
+        self.assertEqual(len(stop), 1, out)
+        self.assertIn("project-setup again", stop[0])
+        self.assertIn("gh auth setup-git", out)
+        self.assertEqual(git("for-each-ref", "refs/heads", cwd=self.remotes / "newapp.git"), "")
+        (self.remotes / "newapp.git" / "hooks" / "pre-receive").unlink()
+        status, out, asked = self.asked_remote(lambda q: "y")
+        self.assertEqual(status, 0, out)
+        self.assertIn("publish: pushed", out)
+        self.assertEqual(len(self.coordinators()), 1, out)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo),
+                         git("rev-parse", "main", cwd=self.remotes / "newapp.git"))
+        self.assertEqual(git("status", "--porcelain", cwd=self.repo), "")
+
+    def test_an_origin_git_cannot_read_stops_before_the_coordinator(self):
+        # round 2: with no git credentials (gh auth setup-git not run) the push and git ls-remote both fail; gh, with
+        # its own sign-in, still tells the origin is empty, so the run stops with its one line
+        self.repo, self.args = self.fresh(1), []
+        self.e.env.update(GIT_CONFIG_KEY_0="url.file:///nonexistent-no-credentials/.insteadOf")  # git: no access
+        status, out, asked = self.asked_remote(lambda q: "y")
+        self.assertNotEqual(status, 0, out)
+        self.assertIn("remote: created", out)
+        self.assertEqual(self.coordinators(), [], out)
+        stop = [ln for ln in out.splitlines() if "project-setup: stopped: origin" in ln]
+        self.assertEqual(len(stop), 1, out)
+        self.assertIn("has no branches", stop[0])
+        self.assertIn("gh auth setup-git", stop[0])
+        self.assertIn("api repos/acme/newapp/branches", (self.e.home / "gh.log").read_text())
+
+    def test_an_origin_that_cannot_be_checked_at_all_is_a_stop_too(self):
+        # gh cannot tell (not a GitHub origin) and git cannot read it: never taken as fine
+        m = load()
+        repo = self.fresh(1)
+        git("remote", "add", "origin", "https://git.example.invalid/acme/newapp.git", cwd=repo)
+        with mock.patch.dict(os.environ, self.e.env, clear=True):
+            got = m.empty_origin(repo)
+        self.assertIsNotNone(got)
+        self.assertEqual(got[0], "https://git.example.invalid/acme/newapp.git")
+        self.assertIn("could not tell", got[1])
+        bare = self.e.home / "full.git"
+        git("init", "-q", "--bare", "-b", "main", str(bare), cwd=self.e.home)
+        git("remote", "set-url", "origin", str(bare), cwd=repo)
+        git("push", "-q", "origin", "main", cwd=repo)
+        with mock.patch.dict(os.environ, self.e.env, clear=True):
+            self.assertIsNone(m.empty_origin(repo))  # a non-GitHub origin with branches: git's answer, fine
+
+    def test_github_out_of_reach_is_named_as_such(self):
+        # m1: no network is not 'not signed in', no origin is not 'not a GitHub URL', and a run in a terminal is not
+        # told to run in a terminal
+        self.repo, self.args = self.fresh(1), []
+        self.e.env["GH_DOWN"] = "1"
+        status, out, asked = self.asked_remote(lambda q: "y")
+        self.assertIn("GitHub could not be reached", out)
+        self.assertNotIn("not signed in", out)
+        self.assertNotIn("not a GitHub URL", out)
+        beads = [ln for ln in out.splitlines() if "beads" in ln and ("note" in ln or "missing" in ln)]
+        self.assertTrue(beads, out)
+        self.assertFalse(any("in a terminal" in ln for ln in beads), beads)
+        self.assertFalse(any(("no remote" in q or "no beads" in q) for q in asked), asked)
+        self.assertEqual(git("status", "--porcelain", cwd=self.repo), "")
+
+    def test_without_a_terminal_the_remote_is_only_described(self):
+        repo = self.fresh(1)
+        r = self.e.run(str(repo), "--no-start", adapt=True)
+        self.assertIn("remote: would create the private GitHub repo acme/newapp", r.stdout)
+        self.assertNotEqual(subprocess.run(["git", "remote", "get-url", "origin"], cwd=repo,
+                                           capture_output=True).returncode, 0)
+        self.assertFalse((self.remotes / "newapp.git").exists())
+
+    def test_a_no_to_the_remote_makes_none_and_the_run_goes_on(self):
+        repo = self.fresh(1)
+        m = load()
+        answers = lambda q="": "n" if "no remote" in q else "y"
+        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
+                mock.patch("builtins.input", side_effect=answers), contextlib.redirect_stdout(Tty()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            status = m.main([str(repo), "--trust-folder"])
+        self.assertEqual(status, 0, out.getvalue())
+        self.assertIn("remote: declined", out.getvalue())
+        self.assertFalse((self.remotes / "newapp.git").exists())
+        self.assertTrue([x for x in self.e.sessions() if x["role"] == "coordinator"])
 
 
 if __name__ == "__main__":

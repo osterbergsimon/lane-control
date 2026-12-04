@@ -6,6 +6,7 @@ with the first one.
 ## Start here
 
 - [Getting started](getting-started.md): from an empty machine to a first merged lane, step by step. Read it first, and again when you set up a new machine.
+- [ONBOARDING.md](../ONBOARDING.md): the prompt a plain Claude Code or OpenCode session follows to set a project up and start its coordinator (`lane-control onboard` prints the line to give it).
 - [How the parts fit](how-it-fits.md): one page on every moving part: who does what, a box and its two tunnels, the automations and budgets. Read it when you are unsure which piece does what.
 - [The README](../README.md): what lane-control is, the layers, the doctrines and the map of files. Read it for the picture.
 
@@ -24,6 +25,7 @@ with the first one.
 - [native Orca: setup](../orchestrators/native-orca/setup.md): installing and running native Orca, machine and project setup, and OpenCode on a self-hosted gateway. Read it when the guide says "see the setup".
 - [native Orca on an SSH host](../orchestrators/native-orca/remote.md): setting up a project on a box and letting it run lanes on your desktop. Read it before you use `lane-control project setup <repo> <host>`.
 - [The night manager](../orchestrators/native-orca/night-manager.md): what the hourly night automation does and what it will not do. Read it when you leave a machine on overnight.
+- [Sandboxing agents with srt](sandbox.md): the srt pin, `lane-control sandbox check` (readiness) and the probe results the sandbox design rests on. Read it before you turn the srt sandbox on, or when the check says not ready.
 
 ## Models and tiers
 

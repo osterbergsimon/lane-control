@@ -9,11 +9,18 @@
   lane-control install [--version <sha|tag|branch>] [--from <checkout>]
         lay the whole tree of that commit (default: the checkout's HEAD) at
         ${XDG_DATA_HOME:-~/.local/share}/lane-control/<sha>/, switch `current` to it by rename and link the lane tools
-        (and lane-control itself) into ~/.agents/bin. Prints "installed <sha>" or "exists <sha>". Old trees are kept:
+        (and lane-control itself) into ~/.agents/bin, and lane-control into ~/.local/bin (never over a file there that
+        is not a link; when that folder is not on PATH it prints the one line for fish or bash). Prints "installed
+        <sha>" or "exists <sha>". Old trees are kept:
         running lanes may use them. No network: the commit must be in the checkout (git fetch there first).
         The checkout is --from, else the one this script is in, else the one the last install came from.
   lane-control status
         the current sha, the checkout's sha, and whether they differ.
+  lane-control onboard [--json]
+        the one prompt that onboards a project (ONBOARDING.md: install, a few questions, the project's setup, its
+        coordinator started): "Read <path> and follow it.", to paste into a Claude Code or OpenCode session opened in
+        the project's folder, and the path. The path is the installed tree's stable one (.../current/ONBOARDING.md),
+        else this tree's own. One source for the owner and Orca's start-a-coordinator plugin.
   lane-control doctor [--json] [--no-ssh]
         the installed sha against each project's (from its settings store), each project's extras per role (missing,
         changed, failing, not applied: core/extras.py; lifecycle hooks by event, a missing or changed script
@@ -97,6 +104,10 @@ def cmd_install(a) -> int:
     links = I.link_tools(I.data_root() / "current")
     changed = [n for n, s in links.items() if s != "exists"]
     print(f"links: {'updated ' + ', '.join(changed) if changed else 'exist'} in {I.bin_dir()}")
+    path, state, line = I.on_path(I.data_root() / "current")
+    print(f"{path}: {state}")
+    if line:
+        print(line)
     print("next: project-setup --refresh <project> for each project set up on this machine")
     return 0
 
@@ -114,6 +125,34 @@ def cmd_status(a) -> int:
         print("state: differ: run lane-control install, then project-setup --refresh <project>")
         return 1
     print("state: same" if head else "state: no checkout to compare")
+    return 0
+
+
+ONBOARDING = "ONBOARDING.md"
+
+
+def onboarding_path():
+    """The installed tree's ONBOARDING.md by its stable path (never one sha's tree), else this tree's; None if none."""
+    for root in (I.data_root() / "current", HERE):
+        if (root / ONBOARDING).is_file():
+            return root / ONBOARDING
+    return None
+
+
+def cmd_onboard(a) -> int:
+    path = onboarding_path()
+    if path is None:
+        print(f"lane-control: no {ONBOARDING} in {I.data_root() / 'current'} or {HERE}: run lane-control install from "
+              "a checkout of lane-control", file=sys.stderr)
+        return 1
+    prompt = f"Read {path} and follow it."
+    if a.json:
+        print(json.dumps({"prompt": prompt, "path": str(path)}))
+        return 0
+    print(prompt)
+    print("(paste the line above into a Claude Code or OpenCode session opened in the new project's folder: it "
+          "installs what is missing, asks you a few questions, sets the project up and starts its coordinator)")
+    print(f"path: {path}")
     return 0
 
 
@@ -380,12 +419,13 @@ INSTALL_HELP = (("install [--version <sha>] [--from <checkout>]", "lay a commit'
                 ("status", "the current sha and the checkout's"),
                 ("doctor [--json] [--no-ssh]", "what to fix here and on each box"),
                 ("prune [--apply]", "remove unused trees (a dry run)"))
-INSTALL_CMDS = ("install", "status", "doctor", "prune")
+INSTALL_CMDS = ("install", "status", "doctor", "prune", "onboard")
 
 
 def help_screen() -> str:
     """Everything on one screen, grouped, within 100 columns."""
-    out = ["lane-control: one front door for lane-control on this machine", ""]
+    out = ["lane-control: one front door for lane-control on this machine", "",
+           f"  {'lane-control onboard':<{F.WIDTH}} one prompt that sets a project up"]
     for g, what in F.GROUPS.items():
         out.append(what[0].upper() + what[1:])
         out += [f"  {F.usage(gg, v):<{F.WIDTH}} {line}" for (gg, v), (_, _, _, line) in F.ROUTES.items() if gg == g]
@@ -466,8 +506,11 @@ def main(argv=None) -> int:
     p.add_argument("--no-ssh", action="store_true", help="do not ask the boxes")
     p = sub.add_parser("prune", help="remove trees nothing uses or names (dry run without --apply)")
     p.add_argument("--apply", action="store_true")
+    p = sub.add_parser("onboard", help="the one prompt that onboards a project, and its file")
+    p.add_argument("--json", action="store_true", help="{\"prompt\": ..., \"path\": ...}")
     a = ap.parse_args(argv)
-    return {"install": cmd_install, "status": cmd_status, "doctor": cmd_doctor, "prune": cmd_prune}[a.cmd](a)
+    return {"install": cmd_install, "status": cmd_status, "doctor": cmd_doctor, "prune": cmd_prune,
+            "onboard": cmd_onboard}[a.cmd](a)
 
 
 if __name__ == "__main__":

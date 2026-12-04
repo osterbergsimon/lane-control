@@ -56,11 +56,13 @@ lane-room
 You should see four lines (`memory`, `load`, `lanes`, `limits`) and last `room for another lane`, exit code 0.
 `lane-room` is the check a coordinator runs before it opens a lane.
 
-Then install it: `~/code/lane-control/scripts/lane-control install` prints `installed <sha>`. That puts the repo at its
-last commit in `~/.local/share/lane-control/<sha>/` with a `current` link, and links the lane tools (`lane-heavy`,
+Then install it: `~/code/lane-control/scripts/lane-control install` prints `installed <sha>`. That puts the repo at
+its last commit in `~/.local/share/lane-control/<sha>/` with a `current` link, and links the lane tools (`lane-heavy`,
 `lane-room`, `lane-tier`, `lane-limits.sh`, `design-shots`) and `lane-control` into `~/.agents/bin`, where agents call
-them. Personas and hooks name `.../lane-control/current`, never this checkout. (`lane-control project setup`, step 4,
-also installs when nothing is installed yet and says `lane-control: installed <sha>`.)
+them. It also links `lane-control` into `~/.local/bin`; when that folder is not on your PATH it prints the one line to
+add for fish or bash, and after that the bare name `lane-control` works. Personas and hooks name
+`.../lane-control/current`, never this checkout. (`lane-control project setup`, step 4, also installs when nothing is
+installed yet and says `lane-control: installed <sha>`.)
 
 `lane-control` is the one command you run from here on; `lane-control help` lists everything it does on one screen.
 Each `lane-control project|coordinator|lane|machine|ratchet ...` form runs a script of the tree that `lane-control` is
@@ -223,9 +225,34 @@ report` alone looks now, read only, so the automation still passes on what it fi
 
 ## 4. Set up a first project
 
-`lane-control project setup` onboards one repo. You need the repo cloned, with a remote on GitHub, and its beads set up
-(a new project with no beads yet starts one with `bd init`; where beads lives and how it is backed up:
-[core/issues.md](../core/issues.md), "Where beads lives").
+The short way is one line. Open the project's folder in Orca (a new project can be an empty folder), start a Claude
+Code or OpenCode session there, and give it the line this prints:
+
+```bash
+lane-control onboard
+```
+
+It prints `Read <path>/ONBOARDING.md and follow it.` ([ONBOARDING.md](../ONBOARDING.md)). On a machine without
+lane-control yet, point the session at `ONBOARDING.md` at the root of the lane-control repo on GitHub instead. The
+session:
+
+1. installs what is missing,
+2. asks you at most four questions,
+3. gives you one block to paste into a terminal: the steps that ask you yes or no, such as the commit of the adapted
+   files and Claude's folder question,
+4. ends once the project's coordinator runs.
+
+The coordinator then brings you the project's own decisions, starting from the session's suggestions: a remote repo,
+beads, what to build first.
+
+The rest of this step is the manual way, and the reference for what the onboarding runs. `lane-control project setup`
+with no repo sets up the git repo of the folder you are in: native Orca, Claude, the default tiers. Its rare options (a
+box, a gateway, Orca + Cotal, the adapting agents) are listed by `lane-control project setup --help --advanced`.
+
+`lane-control project setup` onboards one repo in one run. A repo with no remote is offered a private GitHub repo as
+origin. A project with no beads is offered new ones in a private `<project>-beads` repo. Never run `bd init` in the project
+itself, because bd 1.x commits `.beads` there. Where beads lives and how it is backed up:
+[core/issues.md](../core/issues.md), "Where beads lives".
 
 ```bash
 git clone <project repo URL> ~/code/<project>
@@ -311,13 +338,20 @@ machine with only OpenCode can do today:
 
 In order, roughly:
 
-1. It reads the integration branch's protection (reads only). Turn on branch protection if it says none.
+1. With no origin remote (a repo Orca has just made), it offers `This project has no remote ... Create the private
+   GitHub repo <account>/<project> and add it as origin? [y/N]`. The onboarding commit is pushed there later in the
+   same run. Then it reads the integration branch's protection (reads only). Turn on branch protection if it says
+   none.
 2. It looks at the repo's beads, and may ask to change them. A plain `.beads` folder (what `bd init` makes) is offered
    a move: `Move <repo>/.beads to a private repo <owner>/<project>-beads ...? [y/N]`, then `Create the private
    GitHub repo ... now? This publishes beads data to GitHub (private). [y/N]`. Stop agents that write to beads first.
    Yes to both creates the private repo, copies the folder there, pushes it and links `.beads` to it; the old folder
    is kept beside it. No to either changes nothing, and beads stays local with no off-machine copy (the setup says so).
-   With no beads and a private beads repo already on GitHub it offers `Restore beads: ...? [y/N]` instead.
+   With no beads and a private beads repo already on GitHub it offers `Restore beads: ...? [y/N]` instead. With no
+   beads and no beads repo yet, it offers `This project has no beads. Start them: ...? [y/N]`. Yes creates the private
+   repo (`<origin owner>/<project>-beads`, or your gh account's when there is no GitHub origin) and runs `bd init` in a
+   new checkout of it at `~/code/<project>-beads`. Both are pushed, and the project's `.beads` is a git-ignored link to
+   it, so nothing about beads is committed in the project.
 3. On a project not onboarded yet, an adapting agent (Claude) writes the project's lane files, and a reviewer checks
    them. Then it asks `Commit these files and run the Orca setup? [y/N]`. Answer `y`; on no, or without a terminal,
    nothing more runs and it exits 3. An onboarded project says `adapt: exists` and skips this.
@@ -482,6 +516,28 @@ removes the clean, merged worktree by hand or asks you ([docs/orca-cleanup.md](o
 - **More projects and models:** repeat step 4 per repo; tiers and routing are in [core/model-routing.md](../core/model-routing.md).
 - **Everything else:** [docs/README.md](README.md).
 
+## Commands only you run
+
+Some commands refuse an agent session or ask you yes or no, so they need your own terminal (in Orca, a terminal tab).
+Agents print them for you to paste; the onboarding session gives you its ones in one block.
+
+| Command | Why it is yours |
+|---|---|
+| `lane-control project setup [<repo>]` | asks you: the remote, beads, Claude's folder question, the commit of the adapted files, the push. It does not refuse an agent session, so agents print it for you and never run it |
+| `lane-control machine setup` | asks you for the machine coordinator's model and Claude's folder question; like project setup, agents print it for you |
+| `lane-control project extras add\|remove ...`, `lane-control machine extras add\|remove ...` | refuses an agent; then restart each coordinator (below), since a coordinator reads its extras when it starts |
+| `lane-control coordinator restart <project>` | refuses an agent; asks the coordinator to stop, then starts it again |
+| `lane-control coordinator start <project> --force` | refuses an agent; only when the live check cannot tell, and asks you once |
+| `lane-control lane new <project> <issue>` | refuses an agent; the coordinator confirms with you |
+| `lane-control lane approve-ci <lane> <sha>` | lets a sandboxed lane's CI change through |
+| `lane-control project gate\|hook ... --skip-hook <name> --reason <why>` | refuses an agent; skips one failing hook once, recorded with the reason |
+| `lane-control budget ceiling <pct>` | only on your word |
+| `lane-control ratchet on` | only on your word |
+
+`lane-control coordinator start <project>` works from an agent session: it starts the coordinator only when it is not
+running. After an extras `add` or `remove`, restart each coordinator that should have the change
+(`lane-control coordinator restart <project>`).
+
 ## Start a coordinator from Orca (optional plugin)
 
 A small Orca plugin adds the palette command `lane-control: start a coordinator` and a sidebar panel with the
@@ -556,8 +612,8 @@ coordinator.
    LESSONS_STORE="basic-memory:lessons"
    ```
 
-3. Give each project's coordinator its MCP server, pinned, under Claude Code and OpenCode alike, then refresh each
-   project:
+3. In your own terminal (`extras add` refuses an agent session), give each project's coordinator its MCP server,
+   pinned, under Claude Code and OpenCode alike, then refresh each project:
 
    ```sh
    lane-control machine extras add --mcp basic-memory --for coordinator -- <absolute path to uvx> basic-memory@1.0.0 mcp --project lessons
@@ -574,7 +630,8 @@ coordinator.
    with `mcp --project lessons`; lanes then still get its write and delete tools, over the lessons store. To check, run
    `claude mcp list` and `opencode mcp list` in a lane's worktree: with it removed, neither shows a Basic Memory server.
 
-4. Restart each coordinator and check that the server shows connected: `/mcp` in the coordinator's Claude session (it
+4. Restart each coordinator, also in your own terminal (`lane-control coordinator restart <project>` refuses an agent
+   session): a coordinator started before step 3 has no Basic Memory server. Then check that the server shows connected: `/mcp` in the coordinator's Claude session (it
    is given to that session at launch), or `opencode mcp list` in the project's checkout, where an OpenCode coordinator
    reads it.
 

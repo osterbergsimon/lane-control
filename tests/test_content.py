@@ -3748,12 +3748,10 @@ class OrcaPluginContentTests(unittest.TestCase):
         self.assertIn("return [...new Set([`${home}/.agents/bin`, ...own, ...usual,", code)  # the order the README gives
 
     def test_the_onboarding_prompt_it_reads_is_the_one_lane_control_gives(self):
-        """OB-1 (lc-y098) owns `lane-control onboard --json`: {"prompt", "path"}. Runs the real one where the tree has
-        it, so a change there cannot silently leave the plugin on its fallback."""
+        """OB-1 (lc-y098) owns `lane-control onboard --json`: {"prompt", "path"}. Runs the real one, so a change there
+        cannot silently leave the plugin on its fallback."""
         code = self.source("lanecontrol.ts")
         self.assertIn("['onboard', '--json']", code)
-        if not (ROOT / "ONBOARDING.md").is_file():
-            self.skipTest("no ONBOARDING.md on this tree yet (OB-1, lc-y098)")
         cli = ROOT / "core" / "scripts" / "lane-control"
         with tempfile.TemporaryDirectory() as d:
             env = {**os.environ, **testhome.env_for(d)}
@@ -3987,3 +3985,175 @@ class ParallelRunnerTextTests(unittest.TestCase):
         for needle in ('"-j", "--jobs"', '"--files"', '"--tail"', '"--log-dir"', '"--timeout"', "import testhome"):
             self.assertIn(needle, src, needle)
         self.assertTrue(src.index("import testhome") < src.index("import argparse"))  # the listing comes first
+
+
+class OnboardingPromptTests(unittest.TestCase):
+    """OB-1 (lc-y098): ONBOARDING.md, the prompt a plain Claude Code or OpenCode session follows from "Read <path> and
+    follow it" to a running coordinator; and the docs that lead with it."""
+    FILE = ROOT / "ONBOARDING.md"
+    OWNER = "# owner: paste in a terminal"
+
+    def text(self):
+        return self.FILE.read_text()
+
+    def blocks(self):
+        """Each fenced code block's lines."""
+        return [[x.strip() for x in b.strip("\n").splitlines()]
+                for b in re.findall(r"(?ms)^ *```[a-z]*\n(.*?)^ *```", self.text())]
+
+    def test_it_is_short_and_has_the_four_steps_in_order(self):
+        t = self.text()
+        self.assertLessEqual(len(t.splitlines()), 120)
+        heads = [t.index(f"\n## {s}. ") for s in "abcd"]
+        self.assertEqual(heads, sorted(heads))
+
+    def test_step_a_finds_or_installs_lane_control_and_the_machine_setup(self):
+        t = self.text()
+        # the public clone URL, by its shape (no other file is read: EASE-3 deletes the setup docs that held it)
+        self.assertRegex(t, r"git clone https://github\.com/[A-Za-z0-9-]+/lane-control ~/code/lane-control\n")
+        for needle in ("~/.local/share/lane-control/current", "lane-control status",
+                       "~/code/lane-control/scripts/lane-control install",
+                       "~/.agents/bin/lane-control", "lane-control machine setup --check"):
+            self.assertIn(needle, t, needle)
+
+    def test_step_b_detects_first_and_asks_at_most_four_questions_with_a_recommendation(self):
+        t = " ".join(self.text().split())
+        for needle in ("git remote", "claude", "opencode", "orca-ide status", "bd version", "machine.conf",
+                       "usage-history.jsonl", "lane-control project check", "at most four questions",
+                       "Recommended:"):
+            self.assertIn(needle, t, needle)
+        b = self.text().split("\n## b. ")[1].split("\n## c. ")[0]
+        questions = re.findall(r"(?m)^\d+\. .*", b.split("Then ask")[1])
+        self.assertLessEqual(len(questions), 4)
+        self.assertEqual(len(re.findall(r"Recommended:", b)), len(questions))
+
+    def test_terminal_only_commands_are_only_in_the_owners_paste_block(self):
+        owner = [b for b in self.blocks() if b[0].startswith(self.OWNER)]
+        self.assertEqual(len(owner), 1, "one block for the owner to paste")
+        for b in self.blocks():
+            for line in b:
+                if re.search(r"lane-control (project|machine) setup\b(?!.*--check)", line):
+                    self.assertTrue(b[0].startswith(self.OWNER), line)
+        body = "\n".join(owner[0])
+        self.assertIn("lane-control machine setup", body)
+        self.assertIn("lane-control project setup <folder>", body)
+        t = " ".join(self.text().split())
+        self.assertIn("You never run those", t)
+        self.assertIn("wait", owner[0][0])
+
+    def test_lane_control_off_path_is_called_by_its_full_path_and_the_line_for_the_shell_is_given(self):
+        # field report 2026-12-03: ~/.agents/bin was not on the owner's fish PATH
+        t = self.text()
+        self.assertIn("fish_add_path ~/.agents/bin", t)
+        self.assertIn('export PATH="$HOME/.agents/bin:$PATH"', t)
+        owner = next(b for b in self.blocks() if b[0].startswith(self.OWNER))
+        for line in owner[1:]:
+            self.assertTrue(line.startswith("~/.agents/bin/lane-control "), line)
+
+    def test_claudes_folder_question_is_asked_once_and_answered_by_trust_folder(self):
+        # field report 2026-12-03: setup stopped on Claude's folder trust
+        b = self.text().split("\n## b. ")[1].split("\n## c. ")[0]
+        q = next(x for x in re.findall(r"(?ms)^\d+\. .*?(?=^\d+\. |\Z)", b.split("Then ask")[1]) if "trust" in x)
+        self.assertIn("Recommended: yes", q)
+        self.assertIn("--trust-folder", q)
+        owner = next(b for b in self.blocks() if b[0].startswith(self.OWNER))
+        self.assertTrue(any("project setup <folder>" in x and "--trust-folder" in x for x in owner), owner)
+
+    def test_beads_are_never_started_in_the_project(self):
+        # field report 2026-12-03: bd init committed .beads into the project; setup starts them in the beads repo
+        t = " ".join(self.text().split())
+        self.assertIn("Never run `bd init` in the project", t)
+        self.assertIn("<project>-beads", t)
+
+    def test_step_c_starts_the_coordinator_and_hands_the_projects_decisions_to_it(self):
+        t = " ".join(self.text().split())
+        handoff = re.search(r'^HANDOFF = "([^"]+)"', (ROOT / "core" / "scripts" / "project-setup").read_text(),
+                            re.M).group(1)
+        for needle in ("lane-control coordinator start <project>", "lane-control coordinator status <project>",
+                       f"--git-common-dir)/{handoff}", "first message to the owner starts from",
+                       "The coordinator, not you", "remote repo", "beads", "what to build first",
+                       "`<project> coordinator`", "With no remote", "One run gets to the coordinator"):
+            self.assertIn(needle, t, needle)
+
+    def test_step_d_offers_refresh_or_start_and_git_init_is_the_owners_call(self):
+        d = " ".join(self.text().split("\n## d. ")[1].split())
+        for needle in ("lane-control project refresh", "lane-control coordinator start", "git init"):
+            self.assertIn(needle, d, needle)
+        self.assertIn("owner's call", d)
+
+    def test_no_private_names(self):
+        t = self.text()
+        self.assertNotIn("/home/", t)
+        self.assertEqual(len(set(re.findall(r"https?://\S+", t))), 1, "only the public repo's URL")
+        self.assertNotIn(getpass.getuser(), t.replace("lane-control", ""))
+
+    def test_getting_started_and_the_readme_lead_with_it(self):
+        gs = (ROOT / "docs" / "getting-started.md").read_text()
+        s4 = gs.split("\n## 4. Set up a first project")[1].split("\n## 5.")[0]
+        first = re.search(r"(?s)```\w*\n(.*?)```", s4).group(1)
+        self.assertIn("lane-control onboard", first)
+        self.assertIn("lane-control project setup ~/code/<project>", s4)  # the manual way stays, below
+        self.assertLess(s4.index("lane-control onboard"), s4.index("lane-control project setup ~/code/<project>"))
+        readme = (ROOT / "README.md").read_text()
+        quick = readme.split("\n## Quick start")[1].split("\n## ")[0]
+        self.assertIn("lane-control onboard", quick)
+        self.assertIn("ONBOARDING.md", quick)
+
+
+class PersonOnlyCommandsTests(unittest.TestCase):
+    """EASE-1 (lc-y098, lc-85bq): every command only the owner runs, in one list in getting-started, and the onboarding
+    prompt points at it."""
+
+    def test_getting_started_lists_every_person_only_command_once(self):
+        gs = (ROOT / "docs" / "getting-started.md").read_text()
+        s = gs.split("\n## Commands only you run")[1].split("\n## ")[0]
+        for cmd in ("lane-control project setup", "lane-control machine setup", "lane-control project extras add",
+                    "lane-control machine extras add", "lane-control coordinator restart",
+                    "lane-control coordinator start <project> --force", "lane-control lane new",
+                    "lane-control lane approve-ci", "lane-control budget ceiling", "lane-control ratchet on"):
+            self.assertIn(cmd, s, cmd)
+        flat = " ".join(s.split())
+        self.assertIn("then restart each coordinator", flat)  # lc-85bq: extras reach a coordinator at its start
+        self.assertIn("`lane-control coordinator start <project>` works from an agent session", flat)
+
+    def test_the_list_has_skip_hook_and_names_who_refuses_an_agent(self):
+        gs = (ROOT / "docs" / "getting-started.md").read_text()
+        s = gs.split("\n## Commands only you run")[1].split("\n## ")[0]
+        self.assertIn("--skip-hook", s)
+        setup = next(ln for ln in s.splitlines() if ln.startswith("| `lane-control project setup"))
+        self.assertIn("does not refuse an agent session", setup)
+        # every row that says it refuses an agent is backed by a test that proves it
+        proofs = {"extras add": ("test_extras.py", "def test_an_agent_cannot_add_or_remove"),
+                  "coordinator restart": ("test_spawn.py", "restart is for a person at a terminal"),
+                  "lane new": ("test_spawn.py", "is for a person at a terminal"),
+                  "--force": ("test_spawn.py", "def test_force_is_refused_when_an_agent_may_run_it"),
+                  "--skip-hook": ("test_hooks.py", "def test_an_agent_cannot_skip")}
+        rows = [ln for ln in s.splitlines() if ln.startswith("| `") and "refuses an agent" in ln]
+        self.assertGreaterEqual(len(rows), 4)
+        for row in rows:
+            key = next((k for k in proofs if k in re.split(r"(?<!\\)\|", row)[1]), None)
+            self.assertIsNotNone(key, row)
+            f, needle = proofs[key]
+            self.assertIn(needle, (ROOT / "tests" / f).read_text(), (row, f))
+
+    def test_the_lessons_store_and_the_machine_coordinator_say_terminal_then_restart(self):
+        gs = " ".join((ROOT / "docs" / "getting-started.md").read_text().split())
+        lessons = gs.split("## A lessons store")[1].split("## Updating")[0]
+        self.assertIn("In your own terminal (`extras add` refuses an agent session)", lessons)
+        self.assertLess(lessons.index("extras add --mcp basic-memory"), lessons.index("Restart each coordinator"))
+        self.assertIn("lane-control coordinator restart <project>", lessons)
+        mc = " ".join((ROOT / "orchestrators" / "native-orca" / "personas" / "machine-coordinator.md").read_text().split())
+        for needle in ("`lane-control machine extras add|remove`", "`--skip-hook`", "Commands only you run",
+                       "needs `lane-control coordinator restart <project>`, run by them"):
+            self.assertIn(needle, mc, needle)
+
+    def test_onboarding_says_setup_does_not_refuse_an_agent_and_passes_the_name(self):
+        t = " ".join((ROOT / "ONBOARDING.md").read_text().split())
+        self.assertIn("you print them for the owner", t)
+        self.assertIn("They do not refuse an agent session", t)
+        self.assertIn("`--name <project>`", t)
+        self.assertIn("Setup names the remote and the beads repo after `<project>`", t)
+
+    def test_the_onboarding_prompt_points_at_the_list(self):
+        self.assertIn("docs/getting-started.md", (ROOT / "ONBOARDING.md").read_text())
+        self.assertIn("Commands only you run", (ROOT / "ONBOARDING.md").read_text())
