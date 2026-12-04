@@ -18,9 +18,11 @@
         the one command after a change to lane-control: install (as above), then, with the new tree's own scripts,
         refresh every project in the settings stores on this machine (project refresh: its settings.md, skill links
         and hooks; the personas are read in place from `current`, so every project moves at once) and the machine
-        coordinator (machine refresh, in the folder machine setup noted), then tell each running coordinator by Orca
-        message to reread its persona files (coordinator reread; never typed into a terminal). It prints what it did,
-        one block per project. --dry-run installs and writes nothing: it says per project what would change.
+        coordinator (machine refresh, in the folder machine setup noted, else the one its automations run in), then
+        tell each running coordinator by Orca message to reread its persona files (coordinator reread; run it in an
+        Orca terminal; never typed into a terminal). It prints what it did, one block per project, and a line per box
+        it did not move with what to run there. Exit 1 when a refresh failed or a coordinator was not told (the last
+        line names them). --dry-run installs and writes nothing: it says per project what would change.
   lane-control status
         the current sha, the checkout's sha, and whether they differ.
   lane-control onboard [--json]
