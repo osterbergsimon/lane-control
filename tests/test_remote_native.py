@@ -470,6 +470,11 @@ class DirectionOneTests(Case):
     def test_the_host_run_does_the_beads_restore_check_and_names_the_sign_in_it_needs(self):
         # lc-5c1: the restore runs where the project is, on the box, with the box's own GitHub sign-in
         git("remote", "add", "origin", "https://github.com/acme/shop.git", cwd=self.repo)
+        remotes = self.e.home / "remotes"  # git reaches the pushed origin here, never the network: an origin nobody
+        git("init", "-q", "--bare", str(remotes / "shop.git"), cwd=self.e.home)  # can check stops the run
+        git("push", "-q", str(remotes / "shop.git"), "HEAD:refs/heads/main", cwd=self.repo)
+        self.e.env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0=f"url.file://{remotes}/.insteadOf",
+                          GIT_CONFIG_VALUE_0="https://github.com/acme/")
         for tool, body in (("bd", "#!/bin/sh\nexit 0\n"), ("gh", "#!/bin/sh\nexit 1\n")):  # gh: not signed in
             (self.e.bin / tool).write_text(body)
             (self.e.bin / tool).chmod(0o755)

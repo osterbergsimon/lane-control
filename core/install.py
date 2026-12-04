@@ -220,6 +220,28 @@ def link_tools(stable: Path, names=BIN_TOOLS) -> dict:
             if (stable / "core" / "scripts" / n).exists()}
 
 
+def user_bin() -> Path:
+    return home() / ".local" / "bin"
+
+
+PATH_LINE = ("{dir} is not on your PATH, so `lane-control` is not found by its bare name. Run the line for your shell "
+             "once, then open a new terminal:\n  fish: fish_add_path ~/.local/bin\n  bash: echo 'export PATH=\"$HOME/.local/"
+             "bin:$PATH\"' >> ~/.bashrc   (zsh: ~/.zshrc)")
+
+
+def on_path(stable: Path):
+    """lane-control on the owner's PATH (EASE-1, lc-y098): ~/.local/bin/lane-control as a link into the tree at
+    `stable`, never over a file there that is not a link. (path, state, the PATH line or None when that folder is
+    already on PATH)."""
+    dst, target = user_bin() / "lane-control", stable / "core" / "scripts" / "lane-control"
+    if (dst.exists() or dst.is_symlink()) and not dst.is_symlink():
+        state = "kept: a file of its own, not a link, so it was not replaced"
+    else:
+        state = link(dst, target)
+    dirs = {os.path.realpath(d) for d in os.environ.get("PATH", "").split(os.pathsep) if d}
+    return dst, state, None if os.path.realpath(user_bin()) in dirs else PATH_LINE.format(dir=user_bin())
+
+
 def old_copies() -> bool:
     """A machine set up before the install: lane tools in ~/.agents/bin that are files, not links."""
     return any((bin_dir() / n).exists() and not (bin_dir() / n).is_symlink() for n in BIN_TOOLS)
