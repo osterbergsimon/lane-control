@@ -610,6 +610,25 @@ def sandbox_projects(conf: dict) -> tuple:
     return roots, problems
 
 
+def reviewer_persona(root: Path) -> "str | None":
+    """EASE-2 (lc-ydsa): the shared reviewer persona of this tree, read in place, then the project's reviewer additions
+    (front matter dropped); None when this tree has no shared persona."""
+    shared = HERE.parent / "orchestrators" / "native-orca" / "personas" / "reviewer.md"
+    try:
+        text = shared.read_text()
+    except OSError:
+        return None
+    add = root / ".lane-control" / "additions" / "reviewer.md"
+    try:
+        extra = "" if add.is_symlink() else add.read_text()
+    except OSError:
+        extra = ""
+    if extra.startswith("---\n") and "\n---\n" in extra[4:]:
+        extra = extra[4:].split("\n---\n", 1)[1]
+    extra = extra.strip()
+    return text.rstrip() + "\n" + (f"\n# Additions for this project\n\n{extra}\n" if extra else "")
+
+
 def prepare(root: Path, st: dict, wt: Path, role: str, lane: "str | None", issue: "str | None" = None,
             sha: "str | None" = None, review_files: "list | None" = None, review_write: "str | None" = None,
             base: "str | None" = None, discard: bool = False, model: "str | None" = None, say=print) -> str:
@@ -743,13 +762,14 @@ def prepare(root: Path, st: dict, wt: Path, role: str, lane: "str | None", issue
     plugin = HERE / "harnesses" / "opencode" / "lane-persona.js"
     if plugin.is_file():
         shutil.copyfile(plugin, gen / "plugins" / plugin.name)
-    persona_src = root / ".lane-control" / {"lane": "lane", "reviewer": "reviewer", "check": "check"}[trole]
-    persona_src = persona_src.with_suffix(".md")
     persona = gen / "persona.md"
-    text = persona_src.read_text() if persona_src.is_file() and not persona_src.is_symlink() else \
-        (f"# The {trole} of {name}\n\nYour brief (the task Orca gave you) is your spec. You run in a sandbox: your "
-         "own clone, no network to this machine or its LAN; git push and pull, gh pr, gh run view, orca-ide "
-         "orchestration send|ask|check|reply, bd show|update|create and lane-heavy work through its broker.\n")
+    text = reviewer_persona(root) if trole == "reviewer" else None
+    persona_src = root / ".lane-control" / f"{trole}.md"
+    if text is None and persona_src.is_file() and not persona_src.is_symlink():
+        text = persona_src.read_text()
+    text = text or (f"# The {trole} of {name}\n\nYour brief (the task Orca gave you) is your spec. You run in a sandbox: your "
+                    "own clone, no network to this machine or its LAN; git push and pull, gh pr, gh run view, orca-ide "
+                    "orchestration send|ask|check|reply, bd show|update|create and lane-heavy work through its broker.\n")
     SB.write_private(persona, text)
     rf = [x for x in (review_files or [])]
     for x in rf + ([review_write] if review_write else []):
