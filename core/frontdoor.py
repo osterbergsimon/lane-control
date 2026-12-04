@@ -74,6 +74,7 @@ ROUTES = {
     ("sandbox", "on"): ("sandbox-policy", ["on"], "[--project p]", "undo off"),
     ("sandbox", "show"): ("sandbox-policy", ["show"], "[--project p] [--json]", "the srt policy in force"),
     ("sandbox", "mask"): ("sandbox-policy", ["mask"], "on|off", "logins as srt's sentinels"),
+    ("sandbox", "walk"): ("sandbox-policy", ["walk"], "<seconds>|default [--project p]", "a start's look for repos"),
     ("sandbox", "relay"): ("lane-relay", [], "[stop|status]", "the send-only relay: run or stop it"),
     ("lessons", "search"): ("lane-lessons", ["search"], "<words...>", "notes in the lessons store"),
     ("lessons", "read"): ("lane-lessons", ["read"], "<path>", "one note a search found"),
@@ -160,7 +161,7 @@ Exit 0 when something changed, 1 when nothing did.
 # lists each one (SRT-3 r1 n1).
 SCREEN = {"sandbox": ((("selftest", "inspect", "close"), "[<lane>]", "the bwrap lanes: suite, clone, end"),
                       (("allow", "deny"), "<item> [--write] [--project p]", "srt: deny wins"),
-                      (("blocked", "show", "off", "on", "mask", "relay"), "...",
+                      (("blocked", "show", "off", "on", "mask", "walk", "relay"), "...",
                        "srt: refused, policy, opt-out"))}
 
 

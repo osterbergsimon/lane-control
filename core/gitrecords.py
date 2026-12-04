@@ -11,7 +11,10 @@ lane's index, and a second reading of git's format let a gitlink hide): nested r
 - known_checkouts(config_dir): [(main checkout, project name)] from the settings store.
 - locate(cwd, checkouts): which known checkout cwd lies in (main or linked worktree), or None.
 - linked_worktrees(common): the linked worktrees a main checkout's own entries name, and whether each agrees.
-- nested_gits(root, folders, allowed): every folder below root that holds a `.git`, from a walk that follows no link.
+- nested_gits(root, folders, allowed, seconds): every folder below root that holds a `.git`, from a walk that follows
+  no link and skips no folder, within a time (walk_limits).
+- submodule_problems(wt, paths, gitdirs): why a named submodule's `.git` is not the plain pointer into a git dir no
+  sandbox writes.
 - tracked_maybe(gitdir, common, names): which names an index may record (for srt's placeholders only).
 - gitmodules_paths(file): the `path` values of a .gitmodules, read as text (a value it cannot read is not named)."""
 import errno
@@ -86,45 +89,77 @@ def locate(cwd: Path, checkouts: list) -> "dict | None":
 
 # ---- nested repos, found on disk (r5 B1: never from an index, whose format a sandbox writes) ----
 
-WALK_SECONDS = 5.0  # a walk that takes longer refuses the start
-WALK_ENTRIES = 400000  # names looked at; more refuses the start
+# What a walk may take (SRT-3 r6): the time is the real limit, the counts only a backstop far above real trees. Probed
+# on a real JS project (30593 folders, 321940 names in node_modules, 4.4 GB): 0.43 s warm; cold, on NVMe, a walk
+# reads about 9000 folders a second (3.4 s for that tree). No folder is ever skipped (node_modules included): an agent
+# could hide a repo in it and point a gitlink at it. A project can be given longer (`lane-control sandbox walk`); the
+# backstops grow with it.
+WALK_SECONDS = 10.0  # a walk that takes longer refuses the start
+WALK_FOLDERS = 500000  # folders looked at; more refuses the start
+WALK_ENTRIES = 5000000  # names looked at; more refuses the start
 WALK_DEPTH = 128  # folders deep; deeper refuses the start
 
 
+def walk_limits(seconds: "float | None" = None) -> dict:
+    """{seconds, folders, entries}: a walk's limits for this many seconds (WALK_SECONDS when None). Given longer than
+    WALK_SECONDS, the backstops grow with it (50000 folders and 500000 names a second); never below WALK_FOLDERS and
+    WALK_ENTRIES."""
+    s = WALK_SECONDS if seconds is None else float(seconds)
+    k = max(1.0, s / WALK_SECONDS)
+    return {"seconds": s, "folders": int(WALK_FOLDERS * k), "entries": int(WALK_ENTRIES * k)}
+
+
 class WalkError(Exception):
-    """The walk could not look at every folder below the root: the start is refused, never taken as 'no repo'."""
+    """The walk could not look at every folder below the root: the start is refused, never taken as 'no repo'.
+    too_big: it stopped at its time or a backstop (more time is the owner's remedy), not at a folder it cannot read."""
+
+    def __init__(self, msg: str, too_big: bool = False):
+        super().__init__(msg)
+        self.too_big = too_big
 
 
-def nested_gits(root: Path, folders: int, allowed: "set | frozenset" = frozenset()) -> list:
+def nested_gits(root: Path, folders: "int | None" = None, allowed: "set | frozenset" = frozenset(),
+                seconds: "float | None" = None) -> list:
     """Every folder below root (relative paths) that holds a `.git` (a folder, a file, a link or anything else so named,
     any case), but for those in allowed; root's own `.git` is not one. git status outside goes into such a repo when the
     index names it (a gitlink) and obeys its config (core.fsmonitor): a gitlink with no `.git` on disk runs nothing, so
     the folders on disk are what counts, never what an index says (r5 B1: an index is the sandbox's to write, in a
     format git keeps changing). The walk opens each folder from its parent's descriptor with O_NOFOLLOW|O_DIRECTORY
     (a link is never followed, at the root or below, nor raced in between), never opens a file (a FIFO or a device is
-    only a name here) and never goes into a `.git`. Raises WalkError when it cannot look at all of it: more than
-    `folders` folders, WALK_ENTRIES names, WALK_DEPTH deep or WALK_SECONDS long, or a folder it cannot open or list."""
+    only a name here), never goes into a `.git` and skips no other folder (node_modules included). Raises WalkError
+    when it cannot look at all of it: more than `seconds` long (walk_limits) or past its backstops (`folders` folders,
+    when given, else walk_limits'; its names; WALK_DEPTH deep), or a folder it cannot open or list."""
+    lim = walk_limits(seconds)
+    folders = lim["folders"] if folders is None else folders
+    entries_max, secs = lim["entries"], lim["seconds"]
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0)
-    deadline = time.monotonic() + WALK_SECONDS
+    deadline = time.monotonic() + secs
     count = {"folders": 0, "entries": 0}
     found = []
+
+    def late() -> None:
+        if time.monotonic() > deadline:
+            raise WalkError(f"looking took more than {secs:g} s", too_big=True)
 
     def visit(fd: int, rel: str, depth: int) -> None:
         count["folders"] += 1
         if count["folders"] > folders:
-            raise WalkError(f"it holds more than {folders} folders")
+            raise WalkError(f"it holds more than {folders} folders", too_big=True)
         if depth > WALK_DEPTH:
             raise WalkError(f"{rel} is more than {WALK_DEPTH} folders deep")
+        entries = []
         try:
             with os.scandir(fd) as it:
-                entries = [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
+                for e in it:  # counted as read: one huge folder never runs past the time or the names
+                    entries.append((e.name, e.is_dir(follow_symlinks=False)))
+                    count["entries"] += 1
+                    if count["entries"] > entries_max:
+                        raise WalkError(f"it holds more than {entries_max} names", too_big=True)
+                    if not count["entries"] % 4096:
+                        late()
         except OSError as e:
             raise WalkError(f"{rel or '.'} cannot be listed ({e.strerror})")
-        count["entries"] += len(entries)
-        if count["entries"] > WALK_ENTRIES:
-            raise WalkError(f"it holds more than {WALK_ENTRIES} names")
-        if time.monotonic() > deadline:
-            raise WalkError(f"looking took more than {WALK_SECONDS:g} s")
+        late()
         subs = []
         for name, is_dir in sorted(entries):
             if name.lower() == ".git":
@@ -155,6 +190,56 @@ def nested_gits(root: Path, folders: int, allowed: "set | frozenset" = frozenset
     finally:
         os.close(top)
     return found
+
+
+def submodule_problems(wt: Path, paths, gitdirs: list) -> list:
+    """Why a submodule the project names (its .gitmodules paths) is not safe to leave to git outside: ["path: why"].
+    git status outside goes into a checked-out submodule and obeys its git dir's config and hooks (core.fsmonitor), so
+    each named submodule's `.git` must be a regular file naming a git dir under one of gitdirs' `modules` folders (the
+    worktree's own git dir, the main checkout's), which no sandbox writes (r6). A `.git` folder in the worktree (the
+    agent's to write), a link, a pointer elsewhere, or a path reached through a link is a problem; a submodule not
+    checked out (no `.git`) is none. Read as text, never by git; a path git would not take (absolute, `..`) is
+    skipped."""
+    roots = []
+    for g in gitdirs:
+        m = Path(g) / "modules"
+        if m.is_dir() and not m.is_symlink():
+            roots.append(os.path.realpath(m))
+    out = []
+    for rel in sorted(paths):
+        parts = Path(rel).parts
+        if not parts or os.path.isabs(rel) or ".." in parts or ".git" in (x.lower() for x in parts):
+            continue
+        d, why = Path(wt), ""
+        for part in parts:
+            d = d / part
+            if d.is_symlink():
+                why = f"{d.relative_to(wt)} is a link"
+                break
+            if not d.is_dir():
+                d = None
+                break
+        if why:
+            out.append(f"{rel}: {why}")
+            continue
+        if d is None or not os.path.lexists(d / ".git"):
+            continue  # not checked out: git status goes into nothing there
+        dg = d / ".git"
+        if dg.is_symlink() or not (dg.is_file() or dg.is_dir()):
+            out.append(f"{rel}: its .git is not a file")
+            continue
+        if dg.is_dir():
+            out.append(f"{rel}: its git dir is the .git folder in the worktree, which the agent writes (the owner runs "
+                       f"`git submodule absorbgitdirs` in the main checkout)")
+            continue
+        text = _read(dg)
+        first = text.splitlines()[0] if text else ""
+        v = first[len("gitdir:"):].strip() if first.startswith("gitdir:") else ""
+        target = os.path.realpath(v if os.path.isabs(v) else d / v) if v else ""
+        if not target or not any(target.startswith(r + "/") for r in roots):
+            out.append(f"{rel}: its .git names {v or 'nothing'}, not a git dir under the worktree's or the main "
+                       f"checkout's .git/modules")
+    return out
 
 
 def linked_worktrees(common: Path) -> list:

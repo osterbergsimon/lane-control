@@ -85,8 +85,10 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
   folder or from a folder that holds or lies inside what the sandbox protects (r1 m2: the policy, lane-control's state
   and data, Orca's, an agent's config, `~/.local/bin`, `~/.agents`), a worktree whose git records disagree (r1 B2,
   below), a folder holding a known project's checkout (r5 M1, below), or a folder holding a repo of its own (any
-  `.git` below it, found on disk) that the project does not name (r2 M2, r5 B1, "What it does not cover yet"), or one
-  too large to look through: one `lane-srt: refused:` line with the step, and the agent does not start.
+  `.git` below it, found on disk) that the project does not name (r2 M2, r5 B1, "What it does not cover yet"), one
+  too large to look through in its time (r6: `lane-control sandbox walk`), or a named submodule whose `.git` does not
+  point into a git dir no sandbox writes (r6): one `lane-srt: refused:` line with the step, and the agent does not
+  start.
 - srt puts empty placeholders in the worktree for the names it denies there (`.bashrc`, `.gitconfig`, `.gitmodules`,
   `.mcp.json`, `.vscode`, `opencode.json`, ...). Inside, git ignores them (r2 m3): in a known project's checkout the
   start inside (core/srt-inside/start) gives git `core.excludesFile` through `GIT_CONFIG_*`, a file in the agent's
@@ -312,8 +314,8 @@ machine and project layers, against lane-srt's carve-outs and in srt itself, den
   sandbox's own files, an agent's config or a folder on PATH, or (r2 M1) that is in or above a git dir (its `config`,
   `hooks`, `info`, `modules`, `worktrees`, `commondir`), a checkout or another worktree, or a beads workspace (bd's
   `hooks`, `config.yaml`, `metadata.json`) gets a `# ...: never allowed` line instead, and `sandbox allow --write`
-  refuses those, and every folder above one, however deep below it lies (r3 m1; past 20000 folders it is refused:
-  name a folder further down), too. Every launch's TMPDIR, cache and data roots (`~/.cache/lane-agents-tmp`,
+  refuses those, and every folder above one, however deep below it lies (r3 m1; one that takes more than 10 s or
+  holds more than 500000 folders to look through is refused: name a folder further down), too. Every launch's TMPDIR, cache and data roots (`~/.cache/lane-agents-tmp`,
   `~/.cache/lane-agents`, `~/.local/share/lane-agents`) are never offered or allowed (r3 m2: another terminal's TMPDIR
   allowed would undo r2 m4), nor a folder above them (`~/.cache`); such an entry already in the file is dropped at
   the launch, with a line saying so. So the honest refusal a lane meets most (`git push -u` cannot save
@@ -325,6 +327,8 @@ machine and project layers, against lane-srt's carve-outs and in srt itself, den
 - `lane-control sandbox off [--project p]` (the owner, typed in a terminal) and `on`: the opt-out, recorded in the
   policy file and shown by `sandbox show`; lane-srt then runs the agent plainly and says so on one line.
 - `lane-control sandbox show [--project p] [--json]`.
+- `lane-control sandbox walk <seconds>|default [--project p]`: how long a start looks through its folder for a repo
+  of its own (default 10 s; "What it does not cover yet"). Anyone outside may set it: more time only looks further.
 
 A change applies at an agent's next start (an OpenCode one too: restart it). A lane names what it needed and was
 refused on its report's deviations line (`blocked: <item>`); the coordinator passes it on, quoted, as one allow line
@@ -382,9 +386,31 @@ install).
   folder below holds a `.git` of any kind (folder, file, link, any case) that the project does not name: the main
   checkout's `.gitmodules` paths and its own linked worktrees kept below it (each agreeing with its entry). A folder
   that is no known checkout names none. It goes by the folders on disk, never the index (r5 B1): a gitlink with no
-  `.git` on disk runs nothing, and the index is the sandbox's to write. A walk that cannot look at all of it (more than
-  20000 folders, 400000 names, 128 deep or 5 s, or a folder it cannot open or list) refuses the start too, never takes
-  it as "no repo". What is left, probed here with git 2.54 (a nested repo with `core.fsmonitor`, and one
+  `.git` on disk runs nothing, and the index is the sandbox's to write. **The walk skips no folder**, node_modules
+  included (an agent could hide a repo there and point a gitlink at it); **its limit is its time**, 10 s by default
+  (r6). Probed on a real JS project's node_modules (30593 folders, 321940 names, 4.4 GB): 0.43 s with the folders in
+  the kernel's cache, and about 9000 folders a second cold on NVMe (3.4 s for that tree). The counts are only a
+  backstop far above real trees (500000 folders, 5 million names, 128 deep). A walk that cannot look at all of it
+  refuses the start, never takes it as "no repo", on one line that says why; when it ran out of time or hit a backstop
+  the line names the owner's step, `lane-control sandbox walk <seconds> --project <p>` (the machine's without
+  `--project`; `default` drops it; at most 3600): a project given longer gets backstops that grow with it (50000
+  folders and 500000 names a second). `sandbox show` prints the time in force. A folder it cannot open or list
+  refuses too (start agents in a smaller folder or fix its permissions).
+- **A submodule the project names** (r6): git outside goes into a checked-out submodule and obeys its git dir (its
+  config, hooks and info: `core.fsmonitor` runs a command), so those are read only inside, as the main checkout's.
+  Its git dir lives in the main checkout's `.git/modules/<name>` (read only already) or, in a linked worktree, in the
+  worktree's own entry, `.git/worktrees/<id>/modules/<name>`: lane-srt makes that `modules` folder when it is missing
+  and denies writes to all of it, and to each named submodule's `.git` file. At each start every named submodule
+  checked out here must have a `.git` file (read as text) naming a git dir under one of those two `modules` folders:
+  a `.git` folder in the worktree (an old-style checkout, the agent's to write: `git submodule absorbgitdirs` in the
+  main checkout moves it), a link, a pointer elsewhere, a module dir reached through a link, or a submodule path
+  reached through one is refused on one line. Probed under srt (`test_r6_a_planted_fsmonitor...`): inside, `git -C
+  <sub> config core.fsmonitor`, a hook, `info/attributes`, a `commondir`, moving the module dir or `modules`, and
+  rewriting the `.git` file are all refused; git status inside works, and Orca's call outside runs nothing. The cost:
+  **inside, a submodule is read only to git** (its files are not): no commit, checkout or fetch in it, no `git
+  submodule update`; the owner does those outside. **A submodule of a submodule is refused** (its path is no name in
+  the project's `.gitmodules`, so its `.git` is a repo of its own to the walk): flatten it into the project's
+  `.gitmodules`, or start agents elsewhere. What is left, probed here with git 2.54 (a nested repo with `core.fsmonitor`, and one
   with a clean filter, against Orca's calls):
   - **The one global setting**: `git config --global diff.ignoreSubmodules all`. It closes Orca's routine status
     refresh and every plain `git status` and `git diff` outside: git no longer goes into any submodule. Its cost:

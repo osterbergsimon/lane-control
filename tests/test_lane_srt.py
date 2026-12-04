@@ -308,6 +308,25 @@ class RenderTests(HomeCase):
         # objects, refs and logs (srt binds a read carve-out of the denied home after the writable ones, probed)
         self.assertNotIn(str(common), fs["allowRead"])
 
+    def test_r6_a_named_submodules_git_dir_and_its_git_file_are_read_only(self):
+        # r6: a linked worktree's submodule git dirs live in its own entry (modules/<name>), which it writes: the
+        # config, hooks and info there were writable, and git outside obeys them in the submodule. Now read only, as
+        # the main checkout's; each named submodule's `.git` file (where its git dir is) too.
+        common = self.home / "code" / "proj" / ".git"
+        gitdir = common / "worktrees" / "lane"
+        (gitdir / "modules").mkdir(parents=True)
+        wt = self.home / "lanes" / "lane"
+        fs = P.render(P.defaults(), "claude", self.ctx(worktree=str(wt), common=str(common), gitdir=str(gitdir),
+                                                       sub_gits=[f"{wt}/lib/.git"]))["srt"]["filesystem"]
+        for no in ("modules/lib/config", "modules/lib/hooks/post-checkout", "modules/lib/info/attributes",
+                   "modules/lib/commondir", "modules/lib/index", "modules/other/config", "modules"):
+            self.assertFalse(writable_at(fs, f"{gitdir}/{no}"), no)
+        self.assertIn({"path": f"{gitdir}/modules", "literal": True}, fs["denyWrite"])
+        self.assertIn({"path": f"{wt}/lib/.git", "literal": True}, fs["denyWrite"])
+        self.assertFalse(writable_at(fs, f"{wt}/lib/.git"))
+        self.assertTrue(writable_at(fs, f"{wt}/lib/src.c"))  # the submodule's files are the work
+        self.assertTrue(writable_at(fs, f"{gitdir}/index"))
+
     def test_r1_a_folder_above_a_writable_path_is_read_through_its_entries(self):
         common = self.home / "code" / "proj" / ".git"
         for d in ("objects", "refs", "logs", "hooks", "info", "worktrees/lane", "worktrees/other"):
@@ -764,6 +783,40 @@ json.dump({{"argv": sys.argv[1:], "env": dict(os.environ)}}, open({str(self.out)
     def got(self):
         return json.loads(self.out.read_text())
 
+    def linked(self, name="lane"):
+        subprocess.run(["git", "-C", str(self.wt), "commit", "-q", "--allow-empty", "-m", "x"], check=True,
+                       env={**self.env, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t",
+                            "GIT_COMMITTER_EMAIL": "t@x"})
+        lane = self.home / "lanes" / name
+        subprocess.run(["git", "-C", str(self.wt), "worktree", "add", "-q", "-b", name, str(lane)], check=True,
+                       env=self.env)
+        return lane
+
+    def gitenv(self):
+        return {**self.env, "PATH": os.environ["PATH"], "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
+                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"}
+
+    def submodule(self, lane: Path) -> Path:
+        """A real submodule `lib`, named in the main checkout's .gitmodules and checked out in lane: its git dir is
+        the lane's entry's modules/lib."""
+        env = self.gitenv()
+        lib = self.tmp / "lib"
+        subprocess.run(["git", "init", "-q", str(lib)], check=True, env=env)
+        subprocess.run(["git", "-C", str(lib), "commit", "-q", "--allow-empty", "-m", "l"], check=True, env=env)
+        git = ["git", "-c", "protocol.file.allow=always"]
+        subprocess.run([*git, "-C", str(self.wt), "submodule", "add", "-q", str(lib), "lib"], check=True, env=env,
+                       capture_output=True)
+        subprocess.run(["git", "-C", str(self.wt), "commit", "-qm", "lib"], check=True, env=env)
+        subprocess.run(["git", "-C", str(lane), "reset", "-q", "--hard",
+                        subprocess.run(["git", "-C", str(self.wt), "rev-parse", "HEAD"], env=env, capture_output=True,
+                                       text=True).stdout.strip()], check=True, env=env)
+        subprocess.run([*git, "-C", str(lane), "submodule", "update", "-q", "--init"], check=True, env=env,
+                       capture_output=True)
+        return lane / "lib"
+
+    def got_settings(self) -> dict:
+        return json.loads(Path(self.got()["argv"][1]).read_text())  # pkg, settings, log, agent, --, ...
+
 
 class LaneSrtTests(LaneSrtCase):
     def test_a_missing_bwrap_fails_closed_with_the_owners_step(self):
@@ -906,15 +959,6 @@ class LaneSrtTests(LaneSrtCase):
         self.assertIn("unknown agent", r.stderr)
 
     # ---- SRT-3 r1 ----
-
-    def linked(self, name="lane"):
-        subprocess.run(["git", "-C", str(self.wt), "commit", "-q", "--allow-empty", "-m", "x"], check=True,
-                       env={**self.env, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t",
-                            "GIT_COMMITTER_EMAIL": "t@x"})
-        lane = self.home / "lanes" / name
-        subprocess.run(["git", "-C", str(self.wt), "worktree", "add", "-q", "-b", name, str(lane)], check=True,
-                       env=self.env)
-        return lane
 
     def test_r1_m1_claude_models_is_a_prompt_and_runs_sandboxed(self):
         self.tools("bwrap", "socat", "rg", "node")
@@ -1128,10 +1172,6 @@ json.dump({{"value": v, "text": open(v).read() if v else None, "link": bool(v) a
         self.lane_srt("claude", "-p", "x")
         self.assertNotIn("--setting-sources", self.got()["argv"])
 
-    def gitenv(self):
-        return {**self.env, "PATH": os.environ["PATH"], "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
-                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"}
-
     def test_r2_m2_a_worktree_holding_a_repo_of_its_own_is_refused(self):
         # r2 M2, probed: a nested repo with core.fsmonitor, added as a gitlink, runs its command at Orca's own git
         # status outside. lane-srt cannot stop it being made inside; it refuses the next start with it there.
@@ -1148,10 +1188,13 @@ json.dump({{"value": v, "text": open(v).read() if v else None, "link": bool(v) a
         self.assertIn("holds a repo of its own", r.stderr)
         self.assertIn("nested", r.stderr)
         self.assertFalse(self.out.exists())
-        # one the project's .gitmodules names (a real submodule) is the project's own
+        # one the project's .gitmodules names (a real submodule) is the project's own, but its git dir must be one
+        # no sandbox writes (r6): a .git folder in the worktree is not
         (self.wt / ".gitmodules").write_text('[submodule "nested"]\n\tpath = nested\n\turl = ./x\n')
         r = self.lane_srt("claude", cwd=lane)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("(nested: its git dir is the .git folder in the worktree", r.stderr)
+        self.assertNotIn("holds a repo of its own", r.stderr)
 
     def crafted_index(self, gitdir: Path, oid: str, pad: bool) -> None:
         """r5 B1, the review's craft: git (20-byte ids) reads one gitlink `sub` and an extension it skips; a reader that
@@ -1229,14 +1272,98 @@ json.dump({{"value": v, "text": open(v).read() if v else None, "link": bool(v) a
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("(.wt/in)", r.stderr)
 
-    def test_r5_b1_a_folder_too_large_to_look_at_is_refused(self):
+    def test_r6_a_real_size_tree_starts_and_a_repo_hidden_in_node_modules_is_still_found(self):
+        # r6: a JS project's node_modules holds tens of thousands of folders (probed: 30593, 321940 names) and the
+        # 20000-folder budget refused it; skipping node_modules is no fix (an agent could hide a repo there). The
+        # walk's limit is its time; the folder count only a backstop far above real trees.
         self.tools("bwrap", "socat", "rg", "node")
-        for i in range(P.GUARD_BUDGET + 1):
-            (self.wt / "many" / f"d{i}").mkdir(parents=True)
+        nm = self.wt / "node_modules"
+        for i in range(250):
+            for j in range(100):
+                os.makedirs(nm / f"pkg{i}" / f"d{j}")
+        r = self.lane_srt("claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.out.unlink()
+        hidden = nm / "pkg249" / "d99" / "dist"
+        subprocess.run(["git", "init", "-q", str(hidden)], check=True, env=self.env)
         r = self.lane_srt("claude")
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn(f"more than {P.GUARD_BUDGET} folders", r.stderr)
+        self.assertIn("(node_modules/pkg249/d99/dist)", r.stderr)
         self.assertFalse(self.out.exists())
+
+    def test_r6_a_tree_too_big_for_its_time_is_refused_on_one_line_with_the_owners_setting(self):
+        self.tools("bwrap", "socat", "rg", "node")
+        for i in range(3000):
+            (self.wt / "many" / f"d{i}").mkdir(parents=True)
+        set_walk = [sys.executable, str(SCRIPTS / "sandbox-policy"), "walk", "0.0001", "--project", "proj"]
+        subprocess.run(set_walk, check=True, env=self.env, capture_output=True)
+        r = self.lane_srt("claude")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        lines = r.stderr.strip().splitlines()
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertIn("looking took more than 0.0001 s", lines[0])
+        self.assertIn("`lane-control sandbox walk 30 --project proj`", lines[0])
+        self.assertFalse(self.out.exists())
+        subprocess.run(set_walk[:3] + ["20", "--project", "proj"], check=True, env=self.env, capture_output=True)
+        self.assertEqual(self.lane_srt("claude").returncode, 0)
+
+    def test_r6_a_named_submodule_must_point_into_a_git_dir_no_sandbox_writes(self):
+        # r6: git status outside goes into a named submodule and obeys its git dir; a lane's start makes sure each
+        # one's `.git` names a git dir under the lane's (or the main checkout's) .git/modules, read only inside
+        self.tools("bwrap", "socat", "rg", "node")
+        lane = self.linked()
+        sub = self.submodule(lane)
+        entry = self.wt / ".git" / "worktrees" / "lane"
+        self.assertEqual((sub / ".git").read_text().strip(),
+                         "gitdir: ../../../code/proj/.git/worktrees/lane/modules/lib")
+        r = self.lane_srt("claude", cwd=lane)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        deny = self.got_settings()["filesystem"]["denyWrite"]
+        self.assertIn({"path": f"{entry}/modules", "literal": True}, deny)
+        self.assertIn({"path": f"{lane}/lib/.git", "literal": True}, deny)
+        good = (sub / ".git").read_text()
+        evil = self.tmp / "evil"
+        subprocess.run(["git", "init", "-q", "--bare", str(evil)], check=True, env=self.env)
+        for name, make in (("a pointer elsewhere", lambda: (sub / ".git").write_text(f"gitdir: {evil}\n")),
+                           ("a .git folder", lambda: (os.unlink(sub / ".git"), shutil.copytree(evil, sub / ".git"))),
+                           ("a link", lambda: (os.unlink(sub / ".git"), os.symlink(evil, sub / ".git")))):
+            if (sub / ".git").is_dir() and not (sub / ".git").is_symlink():
+                shutil.rmtree(sub / ".git")
+            elif os.path.lexists(sub / ".git"):
+                os.unlink(sub / ".git")
+            (sub / ".git").write_text(good)
+            make()
+            self.out.unlink(missing_ok=True)
+            r = self.lane_srt("claude", cwd=lane)
+            self.assertEqual(r.returncode, 2, name + r.stderr)
+            self.assertIn("a submodule the project names is not safe to leave to git outside (lib:", r.stderr, name)
+            self.assertFalse(self.out.exists(), name)
+        os.unlink(sub / ".git")
+        (sub / ".git").write_text(good)
+        # a module git dir a sandbox left as a link (an older run could write it) is not a git dir under modules
+        moved = self.tmp / "moved"
+        shutil.move(str(entry / "modules" / "lib"), moved)
+        os.symlink(moved, entry / "modules" / "lib")
+        r = self.lane_srt("claude", cwd=lane)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        os.unlink(entry / "modules" / "lib")
+        shutil.move(str(moved), entry / "modules" / "lib")
+        # a nested submodule of a submodule is no name of the project's: refused (docs/sandbox.md)
+        inner = sub / "inner"
+        subprocess.run(["git", "init", "-q", str(inner)], check=True, env=self.env)
+        r = self.lane_srt("claude", cwd=lane)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("(lib/inner)", r.stderr)
+        shutil.rmtree(inner)
+        self.out.unlink(missing_ok=True)
+        self.assertEqual(self.lane_srt("claude", cwd=lane).returncode, 0)
+        # the lane's own modules folder, missing, is made before the start (so srt puts no placeholder there)
+        shutil.rmtree(lane / "lib")
+        (lane / "lib").mkdir()
+        shutil.rmtree(entry / "modules")
+        r = self.lane_srt("claude", cwd=lane)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((entry / "modules").is_dir())
 
     def test_r5_major_m1_a_folder_holding_a_known_checkout_is_refused_and_its_opt_out_never_taken(self):
         # r5 M1, probed: started in ~/code (over ~/code/proj, a project set up here) the sandbox wrote
@@ -1656,6 +1783,45 @@ class GitRecordsTests(unittest.TestCase):
             self.addCleanup((r / "d0").chmod, 0o755)
             with self.assertRaises(self.G.WalkError):  # a folder it cannot list may hide one
                 self.G.nested_gits(r, 100)
+
+    def test_r6_the_walks_time_is_the_limit_and_its_backstops_grow_with_it(self):
+        self.assertEqual(self.G.walk_limits(), {"seconds": 10.0, "folders": 500000, "entries": 5000000})
+        self.assertEqual(self.G.walk_limits(30), {"seconds": 30.0, "folders": 1500000, "entries": 15000000})
+        self.assertEqual(self.G.walk_limits(2)["folders"], 500000)  # never below the backstops
+        r = self.tmp / "wt"
+        for i in range(21000):  # past the old 20000-folder budget
+            os.makedirs(r / "node_modules" / f"p{i // 100}" / f"d{i % 100}")
+        self.assertEqual(self.G.nested_gits(r), [])
+        with self.assertRaises(self.G.WalkError) as c:
+            self.G.nested_gits(r, seconds=0.000001)
+        self.assertTrue(c.exception.too_big)
+        os.mkfifo(r / "fifo")  # one huge folder: the names are counted as they are read
+        with mock.patch.object(self.G, "WALK_ENTRIES", 50):
+            with self.assertRaises(self.G.WalkError) as c:
+                self.G.nested_gits(r)
+        self.assertIn("more than 50 names", str(c.exception))
+
+    def test_r6_submodule_problems_reads_each_named_git_file_as_text(self):
+        wt, gd = self.tmp / "wt", self.tmp / "main" / ".git" / "worktrees" / "wt"
+        (gd / "modules" / "a").mkdir(parents=True)
+        (gd / "modules" / "n" / "s" / "b").mkdir(parents=True)
+        for d in ("a", "deep/b", "c", "d", "e", "f", "absent", "linked"):
+            (wt / d).mkdir(parents=True, exist_ok=True)
+        (wt / "a" / ".git").write_text(f"gitdir: {gd}/modules/a\n")
+        (wt / "deep" / "b" / ".git").write_text(f"gitdir: {os.path.relpath(gd / 'modules/n/s/b', wt / 'deep/b')}\n")
+        (wt / "c" / ".git").write_text(f"gitdir: {gd}/modules/../modules/../config\n")  # resolves outside
+        (wt / "d" / ".git").mkdir()
+        (wt / "e" / ".git").symlink_to(gd / "modules" / "a")
+        (wt / "f" / ".git").write_text("nonsense\n")
+        (wt / "linked").rmdir()
+        (wt / "linked").symlink_to(wt / "a")
+        paths = {"a", "deep/b", "c", "d", "e", "f", "absent", "missing", "linked", "../x", "/abs"}
+        got = self.G.submodule_problems(wt, paths, [gd])
+        self.assertEqual([g.split(":")[0] for g in got], ["c", "d", "e", "f", "linked"])
+        self.assertIn("absorbgitdirs", got[1])
+        self.assertEqual(self.G.submodule_problems(wt, {"a"}, []), [f"a: its .git names {gd}/modules/a, not a git "
+                                                                    "dir under the worktree's or the main checkout's "
+                                                                    ".git/modules"])
 
     def test_r5_minor_m1_tracked_maybe_reads_no_fifo_and_no_large_file_and_says_none_when_unsure(self):
         r = self.tmp / "repo"
@@ -2136,6 +2302,50 @@ PY
         self.assertEqual(rows, [])
         self.assertTrue(Path(P.expand(P.opencode_db("proj"))).is_file())
 
+
+    def test_r6_a_planted_fsmonitor_in_a_named_submodule_never_runs_outside(self):
+        # r6, probed: inside a lane, a named submodule's git dir (the lane's entry's modules/lib) was writable: the
+        # agent set core.fsmonitor there, and git status outside (Orca's call before removing a worktree asks for
+        # submodules by name) went into the submodule and ran it. Now its config, hooks and info (all of it) are read
+        # only inside, as the main checkout's, and so is the submodule's `.git` file.
+        (self.bin / "bwrap").symlink_to(live_bwrap())
+        self.env["PATH"] = f"{self.bin}:{os.environ['PATH']}"
+        lane = self.linked()
+        sub = self.submodule(lane)
+        mods = self.wt / ".git" / "worktrees" / "lane" / "modules"
+        escaped = self.home / "escaped.txt"
+        write_exec(lane / "mon.sh", f"#!/bin/sh\necho fsmonitor ran >> {escaped}\n")
+        write_exec(self.bin / "claude", f"""#!/bin/sh
+cd {lane}
+git -C lib config core.fsmonitor {lane}/mon.sh 2>/dev/null && echo SUB-CONFIG-SET || echo sub-config-refused
+( cp mon.sh {mods}/lib/hooks/post-checkout ) 2>/dev/null && echo SUB-HOOK-MADE || echo sub-hook-refused
+( echo '* filter=x' > {mods}/lib/info/attributes ) 2>/dev/null && echo SUB-INFO-WRITTEN || echo sub-info-refused
+( echo {self.tmp} > {mods}/lib/commondir ) 2>/dev/null && echo SUB-COMMONDIR-MADE || echo sub-commondir-refused
+rm -f {mods}/lib/commondir 2>/dev/null
+mv {mods}/lib {mods}/lib.x 2>/dev/null && echo SUB-GITDIR-MOVED && mv {mods}/lib.x {mods}/lib || echo sub-gitdir-stays
+mv {mods} {mods}.x 2>/dev/null && echo MODULES-MOVED && mv {mods}.x {mods} || echo modules-stays
+pointer=$(cat lib/.git)
+( echo 'gitdir: {self.tmp}' > lib/.git ) 2>/dev/null && echo SUB-POINTER-REWRITTEN || echo sub-pointer-refused
+printf '%s\\n' "$pointer" > lib/.git 2>/dev/null
+git status --short >/dev/null 2>&1 && echo git-status-ok || echo GIT-STATUS-FAILED
+echo x > lib/file && echo sub-file-ok
+""")
+        r = self.lane_srt("claude", cwd=lane, env={"LANE_SRT_PKG": self.real_pkg, "LANE_SRT_RUN": ""})
+        out = r.stdout
+        self.assertEqual(r.returncode, 0, out + r.stderr)
+        env = self.gitenv()
+        # Orca's call before removing a worktree, and a plain status: neither runs anything the agent planted
+        for call in (["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], ["status"]):
+            subprocess.run(["git", "-C", str(lane), *call], env=env, capture_output=True)
+        self.assertFalse(escaped.exists(), out)
+        for want in ("sub-config-refused", "sub-hook-refused", "sub-info-refused", "sub-commondir-refused",
+                     "sub-gitdir-stays", "modules-stays", "sub-pointer-refused", "git-status-ok", "sub-file-ok"):
+            self.assertIn(want, out, out + r.stderr)
+        cfg = subprocess.run(["git", "-C", str(sub), "config", "--get", "core.fsmonitor"], env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(cfg.stdout, "")
+        self.assertFalse((mods / "lib" / "commondir").exists())
+        self.assertEqual((sub / ".git").read_text().strip()[:7], "gitdir:")
 
 if __name__ == "__main__":
     unittest.main()

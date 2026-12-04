@@ -13,8 +13,10 @@ import os
 import re
 import shlex
 import tempfile
+import time
 from pathlib import Path
 
+import gitrecords as G
 import srt as S
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -325,8 +327,9 @@ def hits_protected(path: str, with_path: bool = True) -> "str | None":
 # every checkout and worktree (Orca's status, the owner, lane-control). So no `sandbox allow --write` names a path in or
 # above a git dir, a git work tree (a main checkout, another worktree) or a beads workspace, and `sandbox blocked`
 # never offers one. The home itself is not taken as a work tree (a home kept in git: its .git is denied anyway). Every
-# folder below is looked at, however deep (r3 m1: a depth limit let a checkout 7 folders down through), up to a budget.
-GUARD_BUDGET = 20000  # folders looked at below a path; more, and it is refused: name a folder further down
+# folder below is looked at, however deep (r3 m1: a depth limit let a checkout 7 folders down through), within the
+# time and backstops a start's walk has (r6, core/gitrecords.py walk_limits: no folder skipped, node_modules included).
+GUARD_BUDGET = G.WALK_FOLDERS  # folders looked at below a path; more, and it is refused: name a folder further down
 
 
 def _repo_at(d: Path) -> bool:
@@ -355,11 +358,14 @@ def git_guard(path: str) -> "str | None":
         if not os.path.isdir(cand) or os.path.islink(cand):
             continue
         todo, seen = [cand], 0
+        deadline = time.monotonic() + G.WALK_SECONDS
         while todo:
             d = todo.pop()
             seen += 1
             if seen > GUARD_BUDGET:
                 return f"it holds more than {GUARD_BUDGET} folders: name a folder further down"
+            if time.monotonic() > deadline:
+                return f"looking through it took more than {G.WALK_SECONDS:g} s: name a folder further down"
             if d != cand and _repo_at(Path(d)):
                 return f"it holds the git checkout or git dir {tilde(d)}"
             try:
@@ -477,6 +483,39 @@ def state(policy: dict, project: "str | None") -> "tuple[str, str]":
     if project and (policy.get("projects") or {}).get(project, {}).get("sandbox") == "off":
         return "off", f"project {project}"
     return "on", ""
+
+
+WALK_MAX = 3600  # `sandbox walk` takes up to an hour
+
+
+def walk_seconds(policy: dict, project: "str | None") -> "float | None":
+    """How long a start may look through its folder for a repo of its own (r6): the project's `walk_seconds`, else the
+    machine's, else None (core/gitrecords.py WALK_SECONDS). A value that is no number in (0, WALK_MAX] is not taken."""
+    proj = (policy.get("projects") or {}).get(project or "", {}) if project else {}
+    for d in (proj if isinstance(proj, dict) else {}, policy):
+        v = d.get("walk_seconds")
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v <= WALK_MAX:
+            return float(v)
+    return None
+
+
+def set_walk(policy: dict, seconds: str, project: "str | None") -> str:
+    """`sandbox walk <seconds>`: a layer's walk time (`default` drops it). Returns the line to print."""
+    lay = layer(policy, project)
+    where = f"project {project}" if project else "this machine"
+    if seconds == "default":
+        lay.pop("walk_seconds", None)
+        return f"sandbox: walk time for {where} back to the default ({G.WALK_SECONDS:g} s)"
+    try:
+        v = float(seconds)
+    except ValueError:
+        v = 0
+    if not 0 < v <= WALK_MAX:
+        raise PolicyError(f"{seconds}: seconds, more than 0 and at most {WALK_MAX} (or `default`)")
+    lay["walk_seconds"] = int(v) if v == int(v) else v
+    lim = G.walk_limits(v)
+    return (f"sandbox: a start in {where} looks through its folder for a repo of its own for up to {v:g} s "
+            f"({lim['folders']} folders, {lim['entries']} names at most)")
 
 
 def effective(policy: dict, project: "str | None") -> dict:
@@ -609,10 +648,15 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
     main_git = []
     if common and gitdir and str(gitdir) != str(common):
         lit += [f"{gitdir}/{n}" for n in GITDIR_DENY]
+        # r6: the submodules' git dirs (config, hooks, info and all), read only as the main checkout's: git outside
+        # goes into a submodule and obeys them. lane-srt made the folder, so srt puts no placeholder there.
+        if os.path.isdir(os.path.join(expand(gitdir), "modules")):
+            lit.append(f"{gitdir}/modules")
     elif common:
         main_git = [common]  # r2 M4: the main checkout's .git, read only
     elif ctx.get("own_git"):
         main_git = [ctx["own_git"]]  # r4: a folder in no known checkout: its own .git, if any, read only
+    lit += list(ctx.get("sub_gits") or [])  # r6: each named submodule's `.git` file: where its git dir is
     if agent == "claude":
         lit.append(f"{claude_project_dir(wt)}/memory")
     else:

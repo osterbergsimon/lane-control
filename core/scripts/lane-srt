@@ -27,7 +27,9 @@ what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come aft
 - Started in the main checkout, an agent gets its .git read only (r2 M4); a folder holding a repo of its own (a `.git`
   below it, found on disk) that the project does not name is refused (r2 M2, r5 B1: git status outside would obey its
   config), and so is a folder holding a known project's checkout (r5 M1: its sandbox would write that checkout's git
-  records).
+  records). The walk skips no folder and is held by its time (r6: 10 s, `lane-control sandbox walk` per project). A
+  named submodule's git dir (config, hooks, info) and its `.git` file are read only inside, and each must point into a
+  git dir no sandbox writes, or the start is refused (r6).
 - Orca's status hook (curl --noproxy to 127.0.0.1:<port>) reaches Orca through srt's proxy: the port is allowed and
   a forwarder inside listens on it (core/srt-inside/start).
 - Reporting: inside, `orca` and `orca-ide` are a shim that writes `orchestration send` into this terminal's outbox;
@@ -284,25 +286,55 @@ def make_claude_dir(wt: Path) -> None:
             pass
 
 
-def nested_repos(loc: dict) -> "list | str":
+def named_submodules(loc: dict) -> set:
+    """The submodule paths the project names: the main checkout's `.gitmodules` (which a lane cannot write)."""
+    return G.gitmodules_paths(loc["common"].parent / ".gitmodules") if loc["common"] else set()
+
+
+def nested_repos(loc: dict, seconds: "float | None" = None) -> "list | G.WalkError":
     """The folders below the worktree that hold a repo of their own (a `.git`, folder or file) that the project does not
     name (r2 M2, r5 B1): git status outside, Orca's own included, goes into a gitlink's repo and obeys its config
     (core.fsmonitor, filters), so code an agent wrote would run outside. Found on disk, never from the index (a sandbox
     writes a lane's index; a gitlink with no `.git` on disk runs nothing). The project names its submodules (the main
     checkout's `.gitmodules`, which a lane cannot write) and its own linked worktrees kept below (the main checkout's
     entries, each agreeing with its `.git`); a folder that is no known checkout names none. A walk that cannot look at
-    all of it is said (a str), and the start refused."""
+    all of it within the project's time (r6: no folder skipped, node_modules included) is returned (a WalkError), and
+    the start refused."""
     wt, common = loc["worktree"], loc["common"]
-    allowed = set()
+    allowed = named_submodules(loc)
     if common:
-        allowed |= G.gitmodules_paths(common.parent / ".gitmodules")
         for lwt, _, why in G.linked_worktrees(common):
             if not why and wt in lwt.parents:
                 allowed.add(str(lwt.relative_to(wt)))
     try:
-        return G.nested_gits(wt, P.GUARD_BUDGET, allowed)
+        return G.nested_gits(wt, None, allowed, seconds)
     except G.WalkError as e:
-        return str(e)
+        return e
+
+
+def submodule_gits(loc: dict) -> "tuple[list, list]":
+    """(problems, .git files): each named submodule checked out here must point into a git dir no sandbox writes (r6):
+    a linked worktree's own `modules` folder (made here when missing, read only inside) or the main checkout's. The
+    `.git` files are denied for writing inside too."""
+    wt, gitdir, common = loc["worktree"], loc["gitdir"], loc["common"]
+    if not common:
+        return [], []
+    gitdirs = [common]
+    if gitdir and gitdir != common:
+        m = gitdir / "modules"
+        if not os.path.lexists(m):
+            try:
+                m.mkdir(mode=0o755)  # never through a link: mkdir follows none at the name
+            except OSError as e:
+                return [f"{P.tilde(str(m))} cannot be made ({e.strerror})"], []
+        if m.is_symlink() or not m.is_dir():
+            return [f"{P.tilde(str(m))} is not a folder"], []
+        gitdirs.insert(0, gitdir)
+    paths = named_submodules(loc)
+    problems = G.submodule_problems(wt, paths, gitdirs)
+    files = [f"{wt}/{r}/.git" for r in sorted(paths) if not any(x.startswith(f"{r}:") for x in problems)
+             and os.path.isfile(wt / r / ".git") and not os.path.islink(wt / r / ".git")]
+    return problems, files
 
 
 def checkouts_below(loc: dict) -> list:
@@ -479,14 +511,24 @@ def main(argv: list) -> int:
     if st == "off":
         return plain(real, args, f"sandbox off ({who}, the owner's opt-out; `lane-control sandbox on` undoes it): "
                                  f"{agent} runs unsandboxed")
-    links = nested_repos(loc)
-    if isinstance(links, str):
+    links = nested_repos(loc, P.walk_seconds(policy, loc["project"]))
+    if isinstance(links, G.WalkError):
+        if links.too_big:  # r6: the time is the limit; the owner can give a project longer
+            flag = f" --project {loc['project']}" if loc["project"] else ""
+            more = max(30, int((P.walk_seconds(policy, loc["project"]) or G.WALK_SECONDS) * 3))
+            return refuse(f"looking through every folder of {wt} for a repo of its own stopped ({links}): to start "
+                          f"agents here the owner allows longer, `lane-control sandbox walk {more}{flag}`")
         return refuse(f"lane-srt could not look at every folder in {wt} for a repo of its own: {links}; start agents "
                       f"in a smaller project folder")
     if links:  # r2 M2, r5 B1: refused at the start; one made during a run is the owner's to look at (docs/sandbox.md)
         return refuse(f"{wt} holds a repo of its own that the project does not name ({', '.join(links)}): git status "
                       f"outside, Orca's included, would obey its config if the index named it. The owner looks at it, "
                       f"then removes the folder's .git (and git rm --cached <path> if the index names it)")
+    bad, sub_gits = submodule_gits(loc)
+    if bad:  # r6: git outside goes into a named submodule and obeys its git dir's config and hooks
+        return refuse(f"a submodule the project names is not safe to leave to git outside ({'; '.join(bad)}): the "
+                      f"owner looks at it, then removes the submodule's checkout here (git submodule deinit -f <path>) "
+                      f"or repairs it")
     pkg, step = srt_package()
     if not pkg:
         return refuse(step)
@@ -539,6 +581,7 @@ def main(argv: list) -> int:
     ctx = {"project": loc["project"], "worktree": str(wt), "tmpdir": tmpdir, "hook_port": port, "cache": cache,
            "common": str(loc["common"]) if loc["common"] else None,
            "gitdir": str(loc["gitdir"]) if loc["gitdir"] else None,
+           "sub_gits": sub_gits,
            "beads": str(loc["beads"]) if loc["beads"] else None,
            # r4: a folder in no known checkout: its own .git, if it has one, stays read only (no git setup, and the
            # owner's git there obeys it)

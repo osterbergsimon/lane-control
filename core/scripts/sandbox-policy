@@ -11,6 +11,10 @@
   lane-control sandbox show [--project p] [--json]   the policy in force and where it lives
   lane-control sandbox mask on|off               agents' login files hold srt's sentinels; the proxy puts the token
                                                  back for the API hosts only (off: a person only)
+  lane-control sandbox walk <seconds>|default [--project p]
+                                                 how long a start may look through its folder for a repo of its own
+                                                 (default 10 s; every folder, node_modules included); longer for a
+                                                 project too big to look through in that time
 
 The policy is one file, ~/.config/lane-control/sandbox-policy.json, written from the repo's defaults on the first
 change; no sandbox can write it. In a layer the last word wins; deny beats allow across the machine and project
@@ -24,6 +28,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import gitrecords as G  # noqa: E402
 import srtpolicy as P  # noqa: E402
 
 
@@ -87,6 +92,19 @@ def cmd_mask(a) -> int:
     return 0
 
 
+def cmd_walk(a) -> int:
+    P.render_file()
+    pol = P.load()
+    try:
+        line = P.set_walk(pol, a.seconds, a.project)
+    except P.PolicyError as e:
+        print(f"sandbox: refused: {e}", file=sys.stderr)
+        return 2
+    P.save(pol)
+    say(line)
+    return 0
+
+
 def cmd_blocked(a) -> int:
     if os.environ.get("LANE_SRT_INSIDE"):  # r1 m5: the log and the policy are not readable in a sandbox
         print("sandbox: inside the sandbox the log of what srt refused is not readable: name the item on your report's "
@@ -112,7 +130,8 @@ def cmd_show(a) -> int:
     if a.json:
         print(json.dumps({"file": str(path), "exists": path.exists(), "sandbox": st, "off_by": who,
                           "allow": eff["allow"], "deny": eff["deny"], "always_denied": list(P.ALWAYS_DENIED),
-                          "gh_dir": pol.get("gh_dir"), "mask_logins": pol.get("mask_logins") is True}, indent=2))
+                          "gh_dir": pol.get("gh_dir"), "mask_logins": pol.get("mask_logins") is True,
+                          "walk_seconds": P.walk_seconds(pol, a.project) or G.WALK_SECONDS}, indent=2))
         return 0
     say(f"sandbox: {st}" + (f" (off: {who})" if who else ""))
     say(f"policy: {P.tilde(str(path))}" + ("" if path.exists() else " (not written yet: the repo's defaults)"))
@@ -124,6 +143,8 @@ def cmd_show(a) -> int:
             if v:
                 say(f"{side} {k}: {', '.join(v)}")
     say(f"always denied: {', '.join(P.ALWAYS_DENIED)}")
+    w = P.walk_seconds(pol, a.project)
+    say(f"walk: up to {w or G.WALK_SECONDS:g} s looking for a repo of its own at a start" + ("" if w else " (default)"))
     say("logins: " + ("masked (`sandbox mask off` undoes it)" if pol.get("mask_logins") is True else
                       "readable to the agent's own shell (`sandbox mask on` masks them)"))
     gh = pol.get("gh_dir")
@@ -144,6 +165,9 @@ def main(argv=None) -> int:
     for verb in ("off", "on", "blocked"):
         sub.add_parser(verb).add_argument("--project")
     sub.add_parser("mask").add_argument("state", choices=("on", "off"))
+    p = sub.add_parser("walk")
+    p.add_argument("seconds")
+    p.add_argument("--project")
     p = sub.add_parser("show")
     p.add_argument("--project")
     p.add_argument("--json", action="store_true")
@@ -153,7 +177,7 @@ def main(argv=None) -> int:
         return 2
     try:
         return {"allow": cmd_change, "deny": cmd_change, "off": cmd_onoff, "on": cmd_onoff, "blocked": cmd_blocked,
-                "mask": cmd_mask,
+                "mask": cmd_mask, "walk": cmd_walk,
                 "show": cmd_show}[a.verb](a)
     except P.PolicyError as e:
         print(f"sandbox: {e}", file=sys.stderr)
