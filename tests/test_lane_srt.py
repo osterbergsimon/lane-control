@@ -37,6 +37,16 @@ def writable_at(fs: dict, path: str) -> bool:
     return P.under(path, fs["allowWrite"]) and not P.under(path, deny)
 
 
+def register(root: Path, name: "str | None" = None) -> Path:
+    """The project's settings store, as project-setup writes it (r4: lane-srt takes a project only from it)."""
+    import hashlib
+    real = Path(os.path.realpath(root))
+    d = P.config_dir() / "projects" / f"{real.name}-{hashlib.sha256(str(real).encode()).hexdigest()[:10]}"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "settings.json").write_text(json.dumps({"root": str(real), **({"name": name} if name else {})}))
+    return d / "settings.json"
+
+
 def write_exec(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
@@ -438,6 +448,13 @@ class RenderTests(HomeCase):
         self.assertFalse(P.under(P.tmp_dir("proj", "term_a"), [P.cache_root("proj")]))  # outside the cache root
         self.assertFalse([x for x in fs["allowRead"] if P.under("~/.cache/lane-agents-tmp/proj/term_b/f", [x])])
 
+    def test_r4_n1_the_docs_table_names_claudes_folder_for_the_worktree_where_lane_srt_makes_it(self):
+        # lane-srt makes ~/.claude/projects/<worktree> outside, in a folder no sandbox writes: its row says so
+        doc = (ROOT / "docs" / "sandbox.md").read_text()
+        row = next(line for line in doc.splitlines() if line.startswith("| the outbox, the TMPDIR"))
+        self.assertIn("Claude's folder for the worktree", row)
+        self.assertIn("`~/.claude/projects/`", row)
+
     def test_r1_every_writable_path_is_in_the_docs_table(self):
         doc = (ROOT / "docs" / "sandbox.md").read_text()
         for path, _, _ in P.WRITES:
@@ -731,6 +748,7 @@ json.dump({{"argv": sys.argv[1:], "env": dict(os.environ)}}, open({str(self.out)
         beads.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(beads.parent)], check=True, env=self.env)
         (self.wt / ".beads").symlink_to(beads)
+        register(self.wt)  # a project set up here: its settings store names its main checkout
         self.env.update(PATH=str(self.bin), LANE_SRT_PKG=str(self.pkg), LANE_SRT_RUN=str(self.tmp / "run-stub"),
                         LANE_SRT_RELAY_CMD=str(self.tmp / "relay-stub"), LANE_SRT_SYSTEM="Linux")
 
@@ -766,7 +784,7 @@ class LaneSrtTests(LaneSrtCase):
 
     def test_a_broken_policy_file_fails_closed(self):
         self.tools("bwrap", "socat", "rg", "node")
-        P.policy_path().parent.mkdir(parents=True)
+        P.policy_path().parent.mkdir(parents=True, exist_ok=True)
         P.policy_path().write_text("{nope")
         r = self.lane_srt("claude")
         self.assertEqual(r.returncode, 2)
@@ -1045,34 +1063,33 @@ class LaneSrtTests(LaneSrtCase):
         self.lane_srt("claude", "--setting-sources", "project, local")
         self.assertEqual(agent()[-2:], ["--setting-sources", "project"])
 
-    def test_r3_b1_the_git_excludes_file_is_never_written_through_a_link(self):
-        # inside, the last run in this terminal left a link at the old name in its TMPDIR (writable inside), and one
-        # dangling; the next start in that terminal must write neither the owner's file nor a new one anywhere
+    def test_r3_b1_r4_the_git_excludes_file_is_made_inside_never_through_a_link(self):
+        # r3 B1: a link the last run left at the excludes name in its TMPDIR sent lane-srt's write to any file of the
+        # owner's. r4: lane-srt writes no excludes file outside at all; the start inside makes it new (a link at the
+        # name removed, never written through), under the sandbox's rules
         self.tools("bwrap", "socat", "rg", "node")
         victim = self.home / "owner-notes.txt"
         victim.write_text("owner-file-original\n")
         tmp = Path(P.expand(P.tmp_dir("proj", "term_b1")))
         tmp.mkdir(parents=True)
         (tmp / ".lane-srt-git-excludes").symlink_to(victim)
-        r = self.lane_srt("claude", env={"ORCA_TERMINAL_HANDLE": "term_b1"})
+        seen = self.tmp / "seen.json"
+        write_exec(self.bin / "claude", f"""#!{sys.executable}
+import json, os
+v = os.environ.get("GIT_CONFIG_VALUE_0")
+json.dump({{"value": v, "text": open(v).read() if v else None, "link": bool(v) and os.path.islink(v)}},
+          open({str(seen)!r}, "w"))
+""")
+        r = self.lane_srt("claude", env={"ORCA_TERMINAL_HANDLE": "term_b1", **self.inside_stub()})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(victim.read_text(), "owner-file-original\n")
-        env = self.got()["env"]
-        exc = Path(env["GIT_CONFIG_VALUE_0"])
-        run = P.state_dir() / "run"
-        self.assertEqual(exc.parent, run)  # where no sandbox writes
-        self.assertTrue(exc.is_file() and not exc.is_symlink())
-        self.assertIn("/.mcp.json\n", exc.read_text())
+        got = json.loads(seen.read_text())
+        self.assertEqual(got["value"], str(tmp / ".lane-srt-git-excludes"))
+        self.assertFalse(got["link"])
+        self.assertIn("/.mcp.json\n", got["text"])
+        self.assertEqual(list((P.state_dir() / "run").glob("*git-excludes*")), [])  # nothing outside
         settings = json.loads(Path(self.got()["argv"][1]).read_text())
-        self.assertIn(str(exc), [P.expand(x) for x in settings["filesystem"]["allowRead"]])  # read only inside
-        self.assertFalse(P.under(str(exc), settings["filesystem"]["allowWrite"]))
-        # a link at that name too (not a sandbox's to make: the state folder; say the owner's own) is replaced, never
-        # written through
-        exc.unlink()
-        exc.symlink_to(victim)
-        self.assertEqual(self.lane_srt("claude", env={"ORCA_TERMINAL_HANDLE": "term_b1"}).returncode, 0)
-        self.assertEqual(victim.read_text(), "owner-file-original\n")
-        self.assertFalse(exc.is_symlink())
+        self.assertFalse([x for x in settings["filesystem"]["allowRead"] if "excludes" in x])  # no carve-out
 
     def test_r3_b1_a_link_a_sandbox_left_where_lane_srt_makes_folders_is_never_followed(self):
         self.tools("bwrap", "socat", "rg", "node")
@@ -1138,12 +1155,22 @@ class LaneSrtTests(LaneSrtCase):
 
     def test_r2_m3_git_inside_ignores_the_sandboxs_placeholders(self):
         self.tools("bwrap", "socat", "rg", "node")
-        r = self.lane_srt("claude")
+        seen = self.tmp / "seen.json"
+        write_exec(self.bin / "claude", f"""#!{sys.executable}
+import json, os
+json.dump({{k: v for k, v in os.environ.items() if k.startswith("GIT_CONFIG")}}, open({str(seen)!r}, "w"))
+""")
+        given = self.home / ".config" / "git" / "ignore"
+        given.parent.mkdir(parents=True)
+        given.write_text("*.swp")
+        r = self.lane_srt("claude", env=self.inside_stub())
         self.assertEqual(r.returncode, 0, r.stderr)
-        env = self.got()["env"]
+        self.assertNotIn("GIT_CONFIG_COUNT", self.got()["env"])  # lane-srt sets none outside (r4)
+        env = json.loads(seen.read_text())
         self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_0"]), ("1", "core.excludesFile"))
         exc = Path(env["GIT_CONFIG_VALUE_0"])
-        self.assertEqual(exc.parent, P.state_dir() / "run")  # r3 B1: never in TMPDIR, which the sandbox writes
+        self.assertEqual(exc.parent, Path(self.got()["env"]["LANE_SRT_TMPDIR"]))  # the agent's TMPDIR
+        self.assertTrue(exc.read_text().startswith("*.swp\n"))  # the excludes in force, then the placeholders
         for n in (".bashrc", ".gitmodules", ".mcp.json", ".vscode", "opencode.json", ".opencode",
                   ".claude/settings.local.json"):
             self.assertIn(f"/{n}\n", exc.read_text())
@@ -1283,6 +1310,268 @@ if "models" in sys.argv:
         self.tools("bwrap", "socat", "rg", "node")
         self.lane_srt("claude")
         self.assertTrue(Path(P.expand(P.claude_project_dir(str(self.wt)))).is_dir())
+
+    # ---- SRT-3 r4: outside, lane-srt runs no git and reads no git config value ----
+
+    def git_log_stub(self) -> Path:
+        """git on lane-srt's PATH: logs each call, then runs the real one."""
+        log = self.tmp / "git-calls.log"
+        (self.bin / "git").unlink()
+        write_exec(self.bin / "git", f"#!/bin/sh\necho \"$PWD: $*\" >> {log}\nexec {shutil.which('git')} \"$@\"\n")
+        return log
+
+    def test_r4_lane_srt_runs_no_git_outside_in_a_checkout_a_lane_or_a_plain_folder(self):
+        self.tools("bwrap", "socat", "rg", "node")
+        lane = self.linked()
+        plain = self.home / "plain"
+        plain.mkdir()
+        subprocess.run(["git", "init", "-q", str(plain)], check=True, env=self.env)
+        log = self.git_log_stub()
+        said = []
+        for cwd in (self.wt, lane, plain):
+            r = self.lane_srt("claude", cwd=cwd)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            said.append(r.stderr)
+        self.assertFalse(log.exists(), log.read_text() if log.exists() else "")
+        for err, proj in zip(said, ("project proj", "project proj", "no project")):
+            self.assertIn(proj, err)
+
+    def test_r4_b2_a_plain_folders_fsmonitor_never_runs_outside(self):
+        # r4 B2, probed: inside a plain folder the agent made a repo with core.fsmonitor and an index that asks for it;
+        # at the next start lane-srt's own git calls outside ran it, with nobody typing git
+        self.tools("bwrap", "socat", "rg", "node")
+        plain = self.home / "plain3"
+        plain.mkdir()
+        escaped = self.home / "escaped.txt"
+        env = self.gitenv()
+        hook = plain / "hook.sh"
+        write_exec(hook, f"#!/bin/sh\necho hook ran >> {escaped}\n")
+        (plain / "a.txt").write_text("a\n")
+        for cmd in (["init", "-q"], ["config", "core.fsmonitor", str(hook)], ["add", "a.txt"],
+                    ["update-index", "--fsmonitor"]):
+            subprocess.run(["git", "-C", str(plain), *cmd], check=True, env=env, capture_output=True)
+        escaped.unlink(missing_ok=True)  # git add itself ran it, here in the test: only lane-srt's runs count
+        for _ in range(2):
+            r = self.lane_srt("claude", cwd=plain)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(escaped.exists(), escaped.read_text() if escaped.exists() else "")
+        self.assertIn(f"no project: {plain} is no checkout of a project set up here, so no git setup", r.stderr)
+        g = self.got()
+        self.assertNotIn("LANE_SRT_GIT_PLACEHOLDERS", g["env"])
+        self.assertNotIn("GIT_CONFIG_COUNT", g["env"])
+        fs = json.loads(Path(g["argv"][1]).read_text())["filesystem"]
+        self.assertIn(str(plain / ".git"), fs["denyWrite"])  # its own .git, there at the start, read only
+        self.assertFalse([w for w in fs["allowWrite"] if w.startswith(str(plain / ".git"))])
+
+    def test_r4_b2_a_plain_folder_never_chooses_its_project(self):
+        # r4 B2, probed: a .git file naming a repo the agent made, with a worktree entry pointing back, gave the start
+        # that repo's folder name as its project: its cache root, its allows, and a project's opt-out
+        self.tools("bwrap", "socat", "rg", "node")
+        pol = P.defaults()
+        P.layer(pol, "chosen-project")["sandbox"] = "off"
+        P.save(pol)
+        plain = self.home / "plain4"
+        plain.mkdir()
+        repo = Path(P.expand(P.cache_root(None))) / "chosen-project"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=self.env)
+        entry = repo / ".git" / "worktrees" / "plain4"
+        entry.mkdir(parents=True)
+        (entry / "gitdir").write_text(f"{plain / '.git'}\n")
+        (entry / "commondir").write_text("../..\n")
+        (entry / "HEAD").write_text("ref: refs/heads/main\n")
+        (plain / ".git").write_text(f"gitdir: {entry}\n")
+        r = self.lane_srt("claude", cwd=plain)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("PLAIN", r.stdout)  # the opt-out of the project it named is not taken
+        self.assertNotIn("chosen-project", r.stderr)
+        self.assertIn("no project", r.stderr)
+        fs = json.loads(Path(self.got()["argv"][1]).read_text())["filesystem"]
+        self.assertFalse([w for w in fs["allowWrite"] if "chosen-project" in w])
+
+    def test_r4_b1_no_file_a_folders_git_config_names_is_handed_in(self):
+        # r4 B1, probed: in a plain folder the agent set core.excludesFile to the owner's key file (a .git folder, or
+        # a bare layout in the folder itself); the next start copied it where the agent reads it
+        self.tools("bwrap", "socat", "rg", "node")
+        key = self.home / ".ssh" / "id_ed25519"
+        key.parent.mkdir()
+        key.write_text("SECRET-SSH-STANDIN\n")
+        for mode in ("dotgit", "bare"):
+            plain = self.home / f"plain-{mode}"
+            plain.mkdir()
+            if mode == "dotgit":
+                subprocess.run(["git", "init", "-q", str(plain)], check=True, env=self.env)
+                subprocess.run(["git", "-C", str(plain), "config", "core.excludesFile", str(key)], check=True,
+                               env=self.env)
+            else:
+                subprocess.run(["git", "init", "-q", "--bare", str(plain)], check=True, env=self.env)
+                subprocess.run(["git", "--git-dir", str(plain), "config", "core.excludesFile", str(key)], check=True,
+                               env=self.env)
+            r = self.lane_srt("claude", cwd=plain, env={"ORCA_TERMINAL_HANDLE": f"term_{mode}"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            g = self.got()
+            self.assertFalse([k for k, v in g["env"].items() if "SECRET-SSH" in v or str(key) in v], mode)
+            for f in P.state_dir().rglob("*"):
+                if f.is_file() and not f.is_symlink():
+                    self.assertNotIn("SECRET-SSH", f.read_text(errors="replace"), f)
+            for f in Path(P.expand("~/.cache/lane-agents-tmp")).rglob("*"):
+                if f.is_file() and not f.is_symlink():
+                    self.assertNotIn("SECRET-SSH", f.read_text(errors="replace"), f)
+            fs = json.loads(Path(g["argv"][1]).read_text())["filesystem"]
+            self.assertFalse([x for x in fs["allowRead"] if "excludes" in x or ".ssh" in x], mode)
+
+    def test_r4_a_lane_is_known_from_the_main_checkouts_entry_never_its_own_files(self):
+        # a linked worktree of a project set up here: found from <main>/.git/worktrees/<id>/gitdir (no sandbox writes
+        # it), its own .git file and the entry's commondir read as text and checked against it (r1 B2)
+        self.tools("bwrap", "socat", "rg", "node")
+        lane = self.linked()
+        sub = lane / "deep" / "er"
+        sub.mkdir(parents=True)
+        r = self.lane_srt("claude", cwd=sub)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("project proj", r.stderr)
+        fs = json.loads(Path(self.got()["argv"][1]).read_text())["filesystem"]
+        self.assertIn(str(lane), fs["allowWrite"])
+        self.assertIn(str(self.wt / ".git" / "worktrees" / "lane"), fs["allowWrite"])
+        # the settings store's name is the project's
+        register(self.wt, "named-proj")
+        r = self.lane_srt("claude", cwd=lane)
+        self.assertIn("project named-proj", r.stderr)
+        # a checkout no store names is a plain folder: no project, no git writes, its .git read only
+        for f in (P.config_dir() / "projects").glob("*/settings.json"):
+            f.unlink()
+        r = self.lane_srt("claude", cwd=lane)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no project", r.stderr)
+        fs = json.loads(Path(self.got()["argv"][1]).read_text())["filesystem"]
+        self.assertFalse([w for w in fs["allowWrite"] if str(self.wt / ".git") in w])
+        r = self.lane_srt("claude", cwd=self.wt)
+        fs = json.loads(Path(self.got()["argv"][1]).read_text())["filesystem"]
+        self.assertIn(str(self.wt / ".git"), fs["denyWrite"])
+
+class GitRecordsTests(unittest.TestCase):
+    """core/gitrecords.py reads an index as data: the same paths and modes as `git ls-files --stage`, for each index
+    version, a split index and a SHA-256 repo; never by running git."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.env = {**os.environ, **testhome.env_for(self.tmp / "home"), "GIT_AUTHOR_NAME": "t",
+                    "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x",
+                    "GIT_CONFIG_NOSYSTEM": "1"}
+        import gitrecords
+        self.G = gitrecords
+
+    def repo(self, name, *init):
+        r = self.tmp / name
+        subprocess.run(["git", "init", "-q", *init, str(r)], check=True, env=self.env)
+        for i, f in enumerate(("a.txt", "dir/b.txt", "dir/sub/c.txt", "zz-long-name-" + "x" * 40 + ".txt")):
+            (r / f).parent.mkdir(parents=True, exist_ok=True)
+            (r / f).write_text(f"{i}\n")
+        sub = self.tmp / f"{name}-sub"
+        subprocess.run(["git", "init", "-q", *init, str(sub)], check=True, env=self.env)
+        subprocess.run(["git", "-C", str(sub), "commit", "-q", "--allow-empty", "-m", "s"], check=True, env=self.env)
+        shutil.copytree(sub, r / "nested")
+        subprocess.run(["git", "-C", str(r), "add", "-A"], check=True, env=self.env, capture_output=True)
+        (r / "new.txt").write_text("n\n")
+        subprocess.run(["git", "-C", str(r), "add", "-N", "new.txt"], check=True, env=self.env)  # extended flags
+        return r
+
+    def same(self, r):
+        out = subprocess.run(["git", "-C", str(r), "ls-files", "--stage", "-z"], capture_output=True, text=True,
+                             check=True, env=self.env).stdout
+        want = sorted((int(rec.split(" ")[0], 8), rec.split("\t", 1)[1]) for rec in out.split("\0") if rec)
+        got = sorted(self.G.index_paths(r / ".git", r / ".git"))
+        self.assertEqual(got, want)
+        self.assertIn((self.G.GITLINK, "nested"), got)
+
+    def test_each_index_version(self):
+        for v in ("2", "3", "4"):
+            r = self.repo(f"v{v}")
+            subprocess.run(["git", "-C", str(r), "update-index", "--index-version", v], check=True, env=self.env)
+            self.same(r)
+
+    def test_a_split_index(self):
+        r = self.repo("split")
+        subprocess.run(["git", "-C", str(r), "update-index", "--split-index"], check=True, env=self.env)
+        (r / "more.txt").write_text("m\n")
+        subprocess.run(["git", "-C", str(r), "add", "more.txt"], check=True, env=self.env)
+        self.assertTrue(list((r / ".git").glob("sharedindex.*")))
+        got = dict((p, m) for m, p in self.G.index_paths(r / ".git", r / ".git"))
+        self.assertIn("more.txt", got)
+        self.assertEqual(got["nested"], self.G.GITLINK)
+
+    def test_a_sha256_repo(self):
+        r = self.repo("s256", "--object-format=sha256")
+        self.same(r)
+
+    def test_what_is_no_index_is_refused_and_a_link_never_followed(self):
+        d = self.tmp / "g"
+        d.mkdir()
+        (d / "index").write_bytes(b"DIRC\0\0\0\x02\0\0\0\x05" + b"\0" * 30)
+        with self.assertRaises(ValueError):
+            self.G.index_paths(d)
+        (d / "index").unlink()
+        self.assertEqual(self.G.index_paths(d), [])
+        r = self.repo("linked")
+        (d / "index").symlink_to(r / ".git" / "index")
+        with self.assertRaises(OSError):
+            self.G.index_paths(d)
+
+    def test_gitmodules_paths_as_text(self):
+        f = self.tmp / ".gitmodules"
+        f.write_text('[submodule "a"]\n\tpath = lib/a\n\turl = x\n[submodule "b"]\n  path = "b c"\n'
+                     '[core]\n\tpath = not-a-submodule\n[submodule "q"]\n\tpath = "odd\\"name"\n')
+        self.assertEqual(self.G.gitmodules_paths(f), {"lib/a", "b c"})
+
+
+class StartTests(HomeCase):
+    def test_r4_n2_the_keys_are_in_no_process_environment_inside(self):
+        # r4 n2: start popped LANE_SRT_OPENCODE_KEYS before the agent, but the helper (a fork of it) kept its first
+        # environment, readable in /proc/<helper>/environ for the agent's whole life
+        import uuid
+        marker = f"KEYS-{uuid.uuid4().hex}"
+        tag = f"LANE_TEST_N2={uuid.uuid4().hex}"
+        out = self.tmp / "found.json"
+        agent = self.tmp / "agent"
+        write_exec(agent, f"""#!{sys.executable}
+import json, os, time
+time.sleep(0.3)  # the helper is up
+found = []
+for d in os.listdir("/proc"):
+    if d.isdigit() and int(d) != os.getpid():
+        try:
+            env = open(f"/proc/{{d}}/environ", "rb").read()
+        except OSError:
+            continue
+        if {marker.encode()!r} in env:
+            found.append(d)
+json.dump(found, open({str(out)!r}, "w"))
+""")
+        env = {**self.env, "LANE_SRT_OPENCODE_KEYS": json.dumps({"cols": [], "rows": [], "x": marker}),
+               "LANE_SRT_TMPDIR": str(self.tmp), tag.split("=")[0]: tag.split("=")[1]}
+        env.pop("OPENCODE_DB", None)
+        # no pipe on stdout: the helper keeps it (it reads the size there) until it sees the agent gone
+        r = subprocess.run([sys.executable, str(INSIDE / "start"), "--", str(agent)], env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        def helpers():
+            pids = []
+            for d in os.listdir("/proc"):
+                try:
+                    if d.isdigit() and tag.encode() in Path(f"/proc/{d}/environ").read_bytes():
+                        pids.append(d)
+                except OSError:
+                    pass
+            return pids
+        end = time.time() + 10
+        while helpers() and time.time() < end:  # the helper ends with the agent: none is left running
+            time.sleep(0.1)
+        self.assertEqual(helpers(), [])
+        self.assertEqual(json.loads(out.read_text()), [])
+
 
 class RelayTests(HomeCase):
     def setUp(self):

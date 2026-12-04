@@ -14,7 +14,14 @@ The helper (a grandchild, so the agent never has to reap it) does two things for
 Before that, for OpenCode with logins unmasked (lane-srt passes LANE_SRT_OPENCODE_KEYS): the project's own database
 (OPENCODE_DB) is made on its first start (`<opencode> [--standalone] models`, which imports auth.json) and the owner's
 API-key logins lane-srt read outside are written into it. Here, inside, never outside (r3 M1): every OpenCode sandbox of
-the project writes that database, and an OpenCode outside obeys its rows."""
+the project writes that database, and an OpenCode outside obeys its rows. Then the start runs itself again with an
+environment without them (r4 n2): the helper is forked from it, and a process's first environment stays readable in
+/proc for its life.
+
+In a known project's checkout (lane-srt passes LANE_SRT_GIT_PLACEHOLDERS, r2 m3, r4): git's excludes for the agent, the
+ones in force here plus srt's placeholders in the worktree (untracked device files `git add -A` refuses), written to
+TMPDIR and given as core.excludesFile through GIT_CONFIG_*. Read here, under the sandbox's rules: a core.excludesFile
+naming a file the sandbox denies reads nothing (r4 B1: outside, the copy handed in any file of the owner's)."""
 import base64
 import fcntl
 import json
@@ -173,6 +180,42 @@ def opencode_db(cmd: list, keys: str, tmp: str) -> None:
         pass
 
 
+def git_excludes(names: str, tmp: str) -> None:
+    """core.excludesFile for git inside: the excludes in force here (core.excludesFile, else git's default file) and
+    the placeholders, in a file made new in TMPDIR (a link left at the name is removed, never written through)."""
+    try:
+        placeholders = [n for n in json.loads(names) if isinstance(n, str) and n and "\n" not in n]
+    except ValueError:
+        return
+    if not tmp or "GIT_CONFIG_COUNT" in os.environ:  # the owner's own GIT_CONFIG_* stay as given
+        return
+    given = ""
+    try:
+        r = subprocess.run(["git", "config", "--get", "--path", "core.excludesFile"], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=10)
+        given = r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    src = given or os.path.join(xdg, "git", "ignore")
+    try:
+        with open(src, errors="replace") as f:
+            text = f.read(1 << 20)
+    except OSError:
+        text = ""
+    out = os.path.join(tmp, ".lane-srt-git-excludes")
+    try:
+        if os.path.lexists(out):
+            os.unlink(out)
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(text + ("\n" if text and not text.endswith("\n") else "")
+                    + "# lane-srt: srt's placeholders in this worktree\n" + "".join(f"/{n}\n" for n in placeholders))
+    except OSError:
+        return
+    os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.excludesFile", GIT_CONFIG_VALUE_0=out)
+
+
 def main(argv: list) -> int:
     port = None
     if argv[:1] == ["--hook-port"]:
@@ -181,12 +224,18 @@ def main(argv: list) -> int:
         print("usage: start [--hook-port P] -- <agent> [args]", file=sys.stderr)
         return 2
     cmd = argv[1:]
+    keys = os.environ.pop("LANE_SRT_OPENCODE_KEYS", None)  # never in the agent's environment
+    if keys is not None:
+        opencode_db(cmd, keys, os.environ.get("LANE_SRT_TMPDIR", ""))
+        # r4 n2: this process's first environment held them, and /proc shows it for its life (and the helper's, a
+        # fork of it): run again, from an environment without them
+        os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]], dict(os.environ))
     tmp = os.environ.pop("LANE_SRT_TMPDIR", "")
     if tmp:
         os.environ["TMPDIR"] = tmp  # srt sets its own TMPDIR inside; the agent's is in its cache root (lane-srt)
-    keys = os.environ.pop("LANE_SRT_OPENCODE_KEYS", None)  # never in the agent's environment
-    if keys is not None:
-        opencode_db(cmd, keys, tmp)
+    names = os.environ.pop("LANE_SRT_GIT_PLACEHOLDERS", None)
+    if names is not None:
+        git_excludes(names, tmp)
     agent = os.getpid()
     if os.fork() == 0:
         os.setsid()

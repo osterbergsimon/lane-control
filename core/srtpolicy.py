@@ -587,7 +587,8 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
     """srt settings, Claude's --settings (None for OpenCode), the agent's environment additions and the notes.
 
     ctx: project, worktree, common (the git common dir or None), beads (a beads repo or None), hook_port (Orca's
-    status hook or None), outbox (or None), tmpdir, read_extra (Orca's plugin dirs, the agent's install), bwrap."""
+    status hook or None), outbox (or None), tmpdir, read_extra (Orca's plugin dirs, the agent's install), bwrap,
+    own_git (a folder in no known checkout: its .git, read only)."""
     if agent not in AGENTS:
         raise PolicyError(f"unknown agent {agent} (claude, opencode, opencode2)")
     eff = effective(policy, ctx.get("project"))
@@ -610,6 +611,8 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
         lit += [f"{gitdir}/{n}" for n in GITDIR_DENY]
     elif common:
         main_git = [common]  # r2 M4: the main checkout's .git, read only
+    elif ctx.get("own_git"):
+        main_git = [ctx["own_git"]]  # r4: a folder in no known checkout: its own .git, if any, read only
     if agent == "claude":
         lit.append(f"{claude_project_dir(wt)}/memory")
     else:

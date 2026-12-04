@@ -21,6 +21,9 @@ what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come aft
   owner's API-key logins (logins not masked) go in inside, in core/srt-inside/start.
 - Outside, lane-srt writes only where no sandbox writes (the state folder), or makes a folder that never follows a
   link (r3 B1; docs/sandbox.md, 'What lane-srt and the relay write outside').
+- Outside, lane-srt runs no git and reads no git config value (r4): which project and checkout a folder is comes from
+  the settings store and the main checkout's own worktree entries, an index is read as data (core/gitrecords.py). A
+  folder that is no known project's checkout gets no git setup and no project (said on its one line).
 - Started in the main checkout, an agent gets its .git read only (r2 M4); a worktree whose index holds a repo of its
   own that the project's .gitmodules does not name is refused (r2 M2: git status outside would obey its config).
 - Orca's status hook (curl --noproxy to 127.0.0.1:<port>) reaches Orca through srt's proxy: the port is allowed and
@@ -44,6 +47,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / "core"))
+import gitrecords as G  # noqa: E402
 import srt as S  # noqa: E402
 import srtpolicy as P  # noqa: E402
 
@@ -115,56 +119,24 @@ def plain(real: str, args: list, why: str = "") -> int:
     return 0  # not reached
 
 
-def git(*args, cwd: Path) -> "str | None":
-    try:
-        r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, timeout=30,
-                           stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return r.stdout.strip() if r.returncode == 0 else None
-
-
-def gitpath(c: str, cwd: Path) -> "Path | None":
-    return ((cwd / c) if c and not os.path.isabs(c) else Path(c)).resolve() if c else None
-
-
 def where(cwd: Path) -> dict:
     """The worktree, its git dir, the git common dir, the project's name and its beads repo, or 'untrusted': why git's
-    records disagree. commondir and a worktree's gitdir are files an agent could rewrite (r1 B2), so each is checked
-    against the other side: the common dir is not inside the worktree, the worktree's git dir is the common dir's
-    entry for it and that entry points back here, and the main checkout's .git is the common dir. The beads repo is
-    taken from the main checkout's .beads link, never a lane's (a lane cannot write the main checkout)."""
-    out = {"worktree": cwd, "gitdir": None, "common": None, "project": None, "beads": None, "untrusted": ""}
-    top = git("rev-parse", "--show-toplevel", cwd=cwd)
-    if not top:
+    records disagree. Never from git run here, nor from a file in the folder alone (r4: in a folder that is no known
+    checkout, every git record is the agent's, and git outside would obey them): the project and its main checkout come
+    from the settings store, a linked worktree from the main checkout's `.git/worktrees/<id>/` entry that names it
+    (no sandbox writes either), and the worktree's own `.git` file and the entry's commondir must agree with it (r1
+    B2). A folder in no known checkout: itself, no git dir, no project. The beads repo is taken from the main
+    checkout's .beads link, never a lane's (a lane cannot write the main checkout)."""
+    out = {"worktree": Path(os.path.realpath(cwd)), "gitdir": None, "common": None, "project": None, "beads": None,
+           "untrusted": ""}
+    found = G.locate(cwd, G.known_checkouts(P.config_dir()))
+    if not found:
         return out
-    wt = Path(top).resolve()
-    gd = gitpath(git("rev-parse", "--absolute-git-dir", cwd=cwd), cwd)
-    common = gitpath(git("rev-parse", "--git-common-dir", cwd=cwd), cwd)
-    out.update(worktree=wt, gitdir=gd, common=common)
-    if not gd or not common:
-        out["untrusted"] = "git gives no git dir here"
+    out.update(worktree=found["worktree"], gitdir=found["gitdir"], common=found["common"], project=found["project"],
+               untrusted=found["untrusted"])
+    if out["untrusted"]:
         return out
-    if (common == wt or wt in common.parents) and common != (wt / ".git").resolve():
-        out["untrusted"] = f"its git common dir {common} is inside the worktree"
-        return out
-    if gd != common:  # a linked worktree
-        back = gd / "gitdir"
-        try:
-            points = Path(back.read_text().strip()).resolve()
-        except OSError:
-            points = None
-        if gd.parent != common / "worktrees" or points != wt / ".git":
-            out["untrusted"] = f"{gd} is not {common}'s entry for {wt}"
-            return out
-    elif gd != (wt / ".git").resolve():
-        out["untrusted"] = f"{wt}/.git is not its git dir {gd}"
-        return out
-    if common.name != ".git" or (common.parent / ".git").resolve() != common:
-        out["untrusted"] = f"{common} is not a checkout's .git"
-        return out
-    main = common.parent
-    out["project"] = main.name
+    main = found["main"]
     link = main / ".beads"
     if link.is_symlink():
         target = link.resolve()
@@ -251,16 +223,30 @@ def absent(wt: Path) -> list:
     return [n for n in LEFTOVERS if not os.path.lexists(wt / n)]
 
 
-def clear_leftovers(wt: Path) -> list:
+def tracked_names(gitdir: "Path | None", common: "Path | None", names: list) -> "set | None":
+    """Which of names the worktree's index records (a file, or a folder holding one), read as data, never by git (r4);
+    None when the index cannot be read."""
+    if not gitdir or not names:
+        return set()
+    try:
+        paths = [p for _, p in G.index_paths(gitdir, common)]
+    except (OSError, ValueError):
+        return None
+    return {n for n in names if any(p == n or p.startswith(n + "/") for p in paths)}
+
+
+def clear_leftovers(wt: Path, gitdir: "Path | None" = None, common: "Path | None" = None) -> list:
     """Remove the placeholders the last run here may have left (the names absent at its start, as recorded then) that
     are still empty and untracked; returns what was removed. A file of the owner's with such a name that was there at
-    that start is never touched (r2 n1)."""
+    that start is never touched (r2 n1). An index that cannot be read removes nothing."""
     try:
         rec = json.loads(leftovers_file(wt).read_text())
         names = [n for n in rec.get("names", []) if n in LEFTOVERS]
     except (OSError, ValueError, AttributeError):
         return []
-    tracked = set((git("ls-files", "--", *names, cwd=wt) or "").splitlines()) if names else set()
+    tracked = tracked_names(gitdir, common, names)
+    if tracked is None:
+        return []
     gone = []
     for n in names:
         p = wt / n
@@ -300,48 +286,23 @@ def make_claude_dir(wt: Path) -> None:
             pass
 
 
-GITLINK = 0o160000
-
-
-def nested_repos(wt: Path) -> list:
+def nested_repos(loc: dict) -> "list | str":
     """Gitlinks in this worktree's index whose folder holds a repo (a .git) and that the main checkout's .gitmodules
     does not name (r2 M2): git status outside, Orca's own included, goes into such a repo and obeys its config
-    (core.fsmonitor, filters): code an agent wrote would run outside. Read with ls-files, which goes into none."""
-    out = git("ls-files", "--stage", "-z", cwd=wt)
-    if not out:
+    (core.fsmonitor, filters): code an agent wrote would run outside. The index and .gitmodules are read as data,
+    never by git (r4); an index that cannot be read is said (a str), and the start refused."""
+    wt, gitdir, common = loc["worktree"], loc["gitdir"], loc["common"]
+    if not gitdir:
         return []
-    links = []
-    for rec in out.split("\0"):
-        meta, _, path = rec.partition("\t")
-        if meta.split(" ")[0] == "160000" and path and os.path.lexists(wt / path / ".git"):
-            links.append(path)
+    try:
+        entries = G.index_paths(gitdir, common)
+    except (OSError, ValueError) as e:
+        return f"its index cannot be read as git's ({e})"
+    links = [p for mode, p in entries if mode & 0o170000 == G.GITLINK and os.path.lexists(wt / p / ".git")]
     if not links:
         return []
-    common = gitpath(git("rev-parse", "--git-common-dir", cwd=wt) or "", wt)
-    named = set()
-    mods = common.parent / ".gitmodules" if common else None
-    if mods and mods.is_file():
-        got = git("config", "--file", str(mods), "--get-regexp", r"^submodule\..*\.path$", cwd=wt) or ""
-        named = {line.split(" ", 1)[1] for line in got.splitlines() if " " in line}
-    return [x for x in links if x not in named]
-
-
-def write_private(path: Path, text: str) -> None:
-    """A file in a folder only lane-srt writes (the state folder's run/), made new and moved into place: never written
-    through a link (r3 B1)."""
-    import tempfile
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    named = G.gitmodules_paths(common.parent / ".gitmodules") if common else set()
+    return list(dict.fromkeys(x for x in links if x not in named))
 
 
 def fresh_dir(p: Path) -> None:
@@ -355,29 +316,7 @@ def fresh_dir(p: Path) -> None:
         pass
 
 
-def excludes_file(wt: Path, tag: str, names: list) -> "str | None":
-    """For git inside (r2 m3): the excludes in force here, plus the placeholders srt and lane-srt put in the worktree
-    (untracked character devices that `git add -A` refuses). Given as core.excludesFile through GIT_CONFIG_* inside
-    only. Written in the state folder's run/, where no sandbox writes, and readable inside through a carve-out for this
-    one file (r3 B1: in TMPDIR, a link the last run there left sent the write to any file of the owner's)."""
-    given = git("config", "--get", "--path", "core.excludesFile", cwd=wt)
-    xdg = os.environ.get("XDG_CONFIG_HOME") or str(P.home() / ".config")
-    src = Path(given) if given else Path(xdg) / "git" / "ignore"
-    try:
-        text = src.read_text(errors="replace") if src.is_file() else ""
-    except OSError:
-        text = ""
-    f = P.state_dir() / "run" / f"{tag}-git-excludes"
-    try:
-        f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        write_private(f, text + ("\n" if text and not text.endswith("\n") else "")
-                      + "# lane-srt: srt's placeholders in this worktree\n" + "".join(f"/{n}\n" for n in names))
-    except OSError:
-        return None
-    return str(f)
-
-
-def hold_worktree(wt: Path) -> None:
+def hold_worktree(wt: Path, gitdir: "Path | None", common: "Path | None") -> None:
     """A lock per worktree, held by this launch until the agent ends (the fd survives exec): the first launch in a
     worktree clears what a killed one left; a second one running beside it never removes the first one's
     placeholders (removing a mountpoint here would unmount it in the other sandbox)."""
@@ -387,7 +326,7 @@ def hold_worktree(wt: Path) -> None:
     fd = os.open(str(d / f"worktree-{key}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        gone = clear_leftovers(wt)
+        gone = clear_leftovers(wt, gitdir, common)
         if gone:
             say(f"removed the empty placeholders the last run here left (it was ended before it could): "
                 f"{', '.join(gone)}")
@@ -560,20 +499,21 @@ def main(argv: list) -> int:
     oc_keys = None
     if agent in ("opencode", "opencode2"):
         oc_keys = opencode_data(loc["project"], policy, real)
-    links = nested_repos(wt)
+    links = nested_repos(loc)
+    if isinstance(links, str):
+        return refuse(f"this worktree's index cannot be read: {links}; the owner looks at it (git status there)")
     if links:  # r2 M2: refused at the start; one made during a run is the owner's to look at (docs/sandbox.md)
         return refuse(f"this worktree's index holds a repo of its own that the project's .gitmodules does not name "
                       f"({', '.join(links)}): git status outside, Orca's included, would obey its config. The owner "
                       f"looks at it, then removes it: git rm --cached <path> and the folder's .git")
     make_claude_dir(wt)
-    hold_worktree(wt)
+    hold_worktree(wt, loc["gitdir"], loc["common"])
     try:
         names = json.loads(leftovers_file(wt).read_text()).get("names", [])
     except (OSError, ValueError, AttributeError):
         names = absent(wt)
-    exc = excludes_file(wt, tag, names)
     port = endpoint_port(dict(os.environ))
-    read_extra = [str(INSIDE), *install_root(real), *orca_reads(dict(os.environ), args), *([exc] if exc else [])]
+    read_extra = [str(INSIDE), *install_root(real), *orca_reads(dict(os.environ), args)]
     exe = os.path.realpath(sys.executable)
     if (exe + "/").startswith(str(home) + "/"):
         read_extra.append(str(Path(exe).parent.parent))
@@ -587,6 +527,9 @@ def main(argv: list) -> int:
            "common": str(loc["common"]) if loc["common"] else None,
            "gitdir": str(loc["gitdir"]) if loc["gitdir"] else None,
            "beads": str(loc["beads"]) if loc["beads"] else None,
+           # r4: a folder in no known checkout: its own .git, if it has one, stays read only (no git setup, and the
+           # owner's git there obeys it)
+           "own_git": str(wt / ".git") if not loc["common"] and os.path.lexists(wt / ".git") else None,
            "outbox": str(outbox) if outbox else None, "read_extra": read_extra}
     try:
         r = P.render(policy, agent, ctx)
@@ -606,8 +549,9 @@ def main(argv: list) -> int:
     env["LANE_SRT_INSIDE"] = "1"  # lane-control's own commands say what they cannot do in here
     if oc_keys is not None:  # the start inside makes the database and copies them in (r3 M1), then drops this
         env["LANE_SRT_OPENCODE_KEYS"] = oc_keys
-    if exc and "GIT_CONFIG_COUNT" not in env:
-        env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.excludesFile", GIT_CONFIG_VALUE_0=exc)
+    env.pop("LANE_SRT_GIT_PLACEHOLDERS", None)
+    if loc["common"]:  # r2 m3, r4: the start inside writes git's excludes for them (in force there, read there)
+        env["LANE_SRT_GIT_PLACEHOLDERS"] = json.dumps(names)
     if outbox:
         env["LANE_OUTBOX"] = str(outbox)
         env["ORCA_CLI_COMMAND"] = str(INSIDE / "bin" / "orca")
@@ -637,7 +581,8 @@ def main(argv: list) -> int:
         if not os.path.lexists(wt / ".claude" / "settings.local.json"):
             agent_args = local_settings_off(agent_args)
     inner = [sys.executable, str(INSIDE / "start"), *(["--hook-port", port] if port else []), "--", real, *agent_args]
-    proj = f", project {loc['project']}" if loc["project"] else ""
+    proj = (f", project {loc['project']}" if loc["project"] else
+            f", no project: {wt} is no checkout of a project set up here, so no git setup")
     say(f"{agent} under srt {S.VERSION} (policy {P.tilde(str(P.policy_path()))}{proj}); what it refuses: "
         f"lane-control sandbox blocked")
     for n in r["notes"]:

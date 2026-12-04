@@ -88,12 +88,14 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
   `.gitmodules` does not name (r2 M2, "What it does not cover yet"): one `lane-srt: refused:` line with the step, and
   the agent does not start.
 - srt puts empty placeholders in the worktree for the names it denies there (`.bashrc`, `.gitconfig`, `.gitmodules`,
-  `.mcp.json`, `.vscode`, `opencode.json`, ...). Inside, git ignores them (r2 m3): lane-srt gives git inside
-  `core.excludesFile` through `GIT_CONFIG_*`, a copy of the excludes in force plus those names, so `git status` lists
-  none of them and `git add -A` works. The copy is written where no sandbox writes
-  (`~/.local/state/lane-control/srt/run/<terminal>-git-excludes`) and is readable inside through a carve-out for that
-  one file (r3 B1: in the terminal's TMPDIR, a link the last run there left sent lane-srt's write into any file of
-  yours). A run that is killed leaves them: the next start removes the ones that run's
+  `.mcp.json`, `.vscode`, `opencode.json`, ...). Inside, git ignores them (r2 m3): in a known project's checkout the
+  start inside (core/srt-inside/start) gives git `core.excludesFile` through `GIT_CONFIG_*`, a file in the agent's
+  TMPDIR made new (a link at the name removed, never written through) holding the excludes in force plus those names,
+  so `git status` lists none of them and `git add -A` works. It reads the excludes in force inside, under the
+  sandbox's rules: a `core.excludesFile` naming a file the sandbox denies reads nothing (r4 B1: lane-srt made the copy
+  outside, from the folder's own git config, and in a folder that is no known checkout that config was the agent's, so
+  a second start handed in any file of yours, an SSH key included; r3 B1 before that: lane-srt's write in TMPDIR
+  followed a link). A run that is killed leaves them: the next start removes the ones that run's
   start recorded as absent, if still empty and untracked (r1 m8); a file of yours with such a name that was there
   before is never touched (r2 n1). Nothing is removed while another agent runs there.
 - The worktree's `.claude` folder is made before the start when it is missing (r2 m6): srt's placeholder for
@@ -172,12 +174,12 @@ write lies where no sandbox writes, or is made so that no link is followed:
 
 | What | Where | How it holds |
 |---|---|---|
-| srt's settings per launch, the git excludes copy (read only inside, that one file), the worktree's lock and its placeholder record | `~/.local/state/lane-control/srt/run/` | no sandbox writes the state folder; the excludes file is made new and moved into place |
+| srt's settings per launch, the worktree's lock and its placeholder record | `~/.local/state/lane-control/srt/run/` | no sandbox writes the state folder |
 | `opencode-flags.json` (which OpenCode takes `--standalone`), `terminals/<handle>.json` (each terminal's Orca, for the relay) | `~/.local/state/lane-control/srt/` | the state folder; the record is made new and moved into place |
 | the violation log per launch (core/srt-run.mjs) | `~/.local/state/lane-control/srt/violations/<project>/` | the state folder |
 | the relay's lock, pid file, `relay.jsonl` and `relay.log` | `~/.local/state/lane-control/srt/` | the state folder |
 | the relay's answer, `<id>.result.json`, and the removal of a sent `<id>.msg.json` | the terminal's outbox (a sandbox writes it) | made with `O_CREAT\|O_EXCL\|O_NOFOLLOW` or not at all; an unlink never follows a link |
-| the outbox, the TMPDIR, the cache root, OpenCode's database folder, `log`, `shell`, `tool-output` (folders) | the state folder, `~/.cache/lane-agents-tmp/<project>/`, `~/.cache/lane-agents/`, `~/.local/share/lane-agents/<project>/`, `~/.local/share/opencode/` | made in a folder no sandbox writes |
+| the outbox, the TMPDIR, the cache root, OpenCode's database folder, `log`, `shell`, `tool-output`, Claude's folder for the worktree (folders) | the state folder, `~/.cache/lane-agents-tmp/<project>/`, `~/.cache/lane-agents/`, `~/.local/share/lane-agents/<project>/`, `~/.local/share/opencode/`, `~/.claude/projects/` | made in a folder no sandbox writes |
 | the cache's subfolders (`npm`, `uv`, ...), Claude's `memory/` for the worktree (folders) | the project's cache root, Claude's folder for the worktree (a sandbox writes them) | a link at the name is removed first; mkdir never follows one |
 | the worktree's `.claude` (a folder) | the worktree | made only when no such name is there, link or not |
 | the removal of the empty placeholders a killed run left | the worktree | never through a link at the name or in any folder between it and the worktree (r3 n1) |
@@ -186,10 +188,23 @@ Nothing outside opens a project's OpenCode database (r3 M1, "OpenCode's database
 writes the keys into it.
 
 How lane-srt holds the rest:
-- **Which project it is** comes from git's records, checked against each other (r1 B2): the worktree's git dir must be
-  the common dir's entry for it and that entry's `gitdir` must point back, the common dir must be a checkout's `.git`
-  and not inside the worktree. A lane that rewrote its `commondir` (to point at a copy with `core.fsmonitor`, or at
-  another project's opted-out repo) is refused, never started under that project's layer or opt-out.
+- **Outside, lane-srt runs no git and reads no git config value** (r4). git run in a folder obeys that folder's config
+  (`core.fsmonitor` runs a command, `core.excludesFile` names a file, a `.git` file names any repo), and in a folder
+  that is no known checkout all of it is the agent's: before, a repo the agent made there ran its `core.fsmonitor` at
+  the next start (lane-srt's own `git ls-files`), named the project (its opt-out, its allows), and handed in any file
+  of yours as the excludes. What lane-srt needs of git it reads as plain data, from what no sandbox writes, in
+  core/gitrecords.py: the index's bytes (which names are tracked, which are gitlinks), a `.gitmodules` as text.
+- **Which project it is** comes from the project's settings store (`~/.config/lane-control/projects/<key>/settings.json`,
+  written by project-setup: the main checkout's path and the project's name). Started in that main checkout, it is the
+  main checkout; in a linked worktree, it is found from the main checkout's own `.git/worktrees/<id>/gitdir`, which
+  names the worktree (no sandbox writes it), and the worktree's own `.git` file and the entry's `commondir`, read as
+  text, must agree with it (r1 B2): a lane that rewrote its `.git` or `commondir` (to point at a copy with
+  `core.fsmonitor`, or at another project's opted-out repo) is refused, never started under that project's layer or
+  opt-out. **A folder that is no known project's checkout** (a plain folder, or a repo no project-setup ran for) gets
+  no git setup and no project: lane-srt says so on its one line (`no project: <folder> is no checkout of a project set
+  up here, so no git setup`), takes the machine's policy and opt-out only, gives git inside no excludes, and makes the
+  folder's own `.git`, when it has one at the start, read only. A repo the agent makes there is its own: your git
+  there runs what it put in it (as for a nested repo, "What it does not cover yet").
 - **The beads repo** comes from the main checkout's `.beads` link (a lane cannot write the main checkout), never a
   lane's own, and must be a git repo outside the protected paths.
 - **srt 0.0.83 binds the denied home's read carve-outs back after its writable ones**, read only: a readable folder
@@ -235,7 +250,9 @@ project's own database is written). What it costs:
   `opencode2 [--standalone] models` (core/srt-inside/start), which imports `auth.json` (stale for OpenCode 2: it
   was last written by OpenCode 1); lane-srt says once what this section says. With logins unmasked, your **API-key
   logins** (OpenCode Go) are read outside from your database (read only; no sandbox writes it), handed to the start
-  inside in its environment (never the agent's) and written into the project's database there, at each start. An
+  inside in its environment (never the agent's: the start then runs itself again from an environment without them,
+  so no process inside holds them in `/proc/<pid>/environ`, r4 n2) and written into the project's database there, at
+  each start. An
   **OAuth login** (OpenAI's) is never copied: a refresh inside would retire the token your OpenCode outside holds.
   Log in once per project, **under the sandbox**, in a folder of the project:
   `~/.local/share/lane-control/current/core/scripts/lane-srt opencode2 auth login openai --method chatgpt-headless`
