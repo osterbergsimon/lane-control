@@ -103,8 +103,11 @@ class Env:
         self.set_state(agent_steps=steps)
 
     def agent_runs(self):
+        """The headless agent runs (`claude -p`: the adapting agent and its reviewers), in order. The coordinator a
+        run starts also runs the stub agent, in its Orca terminal; it is not one of them."""
         f = Path(str(self.log) + ".agents")
-        return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+        rows = [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+        return [r for r in rows if "-p" in r["argv"]]
 
     def store(self, repo):
         """The project's settings store: outside the repo, under the temp HOME."""
