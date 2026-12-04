@@ -465,6 +465,8 @@ class DirectionOneTests(Case):
         self.assertEqual(st["name"], "Shop")
         self.assertTrue(any("repo add" in l for l in self.e.lines("", self.e.box)))
         self.assertFalse((self.e.home / ".config" / "lane-control" / "projects").exists())  # nothing set up here
+        rec = json.loads(next((self.e.home / ".config" / "lane-control" / "boxes").glob("*.json")).read_text())
+        self.assertEqual(rec["refreshed"], {str(self.repo): rec["lane_control"]})  # review r2 m2: per project
 
     def test_the_host_run_does_the_beads_restore_check_and_names_the_sign_in_it_needs(self):
         # lc-5c1: the restore runs where the project is, on the box, with the box's own GitHub sign-in

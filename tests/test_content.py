@@ -706,7 +706,7 @@ class NativePersonaTests(unittest.TestCase):
         for role in WORKERS:
             t = flat(NATIVE / f"{role}.md")
             for needle in ("Task and Dispatch IDs", "--type worker_done", "--outcome succeeded|failed",
-                           "orca-ide orchestration ask", "a follow-up comes as a new Task",
+                           "orca-ide orchestration ask", "after the report you are released",
                            "SendMessage to the session that started you", "End your turn",
                            "send it to its Run on this machine (`--to run:<id>`", "Never type into another session's terminal"):
                 self.assertIn(needle, t, (role, needle))
@@ -2568,6 +2568,10 @@ class ScratchHomeAndMachineConfContentTests(unittest.TestCase):
             self.assertIn("given also the commit reviewed last and those findings", seg, path.name)
         for role in ("reviewer", "design-reviewer"):
             self.assertIn("names the commit reviewed last and its findings: check each is fixed", flat(NATIVE / f"{role}.md"))
+        for role in ("reviewer", "design-reviewer", "debugger"):  # review r2 n1: no follow-up Task after the report
+            t = flat(NATIVE / f"{role}.md")
+            self.assertNotIn("follow-up", t, role)
+            self.assertIn("after the report you are released.", t, role)
         brief = flat(NATIVE_DIR / "templates" / "lane-brief.md")
         self.assertIn("your coordinator releases you. Another round goes to a fresh worker", brief)
         self.assertIn("7. A fix round: your spec carries review findings", brief)

@@ -66,11 +66,11 @@ def _read_settings(path: Path):
     return data, starts
 
 
-def install_persona_hook(checkout: Path) -> list:
+def install_persona_hook(checkout: Path, dry_run: bool = False) -> list:
     """Add the persona hook to <checkout>/.claude/settings.local.json once, as its own SessionStart entry; every other
     setting, entry and hook is kept as it is. Our hook found anywhere else (a moved lane-control, an entry shared
     with someone else's hook, a duplicate) is taken out of that place only, so the file ends with exactly one entry
-    of ours. Returns change lines."""
+    of ours. Returns change lines; dry_run: what it would change, nothing written."""
     path = Path(checkout) / ".claude" / "settings.local.json"
     data, starts = _read_settings(path)
     hooks = data.get("hooks", {})
@@ -88,9 +88,11 @@ def install_persona_hook(checkout: Path) -> list:
         others = [h for h in e["hooks"] if not _ours(h)]
         if others:  # someone else's hooks share this entry: keep the entry and them, take only ours out
             kept.append({**e, "hooks": others})
+    what = "updated" if any(holds_ours(e) for e in starts) else "added"
+    if dry_run:
+        return [f"{path}: the SessionStart persona hook ({MATCHER}) would be {what}"]
     data["hooks"] = {**hooks, "SessionStart": kept + [want]}
     _write_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    what = "updated" if any(holds_ours(e) for e in starts) else "added"
     return [f"{path}: {what} the SessionStart persona hook ({MATCHER})"]
 
 

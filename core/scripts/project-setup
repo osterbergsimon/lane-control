@@ -459,11 +459,15 @@ def copy_to_host(place: "Place", repo: "str | None" = None) -> None:
     say("lane-control", state, f"{LC_SHA} on {place.host} (its .../lane-control/current)")
     f = config_home() / "lane-control" / "boxes" / f"{env_name(place.host)}.json"  # for lane-control doctor and update
     try:
-        repos = [r for r in json.loads(f.read_text()).get("repos") or [] if isinstance(r, str)]
+        was = json.loads(f.read_text())
+        repos = [r for r in was.get("repos") or [] if isinstance(r, str)]
+        at = {k: v for k, v in (was.get("refreshed") or {}).items() if k in repos}
     except (OSError, ValueError, AttributeError):
-        repos = []
+        repos, at = [], {}
     repos += [repo] if repo and repo not in repos else []
-    write_atomic(f, json.dumps({"host": place.host, "lane_control": LC_SHA, "repos": repos}, indent=2).encode())
+    at.update({repo: LC_SHA} if repo else {})  # each project's own: the tree moves for all, a refresh for one
+    write_atomic(f, json.dumps({"host": place.host, "lane_control": LC_SHA, "repos": repos, "refreshed": at},
+                               indent=2).encode())
 
 
 LOCAL_ONLY_FLAGS = {"--no-desktop-lanes": False, "--pair-by-hand": False, "--no-machine-setup": False, "--orca-port": True, "--host": True,

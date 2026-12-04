@@ -203,6 +203,15 @@ def orca_cli() -> str:
     return "orca-ide"
 
 
+def automation_folder(row: dict) -> "str | None":
+    """The folder an automation runs in, as `automations list --json` gives it (Orca 1.4.286: `runContext.path`, and
+    `workspaceId` "<projectId>::<path>"); None when the row names none."""
+    rc = row.get("runContext")
+    path = rc.get("path") if isinstance(rc, dict) else None
+    ws = str(row.get("workspaceId") or "")
+    return path or (ws.split("::", 1)[1] if "::" in ws else None) or None
+
+
 class OrcaError(Exception):
     """Orca could not say what terminals there are: the caller says so once and wakes nobody it cannot find."""
 

@@ -131,15 +131,19 @@ def _refresh_user_copy(want: bytes) -> list:
             "project copy are loaded, and the persona may be added twice (replace it with this version, or remove it)"]
 
 
-def install_persona_hook(checkout: Path) -> list:
+def install_persona_hook(checkout: Path, dry_run: bool = False) -> list:
     """Copy lane-persona.js into OpenCode's plugin folder: one per user (the default) or, with
     LANE_OPENCODE_PLUGIN=project, one per project in <checkout>/.opencode/plugins/. Unless the same bytes are there
     already. Both may exist: the plugin adds the persona once per request, but only a copy of this version does, so a
     project install also updates an existing user-level copy that is an older lane-control version (never a copy with
     other bytes, another plugin's file or a symlink: those are named in the output and left alone). Returns change
-    lines; empty when everything was in place."""
+    lines; empty when everything was in place. dry_run: the plugin's own change only, nothing written."""
     want = PLUGIN.read_bytes()
     dest = plugin_path(checkout)
+    if dry_run:
+        same = dest.is_file() and dest.read_bytes() == want
+        what = "updated" if dest.exists() else "installed"
+        return [] if same else [f"{dest}: the lane-persona plugin would be {what}"]
     lines = []
     what = _write(dest, want)
     if what:

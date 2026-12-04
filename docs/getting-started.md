@@ -676,13 +676,15 @@ scripts/lane-control update             # install, refresh every project and the
   settings kept as they are;
 - runs `lane-control machine refresh` for the machine coordinator, in the folder machine setup noted, else the folder
   its automations run in. It adopts that folder's Orca automations by name (night manager, lane sweep, machine check
-  and the like) and makes no duplicate; it changes a precheck or prompt only where it is lane-control's own text from
-  an earlier version or another tree, never one you wrote, and the dry run lists each change;
+  and the like) and makes no duplicate; it changes a precheck or prompt only where it is exactly lane-control's own
+  text from an earlier version or another tree. One you wrote or added to is kept, and its line shows the change to
+  make by hand; the dry run lists each change;
 - tells each running coordinator by Orca message to reread its persona files (`lane-control coordinator reread
   <project>|machine` does that one at a time); nothing is typed into a terminal, and nothing needs a restart;
 - prints one block per project and a last line: `update: did <sha>; <n> project(s) refreshed`. It exits 1 and the
-  last line names each coordinator it could not tell and each failed refresh. A box is not moved: its line names the
-  command for each of its projects (below).
+  last line names each coordinator it could not tell and each failed refresh; it also names a machine coordinator it
+  did not find. A box is not moved: its line names the command for each of its projects not refreshed at the new sha
+  (below).
 
 Moving from a version that rendered the personas into each project: the first update replaces each rendered
 persona in `.lane-control/` (coordinator, reviewer, design reviewer, debugger) with a few lines that send a session

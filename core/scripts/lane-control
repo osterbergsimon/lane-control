@@ -207,21 +207,27 @@ def cmd_update(a) -> int:
             if child([*tree_script(tree, "lane-spawn"), "coordinator", "reread", "machine", "--folder", str(mc)]) != 0:
                 untold.append("machine coordinator")
     behind = []
-    for host, box_sha, repos in I.boxes(with_repos=True):
-        if box_sha == sha:
-            print(f"box {host}: at {I.short(sha)} already")
+    for host, box_sha, repos in I.boxes(with_repos=True):  # each project there at the sha its last refresh sent
+        late = [(repo, at) for repo, at in repos or [("<repo on the host>", box_sha)] if at != sha]
+        for repo in [r for r, at in repos if at == sha]:
+            print(f"box {host}: {repo} at {I.short(sha)} already")
+        if not late:
+            if not repos:
+                print(f"box {host}: at {I.short(sha)} already")
             continue
         behind.append(host)
-        for repo in repos or ["<repo on the host>"]:
-            print(f"box {host}: not moved by update (it has {I.short(box_sha) if box_sha else 'no recorded sha'}): "
-                  f"lane-control project refresh {repo} {host}, then in an Orca terminal on {host}: lane-control "
-                  "coordinator reread <project>")
+        for repo, at in late:
+            has = (f"{repo} has" if repos else "it has") + f" {I.short(at) if at else 'no recorded sha'}"
+            print(f"box {host}: not moved by update ({has}): lane-control project refresh {repo} {host}, then in an "
+                  f"Orca terminal on {host}: lane-control coordinator reread <project>")
     print(f"update: {verb} {I.short(sha)}; {len(refreshed)} project(s) "
           + ("refreshed" if not a.dry_run else "checked")
           + (f"; failed: {', '.join(failed)}" if failed else "")
           + (f"; not told to reread: {', '.join(untold)} (each still reads its old persona: run lane-control "
              "coordinator reread <project>|machine in an Orca terminal)" if untold else "")
           + (f"; boxes not moved: {', '.join(behind)} (the box lines above say what to run)" if behind else "")
+          + ("" if machine else f"; machine coordinator not found (not in {mc}, nor in a folder lane-control's "
+             "automations run in: once, lane-control machine refresh --folder <its folder>)")
           + ("; nothing was written" if a.dry_run else ""))
     return 1 if failed or untold else 0
 
@@ -250,7 +256,7 @@ def machine_folder() -> tuple:
         if not isinstance(x, dict):
             continue
         name = " ".join(re.sub(r"[-_\s]+", " ", str(x.get("name") or "")).lower().split())
-        where = (x.get("workspace") or {}).get("path") or x.get("workspacePath")
+        where = mconf.automation_folder(x)
         if name in OURS and where and has_machine_coordinator(Path(where)):
             return Path(where).resolve(), True
     return mc, False

@@ -88,6 +88,7 @@ names, else --machine-coordinator.
 Exit: 0 done (warnings included); 1 a step failed, or --check found something; 2 usage or an unknown harness.
 """
 import argparse
+import difflib
 import importlib.machinery
 import importlib.util
 import json
@@ -447,6 +448,11 @@ def persona_plan(harness: str, model: str, folder: Path) -> list:
         state = f"stale ({e})"
     f = folder / anchor.FILE  # "missing" is also a file of the owner's with no anchor yet: it is updated, not made
     out.append(("persona anchor", "exists" if state == "ok" else "create" if not f.exists() else "update", str(f)))
+    try:
+        hook = harnesses.load_harness(harness).install_persona_hook(folder, dry_run=True)
+    except (ValueError, OSError) as e:
+        hook = [f"cannot be read: {e}"]
+    out += [("persona hook", "would be written", f"({c})") for c in hook] or [("persona hook", "exists", harness)]
     return out
 
 
@@ -628,7 +634,7 @@ def same_name(name) -> str:
     return " ".join(re.sub(r"[-_\s]+", " ", str(name or "")).lower().split())
 
 
-TREE = "/LANE-CONTROL-TREE"  # where an earlier text named its lane-control tree: any path matches there
+TREE = "/LANE-CONTROL-TREE"  # where an earlier prompt names its lane-control tree
 EARLIER_PROMPTS = {  # lane-control's own earlier prompts (beside each spec's current one, from any tree)
     "away watchdog": (f"Run {TREE}/core/scripts/away-watchdog --last. Its UNADDRESSED lines are away-improve "
                       "problems that reached nobody who can act (the watchdog sends everything else itself). Add "
@@ -637,22 +643,45 @@ EARLIER_PROMPTS = {  # lane-control's own earlier prompts (beside each spec's cu
                       "nothing. Then end.",)}
 
 
-def lane_controls(text, templates) -> bool:
-    """True when text is exactly one of the templates with any lane-control tree in place of TREE (quotes aside): a
-    text lane-control wrote, from this tree or an earlier one. The owner's own text is never one."""
+def trees_in(text: str) -> set:
+    """Every path in text that a lane-control path could start with: from a `/` at the start, after a space or a quote,
+    up to a `/core/` or `/orchestrators/` further on."""
+    starts = [i for i, c in enumerate(text) if c == "/" and (i == 0 or text[i - 1] in " \t'\"")]
+    ends = [m.start() for m in re.finditer(r"/(?:core|orchestrators)/", text)]
+    return {text[i:j] for i in starts for j in ends if j > i}
+
+
+def lane_controls(text, name: str, part: str) -> bool:
+    """True when text is exactly the precheck or prompt (`part`) lane-control writes for the automation `name` from
+    some tree, now or in an earlier version: what lane-control itself rendered, with that tree's quoting. Anything else,
+    a guard or a sentence added to it included, is the owner's own."""
     if not isinstance(text, str):
         return False
-    for t in templates:
-        pat = re.escape(t.replace("'", "")).replace(re.escape(TREE), r"/[^\n]*?")
-        if re.fullmatch(pat, text.replace("'", "")):
+    for tree in trees_in(text):
+        spec = next(x for x in automation_specs(Path(tree)) if x[0] == name)
+        earlier = (e.replace(TREE, tree) for e in EARLIER_PROMPTS.get(name, ()))
+        ours = {spec[2]} if part == "precheck" else {spec[4], *earlier}
+        if text in ours:
             return True
     return False
 
 
-def ours_now(name: str) -> tuple:
-    """(precheck templates, prompt templates) lane-control wrote for the automation `name`, from any tree."""
-    spec = next(x for x in automation_specs(Path(TREE)) if x[0] == name)
-    return (spec[2],), (spec[4], *EARLIER_PROMPTS.get(name, ()))
+def word_diff(old, new: str) -> str:
+    """old -> new on one line, wdiff style: [-removed-]{+added+}, three words of context around each change."""
+    a, b = (old.split(" ") if old else []), new.split(" ")
+    hunks = []
+    for group in difflib.SequenceMatcher(None, a, b, autojunk=False).get_grouped_opcodes(3):
+        words = []
+        for op, i1, i2, j1, j2 in group:
+            if op == "equal":
+                words += a[i1:i2]
+                continue
+            words += [f"[-{' '.join(a[i1:i2])}-]"] if i2 > i1 else []
+            words += [f"{{+{' '.join(b[j1:j2])}+}}"] if j2 > j1 else []
+        hunks.append(" ".join(words))
+    return " … ".join(hunks)
+
+
 OLDER_CI_TIMERS = ("ci-cpu.timer", "ci-cpu-mode.timer")
 
 
@@ -732,8 +761,9 @@ def automations_step(folder: Path, from_lane: bool = False, provider: str = "cla
     checks the provider id before anything is sent, so a wrong id creates nothing (said as failed, the run goes on).
     create False (machine refresh): those already there are adopted by name, none is made. An adopted automation's
     precheck and prompt are changed only where they are lane-control's own (from any tree, this version or an earlier
-    one); the owner's own text is kept and said. Only this folder's automations are adopted (and one elsewhere whose
-    precheck or prompt is lane-control's). dry_run: Orca is only read; each change is said as `would be`."""
+    one); the owner's own text is kept and said with the change to make by hand. This folder's automations are adopted
+    (the folder as Orca names it, machineconf.automation_folder), and one elsewhere only when its precheck or prompt
+    is lane-control's and this folder has none of that name. dry_run: Orca is only read; each change is `would be`."""
     created = 0
     models = models or Models()
     here = os.path.realpath(str(folder))
@@ -742,19 +772,22 @@ def automations_step(folder: Path, from_lane: bool = False, provider: str = "cla
     mine = {same_name(n) for n, *_ in specs}
 
     def where(a):
-        w = (a.get("workspace") or {}).get("path") or a.get("workspacePath")
+        w = machineconf.automation_folder(a)
         return os.path.realpath(str(w)) if w else None
 
     def lane_control_made(a):
-        pcs, prompts = ours_now(next(n for n, *_ in specs if same_name(n) == same_name(a.get("name"))))
-        return lane_controls((a.get("precheck") or {}).get("command"), pcs) or lane_controls(a.get("prompt"), prompts)
+        name = next(n for n, *_ in specs if same_name(n) == same_name(a.get("name")))
+        return (lane_controls((a.get("precheck") or {}).get("command"), name, "precheck")
+                or lane_controls(a.get("prompt"), name, "prompt"))
 
     have, elsewhere = {}, []
-    for a in rows:  # the first of a name wins; an earlier hand-made one (night-manager) is ours under its own name
+    # this folder's own first, then one that names no folder; another folder's is adopted only when its text is
+    # lane-control's (a machine coordinator that moved) and this folder has none of that name
+    for a in sorted(rows, key=lambda a: (where(a) != here, where(a) is not None)):
         if same_name(a.get("name")) not in mine:
             continue
-        if where(a) not in (None, here) and not lane_control_made(a):
-            elsewhere.append(f"{a.get('name')} ({where(a)})")
+        if where(a) not in (None, here) and (same_name(a.get("name")) in have or not lane_control_made(a)):
+            elsewhere.append(f"{a.get('name')} ({a.get('id')}, {where(a)})")
             continue
         have.setdefault(same_name(a.get("name")), a)
     if elsewhere:
@@ -784,16 +817,17 @@ def automations_step(folder: Path, from_lane: bool = False, provider: str = "cla
                 say(name, would + "restored", f"(automation {a['id']}: " + ", ".join(
                     (["enabled again"] if back else []) + ([f"schedule {a.get('rrule')!r} back to {trigger!r}"] if late else []))
                     + "; the budget step watcher runs at least hourly, whatever the owner's presence)")
-            pcs, prompts = ours_now(name)
-            pc_ours = pc.get("command") == precheck or lane_controls(pc.get("command"), pcs)
+            pc_ours = pc.get("command") == precheck or lane_controls(pc.get("command"), name, "precheck")
             fix_pc = pc_ours and (pc.get("command") != precheck or pc.get("timeoutSeconds") != timeout)
-            prompt_ours = a.get("prompt") == prompt or lane_controls(a.get("prompt"), prompts)
+            prompt_ours = a.get("prompt") == prompt or lane_controls(a.get("prompt"), name, "prompt")
             kept = [w for w, ours_ in (("precheck", pc_ours), ("prompt", prompt_ours)) if not ours_]
             fix_prompt = prompt_ours and a.get("prompt") != prompt
-            if kept:
+            if kept:  # not one word of it is changed: what lane-control's text would change is said, to apply by hand
+                diffs = "; ".join(f"{w}: {word_diff(pc.get('command') if w == 'precheck' else a.get('prompt'), new)}"
+                                  for w, new in (("precheck", precheck), ("prompt", prompt)) if w in kept)
                 say(name, "left as it is", f"(automation {a['id']}: its {' and '.join(kept)} "
-                    f"{'are' if len(kept) > 1 else 'is'} the owner's own, kept; lane-control changes only its own "
-                    "text there)")
+                    f"{'are' if len(kept) > 1 else 'is'} the owner's own, kept; lane-control's text, to take by hand "
+                    f"with orca-ide automations edit {a['id']}: {diffs})")
             if not (fix_pc or fix_prompt):
                 if not (back or late or kept):
                     say(name, "exists", "(automation)")
@@ -808,8 +842,11 @@ def automations_step(folder: Path, from_lane: bool = False, provider: str = "cla
                 orca("automations", "edit", a["id"],
                      *(["--precheck", precheck, "--precheck-timeout", str(timeout)] if fix_pc else []),
                      *(["--prompt", prompt] if fix_prompt else []))
-            say(name, would + "repaired", f"(automation {a['id']}: {', '.join(parts)} now lane-control's at {LC}; "
-                                          f"was {pc.get('command') or 'no precheck'})")
+            was = "; ".join(f"{w}: {word_diff(old, new)}" for w, old, new in (
+                ("precheck", pc.get("command"), precheck), ("prompt", a.get("prompt"), prompt)) if w in parts
+                and old != new)
+            say(name, would + "repaired", f"(automation {a['id']}: {', '.join(parts)} now lane-control's at {LC}"
+                                          + (f"; {was}" if was else "") + ")")
             continue
         if not create or dry_run:
             say(name, "missing", "(lane-control machine setup makes it; a refresh makes none)" if not create
@@ -946,7 +983,12 @@ def on_host(host: str, argv: list) -> int:
     say("lane-control", "exists" if (copy.stdout or "").startswith("exists") else "copied", f"{u.sha} on {host}")
     rec = install.config_home() / "lane-control" / "boxes" / (re.sub(r"[^A-Za-z0-9._-]", "-", host) + ".json")
     rec.parent.mkdir(parents=True, exist_ok=True)  # for lane-control doctor, as project-setup's copy writes it
-    rec.write_text(json.dumps({"host": host, "lane_control": u.sha}, indent=2) + "\n")
+    try:  # the projects project-setup recorded there are kept: only the tree's sha changes
+        was = json.loads(rec.read_text())
+        was = was if isinstance(was, dict) else {}
+    except (OSError, ValueError):
+        was = {}
+    rec.write_text(json.dumps({**was, "host": host, "lane_control": u.sha}, indent=2) + "\n")
     args, skip = [], False
     for x in argv:
         if skip:
@@ -1025,6 +1067,8 @@ def main(argv) -> int:
     folder = machineconf.coordinator_folder(a.folder)
     if a.refresh and a.dry_run:  # nothing installed or switched: the stable path it would name
         LC = install.data_root() / "current" if install.installed() else ROOT
+        harnesses.PERSONA_HOOK = LC / "core" / "harnesses" / "persona-hook.sh"
+        say("lane-control", *install.plan_use(ROOT))
         return refresh(folder, a.machine_coordinator, True)
     try:
         u = install.use(ROOT, ask=ask)

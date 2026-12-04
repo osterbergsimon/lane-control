@@ -323,6 +323,28 @@ def use(here: Path, root: Path = None, ask=None) -> Use:
     return Use(root / sha, root / "current", sha, state, notes, dirty=bool(dirty_note))
 
 
+def plan_use(here: Path, root: Path = None) -> tuple:
+    """(state, detail) of what use(here) would do, read only: the line a dry run prints for it."""
+    here, root = Path(here).resolve(), root or data_root()
+    if tree_sha(here):
+        return "exists", f"{tree_sha(here)} (this installed tree)"
+    if not is_checkout(here):
+        return "none", f"({here} is neither a git checkout nor an install: used as it is)"
+    head, cur = resolve(here), installed(root)
+    if not head:
+        return "would fail", f"({here} has no commit to install)"
+    if head == cur:
+        return "exists", f"{head} at {root / 'current'}"
+    why = switch_refusal(here, head, cur)
+    if why and os.environ.get("LANE_CONTROL_SWITCH") != "1":
+        if not cur:
+            return "would fail", f"({why}, and no lane-control is installed yet)"
+        return "would be kept", (f"{short(cur)}, asked first in a terminal: {why}; a yes installs {short(head)} and "
+                                 "moves current for every project")
+    return "would be installed", (f"({short(head)} from {here}: current moves from {short(cur) if cur else 'none'} "
+                                  f"to {short(head)} for every project, as lane-control update does)")
+
+
 # --- a box ------------------------------------------------------------------------------------------------------------
 
 def sh(script: str) -> str:
@@ -400,13 +422,15 @@ def projects(with_dirty: bool = False) -> list:
 
 
 def boxes(with_repos: bool = False) -> list:
-    """(host, sha last sent[, the repos on it project-setup was run for]) for each box project-setup sent a tree to."""
+    """(host, sha last sent[, (repo, sha its last refresh sent) for each repo on it project-setup was run for]) for each
+    box project-setup sent a tree to. A record from before the per-repo sha gives each repo the box's sha."""
     import json
     out = []
     for f in sorted((config_home() / "lane-control" / "boxes").glob("*.json")):
         try:
             b = json.loads(f.read_text())
-            repos = [str(r) for r in b.get("repos") or [] if isinstance(r, str)]
+            at = b.get("refreshed") if isinstance(b.get("refreshed"), dict) else {}
+            repos = [(r, at.get(r, b.get("lane_control"))) for r in b.get("repos") or [] if isinstance(r, str)]
             out.append((b["host"], b.get("lane_control"), repos)[:3 if with_repos else 2])
         except (OSError, ValueError, KeyError, TypeError):
             continue

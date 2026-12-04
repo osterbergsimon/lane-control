@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from stubs.orca_rows import automation
+
 ROOT = Path(__file__).resolve().parent.parent
 CLI = ROOT / "core" / "scripts" / "lane-control"
 
@@ -498,14 +500,38 @@ class UpdateTests(Scratch):
         mc = self.tmp / "code" / "mc"
         (mc / ".lane-control").mkdir(parents=True)
         (mc / ".lane-control" / "machine-coordinator.md").write_text("---\nname: machine-coordinator\n---\nold\n")
-        rows = [{"id": "o1", "name": "orca-update", "workspace": {"path": str(self.tmp / "elsewhere")}},
-                {"id": "n1", "name": "night-manager", "workspace": {"path": str(mc)}}]
+        rows = [automation("o1", "orca-update", self.tmp / "elsewhere"),  # as real Orca 1.4.286 lists them (r2 M1)
+                automation("s1", "lane sweep", self.tmp / "no-coordinator-here"),
+                automation("n1", "night-manager", mc)]
         (self.tmp / "orca-stub").write_text(
             f"#!/bin/sh\necho '{json.dumps({'ok': True, 'result': {'automations': rows}})}'\n")
         r = self.cli("update", "--from", str(self.src))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(["machine-setup", ["--refresh", "--folder", str(mc.resolve())]], [c[0::2] for c in self.calls()])
         self.assertIn(f"machine coordinator {mc.resolve()} (found from its automations):", r.stdout)
+
+    def test_a_machine_coordinator_not_found_is_named_in_the_last_line(self):
+        # review r2 M1: a skipped machine coordinator is said where the owner looks, not only in its own block
+        shutil.rmtree(self.mc)
+        r = self.cli("update", "--from", str(self.src))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        last = r.stdout.splitlines()[-1]
+        self.assertIn(f"machine coordinator not found (not in {self.mc}", last)
+        self.assertIn("lane-control machine refresh --folder <its folder>", last)
+
+    def test_a_box_names_each_project_not_refreshed_at_the_new_sha(self):
+        # review r2 m2: the box's tree is at the new sha after one project's refresh; the other project there is not
+        b = self.home / ".config" / "lane-control" / "boxes"
+        b.mkdir(parents=True)
+        (b / "box.json").write_text(json.dumps({"host": "box", "lane_control": self.sha, "repos": ["~/a", "~/b"],
+                                                "refreshed": {"~/a": self.sha, "~/b": "0" * 40}}))
+        r = self.cli("update", "--from", str(self.src))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"box box: ~/a at {self.sha[:12]} already", r.stdout)
+        self.assertIn("box box: not moved by update (~/b has 000000000000): lane-control project refresh ~/b box",
+                      r.stdout)
+        self.assertNotIn("refresh ~/a box", r.stdout)
+        self.assertIn("boxes not moved: box", r.stdout.splitlines()[-1])
 
     def test_a_box_is_named_as_not_moved_with_the_command_for_each_of_its_projects(self):
         # review r1 m7: update moves this machine only; each box behind is said plainly, with what to run
@@ -516,7 +542,7 @@ class UpdateTests(Scratch):
         (b / "two.json").write_text(json.dumps({"host": "two", "lane_control": "1" * 40}))
         r = self.cli("update", "--from", str(self.src))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("box user@box: not moved by update (it has 000000000000): lane-control project refresh "
+        self.assertIn("box user@box: not moved by update (~/code/app has 000000000000): lane-control project refresh "
                       "~/code/app user@box", r.stdout)
         self.assertIn("box two: not moved by update (it has 111111111111): lane-control project refresh "
                       "<repo on the host> two", r.stdout)
