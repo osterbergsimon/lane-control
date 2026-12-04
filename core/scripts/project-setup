@@ -2788,9 +2788,28 @@ def settings_text(repo: Path, project: str, pins: dict, mode: str, attached: tup
              f"- Gate before a merge: `{lc} project gate . <n> --head <full head sha> --lane <KEY> --issue <id>`."]
     if attached:
         lines.append("- Attached repos, which you open lanes in: " + ", ".join(f"`{a}`" for a in attached)
-                     + ". Each keeps its own beads workspace and default branch (the lanes skill, \"A lane in an "
-                     "attached repo\").")
+                     + ". Each keeps its own beads workspace and default branch (the native-orca-lanes skill, \"A lane "
+                     "in an attached repo\").")
     return "\n".join(lines) + "\n" + extras_section(repo)
+
+
+def additions(repo: Path, role: str) -> str:
+    """A custom persona's additions (an extra, core/extras.py renders it), front matter dropped ('' if none). The
+    native personas are read in place and their additions beside them: nothing of theirs is copied."""
+    f = repo / ADDITIONS / f"{role}.md"
+    try:
+        text = f.read_text()
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeDecodeError) as e:
+        raise Fail(f"cannot read {f}: {e}")
+    if text.startswith("---\n") and "\n---\n" in text[4:]:
+        text = text[4:].split("\n---\n", 1)[1]
+    body = text.strip()
+    if not body:
+        return ""
+    return (f"\n\n# Additions for this project\n<!-- from {ADDITIONS}/{role}.md, rendered in by project-setup: edit "
+            f"that file, not this one -->\n\n{body}\n")
 
 
 def project_extras(repo: Path) -> list:
@@ -3227,12 +3246,12 @@ TITLES = {"coordinator": "{project} coordinator"}  # peers find them by these
 STANDING = tuple(TITLES)
 RUN_WAIT = float(os.environ.get("LANE_RUN_WAIT") or 20)  # seconds a start waits for the session's Run (slow hosts: more)
 NATIVE_KICKOFF = {
-    "coordinator": ("Read your persona, {persona}, and the files it names first, then AGENTS.md and "
-                    "AGENTS.lane-control.md and `bd recall handover-latest`; then tell the owner in one line that you "
-                    "are ready, and wait for them."),
+    "coordinator": ("Read your persona, {persona}, and the files it names first, then AGENTS.md and AGENTS.lane-control.md "
+                    "and `bd recall handover-latest`; then tell the owner in one line that you are ready, and wait for "
+                    "them."),
 }
-NATIVE_RESUME = ("You are back after a pause. Reread your persona, {persona}, and the files it names; then resume from `bd recall "
-                 "{handover}`, `orca-ide orchestration run-current` and `orca-ide worktree list`, and tell the "
+NATIVE_RESUME = ("You are back after a pause. Reread your persona, {persona}, and the files it names; then resume "
+                 "from `bd recall {handover}`, `orca-ide orchestration run-current` and `orca-ide worktree list`, and tell the "
                  "owner in one line that you are back.")
 HANDOVERS = {"coordinator": "handover-latest"}  # project-pause stop asks for these
 
@@ -3700,11 +3719,11 @@ def after_setup(repo: Path, project: str, mode: str) -> bool:
 
 
 def native_refresh(repo: Path, a, tiers: Path) -> int:
-    """Re-render the personas (stored pins, current additions) and the hooks, and install the skills and the lane
-    tools (design-shots among them; the design skills are fetched from upstream). Nothing is adapted or started; the
-    only commit is a retired design lead's additions moving into DESIGN.md, on the owner's yes. A running session
-    rereads its persona at its next compaction, or on a restart. Last, the owner's
-    after-setup hooks run (core/hooks.py); one that fails makes refresh exit 1."""
+    """Write settings.md again (stored pins) and the hooks, link the skills and install the lane tools (design-shots
+    among them; the design skills are fetched from upstream). Nothing is adapted or started; the only commit is a
+    retired design lead's additions moving into DESIGN.md, on the owner's yes. The personas are read in place: a
+    running session rereads them at its next compaction, or when `lane-control coordinator reread` tells it. Last, the
+    owner's after-setup hooks run (core/hooks.py); one that fails makes refresh exit 1."""
     code = native_refresh_steps(repo, a, tiers)
     project = a.name or settings(repo).get("name") or repo.name
     return 1 if not after_setup(repo, project, "refresh") else code
@@ -4238,17 +4257,21 @@ if len(srv) == 1:
 out["shell"] = list(shells())
 out["server_shell"] = server_shell(srv[0]["pid"]) if len(srv) == 1 else None  # what the running server started with
 out["orcad_unit"] = os.path.isfile(os.path.join(conf, "systemd", "user", "orcad.service"))
-def anchor(folder, persona, name):  # "unset" without a rendered persona; else whether the anchor is in the folder
+def anchor(folder, personas, name):  # "unset" with no persona files; else whether the anchor is in the folder
     f = os.path.expanduser(folder)
-    if not os.path.isfile(os.path.join(f, ".lane-control", persona)):
+    if not any(os.path.isfile(os.path.join(f, ".lane-control", p)) for p in personas):  # settings.md, or an older render
         return "unset"
     try:
         with open(os.path.join(f, name), errors="replace") as h:
             return "ok" if "<!-- lane-control:persona-anchor begin" in h.read() else "missing"
     except OSError:
         return "missing"
-out["anchors"] = {"project": anchor(sys.argv[4], "coordinator.md", "CLAUDE.local.md"),
-                  "machine": anchor("~/machine-coordinator", "machine-coordinator.md", "CLAUDE.local.md")}
+try:  # where machine setup noted the machine coordinator's folder (core/machineconf.py), else the default
+    mc = str(json.load(open(os.path.join(conf, "lane-control", "machine.json"))).get("folder") or "~/machine-coordinator")
+except (OSError, ValueError, AttributeError):
+    mc = "~/machine-coordinator"
+out["anchors"] = {"project": anchor(sys.argv[4], ("settings.md", "coordinator.md"), "CLAUDE.local.md"),
+                  "machine": anchor(mc, ("settings.md", "machine-coordinator.md"), "CLAUDE.local.md")}
 print(json.dumps(out))
 '''  # what --check asks the box in one ssh call: names and yes/no only, never a value
 

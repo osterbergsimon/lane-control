@@ -109,8 +109,9 @@ Enter, y or yes turns it on, anything else leaves it off; without a terminal it 
 - **Run and tasks:** the coordinator makes a run and its tasks (with dependencies), then starts every ready task
   itself: a run never schedules work.
 - **Workers:** `orca-ide orchestration worker-start` starts a worker in its own worktree and branch, with its brief as
-  the first message. Reusing a kept-open terminal is much faster than a fresh one; release a worker after its
-  merge.
+  the first message. Release a worker as soon as its report is in and its work is pushed; a fix or review round
+  gets a fresh worker, never a follow-up message to a finished one (owner 2026-12-04: idle workers filled the
+  machine's memory).
 - **Messages:** `send`, `ask`, `reply` and `check` (a coordinator never uses `check --wait`: waits are lane work).
   A message reaches the agent as a one-line prompt in its composer telling it to run `check`; the content shows only
   after it does. If a worker that also coordinates its own run seems not to get a reply, nudge it to run `check`

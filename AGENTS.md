@@ -25,6 +25,8 @@ scripts, personas, skills, templates). Every file in `scripts/` is a link kept a
   report that you did not.
 
 ## Rules
+- Work WITH Orca, not against it: a layer on top, never a parallel system (owner 2026-12-03). Where Orca has a
+  feature for the job, use it rather than building our own.
 - The repo is **public**. No hostnames, IPs, keys, tokens, usernames of real machines or private paths in anything
   you commit; examples use `user@host`, `trial-vps`, `~/code/<project>`.
 - Never edit files outside this repo. Tests write only to their own temp dirs: each `tests/test_*.py` imports

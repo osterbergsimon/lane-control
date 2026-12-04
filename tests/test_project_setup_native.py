@@ -801,13 +801,12 @@ class DesignKitInstallTests(Case):
         self.assertEqual(tool.read_bytes(), (CORE / "design-shots").read_bytes())
         self.assertTrue(os.access(tool, os.X_OK))
 
-    def test_the_design_reviewer_is_rendered_pinned_like_the_reviewer_and_kept_out_of_git(self):
+    def test_the_design_reviewer_is_pinned_like_the_reviewer_and_nothing_shows_in_git(self):
         r = self.e.run(str(self.repo), "--reviewer", "claude/sonnet", "--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        text = (self.repo / ".lane-control" / "design-reviewer.md").read_text()
-        self.assertIn("name: design-reviewer\n", text)
-        self.assertIn("agent: claude\nmodel: sonnet\n", text)
-        self.assertNotIn("{{", text)
+        text = (self.repo / ".lane-control" / "settings.md").read_text()
+        self.assertIn("Reviewers: claude/sonnet by default (a reviewer, the design reviewer, a debugger lane)", text)
+        self.assertIn("(reviewer, design-reviewer, debugger)", text)
         self.assertEqual(git("status", "--porcelain", "--untracked-files=all", cwd=self.repo), "")
 
 

@@ -19,6 +19,7 @@ composer. Messages go by orchestration (`send`) or, Claude to Claude on this mac
 Your hands (your persona): before every state-changing command below write `LANE: <KEY>-<n>` (the lane it is for)
 or `DOCTRINE: <why>` (an exception: merging and closing, section 7).
 Waits are lane work: you never sit on a build, a CI run, a lane's setup or a check.
+Work WITH Orca, not against it: a layer on top, never a parallel system.
 
 ## 1. Gate: before a lane opens
 Do these in order; any that fails holds the lane, and you tell the owner what it printed.
@@ -38,7 +39,7 @@ Do these in order; any that fails holds the lane, and you tell the owner what it
    origin/<default>` is fine).
 
 ## 2. Brief and open the lane
-Write the brief from `brief.md` next to this skill (the project's copy of lane-control's native lane brief): fill in
+Write the brief from `brief.md` next to this skill (lane-control's native lane brief): fill in
 every `<...>`, add what the lane needs from AGENTS.md and `.lane-control/project.md`, and save it outside the repo
 (your scratch folder). Before you fill it in, search the lessons store for the lane's area
 (`<lane-control>/scripts/lane-control lessons search <words>`) and paste the few notes that apply where
@@ -47,7 +48,7 @@ the brief asks for lessons (`lessons read <path>` shows a hit in full); exit 3 m
 you launch the lane (your session's own name, as your terminal's title shows it; take the Run's objective only as a
 cross-check, since a Run may have been made by an earlier session): never hard-coded, never copied from an earlier
 brief. A lane on a failing test, a CI run or a bug report starts its brief with the debugger persona
-(`.lane-control/debugger.md`). A lane that changes what a user sees gets `frontend-brief.md` next to this skill
+(`.lane-control/settings.md` names it). A lane that changes what a user sees gets `frontend-brief.md` next to this skill
 appended to its brief, and the design reviewer beside its code reviewer (your persona, Frontend lanes).
 
 Your own Run is your lanes' Run and your Orca address: if `orca-ide orchestration run-current` shows none, create it
@@ -122,8 +123,8 @@ Never check a sandboxed lane's branch out on the host, never `gh pr checkout` it
 shell: `lane-control sandbox check <KEY> --sha <sha> -- <command>`. A push that changes CI configuration is refused
 until the owner runs `lane-control lane approve-ci <KEY> <sha>`; never run it for them.
 
-**A lane in an attached repo.** Your persona lists the project's attached repos when it has any. A lane there runs
-like any other, with these changes:
+**A lane in an attached repo.** `.lane-control/settings.md` lists the project's attached repos when it has any. A lane
+there runs like any other, with these changes:
 - First the checkout check (section 1, step 6) in that repo: `git -C <repo> fetch origin`, `git -C <repo> status -sb`,
   `git -C <repo> rev-list --count HEAD..origin/<default>`. Detached, on another branch or behind: hold the lane and
   tell the owner, as for your own checkout.
@@ -202,8 +203,12 @@ agents-md: none | <one line the next agent would need that AGENTS.md lacks; neve
 ```
 
 The lane merges origin/<BASE> into its branch (never rebase) and runs the project's checks again before it reports,
-and the report states the base sha it merged. If the base moved since (`git fetch origin`), send the lane a new Task
-to merge it again and re-run its checks before you merge.
+and the report states the base sha it merged. If the base moved since (`git fetch origin`), a fresh worker on the
+branch (section 7, Parking, step 3) merges it again and re-runs its checks before you merge.
+
+Release a worker as soon as its report is in and its work is pushed (section 7, Parking, step 1, then
+`orca-ide orchestration worker-release --dispatch <dispatch>`). A fix round, a review round or a base merge gets a
+fresh worker, never a follow-up message to a finished one: idle workers fill the machine's memory.
 
 When you take the report, run the owner's on-report hooks first:
 `<lane-control>/scripts/lane-control project hook . on-report --lane <KEY> --issue <id> --pr <n> --outcome <status>`
@@ -222,15 +227,16 @@ and marks a holder with no CPU seen in its tree. `--light` is for dependency ins
 goes there.
 
 From review tier B up, and whenever the owner asks, a reviewer runs before you call the lane good:
-1. Start it as its own worker in the lane's worktree (`worker-start --worktree path:<lane worktree>`), on a
-   different model from the lane's, at the lane's tier or one up; its spec starts with the reviewer persona.
+1. Start it as its own worker in the lane's worktree (`worker-start --worktree path:<lane worktree>`; once Orca has
+   removed it, a new worktree from the branch as in section 7, Parking, step 3), on a different model from the
+   lane's, at the lane's tier or one up; its spec starts with the reviewer persona.
 2. Give it the issue, the branch, its base and the exact commit, never the lane's report.
-3. The reviewer writes each finding under the heading `### <ID> [blocker|major|minor|nit] <title>`. Send the whole
-   `###` block of every `blocker` and `major` finding to the lane as a new Task, word for word, not your summary. At
-   most two rounds, and the cap has one ending (below). When the lane disputes a finding, ask the owner at once, with
-   why; the owner decides.
-   Scope is frozen once a reviewer starts: a new ask, from the owner or anyone, becomes a new lane, never an addition
-   to this one; a fix round fixes findings only.
+3. The reviewer writes each finding under the heading `### <ID> [blocker|major|minor|nit] <title>`. Give the whole
+   `###` block of every `blocker` and `major` finding, word for word, not your summary, to a fresh worker on the
+   lane's branch (section 7, Parking, step 3); a fresh reviewer reviews its commit. At most two rounds, and the cap
+   has one ending (below). When the lane disputes a finding, ask the owner at once, with why; the owner decides. Scope
+   is frozen once a reviewer starts: a new ask, from the owner or anyone, becomes a new lane, never an addition to
+   this one; a fix round fixes findings only.
 4. Mirror each round: `--comment "<KEY> review 1: blocker 0 · major 1"`. Stop the reviewer after its last round.
 
 ### The ending after the second round
@@ -243,12 +249,12 @@ takes your `LANE:` line.
    `gh pr comment <n> --body-file <file>` posts a comment that starts `Parked after review round 2` and quotes each
    unresolved `###` block word for word with its issue id. Write the file outside the repo, and never quote a secret
    or private data into a PR: name the file and line instead. Never merge, close or delete anything here.
-3. Close the cycle: stop the reviewer, make the push check of section 7, Parking, then release the lane's worker
-   (`orca-ide orchestration worker-release`). Park
-   the lane's issue (lane-control's `core/issues.md`, Parking): `bd update <id> --status open`, label `parked`, notes
-   starting `Resume (<date>): branch <b> @ <sha>; next: <first step>; open: the owner's choice`, the key in your
-   handover. Card: `--comment "<KEY> parked after review 2: PR #<n>, <issue ids>"`. The branch on origin and the PR
-   stay (the worktree may not: section 7, Parking), and no free slot resumes it before the owner has chosen.
+3. Close the cycle: stop the reviewer, make the push check of section 7, Parking, release the lane's worker if it is
+   not yet (`orca-ide orchestration worker-release`), and park the lane's issue (lane-control's `core/issues.md`,
+   Parking): `bd update <id> --status open`, label `parked`, notes starting `Resume (<date>): branch <b> @ <sha>;
+   next: <first step>; open: the owner's choice`, the key in your handover. Card: `--comment "<KEY> parked after
+   review 2: PR #<n>, <issue ids>"`. The branch on origin and the PR stay (the worktree may not: section 7, Parking),
+   and no free slot resumes it before the owner has chosen.
 4. Tell the owner in one message: the lane and PR, what is unresolved, the issue ids, and the choices (a new lane for
    the findings, merge as it is on their word, or drop it), with your recommendation.
 
@@ -286,9 +292,8 @@ commits; `--done` and `--discard` are the owner's), then remove its worktree as 
 
 Orca removes the worktree, not you. Its own cleanup rule "Delete merged workspaces" (in Orca: Settings -> Workspace
 Cleanup -> Cleanup rules) removes a merged lane's worktree and its merged branch once nothing runs in it, it is clean
-and pushed, and it was not used in the last hour. So release the lane's worker (`orca-ide orchestration
-worker-release`) and stop its reviewer after the last round. You never change Orca's settings, and never `orca-ide
-workspace cleanup run`, which is the owner's.
+and pushed, and it was not used in the last hour, its worker released and its reviewer stopped. You never change
+Orca's settings, and never `orca-ide workspace cleanup run`, which is the owner's.
 
 Then read the lane's own row in `orca-ide workspace cleanup preview --json` (read-only; the row whose `path` is the
 lane's worktree):

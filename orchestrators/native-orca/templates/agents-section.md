@@ -12,7 +12,8 @@ Coordinator:
 - Talk with `send`, `ask` and `reply`; read with `check` when a message wakes you. A worker's report arrives as a
   one-line prompt to run `check`. If a reply seems lost, ask the worker to run `check`.
 - A worker cannot start its own worker unless the owner has raised the nested worker depth in Orca's settings.
-- Release a worker after its merge. Merge only on the owner's word.
+- Release a worker as soon as its report is in and its work is pushed; a fix or review round gets a fresh worker.
+  Merge only on the owner's word.
 - At every lane's close, a deviation, `agents-md` line or review finding that would help another project becomes one
   short note, written by you (`lane-control lessons add`), never by a worker. No store on this machine (exit 3): send
   the lesson to the machine coordinator.

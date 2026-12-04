@@ -526,7 +526,7 @@ Agents print them for you to paste; the onboarding session gives you its ones in
 | `lane-control project setup [<repo>]` | asks you: the remote, beads, Claude's folder question, the commit of the adapted files, the push. It does not refuse an agent session, so agents print it for you and never run it |
 | `lane-control machine setup` | asks you for the machine coordinator's model and Claude's folder question; like project setup, agents print it for you |
 | `lane-control project extras add\|remove ...`, `lane-control machine extras add\|remove ...` | refuses an agent; then restart each coordinator (below), since a coordinator reads its extras when it starts |
-| `lane-control coordinator restart <project>` | refuses an agent; asks the coordinator to stop, then starts it again |
+| `lane-control coordinator restart <project>` | refuses an agent, in one line naming this command; asks the coordinator to stop, then starts it again. A changed persona needs none: `lane-control coordinator reread <project>` |
 | `lane-control coordinator start <project> --force` | refuses an agent; only when the live check cannot tell, and asks you once |
 | `lane-control lane new <project> <issue>` | refuses an agent; the coordinator confirms with you |
 | `lane-control lane approve-ci <lane> <sha>` | lets a sandboxed lane's CI change through |
@@ -650,52 +650,45 @@ off: they exist for Claude Code and Codex only, with no OpenCode parity.
 ## Updating an existing host
 
 Each machine and each box has one installed lane-control: the whole repo at one commit, in
-`~/.local/share/lane-control/<sha>/` (`$XDG_DATA_HOME` when set), with a `current` link to the one in use. Personas
-name `~/.local/share/lane-control/current`, and the lane tools in `~/.agents/bin` (with `lane-control` itself) are
-links into it, so nothing points at a checkout or a lane worktree that may go away. Old trees are kept: a running lane
-may still read one. A project records the sha it was set up with. Installing a new commit moves the tools at once;
-the skills and each project's personas follow at that project's `--refresh`. A running coordinator also keeps the
-persona text it started with. Pick the case that fits.
+`~/.local/share/lane-control/<sha>/` (`$XDG_DATA_HOME` when set), with a `current` link to the one in use. The
+personas and skills are read in place from `current`: a project keeps only its own values in a generated
+`.lane-control/settings.md` (beside its `project.md` and `additions/`, which are yours and stay), its `CLAUDE.local.md`
+(or OpenCode's plugin) points at the shared persona plus those files, and each skill in `~/.agents/skills` (and
+Claude's and OpenCode's skill folders) is a link into `current`. The lane tools in `~/.agents/bin` are links into it
+too. Old trees are kept: a running lane may still read one. So every project moves together; there is no per-project
+pin.
+
+```bash
+cd ~/code/lane-control && git pull
+lane-control update --dry-run   # per project and the machine coordinator: what would change; nothing is written
+lane-control update             # install, refresh every project and the machine coordinator, tell the coordinators
+```
+
+`lane-control update` (`--version <sha or tag>` for another commit, `--from <checkout>` for another checkout):
+- installs the commit as `current` (no network; uncommitted changes are never installed; a failed install exits 1
+  and changes nothing);
+- runs `lane-control project refresh` for every project in the settings stores on this machine, with the new tree's
+  own scripts: settings.md, the skill links, the hooks and the anchor, each project's `project.md`, additions and
+  settings kept as they are;
+- runs `lane-control machine refresh` for the machine coordinator, in the folder machine setup noted (once, for a
+  machine coordinator in a folder of your own: `lane-control machine refresh --folder <its folder>`; it adopts the
+  folder's own Orca automations by name, night manager, lane sweep, machine check and the like, and makes no
+  duplicate);
+- tells each running coordinator by Orca message to reread its persona files (`lane-control coordinator reread
+  <project>|machine` does that one at a time); nothing is typed into a terminal, and nothing needs a restart;
+- prints one block per project and a last line: `update: did <sha>; <n> project(s) refreshed`. A box is named, not
+  updated: `lane-control project refresh <repo on the host> <host>` from the desktop (below).
+
+Moving from a version that rendered the personas into each project: the first update replaces each rendered
+`.lane-control/coordinator.md` with a few lines that send a running coordinator to its new files (it reads that path
+until its next start, which removes them), and removes the old reviewer, design reviewer and debugger renders; a file
+there that lane-control did not write is left alone. A copied skill folder becomes the link. Restart a coordinator
+only after an extras change: `restart: needed ...` says so.
 
 ```bash
 lane-control status                            # the installed sha, the checkout's, and whether they differ
 lane-control doctor                            # every project, link, skill and box against the install, with what to run
-lane-control project show ~/code/<project>     # says "lane-control <a> installed, project set up with <b>: run project-setup --refresh"
 ```
-
-### A machine with its own lane-control checkout, project stays on its engine
-
-```bash
-cd ~/code/lane-control && git pull
-scripts/lane-control install                   # prints "installed <sha>" (or "exists <sha>")
-lane-control project refresh ~/code/<project>  # once per project
-lane-control project stop ~/code/<project>
-lane-control project start ~/code/<project>
-```
-
-Why each step:
-- `git pull` updates the checkout; `lane-control install` lays its last commit as the machine's tree and switches
-  `current` to it (no network; `--version <sha or tag>` installs another commit, `--from <checkout>` names the
-  checkout). After the first one, `~/.agents/bin/lane-control install` works from anywhere: it remembers the main
-  checkout (never a lane worktree). `lane-control project setup` run from the main checkout on its default branch
-  installs that checkout's last commit itself too, so a forgotten install is not a problem. Run from a lane worktree,
-  another branch or a commit not shown to be newer, it keeps the installed one (`lane-control: kept ...`) and runs that
-  tree's own setup, so skills and personas come from it, unless you answer yes in a terminal. Uncommitted changes are
-  never installed (it says so). A failed install exits 1 and changes nothing.
-- `--refresh` renders the skills and the personas again from the installed tree and records its sha. It keeps each
-  persona's engine and model and the project's tier table, starts nothing and commits nothing, and says which running
-  agents need a restart. It ignores `--coordinator` (setup says so).
-- A machine set up before the install moves to it with the first install: `note: this machine moves to the install
-  ...` (from `lane-control install`, or `project-setup: note: ...` when setup installs first), and per project, at
-  its `--refresh`, `lane-control: moved ...`. Nothing else to do.
-- `lane-control project stop` asks the coordinator for its handover, waits for it (up to 10 minutes) and closes its
-  terminal. It refuses while a lane or reviewer runs, and it runs from an Orca terminal. `start` opens the coordinator
-  again, resuming its session, with the new persona.
-
-You should see `restart: needed ...` from `--refresh` when a persona changed and its agent is running, and `restart: none ...` when
-nothing needs it. A running agent otherwise reads the new persona at its next compaction.
-Re-run `lane-control machine setup` too if the machine's automations changed: it only repairs what is out of date and says `exists`
-for the rest.
 
 ### A project that runs on Claude and should move to the gateway
 
