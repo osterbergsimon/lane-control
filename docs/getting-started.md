@@ -741,13 +741,14 @@ Then, in an Orca terminal on the box, `~/.local/share/lane-control/current/scrip
 `--check` also says when the box's Orca and this desktop's differ (`check versions: warn`): keep them on one version.
 
 The box gets the tree (`lane-control: copied <sha> on example-host`) and the box's own `--refresh` runs there (lane
-tools and skills as links into the box's own `current`, where its personas are read). A box set up before has its old copy in the same
-folder; it stays and is no longer used. The box has the whole tree, so `lane-control project stop|start|rest|wake` and
+tools and skills as links into the box's own `current`, where its personas are read). A box set up before has its old
+copy in the same folder; it stays and is no longer used. The box has the whole tree, so `lane-control project stop|start|rest|wake` and
 `--suggest-tiers` are there too, under `~/.local/share/lane-control/current/scripts/`. To restart the box's coordinator,
 tell it in its terminal to write its handover, close its terminal in Orca (it shows in your window), then run
 `lane-control project setup <repo on the host> example-host` again: it starts the missing coordinator, which reads
-`handover-latest`. (From the source; not run.) A persona change needs no restart, only the reread above. To move a box to a gateway, the simpler way is a lane-control checkout on the box itself: clone it there and
-use the second case.
+`handover-latest`. (From the source; not run.) A persona change needs no restart, only the reread above. To move a
+box to a gateway, the simpler way is a lane-control checkout on the box itself: clone it there and use the second
+case.
 
 If not: `lane-control project stop` refusing and naming a lane means wait for the lane, or ask the coordinator to finish
 or park it. Never stop a live lane without your word.

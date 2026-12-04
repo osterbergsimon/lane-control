@@ -630,10 +630,11 @@ def same_name(name) -> str:
 
 TREE = "/LANE-CONTROL-TREE"  # where an earlier text named its lane-control tree: any path matches there
 EARLIER_PROMPTS = {  # lane-control's own earlier prompts (beside each spec's current one, from any tree)
-    "away watchdog": (f"Run {TREE}/core/scripts/away-watchdog --last. Its UNADDRESSED lines are away-improve problems "
-                      "that reached nobody who can act (the watchdog sends everything else itself). Add them, dated, "
-                      "to notes.md in this folder and end your answer with them unchanged, so the owner sees them in "
-                      "this run. Send nothing to anyone by a name or a title; merge, start or stop nothing. Then end.",)}
+    "away watchdog": (f"Run {TREE}/core/scripts/away-watchdog --last. Its UNADDRESSED lines are away-improve "
+                      "problems that reached nobody who can act (the watchdog sends everything else itself). Add "
+                      "them, dated, to notes.md in this folder and end your answer with them unchanged, so the owner "
+                      "sees them in this run. Send nothing to anyone by a name or a title; merge, start or stop "
+                      "nothing. Then end.",)}
 
 
 def lane_controls(text, templates) -> bool:
@@ -786,9 +787,9 @@ def automations_step(folder: Path, from_lane: bool = False, provider: str = "cla
             pcs, prompts = ours_now(name)
             pc_ours = pc.get("command") == precheck or lane_controls(pc.get("command"), pcs)
             fix_pc = pc_ours and (pc.get("command") != precheck or pc.get("timeoutSeconds") != timeout)
-            fix_prompt = a.get("prompt") != prompt and lane_controls(a.get("prompt"), prompts)
-            kept = [w for w, mine_ in (("precheck", pc_ours), ("prompt", a.get("prompt") == prompt
-                                                               or lane_controls(a.get("prompt"), prompts))) if not mine_]
+            prompt_ours = a.get("prompt") == prompt or lane_controls(a.get("prompt"), prompts)
+            kept = [w for w, ours_ in (("precheck", pc_ours), ("prompt", prompt_ours)) if not ours_]
+            fix_prompt = prompt_ours and a.get("prompt") != prompt
             if kept:
                 say(name, "left as it is", f"(automation {a['id']}: its {' and '.join(kept)} "
                     f"{'are' if len(kept) > 1 else 'is'} the owner's own, kept; lane-control changes only its own "

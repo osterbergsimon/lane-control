@@ -42,8 +42,8 @@
         slot (the pin is named); on a box with orcad.service, the user manager's SHELL must be the login shell; and
         no Orca automation may name a lane-control path that is not the installed `current` (a flat copy, one sha's
         tree, a checkout, a gone path); a worker whose report is in and whose agent still runs is named, to be
-        released. When Orca's workspace cleanup rules are off, one line says where to turn them on. It reads only: Orca's automations through `automations list` and its cleanup preview, never Orca's
-        settings or a unit.
+        released. When Orca's workspace cleanup rules are off, one line says where to turn them on. It reads only:
+        Orca's automations, its worker list and its cleanup preview, never Orca's settings or a unit.
   lane-control prune [--apply]
         the trees that are not current, that no running process uses (cwd, open file or command line) and that no
         hook, persona, unit, plugin or ~/.agents/bin link names: listed, and removed only with --apply (under the
@@ -247,8 +247,10 @@ def machine_folder() -> tuple:
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
         return mc, False
     for x in rows if isinstance(rows, list) else []:
-        name = " ".join(re.sub(r"[-_\s]+", " ", str(x.get("name") or "") if isinstance(x, dict) else "").lower().split())
-        where = ((x.get("workspace") or {}).get("path") or x.get("workspacePath")) if isinstance(x, dict) else None
+        if not isinstance(x, dict):
+            continue
+        name = " ".join(re.sub(r"[-_\s]+", " ", str(x.get("name") or "")).lower().split())
+        where = (x.get("workspace") or {}).get("path") or x.get("workspacePath")
         if name in OURS and where and has_machine_coordinator(Path(where)):
             return Path(where).resolve(), True
     return mc, False
@@ -460,8 +462,9 @@ def doctor(a) -> dict:
             break
         f = I.home() / ".agents" / "skills" / n
         link = os.readlink(f) if f.is_symlink() else None
-        out["skills"][n] = (("ok" if (f / "SKILL.md").is_file() else "dangling") if link in [str(s / rel) for s in names]
-                            else "link elsewhere" if link else "copy" if f.exists() else "missing")
+        ours = link in [str(s / rel) for s in names]
+        out["skills"][n] = (("ok" if (f / "SKILL.md").is_file() else "dangling") if ours else
+                            "link elsewhere" if link else "copy" if f.exists() else "missing")
         if cur and out["skills"][n] != "ok":
             why = {"missing": "is missing", "copy": "is a copy, not a link into the installed tree",
                    "dangling": "links into the installed tree, where it is missing (no SKILL.md there)"}.get(

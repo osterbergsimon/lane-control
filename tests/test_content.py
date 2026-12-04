@@ -351,7 +351,8 @@ class GatewaySetupDocTests(unittest.TestCase):
     def test_a_host_set_up_earlier_refreshes_first(self):
         # review M1: a host set up before has old copies until it is refreshed; EASE-2: `lane-control update` refreshes
         # every project and tells the running coordinators to reread, so no restart
-        for needle in ("set up before this change", "run `lane-control update`", "coordinators are told to reread",
+        for needle in ("set up before this change", "run its own `scripts/lane-control update` in an Orca terminal",
+                       "the old install's `lane-control` has no `update`", "coordinators are told to reread",
                        "`~/.agents/bin/lane-tier`"):
             self.assertIn(needle, self.sec, needle)
         self.assertLess(self.sec.index("lane-control update"), self.sec.index("--suggest-tiers"))
@@ -2560,6 +2561,17 @@ class ScratchHomeAndMachineConfContentTests(unittest.TestCase):
             self.assertIn("fresh worker", flat(path), path.name)
             self.assertIn("never a follow-up message to a finished one", flat(path), path.name)
             self.assertNotIn("as a new Task", flat(path), path.name)
+        for path in (NATIVE / "coordinator.md", NATIVE_SKILL):  # review r1 m6: in the fix-round and review-round texts
+            t = flat(path)
+            seg = t[t.index("word for word, not your summary"):][:400]
+            self.assertIn("never a message to a finished one", seg, path.name)
+            self.assertIn("given also the commit reviewed last and those findings", seg, path.name)
+        for role in ("reviewer", "design-reviewer"):
+            self.assertIn("names the commit reviewed last and its findings: check each is fixed", flat(NATIVE / f"{role}.md"))
+        brief = flat(NATIVE_DIR / "templates" / "lane-brief.md")
+        self.assertIn("your coordinator releases you. Another round goes to a fresh worker", brief)
+        self.assertIn("7. A fix round: your spec carries review findings", brief)
+        self.assertNotIn("A follow-up comes as a new Task", brief)
         c = flat(NATIVE / "coordinator.md")
         i = c.index("`worker_identity_changed`")
         seg = c[i:i + 700]
@@ -3711,7 +3723,8 @@ class ParallelRunnerTextTests(unittest.TestCase):
 
     def test_the_lane_brief_and_the_coordinator_let_a_fix_round_run_the_touched_files(self):
         brief = flat(NATIVE_BRIEF)
-        self.assertIn("In a fix round run only the test files your fix touches and the project's content checks", brief)
+        self.assertIn("A fix round: your spec carries review findings. Fix every one, commit, push, and report in the "
+                      "same shape. Run only the test files your fix touches and the project's content checks", brief)
         self.assertIn("CI on the PR is the full gate before merge", brief)
         self.assertIn("Run the suite the way the project's AGENTS.md says (its parallel runner, if it has one)", brief)
         coord = flat(NATIVE_DIR / "personas" / "coordinator.md")

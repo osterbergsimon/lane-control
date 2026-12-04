@@ -767,9 +767,10 @@ def prepare(root: Path, st: dict, wt: Path, role: str, lane: "str | None", issue
     persona_src = root / ".lane-control" / f"{trole}.md"
     if text is None and persona_src.is_file() and not persona_src.is_symlink():
         text = persona_src.read_text()
-    text = text or (f"# The {trole} of {name}\n\nYour brief (the task Orca gave you) is your spec. You run in a sandbox: your "
-                    "own clone, no network to this machine or its LAN; git push and pull, gh pr, gh run view, orca-ide "
-                    "orchestration send|ask|check|reply, bd show|update|create and lane-heavy work through its broker.\n")
+    text = text or (f"# The {trole} of {name}\n\nYour brief (the task Orca gave you) is your spec. You run in a "
+                    "sandbox: your own clone, no network to this machine or its LAN; git push and pull, gh pr, gh run "
+                    "view, orca-ide orchestration send|ask|check|reply, bd show|update|create and lane-heavy work "
+                    "through its broker.\n")
     SB.write_private(persona, text)
     rf = [x for x in (review_files or [])]
     for x in rf + ([review_write] if review_write else []):
