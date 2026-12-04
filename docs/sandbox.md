@@ -129,8 +129,9 @@ when the worktree has its own `.beads` folder, its `hooks`, `config.yaml` and `m
 `.claude/commands` and `agents`, `.vscode`, `.idea`, shell rc files and the worktree's own `.git` hooks and config),
 `{gitdir}`'s `commondir`, `gitdir` and `config.worktree`, the main checkout's `config`, `config.worktree`, `hooks`,
 `info`, `modules`, `worktrees` and `commondir`, Claude's `memory/` for this worktree (loaded into every session there),
-and in OpenCode's folders `bin`, `plugin`, `plugins`, `snapshot`, `repos`, `plugin-meta.json`, `service.json` and any
-name lane-srt does not know at the launch. OpenCode's snapshots are off inside (`"snapshot": false` in its inline
+and in OpenCode's folders `bin`, `plugin`, `plugins`, `snapshot`, `repos`, `plugin-meta.json`, `service.json` and every
+other entry there at the launch that lane-srt does not know (a new name an agent adds at the top of those two folders is
+written: OpenCode outside uses only the names it knows, and those are denied or are its data). OpenCode's snapshots are off inside (`"snapshot": false` in its inline
 config): they are git repos in its data dir that an OpenCode outside runs git in later; it loses only its own undo of
 a session's edits. srt adds its own: `/tmp/claude`, and `~/.claude/debug` and `~/.npm/_logs` when they exist (logs).
 A write anywhere else in the home folder lands in srt's private tmpfs over it and is gone when the agent ends.
@@ -152,7 +153,12 @@ What it costs, probed (Claude haiku and OpenCode 2 under lane-srt, a scratch lin
   and it does not mind). `git commit`, `fetch` and `push` work; `git push -u` pushes and exits 0 but cannot record
   the upstream (`<common>/config` is read-only: git prints a hint), `git remote add` and `git config` are refused, and
   git's automatic `pack-refs` prints `Unable to create .../packed-refs.lock` and goes on.
-- OpenCode does not start without `shell/<project>` (its commands' output, `sh_*.out`), so `shell/` is writable.
+- OpenCode does not start without `shell/<project>` (its commands' output, `sh_*.out`), so `shell/` is writable. With
+  that and snapshots off, OpenCode 2 (glm-5.3-flash) logs in and works; `bin`, `plugin`, `snapshot`,
+  `~/.config/opencode` and Claude's skills are refused, Claude's credentials file is not there, and `GH_TOKEN` is not
+  in its environment.
+- With `sandbox mask on` and Orca's hook port set, Claude answers; its shell counts 5 sentinels and no token, and
+  OpenCode's `auth.json` is not readable from it.
 
 
 
