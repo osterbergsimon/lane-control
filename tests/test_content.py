@@ -349,11 +349,12 @@ class GatewaySetupDocTests(unittest.TestCase):
             self.assertIn(needle, self.sec, needle)
 
     def test_a_host_set_up_earlier_refreshes_first(self):
-        # review M1: the installed lane-tier, skills and personas are copies; they stay old until a refresh
-        for needle in ("set up before this change", "lane-control project refresh", "restart the coordinator",
-                       "`~/.agents/bin/lane-tier`", "lane-control project stop"):
+        # review M1: a host set up before has old copies until it is refreshed; EASE-2: `lane-control update` refreshes
+        # every project and tells the running coordinators to reread, so no restart
+        for needle in ("set up before this change", "run `lane-control update`", "coordinators are told to reread",
+                       "`~/.agents/bin/lane-tier`"):
             self.assertIn(needle, self.sec, needle)
-        self.assertLess(self.sec.index("lane-control project refresh"), self.sec.index("--suggest-tiers"))
+        self.assertLess(self.sec.index("lane-control update"), self.sec.index("--suggest-tiers"))
 
     def test_what_the_suggestion_leaves_out_and_where_the_key_goes(self):
         for needle in ("no redirect is followed", "no proxy", "model_info.mode", "provider.<id>.models"):

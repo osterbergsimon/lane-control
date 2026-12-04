@@ -154,8 +154,8 @@ A self-hosted gateway with any models behind it is first class, and nothing is r
 2026-11-24, `core/model-routing.md`, "Sandbox per tier"); each project's own tier table says which models it uses.
 0. A host set up before this change still has the old copies: `~/.agents/bin/lane-tier`, the lane skills and the
    rendered personas there refuse an OpenCode tier until they are refreshed. Update the host's lane-control checkout and
-   run `lane-control update` from it (it installs, then refreshes every project: the lane tools and skills become links,
-   and settings.md is written; the personas are read in place), and the running coordinators are told to reread. The
+   run `lane-control update` from it: it installs, then refreshes every project (the lane tools and skills become
+   links, settings.md is written, the personas are read in place), and the running coordinators are told to reread. The
    suggestion below warns while the installed lane-tier is not the checkout's.
 1. OpenCode's own config on the machine that runs the agents (`~/.config/opencode/opencode.json`) names the gateway
    as a provider, with the key as a reference to an environment variable, never the key itself:
