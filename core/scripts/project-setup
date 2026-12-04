@@ -437,7 +437,7 @@ def drift_line(repo: Path) -> "str | None":
     return None
 
 
-def copy_to_host(place: "Place") -> None:
+def copy_to_host(place: "Place", repo: "str | None" = None) -> None:
     """The whole installed tree, at the same sha, to the host's own .../lane-control/<sha> with its `current` switched
     (a tar over ssh's stdin; core/install.py box_script). Sent every run: the host keeps it when it has that sha."""
     if not LC_SHA:
@@ -457,8 +457,13 @@ def copy_to_host(place: "Place") -> None:
         raise Fail(f"copying lane-control to {place.host} failed" + (f": {said[-1].strip()}" if said else ""))
     state = "exists" if copy.stdout.strip().startswith("exists") else "copied"
     say("lane-control", state, f"{LC_SHA} on {place.host} (its .../lane-control/current)")
-    write_atomic(config_home() / "lane-control" / "boxes" / f"{env_name(place.host)}.json",  # for lane-control doctor
-                 json.dumps({"host": place.host, "lane_control": LC_SHA}, indent=2).encode())
+    f = config_home() / "lane-control" / "boxes" / f"{env_name(place.host)}.json"  # for lane-control doctor and update
+    try:
+        repos = [r for r in json.loads(f.read_text()).get("repos") or [] if isinstance(r, str)]
+    except (OSError, ValueError, AttributeError):
+        repos = []
+    repos += [repo] if repo and repo not in repos else []
+    write_atomic(f, json.dumps({"host": place.host, "lane_control": LC_SHA, "repos": repos}, indent=2).encode())
 
 
 LOCAL_ONLY_FLAGS = {"--no-desktop-lanes": False, "--pair-by-hand": False, "--no-machine-setup": False, "--orca-port": True, "--host": True,
@@ -5022,7 +5027,7 @@ def native_on_host(a, argv: list, host: str, value_flags: set) -> int:
         if not LOCAL.found():
             raise Fail("Orca CLI not found here (orca-ide; or set ORCA_CLI)")
         if not a.show:  # the copy needs no Orca server on the host yet; --show sends nothing
-            copy_to_host(place)
+            copy_to_host(place, a.target)
         rest = host_argv(argv, value_flags, host)
         if a.show or a.refresh:  # the host's own --show or --refresh, and nothing else: no server, link or machine
             return reexec(place, rest)

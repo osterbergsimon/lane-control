@@ -659,10 +659,13 @@ Claude's and OpenCode's skill folders) is a link into `current`. The lane tools 
 too. Old trees are kept: a running lane may still read one. So every project moves together; there is no per-project
 pin.
 
+Run it in an Orca terminal (Orca sends the coordinators' messages only from its own terminals), from the checkout:
+an install from before this command has no `update`, and `lane-control` on your PATH is that install's.
+
 ```bash
 cd ~/code/lane-control && git pull
-lane-control update --dry-run   # per project and the machine coordinator: what would change; nothing is written
-lane-control update             # install, refresh every project and the machine coordinator, tell the coordinators
+scripts/lane-control update --dry-run   # per project and the machine coordinator: what would change; writes nothing
+scripts/lane-control update             # install, refresh every project and the machine coordinator, tell them
 ```
 
 `lane-control update` (`--version <sha or tag>` for another commit, `--from <checkout>` for another checkout):
@@ -671,18 +674,19 @@ lane-control update             # install, refresh every project and the machine
 - runs `lane-control project refresh` for every project in the settings stores on this machine, with the new tree's
   own scripts: settings.md, the skill links, the hooks and the anchor, each project's `project.md`, additions and
   settings kept as they are;
-- runs `lane-control machine refresh` for the machine coordinator, in the folder machine setup noted (once, for a
-  machine coordinator in a folder of your own: `lane-control machine refresh --folder <its folder>`; it adopts the
-  folder's own Orca automations by name, night manager, lane sweep, machine check and the like, and makes no
-  duplicate);
+- runs `lane-control machine refresh` for the machine coordinator, in the folder machine setup noted, else the folder
+  its automations run in. It adopts that folder's Orca automations by name (night manager, lane sweep, machine check
+  and the like) and makes no duplicate; it changes a precheck or prompt only where it is lane-control's own text from
+  an earlier version or another tree, never one you wrote, and the dry run lists each change;
 - tells each running coordinator by Orca message to reread its persona files (`lane-control coordinator reread
   <project>|machine` does that one at a time); nothing is typed into a terminal, and nothing needs a restart;
-- prints one block per project and a last line: `update: did <sha>; <n> project(s) refreshed`. A box is named, not
-  updated: `lane-control project refresh <repo on the host> <host>` from the desktop (below).
+- prints one block per project and a last line: `update: did <sha>; <n> project(s) refreshed`. It exits 1 and the
+  last line names each coordinator it could not tell and each failed refresh. A box is not moved: its line names the
+  command for each of its projects (below).
 
 Moving from a version that rendered the personas into each project: the first update replaces each rendered
-`.lane-control/coordinator.md` with a few lines that send a running coordinator to its new files (it reads that path
-until its next start, which removes them), and removes the old reviewer, design reviewer and debugger renders; a file
+persona in `.lane-control/` (coordinator, reviewer, design reviewer, debugger) with a few lines that send a session
+still reading it to its new files. The coordinator's go at its next start, the others at a refresh a day later; a file
 there that lane-control did not write is left alone. A copied skill folder becomes the link. Restart a coordinator
 only after an extras change: `restart: needed ...` says so.
 
@@ -726,21 +730,23 @@ desktop's installed tree, whole and at the same sha, in its own `~/.local/share/
 already; [the remote doc](../orchestrators/native-orca/remote.md)). So update it from the desktop:
 
 ```bash
-cd ~/code/lane-control && git pull && scripts/lane-control install
+cd ~/code/lane-control && git pull && scripts/lane-control update   # this machine; each box line says what follows
 lane-control project check <repo on the host> example-host     # what is missing; changes nothing
 lane-control project refresh <repo on the host> example-host
 ```
 
+Then, in an Orca terminal on the box, `~/.local/share/lane-control/current/scripts/lane-control coordinator reread
+<project>` tells its coordinator to reread its persona files.
+
 `--check` also says when the box's Orca and this desktop's differ (`check versions: warn`): keep them on one version.
 
 The box gets the tree (`lane-control: copied <sha> on example-host`) and the box's own `--refresh` runs there (lane
-tools as links, skills, personas naming the box's own `current`). A box set up before has its old copy in the same
+tools and skills as links into the box's own `current`, where its personas are read). A box set up before has its old copy in the same
 folder; it stays and is no longer used. The box has the whole tree, so `lane-control project stop|start|rest|wake` and
 `--suggest-tiers` are there too, under `~/.local/share/lane-control/current/scripts/`. To restart the box's coordinator,
 tell it in its terminal to write its handover, close its terminal in Orca (it shows in your window), then run
 `lane-control project setup <repo on the host> example-host` again: it starts the missing coordinator, which reads
-`handover-latest`. (From the source; not run.) Without a restart the coordinator reads the new persona at its next
-compaction. To move a box to a gateway, the simpler way is a lane-control checkout on the box itself: clone it there and
+`handover-latest`. (From the source; not run.) A persona change needs no restart, only the reread above. To move a box to a gateway, the simpler way is a lane-control checkout on the box itself: clone it there and
 use the second case.
 
 If not: `lane-control project stop` refusing and naming a lane means wait for the lane, or ask the coordinator to finish

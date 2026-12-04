@@ -393,14 +393,15 @@ def projects(with_dirty: bool = False) -> list:
     return out
 
 
-def boxes() -> list:
-    """(host, sha last sent) for each box project-setup sent a tree to."""
+def boxes(with_repos: bool = False) -> list:
+    """(host, sha last sent[, the repos on it project-setup was run for]) for each box project-setup sent a tree to."""
     import json
     out = []
     for f in sorted((config_home() / "lane-control" / "boxes").glob("*.json")):
         try:
             b = json.loads(f.read_text())
-            out.append((b["host"], b.get("lane_control")))
+            repos = [str(r) for r in b.get("repos") or [] if isinstance(r, str)]
+            out.append((b["host"], b.get("lane_control"), repos)[:3 if with_repos else 2])
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return out

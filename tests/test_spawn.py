@@ -342,6 +342,15 @@ class Restart(Spawn):
         self.assertEqual(len(self.started()), n)
         self.assertFalse([c for c in self.e.calls() if c.startswith("orca terminal send")])
 
+    def test_reread_outside_an_orca_terminal_sends_nothing_and_says_so(self):
+        # review r1 m1: Orca sends only from its own terminals; update names the coordinator it could not tell
+        self.setup_project()
+        r = self.spawn("coordinator", "reread", str(self.repo), env_extra={"ORCA_TERMINAL_HANDLE": None})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("Orca terminal", r.stderr)
+        self.assertIn("Nothing was sent", r.stderr)
+        self.assertEqual(self.sent(), [])
+
     def test_the_order_claims_no_owner(self):
         self.setup_project()
         self.e.set_state(replies=self.READY)
@@ -1017,6 +1026,16 @@ class Machine(Spawn):
         self.assertIn(str(self.folder / ".lane-control" / "settings.md"), m["body"])
         self.assertTrue(any("orchestration send" in c and "--type handoff" in c for c in self.e.calls()))
         self.assertFalse([c for c in self.e.calls() if c.startswith("orca terminal send")])
+
+    def test_a_machine_reread_orca_refuses_is_one_line_and_exit_1(self):
+        # review r1 m1: Orca's refusal there is said like any other, never a traceback
+        self.assertEqual(self.spawn("coordinator", "start", "machine").returncode, 0)
+        st = json.loads(self.e.state.read_text())
+        self.e.state.write_text(json.dumps({**st, "send_fails": True}))
+        r = self.spawn("coordinator", "reread", "machine")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("stub: send failed", r.stderr)
 
     def test_the_permission_mode_is_the_given_one(self):
         r = self.spawn("coordinator", "start", "machine", "--permission-mode", "default")
