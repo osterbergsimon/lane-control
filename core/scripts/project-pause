@@ -1,24 +1,15 @@
 #!/usr/bin/env python3
-"""Let a project rest, or pause its standing agent (the coordinator); the Cotal docs are in git history (fefffa6).
+"""Let a project rest, or pause its standing session (the coordinator), on native Orca.
 
   project-pause rest|wake|stop|start|status <project-dir | project-name>
+  project-pause stop <project> [--wait SECONDS] [--no-handover]
+  project-pause start <project> [--force [--yes]]
 
-rest    the normal way to leave a project alone for a while: writes the guard marker only and stops no agent, so the
-        window guard stops waking it. Refuses, naming them, while a lane or reviewer runs. wake undoes it.
-wake    removes the marker; the guard then sends the project the current weekly budget standing on its next poll (missed window
-        orders are not replayed); with no coordinator running it keeps the marker for start. rest and wake
-        run no cotal stop or spawn, so they work from inside an agent's shell.
-stop    rest, and also stops the coordinator with `cotal stop` to free memory. Refuses, naming them, while
-        any other agent (a lane or reviewer) runs in the project's space. The broker and manager stay up; nothing is torn down.
-start   starts the standing agents that are missing: project-setup --skip-adapt (no adapting, no commit, no questions),
-        with a kickoff that resumes from handover-latest. It picks up the current personas.
-status  running, resting or paused, and what else runs in the space.
-
-On native Orca (a project project-setup set up there) the verbs keep their meaning without Cotal: rest and wake mark
-and unmark the project paused in its settings store (the night manager skips it); stop also asks each standing
-session for its handover through its own Orca Run, waits (--wait SECONDS, default 600) until each one's handover memory changes
-(handover-latest), then closes their terminals (--no-handover closes them without asking); start starts the missing ones again, each
-resuming its recorded session (Claude --resume, OpenCode --session; a fresh session when the harness no longer has it).
+rest and wake mark and unmark the project paused in its settings store (the night manager skips it); stop also asks
+each standing session for its handover through its own Orca Run, waits (--wait SECONDS, default 600) until each one's
+handover memory changes (handover-latest), then closes their terminals (--no-handover closes them without asking);
+start starts the missing ones again, each resuming its recorded session (Claude --resume, OpenCode --session; a fresh
+session when the harness no longer has it); status says which run.
 Whether a session runs is decided by its processes (project-setup's session_state): a terminal with its title, or
 Orca's agent mark, is no proof. Surely not running, with a record or a terminal: `recorded but dead`. start says so and
 starts it, stop and wake say so and clear its record, status only says it; its terminal is never closed for you.
@@ -30,19 +21,15 @@ recorded at its start, else the one of its name that no earlier start made), and
 handover or that terminal is missing. rest and stop refuse while a lane's agent runs. Each start makes the session a
 new Run; the older ones stay in Orca and are never used again. Nothing is typed into a session's terminal.
 
-  project-pause stop <project> [--wait SECONDS] [--no-handover]
-  project-pause start <project> [--force [--yes]]
-
---force (native Orca, start only; a person's way out when they can tell what the check cannot): under `cannot tell`
+--force (start only; a person's way out when they can tell what the check cannot): under `cannot tell`
 it shows what the check found (the terminals and the process it could not place), asks once (--yes: not asked) and
 starts the coordinator, recording in the settings store (forced_starts) how it was confirmed, from which terminal and
 whether it started. It refuses when an agent may run it (project-setup's agent_caller: an agent's marker, no terminal,
 an agent parent, a worker's terminal) and never overrides a coordinator proven to run: that is a restart
 (lane-control coordinator restart).
 
-A paused project keeps its space in the window guard's COORD_SPACE; the guard config is not touched. stop leaves a
-marker, <guard state dir>/paused/<space>, that makes the guard send nothing to that space; start removes it. Reruns are
-harmless. cotal refuses stop and spawn from inside a managed agent shell: run stop and start from a plain shell.
+An attached repo (project-setup --with) has no session of its own: run project-pause on its project's repo. Orca + Cotal
+is gone (2026-12-03); its verbs' Cotal form is in git history (fefffa6).
 """
 import importlib.machinery
 import importlib.util
@@ -58,7 +45,6 @@ _spec = importlib.util.spec_from_loader("project_setup", _loader)
 ps = importlib.util.module_from_spec(_spec)
 _loader.exec_module(ps)
 
-STANDING = ("coordinator",)
 RETIRED_HINT = (" (design-lead is the retired design lead: ask it for its handover, `bd remember handover-design-lead`, "
                 "and close it yourself)")
 
@@ -105,7 +91,6 @@ def native(cmd: str, repo: Path, wait: float, ask: bool, force: bool = False, ye
     skips a paused project); stop asks each standing session for its handover through its own Run, never by typing."""
     if cmd == "start":
         return ps.resume_standing(repo, force, yes)
-    ps.ORCHESTRATOR = "native-orca"
     ps.add_orca_cli_to_path()
     ps.ORCA = ps.orca_cli()
     p = ps.native_project(repo)
@@ -117,7 +102,7 @@ def native(cmd: str, repo: Path, wait: float, ask: bool, force: bool = False, ye
     def dead():  # (role, title, terminals) of each standing session surely not running
         return [(r, ps.session_title(r, p["project"]), s.found) for r, s in states.items()
                 if not s.live and not s.doubt]
-    if cmd in ("rest", "stop"):  # as on the Orca + Cotal path: never while a lane runs
+    if cmd in ("rest", "stop"):  # never while a lane runs
         lanes = ps.running_lanes(place, repo)
         if lanes:
             raise ps.Fail(f"not pausing {p['project']}: lanes still running: {', '.join(lanes)}; finish or stop them "
@@ -219,14 +204,6 @@ def native(cmd: str, repo: Path, wait: float, ask: bool, force: bool = False, ye
     print(f"{p['project']} paused. `project-pause start` starts them again, resuming their sessions.")
     return 0
 
-RESUME = ("You are restarting as a fresh session. Read AGENTS.md and AGENTS.lane-control.md and the orca-cotal-lanes "
-          "skill, then resume from `bd recall handover-latest`, `cotal who` and `orca worktree list`, and tell the "
-          "owner in one line that you are back.")
-
-
-marker = ps.guard_marker
-
-
 def find_repo(arg: str) -> Path:
     d = Path(arg).expanduser()
     if d.is_dir():
@@ -246,68 +223,6 @@ def find_repo(arg: str) -> Path:
         raise ps.Fail(f"{arg} is not a directory, and " + (f"matches {len(found)} projects: " + ", ".join(found)
                       if found else "is no project set up here"))
     return Path(found[0])
-
-
-def space_of(repo: Path) -> str:
-    root = ps.attached_to(repo)
-    if root is not None:  # an attached repo has no space of its own: its project's one space is the root repo's
-        raise ps.Fail(f"{repo} is attached to the project at {root} and has no space of its own: "
-                      f"run project-pause on {root}")
-    if not (ps.store_dir(repo) / "settings.json").is_file():
-        raise ps.Fail(f"{repo} has not been set up: run project-setup first")
-    return ps.slug(ps.settings(repo).get("name") or repo.name)
-
-
-def rest(repo: Path, space: str, stopping: bool = False) -> int:
-    live = ps.live_agents(repo, space)
-    others = sorted(n for n in live if n not in STANDING)
-    if others:
-        raise ps.Fail(f"not pausing {space}: {', '.join(others)} still running; finish or stop them first"
-                      + (RETIRED_HINT if "design-lead" in others else ""))
-    m = marker(space)  # first, so the guard stops sending before the coordinator's seat is gone
-    m.parent.mkdir(parents=True, exist_ok=True)
-    m.touch()
-    if not stopping:
-        print(f"{space} is resting: the window guard no longer wakes it. `project-pause wake` ends it.")
-        return 0
-    for name in STANDING:
-        if name in live:
-            ps.run(["cotal", "stop", name, "-s", space], cwd=repo)
-            ps.say(f"agent {name}", "stopped")
-        else:
-            ps.say(f"agent {name}", "exists", "not running")
-    print(f"{space} paused. `project-pause start` restarts them as a fresh session that resumes from handover-latest.")
-    return 0
-
-
-def wake(repo: Path, space: str) -> int:
-    if "coordinator" not in ps.live_agents(repo, space):
-        print(f"{space}: its coordinator is not running, so the marker stays until `project-pause start` "
-              "(run it from a plain shell).")
-        return 0
-    marker(space).unlink(missing_ok=True)
-    print(f"{space} woke: the window guard sends it the current weekly budget standing on its next poll.")
-    return 0
-
-
-def start(repo: Path, space: str) -> int:
-    ps.COORDINATOR_KICKOFF = RESUME  # the one thing different from a first setup
-    return ps.main([str(repo), "--skip-adapt"])  # clears the marker when it starts a coordinator
-
-
-def status(repo: Path, space: str) -> int:
-    live = ps.live_agents(repo, space)
-    names = [n for n in STANDING if n in live]
-    if not names:
-        state = "paused" + ("" if marker(space).exists() else " (no guard marker: the guard still warns)")
-    else:
-        state = ("resting" if marker(space).exists() else "running") + f" ({', '.join(names)})"
-    print(f"{space}: {state}")
-    others = sorted(n for n in live if n not in STANDING)
-    print("  also running: " + (", ".join(others) if others else "none"))
-    if names and others and marker(space).exists():
-        print("  WARNING: resting with a lane running, so the guard sends it no orders: run `project-pause wake`.")
-    return 0
 
 
 def main(argv=None) -> int:
@@ -337,24 +252,11 @@ def main(argv=None) -> int:
         return 2
     try:
         repo = find_repo(target)
-        if ps.which_orchestrator(None, repo) == "native-orca" and ps.attached_to(repo) is None:
-            return native(cmd, repo, wait, ask, force, yes)
-        if force:
-            raise ps.Fail("--force is for a project on native Orca, where the live check can answer `cannot tell`. "
-                          "Nothing was started")
-    except ps.Fail as e:
-        print(f"project-pause: {e}", file=sys.stderr)
-        return 1
-    if cmd in ("stop", "start") and os.environ.get("COTAL_NAME"):
-        print(f"project-pause: {cmd} cannot run from inside an agent's shell: cotal refuses it there. "
-              "Run it from a plain shell instead.", file=sys.stderr)
-        return 1
-    try:
-        space = space_of(repo)
-        if cmd == "start":
-            return start(repo, space)
-        ps.add_orca_cli_to_path()
-        return {"rest": rest, "wake": wake, "stop": lambda r, s: rest(r, s, True), "status": status}[cmd](repo, space)
+        root = ps.attached_to(repo)
+        if root is not None:  # an attached repo has no session of its own: its project's is the root repo's
+            raise ps.Fail(f"{repo} is attached to the project at {root} and has no session of its own: "
+                          f"run project-pause on {root}")
+        return native(cmd, repo, wait, ask, force, yes)
     except ps.Fail as e:
         print(f"project-pause: {e}", file=sys.stderr)
         return 1

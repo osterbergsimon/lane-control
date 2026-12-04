@@ -121,13 +121,10 @@ def add_parser(prog: str, project: bool) -> argparse.ArgumentParser:
 
 
 def target(group: str, a):
-    """(store file, label, project root or None) for machine or project; a project on another orchestrator is
-    refused, since nothing there would apply its extras."""
+    """(store file, label, project root or None) for machine or project."""
     if group == "machine":
         return X.machine_file(), "this machine", None
     root, st, store = X.find_project(a.project)
-    if not X.native(root, st):
-        raise X.ExtrasError(f"{root} runs on Orca + Cotal (parked): extras are applied on native Orca only")
     return X.project_file(store), f"project {st.get('name') or root.name}", root
 
 

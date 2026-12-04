@@ -224,14 +224,12 @@ class StoreTests(Scratch):
         self.refused("project", "add", self.repo, "--plugin", "opencode:x@1.0.0", "--env", "A", says="for --mcp only")
         self.assertEqual(self.stored(), [])
 
-    def test_a_project_needs_to_be_set_up_and_on_native_orca(self):
+    def test_a_project_needs_to_be_set_up(self):
         other = self.t / "other"
         other.mkdir()
         git("init", "-q", cwd=other)
         self.refused("project", "add", other, "--plugin", "opencode:foo@1.0.0", says="no project set up")
         self.refused("project", "add", "nope", "--plugin", "opencode:foo@1.0.0", says="no project set up")
-        (self.store / "settings.json").write_text(json.dumps({"root": str(self.repo), "orchestrator": "orca-cotal"}))
-        self.refused("project", "add", self.repo, "--plugin", "opencode:foo@1.0.0", says="native Orca only")
 
     def test_machine_extras_and_a_project_adds_to_them(self):
         self.ok("machine", "add", "--plugin", "opencode:foo@1.0.0")
@@ -888,13 +886,6 @@ class RoundTwoTests(Scratch):
         self.assertNotIn("lane-control extras", exclude.read_text())
         (self.repo / ".mcp.json").write_text("{}\n")
         self.assertIn(".mcp.json", git("status", "--porcelain", cwd=self.repo))
-
-    def test_m2_minor_doctor_skips_a_project_not_on_native_orca(self):
-        self.ok("machine", "add", "--plugin", "claude:helper@market@2.0.1", "--for", "coordinator")
-        (self.store / "settings.json").write_text(json.dumps({"root": str(self.repo), "orchestrator": "orca-cotal"}))
-        d = json.loads(self.lc("doctor", "--no-ssh", "--json").stdout)
-        self.assertNotIn(str(self.repo), d["extras"])
-        self.assertFalse([t for t in d["todo"] if "extra" in t], d["todo"])
 
     def test_m3_a_write_that_stops_part_way_is_a_problem_and_still_ours_after(self):
         self.add("--mcp", "github", "--", "npx", "srv")

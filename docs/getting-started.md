@@ -71,7 +71,7 @@ did; `~/.agents/bin/lane-control` runs the installed tree's. The old names (`pro
 `machine-setup`, `machine-check`, `lane-improve`) still work and say their new form when you type them.
 
 If not: `lane-room: command not found` means the PATH line did not take effect in this shell. `lane-room` exiting
-non-zero says why: memory or load is too high, or the lane count is reached. That is a real answer, not a fault.
+non-zero says why: memory or load is too high. That is a real answer, not a fault.
 
 Optional: if the machine needs its own limits (builds at once, memory kept for the desktop), copy the example and
 keep only the lines you change:
@@ -247,7 +247,7 @@ beads, what to build first.
 
 The rest of this step is the manual way, and the reference for what the onboarding runs. `lane-control project setup`
 with no repo sets up the git repo of the folder you are in: native Orca, Claude, the default tiers. Its rare options (a
-box, a gateway, Orca + Cotal, the adapting agents) are listed by `lane-control project setup --help --advanced`.
+box, a gateway, the adapting agents) are listed by `lane-control project setup --help --advanced`.
 
 `lane-control project setup` onboards one repo in one run. A repo with no remote is offered a private GitHub repo as
 origin. A project with no beads is offered new ones in a private `<project>-beads` repo. Never run `bd init` in the project

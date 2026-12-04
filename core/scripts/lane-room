@@ -2,11 +2,12 @@
 # lane-room: is there room on this machine to open another lane? Run it before opening one; on a non-zero exit hold
 # the lane and tell the owner.
 #
-#   lane-room       Prints available memory, CPU contention against cores, the lane agents running, and a verdict line.
+#   lane-room       Prints available memory, CPU contention against cores, and a verdict line.
 #
-# Too busy when: available memory is under LANE_ROOM_MIN_MEM_GB, CPU contention is over LANE_ROOM_MAX_LOAD, or
-# LANE_ROOM_MAX_AGENTS lane agents are running. Idle agents cost little, so this limit is looser than the heavy-work
-# gate (lane-heavy).
+# Too busy when: available memory is under LANE_ROOM_MIN_MEM_GB, or CPU contention is over LANE_ROOM_MAX_LOAD. Idle
+# agents cost little, so this limit is looser than the heavy-work gate (lane-heavy). Lane agents are not counted: only
+# Orca + Cotal marked them (COTAL_ROLE), and it is gone (2026-12-03); LANE_ROOM_MAX_AGENTS is not read until a count
+# from Orca's worker list replaces it (lc-sq0).
 #
 # CPU contention is the number of runnable tasks (threads in state R, from <pid>/task/<tid>/stat), counted
 # LANE_ROOM_SAMPLES times LANE_ROOM_SAMPLE_SECS apart and averaged, so one instant does not decide. Left out: tasks
@@ -16,9 +17,6 @@
 # task raises that as well). The name LANE_ROOM_MAX_LOAD is kept from the load-average rule.
 #
 # lane-heavy runs its jobs at nice 19, so lane builds are left out here too; the lane-heavy slots limit those.
-#
-# Lane agents are the Cotal agents of role lane or reviewer run by this user, counted once each however many processes
-# they have, from process environments. Only those two variables are read; nothing else in an environment is kept.
 #
 # Limits: lane-limits.sh and limits.example.sh. Exit: 0 room; 1 too busy; 2 could not read the machine's state.
 set -u
@@ -61,31 +59,14 @@ fi
 avg() { awk -v t="$1" -v n="$LANE_ROOM_SAMPLES" 'BEGIN { printf "%.1f", t / n }'; }
 contention=$(avg "$sum_run")
 
-declare -A lane_agents=()
-for environ in "$LANE_PROC_DIR"/[0-9]*/environ; do
-  role= id=
-  {
-    while IFS= read -r -d '' entry; do
-      case $entry in
-        COTAL_ROLE=*) role=${entry#*=} ;;
-        COTAL_LIFECYCLE_UID=*) id=${entry#*=} ;;
-      esac
-    done <"$environ"
-  } 2>/dev/null
-  case $role in lane | reviewer) lane_agents[${id:-$environ}]=1 ;; esac
-done
-agents=${#lane_agents[@]}
-
 avail_gb=$(awk -v m="$avail_mb" 'BEGIN { printf "%.1f", m / 1024 }')
 echo "memory  ${avail_gb}G available of ${LANE_MEM_GB}G (hold under ${LANE_ROOM_MIN_MEM_GB}G)"
 echo "load    $contention runnable tasks on $LANE_CORES cores (hold over $LANE_ROOM_MAX_LOAD); average of $LANE_ROOM_SAMPLES samples $LANE_ROOM_SAMPLE_SECS s apart; left out $(avg "$sum_idle") SCHED_IDLE, $(avg "$sum_nice") nice 19"
-echo "lanes   $agents lane agents running (hold at $LANE_ROOM_MAX_AGENTS)"
 echo "limits  $LANE_PRESENCE ($LANE_PRESENCE_WHY): lane-heavy $LANE_HEAVY_SLOTS x ${LANE_HEAVY_MEM_GB}G; CI $LANE_CI_SLOTS in $LANE_CI_SLICE, ${LANE_CI_MEM_GB}G and ${LANE_CI_CPU_PCT}% CPU; ${LANE_RESERVE_GB}G kept back"
 
 busy=
 [ "$avail_mb" -ge $((LANE_ROOM_MIN_MEM_GB * 1024)) ] || busy="$busy; memory ${avail_gb}G"
 awk -v l="$contention" -v m="$LANE_ROOM_MAX_LOAD" 'BEGIN { exit !(l <= m) }' || busy="$busy; load $contention runnable"
-[ "$agents" -lt "$LANE_ROOM_MAX_AGENTS" ] || busy="$busy; $agents lane agents"
 
 if [ -n "$busy" ]; then
   echo "TOO BUSY: ${busy#; }. Hold this lane and tell the owner."

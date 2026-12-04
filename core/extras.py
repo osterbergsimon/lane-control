@@ -211,10 +211,6 @@ def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
 
 
-def native(root: Path, st: dict) -> bool:
-    return st.get("orchestrator", "native-orca") == "native-orca" and not (Path(root) / ".cotal").is_dir()
-
-
 def find_project(arg: str) -> tuple:
     """(root, settings, store) of a project named by its folder or its name; ExtrasError when there is none."""
     d = Path(arg).expanduser()

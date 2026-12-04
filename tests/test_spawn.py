@@ -26,7 +26,7 @@ from unittest import mock
 
 import test_coordinator_liveness as liveness  # a module, so its tests are not collected here a second time
 import test_project_setup_native as native
-from test_project_setup import Tty
+from setup_fixture import Tty
 
 ROOT = native.ROOT
 SPAWN = ROOT / "core" / "scripts" / "lane-spawn"
