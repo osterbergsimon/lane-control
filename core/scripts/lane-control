@@ -428,7 +428,7 @@ def help_screen() -> str:
            f"  {'lane-control onboard':<{F.WIDTH}} one prompt that sets a project up"]
     for g, what in F.GROUPS.items():
         out.append(what[0].upper() + what[1:])
-        out += [f"  {F.usage(gg, v):<{F.WIDTH}} {line}" for (gg, v), (_, _, _, line) in F.ROUTES.items() if gg == g]
+        out += [f"  {u:<{F.WIDTH}} {line}" for u, line in F.screen_rows(g)]
     out.append("The install: one versioned tree per machine and per box")
     out += [f"  {'lane-control ' + usage:<{F.WIDTH}} {line}" for usage, line in INSTALL_HELP]
     out += ["lane-control <group> --help: what each form runs; lane-control <group> <verb> --help: options.",

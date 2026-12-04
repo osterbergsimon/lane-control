@@ -18,6 +18,7 @@ layers, and nothing allows a browser profile, keyring, key or token dir. A chang
 import argparse
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -76,16 +77,21 @@ def cmd_mask(a) -> int:
     pol["mask_logins"] = a.state == "on"
     P.save(pol)
     if a.state == "on":
-        say("sandbox: logins masked from the next agent start: inside, Claude's credentials file and OpenCode's "
-            "auth.json hold srt's sentinels, and srt's proxy puts the real token back for the API hosts only. A token "
-            "that expires cannot be refreshed inside: an OAuth login then needs a start outside (docs/sandbox.md, "
-            "'Masked logins')")
+        say("sandbox: logins masked from the next agent start: inside, the agent's own login file (Claude's "
+            "credentials file, OpenCode's auth.json) holds srt's sentinels, and srt's proxy puts the real token back "
+            "for the API hosts only; the other agent's login file is not readable there at all. A token that expires "
+            "cannot be refreshed inside: an OAuth login then needs a start outside (docs/sandbox.md, 'Masked "
+            "logins')")
     else:
         say("sandbox: logins readable again to each agent's own shell from its next start")
     return 0
 
 
 def cmd_blocked(a) -> int:
+    if os.environ.get("LANE_SRT_INSIDE"):  # r1 m5: the log and the policy are not readable in a sandbox
+        print("sandbox: inside the sandbox the log of what srt refused is not readable: name the item on your report's "
+              "`blocked:` line; the owner runs `lane-control sandbox blocked` outside", file=sys.stderr)
+        return 2
     pol = P.load()
     vs = P.read_violations(a.project)
     lines = P.blocked_lines(vs, pol)
@@ -126,6 +132,7 @@ def cmd_show(a) -> int:
 
 
 def main(argv=None) -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # r1 n2: `sandbox show | head` ends quietly
     ap = argparse.ArgumentParser(prog="lane-control sandbox", description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     sub = ap.add_subparsers(dest="verb", required=True)

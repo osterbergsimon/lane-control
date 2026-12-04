@@ -11,6 +11,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import tempfile
 from pathlib import Path
 
@@ -22,14 +23,16 @@ KINDS = ("domains", "ips", "read", "write")
 PRIVATE = "private"  # in deny.ips: srt's deniedResolvedAddresses gets the private ranges (core/srt.py RFC1918)
 
 # Never readable, whatever a layer says (owner 2026-12-03: no browser profiles, cookies, saved logins or keyrings; no
-# keys; ~/.config/gh holds the owner's full token; Orca's runtime file holds the token that starts unsandboxed agents).
+# keys; ~/.config/gh holds the owner's full token; Orca's runtime file holds the token that starts unsandboxed agents;
+# git's credential store keeps tokens in ~/.config/git/credentials).
 ALWAYS_DENIED = (*S.DENIED_DIRS, *S.DENIED_FILES, "~/.config/orca/orca-runtime.json", "~/.password-store", "~/.netrc",
-                 "~/.aws", "~/.kube", "~/.docker/config.json", "~/.local/share/kwalletd")
+                 "~/.aws", "~/.kube", "~/.docker/config.json", "~/.local/share/kwalletd", "~/.config/git/credentials",
+                 "~/.git-credentials", "~/.claude/.device-keys.json", "~/.local/share/opencode/auth.json")
 # Readable by every agent (read only): lane-control's tree and its ~/.agents/bin links, ~/.local/bin (bd and the
 # agents' own links), git's own config, Orca's hook scripts.
 COMMON_READ = ("~/.agents/bin", "~/.local/bin", "~/.local/share/lane-control", "~/.gitconfig", "~/.config/git",
                "~/.orca/agent-hooks")
-CACHE_ROOT = "~/.cache/lane-agents"  # the agents' cache root (D7): never the real ~/.cache
+CACHE_ROOT = "~/.cache/lane-agents"  # the agents' cache root (D7): never the real ~/.cache; a folder per project
 CACHE_ENV = {"XDG_CACHE_HOME": "", "npm_config_cache": "npm", "UV_CACHE_DIR": "uv", "CARGO_HOME": "cargo",
              "UV_TOOL_DIR": "uv-tools", "UV_PYTHON_INSTALL_DIR": "uv-python"}  # uvx MCP servers (probed: OpenCode)
 
@@ -47,34 +50,158 @@ MASKS = {
 }
 MASKS["opencode2"] = MASKS["opencode"]
 
+# ---- what an agent can write (SRT-3 r1: an allowlist) ----
+# Everything an unsandboxed process later runs or obeys must be read-only inside, and a list of known bad dirs keeps
+# missing some (r1 B1-M2), so an agent writes only the paths below; everything else it can read is read-only.
+# docs/sandbox.md 'What an agent can write' lists the same table. Placeholders: {wt} the worktree, {cache} this
+# project's cache root, {tmp} this launch's TMPDIR, {gitdir} this worktree's own git dir, {common} the git common dir,
+# {beads} the project's beads repo, {outbox} this terminal's outbox, {claude_project} Claude's folder for this worktree
+# under ~/.claude/projects.
+WRITES = (
+    # (path, for which agents (None: every agent), why)
+    ("{wt}", None, "the work itself"),
+    ("{cache}", None, "package and tool caches (XDG_CACHE_HOME, npm, uv, cargo): this project's agents only"),
+    ("{tmp}", None, "TMPDIR, this launch's alone"),
+    ("{outbox}", None, "this terminal's outbox: its `orca orchestration send` (the relay sends it)"),
+    ("{common}/objects", None, "git: objects a commit or fetch adds (a linked worktree)"),
+    ("{common}/refs", None, "git: branch and remote refs (a linked worktree)"),
+    ("{common}/logs", None, "git: reflogs (a linked worktree)"),
+    ("{gitdir}", None, "git: this worktree's own index, HEAD, FETCH_HEAD, ORIG_HEAD and reflog (its commondir, "
+                       "gitdir and config.worktree stay read-only)"),
+    ("{common}", None, "git, in the main checkout only (its git dir is the common dir): its config, hooks, info, "
+                       "modules and worktrees stay read-only"),
+    ("{beads}/.beads/embeddeddolt", None, "bd: the issue database"),
+    ("{beads}/.beads/backup", None, "bd: its backups"),
+    ("{beads}/.beads/interactions.jsonl", None, "bd: its interaction log"),
+    ("{beads}/.beads/last-touched", None, "bd: its last-touched marker"),
+    ("{beads}/.beads/.local_version", None, "bd: the version that last wrote the database (after an upgrade)"),
+    ("~/.claude/.credentials.json", ("claude",), "Claude rewrites its login here when the token refreshes (in "
+                                                 "place): a refresh retires the old token, so a refresh it could not "
+                                                 "save would log the owner out"),
+    ("{claude_project}", ("claude",), "Claude's transcripts for this worktree (Orca's transcript view and --resume "
+                                      "read them); its memory/ stays read-only"),
+    ("~/.local/share/opencode", ("opencode", "opencode2"), "OpenCode's database and auth.json (an OAuth refresh): "
+                                                           "SQLite makes its journal files next to the database, "
+                                                           "so the folder; every other entry in it is read-only"),
+    ("~/.local/state/opencode", ("opencode", "opencode2"), "OpenCode's UI state, model choice and prompt history; "
+                                                           "plugin-meta.json and service.json stay read-only"),
+)
+# In OpenCode's data and state folders, only these names are written (the folder itself is, for SQLite's journals);
+# every other entry there is denied as it is found at launch, and these always: tools it runs (bin), plugins, its
+# snapshot git repos (it runs git there: snapshots are off inside, OPENCODE_INLINE) and repos (r1 M2). shell/ holds
+# the output of each command it ran (sh_*.out, probed: it does not start without it), never run.
+OPENCODE_DATA_KEEP = ("auth.json", "opencode.db", "opencode-stable.db", "log", "storage", "tool-output", "shell")
+OPENCODE_DATA_DENY = ("bin", "plugin", "plugins", "snapshot", "repos")
+# OpenCode's inline config inside: no snapshots (they are git repos in its data dir that an OpenCode outside runs
+# git in later; probed: it works without them, losing only its own undo of a session's edits).
+OPENCODE_INLINE = {"snapshot": False}
+OPENCODE_STATE_KEEP = ("kv.json", "model.json", "prompt-history.jsonl", "locks", "latest")
+OPENCODE_STATE_DENY = ("plugin-meta.json", "service.json")
+
 # Config in a worktree that an agent started there obeys, never committed in the projects here and so never reviewed:
 # Claude's local settings (their hooks run), OpenCode's project config and plugins (SRT-2 r2 M2). A project's tracked
 # .claude/settings.json and skills stay writable: they reach the owner through a reviewed PR.
 WORKTREE_CONFIG = (".claude/settings.local.json", "opencode.json", "opencode.jsonc", ".opencode")
+# An in-repo beads workspace's hooks and config (bd runs .beads/hooks, r1 B3): denied when the worktree has its own
+# .beads folder at the launch. Not otherwise: srt would put its placeholder at .beads, where a lane's bd would find it
+# before the main checkout's link.
+BEADS_CONFIG = (".beads/hooks", ".beads/config.yaml", ".beads/metadata.json")
+# What git obeys or runs in a git dir an agent may write: denied as literal entries (r1 B2).
+GITDIR_DENY = ("commondir", "gitdir", "config.worktree")
+MAIN_GITDIR_DENY = ("config", "config.worktree", "hooks", "info", "modules", "worktrees", "commondir")
 
-# Each agent's own config and data: readable always; writable for that agent only, minus what its next unsandboxed
-# start would run or obey (settings, hooks, commands, agents, skills, plugins, instructions).
+# Each agent reads its own config and data only (r1 M4: never another agent's logins).
 AGENTS = {
-    # Claude cannot log in without its credentials file, and rewrites it when the token refreshes (probed: denied, it
-    # says "Not logged in"): readable to Claude's process and so to its Bash; its Read and Edit tools are denied it.
-    "claude": {"needs": ("~/.claude/.credentials.json",),
+    # Claude cannot log in without its credentials file (probed: denied, it says "Not logged in"): readable to
+    # Claude's process and so to its Bash; its Read and Edit tools are denied it.
+    "claude": {"needs": ("~/.claude/.credentials.json", "~/.claude/.device-keys.json"),
                "read": ("~/.claude", "~/.claude.json"),
-               # ~/.claude.json holds the user's MCP servers and settings an unsandboxed session would obey: read only
-               # (SRT-2 r2 M2; probed: Claude works without writing it, a planted server never reaches it)
-               "write": ("~/.claude",),
-               "deny_write": ("~/.claude.json", *(f"~/.claude/{n}" for n in (
-                   "settings.json", "settings.local.json", "CLAUDE.md", "hooks", "commands", "agents", "skills",
-                   "plugins", "output-styles", "keybindings.json")))},
-    # OpenCode keeps every provider's key or login in auth.json (`opencode auth list`) and refreshes an OAuth login
-    # there: readable and writable to its process, its read and edit tools denied it (OPENCODE_CONFIG_CONTENT, probed).
-    "opencode": {"read": ("~/.config/opencode", "~/.local/share/opencode", "~/.local/state/opencode"),
-                 "write": ("~/.local/share/opencode", "~/.local/state/opencode"),
-                 "deny_write": ()},
+               # other projects' transcripts: never read (its own project folder is in WRITES)
+               "read_skip": ("~/.claude/projects",)},
+    # OpenCode keeps every provider's key or login in auth.json and refreshes an OAuth login there: readable to its
+    # process and bash, its read and edit tools denied it (OPENCODE_CONFIG_CONTENT, probed). It reads Claude's skills
+    # and instructions too (unless OPENCODE_DISABLE_CLAUDE_CODE*), never Claude's logins.
+    "opencode": {"needs": ("~/.local/share/opencode/auth.json",),
+                 "read": ("~/.config/opencode", "~/.local/share/opencode", "~/.local/state/opencode",
+                          "~/.claude/skills", "~/.claude/CLAUDE.md")},
 }
 AGENTS["opencode2"] = AGENTS["opencode"]
-ALL_AGENT_READ = tuple(dict.fromkeys(p for a in AGENTS.values() for p in a["read"]))
-# Orca's probes and help: run plainly, never sandboxed (they start nothing).
-PASS_THROUGH = (["--version"], ["-v"], ["--help"], ["-h"], ["models"])
+# Orca's probes and help, per agent: run plainly, never sandboxed (they start nothing). `models` is OpenCode's alone
+# (r1 m1: for Claude it is a prompt).
+PASS_THROUGH = {"claude": (["--version"], ["-v"], ["--help"], ["-h"]),
+                "opencode": (["--version"], ["-v"], ["--help"], ["-h"], ["models"])}
+PASS_THROUGH["opencode2"] = PASS_THROUGH["opencode"]
+
+
+def split_reads(reads: list, writes: list, skip=()) -> list:
+    """The read carve-outs, with each folder in the home that holds a writable path read through its entries instead
+    (minus the writable ones, and minus skip). srt 0.0.83 binds the denied home's read carve-outs back after its
+    writable ones, read only, so a folder above a writable path would cover it (probed: ~/.claude over Claude's
+    project folder and its credentials file). An entry made after the launch is not readable inside."""
+    home = expand("~").rstrip("/")
+    ws = [expand(w).rstrip("/") for w in writes]
+    sk = {expand(s).rstrip("/") for s in skip}
+    out = []
+
+    def walk(r: str) -> None:
+        if r in sk:
+            return
+        if not any(w.startswith(r + "/") for w in ws):
+            out.append(r)
+            return
+        try:
+            names = sorted(os.listdir(r))
+        except OSError:
+            return
+        for n in names:
+            c = f"{r}/{n}"
+            if c not in ws:
+                walk(c)
+
+    kept = []
+    for r in reads:
+        e = expand(r).rstrip("/")
+        if e.startswith(home + "/") and any(w.startswith(e + "/") for w in ws):
+            out.clear()
+            walk(e)
+            kept += [("~" + x[len(home):]) if r.startswith("~") else x for x in out]  # spelled as the entry was
+        else:
+            kept.append(r)
+    return list(dict.fromkeys(kept))
+
+
+def claude_project_dir(wt: str) -> str:
+    """Claude's folder for a worktree under ~/.claude/projects: the path with each character other than a letter or a
+    digit made '-'."""
+    return "~/.claude/projects/" + re.sub(r"[^A-Za-z0-9]", "-", str(wt))
+
+
+def writable(agent: str, ctx: dict) -> list:
+    """[(path, why)]: what this agent may write in this launch (WRITES, filled in; a row whose placeholder is unset is
+    left out). A linked worktree gets git's objects, refs, logs and its own git dir; the main checkout its common dir."""
+    wt, common, gitdir = ctx["worktree"], ctx.get("common"), ctx.get("gitdir")
+    linked = bool(common and gitdir and str(gitdir) != str(common))
+    vals = {"wt": wt, "cache": ctx.get("cache") or cache_root(ctx.get("project")), "tmp": ctx.get("tmpdir"),
+            "outbox": ctx.get("outbox"), "beads": ctx.get("beads"), "claude_project": claude_project_dir(wt),
+            "gitdir": gitdir if linked else None, "common": common}
+    out = []
+    for path, agents, why in WRITES:
+        if agents and agent not in agents:
+            continue
+        if path == "{common}" and linked:
+            continue
+        if path.startswith("{common}/") and not linked:
+            continue
+        names = re.findall(r"\{(\w+)\}", path)
+        if any(not vals.get(n) for n in names):
+            continue
+        out.append((path.format(**{n: vals[n] for n in names}), why))
+    return out
+
+
+def cache_root(project: "str | None") -> str:
+    return f"{CACHE_ROOT}/{safe(project) if project else 'none'}"
+
 
 DOMAIN_RE = re.compile(r"^(\*\.)?([a-z0-9-]+\.)*[a-z0-9-]+(:\d{1,5})?$")
 
@@ -128,6 +255,75 @@ def tilde(p: str) -> str:
     h = str(home())
     p = os.path.abspath(os.path.expanduser(p))
     return "~" + p[len(h):] if p == h or p.startswith(h + "/") else p
+
+
+# What holds the sandbox's own files or what an unsandboxed process runs or obeys: no `sandbox allow` names one of
+# these, something inside one or a folder above one, and no agent starts there (r1 M3, m2). The deny floor
+# (ALWAYS_DENIED) and, for allow, every folder on PATH come on top.
+PROTECTED = ("~/.config/lane-control", "~/.local/state/lane-control", "~/.local/share/lane-control", "~/.config/orca",
+             "~/.orca", "~/.agents", "~/.local/bin", "~/.claude", "~/.claude.json", "~/.config/opencode",
+             "~/.local/share/opencode", "~/.local/state/opencode", "~/.config/systemd", "~/.config/autostart",
+             "~/.config/environment.d", "~/.config/fish", "~/.config/nix", "~/.config/home-manager", "~/.bashrc",
+             "~/.bash_profile", "~/.profile", "~/.zshrc", "~/.zprofile", "~/.zshenv", "~/.xprofile",
+             "~/.pam_environment", "~/.gitconfig", "~/.config/git")
+
+
+def protected(with_path: bool = True) -> list:
+    """The protected paths as real absolute paths: PROTECTED, the deny floor, lane-control's actual config and state
+    folders, and with_path every folder on PATH."""
+    items = [*PROTECTED, *ALWAYS_DENIED, str(config_dir()), str(state_dir().parent)]
+    if with_path:
+        items += [d for d in os.environ.get("PATH", "").split(":") if d.startswith("/")]
+    out = []
+    for i in items:
+        e = expand(i).rstrip("/") or "/"
+        out += [e, os.path.realpath(e)]
+    return list(dict.fromkeys(out))
+
+
+def hits_protected(path: str, with_path: bool = True) -> "str | None":
+    """The protected path that path is, lies inside, or lies above (as real paths); None when it touches none."""
+    e = expand(path).rstrip("/") or "/"
+    for cand in dict.fromkeys([e, os.path.realpath(e)]):
+        for p in protected(with_path):
+            if cand == p or cand.startswith(p + "/") or p.startswith(cand.rstrip("/") + "/"):
+                return p
+    return None
+
+
+# The environment an agent gets (r1 m4): these names and prefixes, minus anything named like a secret, plus the
+# agent's own login variables and Orca's hook variables (the hook script needs them, the launch and hook tokens too).
+ENV_KEEP = {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM",
+            "LANG", "LANGUAGE", "TZ", "TZDIR", "EDITOR", "VISUAL", "PAGER", "LESS", "NO_COLOR", "FORCE_COLOR",
+            "CLICOLOR", "COLUMNS", "LINES", "LOCALE_ARCHIVE", "LOCALE_ARCHIVE_2_27", "SSL_CERT_FILE", "SSL_CERT_DIR",
+            "NIX_SSL_CERT_FILE", "NIX_PATH", "NIX_PROFILES", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS", "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME", "XDG_STATE_HOME", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL"}
+ENV_PREFIXES = ("LC_", "LANE_", "CLAUDE_", "ANTHROPIC_", "OPENCODE_")
+ORCA_ENV = {"ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_AGENT_PANE", "ORCA_TAB_ID", "ORCA_WORKTREE_ID",
+            "ORCA_AGENT_LAUNCH", "ORCA_AGENT_LAUNCH_TOKEN", "ORCA_STATUS_AGENT", "ORCA_HOOK_AGENT_PID",
+            "ORCA_HOOK_ASYNC", "ORCA_INHERITED_TMUX", "ORCA_TUI_PLUGIN_ENTRY", "ORCA_OPENCODE_AGENT",
+            "ORCA_OPENCODE_PLUGIN_API", "ORCA_OPENCODE_CONFIG_DIR", "ORCA_OPENCODE_SOURCE_CONFIG_DIR",
+            "ORCA_CLAUDE_AGENT_VIEW_PLUGIN_DIR", "ORCA_CLAUDE_HOOK_PLUGIN_DIR", "ORCA_AGENT_HOOK_PORT",
+            "ORCA_AGENT_HOOK_TOKEN", "ORCA_AGENT_HOOK_ENDPOINT", "ORCA_AGENT_HOOK_ENV", "ORCA_AGENT_HOOK_VERSION",
+            "ORCA_AGENT_HOOK_TRANSPORT", "ORCA_AGENT_HOOK_OPENCODE_TUI"}
+OWN_ENV = {"claude": {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"},
+           "opencode": {"OPENCODE_API_KEY"}}
+OWN_ENV["opencode2"] = OWN_ENV["opencode"]
+SECRETISH = re.compile(r"TOKEN|SECRET|PASSW|CREDENTIAL|COOKIE|_KEY($|_)|^KEY|AUTH")
+
+
+def agent_env(environ, agent: str) -> dict:
+    """The environment passed into the sandbox: only names an agent needs (ENV_KEEP and the rest above)."""
+    out = {}
+    for k, v in environ.items():
+        if k in OWN_ENV.get(agent, ()) or k in ORCA_ENV:
+            out[k] = v
+        elif agent != "claude" and re.fullmatch(r"[A-Z0-9_]+_API_KEY", k):
+            out[k] = v  # OpenCode takes a provider's key from its variable
+        elif (k in ENV_KEEP or k.startswith(ENV_PREFIXES)) and not SECRETISH.search(k):
+            out[k] = v
+    return out
 
 
 def under(p: str, roots) -> bool:
@@ -248,6 +444,10 @@ def change(policy: dict, verb: str, item: str, project: "str | None" = None, wri
     if kind == "dir":
         if verb == "allow" and (under(value, ALWAYS_DENIED) or value in ("~", "/")):
             raise PolicyError(f"{value} is never allowed (browser profiles, keyrings, keys, tokens, your whole home)")
+        hit = hits_protected(value) if verb == "allow" else None
+        if hit:  # r1 M3: allowed, the sandbox could rewrite its own policy, a tool on PATH or an agent's config
+            raise PolicyError(f"{value} is never allowed: it is, holds or lies inside {tilde(hit)}, which the sandbox "
+                              "protects (its own files, the agents' config, folders on PATH)")
         if verb == "allow":
             kinds = ["read", "write"] if write else ["read"]
         else:  # deny: neither; deny --write: read only
@@ -270,6 +470,8 @@ def change(policy: dict, verb: str, item: str, project: "str | None" = None, wri
     how = "" if kind != "dir" else (" (read and write)" if kinds == ["read", "write"] else
                                     " (write)" if kinds == ["write"] else " (read)")
     line = f"sandbox: {verb} {what} {value}{how} for {where}"
+    if verb == "deny" and kind == "domains" and not value.startswith("*."):
+        line += f" (with its subdomains, *.{value})"
     if removed:
         line += f" (taken off its {other} list)"
     return line
@@ -307,35 +509,50 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
     a = AGENTS[agent]
     always = [d for d in ALWAYS_DENIED if d not in a.get("needs", ())]
     deny_read = list(dict.fromkeys(["~", *always, *deny["read"]]))
-    deny_write = list(dict.fromkeys([*a["deny_write"], *deny["write"], *deny["read"]]))
-    wt, common, beads = ctx["worktree"], ctx.get("common"), ctx.get("beads")
-    cache = CACHE_ROOT
-    writes = [wt, cache, ctx["tmpdir"], *a["write"], *allow["write"]]
-    if common:
-        writes.append(common)
-        deny_write += [f"{common}/hooks", f"{common}/config"]
-    if beads:
-        writes.append(beads)
-        deny_write += [f"{beads}/.git/hooks", f"{beads}/.git/config"]  # srt's own .git denies cover the cwd only
-    if ctx.get("outbox"):
-        writes.append(ctx["outbox"])
+    wt, common, gitdir, beads = ctx["worktree"], ctx.get("common"), ctx.get("gitdir"), ctx.get("beads")
+    cache = ctx.get("cache") or cache_root(ctx.get("project"))
+    writes = [w for w, _ in writable(agent, {**ctx, "cache": cache})] + list(allow["write"])
+    lit = []  # literal denies: a path that is not there yet is denied too
+    lit += [f"{wt}/{n}" for n in WORKTREE_CONFIG]
+    own = os.path.join(expand(wt), ".beads")
+    if os.path.isdir(own) and not os.path.islink(own):
+        lit += [f"{wt}/{n}" for n in BEADS_CONFIG]
+    if common and gitdir and str(gitdir) != str(common):
+        lit += [f"{gitdir}/{n}" for n in GITDIR_DENY]
+    elif common:
+        lit += [f"{common}/{n}" for n in MAIN_GITDIR_DENY]
+    if agent == "claude":
+        lit.append(f"{claude_project_dir(wt)}/memory")
+    else:
+        for root, keep, deny_names in (("~/.local/share/opencode", OPENCODE_DATA_KEEP, OPENCODE_DATA_DENY),
+                                       ("~/.local/state/opencode", OPENCODE_STATE_KEEP, OPENCODE_STATE_DENY)):
+            try:
+                found = sorted(os.listdir(expand(root)))
+            except OSError:
+                found = []
+            kept = lambda n: any(n == k or n.startswith(k + "-") for k in keep)  # noqa: E731 (opencode.db-wal)
+            lit += [f"{root}/{n}" for n in dict.fromkeys([*deny_names, *(n for n in found if not kept(n))])]
+    deny_write = list(dict.fromkeys([*deny["write"], *deny["read"]]))
+    deny_write += [{"path": expand(x), "literal": True} for x in dict.fromkeys(lit)]
     gh = policy.get("gh_dir") if isinstance(policy.get("gh_dir"), str) else None
     gh_ok = bool(gh) and os.path.isdir(expand(gh))
-    reads = [*writes, *COMMON_READ, *ALL_AGENT_READ, *allow["read"], *ctx.get("read_extra", [])]
+    reads = [*writes, *COMMON_READ, *a["read"], *allow["read"], *ctx.get("read_extra", [])]
+    reads += [x for x in (common, beads) if x]  # git and bd read all of them; they write only the rows above
     if gh_ok:
         reads.append(gh)
     # deny beats allow: nothing the owner or the defaults denied comes back through a carve-out
     reads = [r for r in dict.fromkeys(reads) if not under(r, [*always, *deny["read"]])]
+    reads = split_reads(reads, writes, a.get("read_skip", ()))
     writes = [w for w in dict.fromkeys(writes) if not under(w, [*always, *deny["read"], *deny["write"]])]
     lits, ranges = ip_entries(deny["ips"])
     allowed = [*allow["domains"], *[i for i in allow["ips"]]]
     if ctx.get("hook_port"):
         allowed.append(f"127.0.0.1:{ctx['hook_port']}")
-    denied = list(dict.fromkeys([*deny["domains"], *lits]))
+    # a denied domain takes its subdomains with it, or a wildcard allow would let them through (r1 m6)
+    denied = list(dict.fromkeys([*(x for d in deny["domains"] for x in (d, *(() if d.startswith("*.") or
+                                                                              d[:1].isdigit() else (f"*.{d}",)))),
+                                 *lits]))
     allowed = [d for d in dict.fromkeys(allowed) if d not in denied]
-    # config in the worktree that no review sees (srt itself denies .mcp.json and .claude/commands|agents): literal
-    # entries, so what is not there yet is denied too
-    deny_write = [*dict.fromkeys(deny_write), *({"path": f"{wt}/{n}", "literal": True} for n in WORKTREE_CONFIG)]
     srt = S.settings(allow_write=writes, deny_write=deny_write, deny_read=deny_read,
                      allow_read=reads, allowed=allowed, denied=denied, deniedResolvedAddresses=ranges)
     mask_note = ""
@@ -357,6 +574,8 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
         srt["bwrapPath"] = ctx["bwrap"]
     env = {k: expand(cache) + (f"/{v}" if v else "") for k, v in CACHE_ENV.items()}
     env["TMPDIR"] = expand(ctx["tmpdir"])
+    if beads:  # bd's own discovery reads the main checkout's .beads link, which is in the denied home: name it
+        env["BEADS_DIR"] = expand(beads) + "/.beads"
     if gh_ok:
         env["GH_CONFIG_DIR"] = expand(gh)
     notes = [mask_note] if mask_note else []
@@ -382,7 +601,7 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
                                 **{f"*://*.{h.lstrip('*.')}*": "deny" for h in hosts}}
             perm["websearch"] = "deny"  # it runs on a search service's side: no sandbox filters what it fetches
             notes.append("OpenCode's websearch is off: you deny domains")
-        oc = {"permission": perm}
+        oc = {"permission": perm, **OPENCODE_INLINE}
     if not gh_ok:
         notes.append(f"no dedicated gh dir at {gh}: gh and git push inside are not logged in "
                      "(docs/sandbox.md, 'The gh token')")
@@ -392,7 +611,7 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
 # ---- what srt refused: lane-control sandbox blocked ----
 
 NET_RE = re.compile(r"deny network-outbound (\S+):(\d+) \((.*)\)")
-FS_RE = re.compile(r"deny (\S+) (/\S*)")
+FS_RE = re.compile(r"deny (\S+) (/.*)$")  # the path runs to the end of the line: it may hold spaces (r1 M3)
 
 
 def read_violations(project: "str | None" = None) -> list:
@@ -423,7 +642,7 @@ def blocked_lines(violations: list, policy: dict) -> list:
     seen, out = set(), []
     for v in violations:
         proj = v.get("project")
-        flag = f" --project {proj}" if proj and proj != "none" else ""
+        flag = f" --project {shlex.quote(proj)}" if proj and proj != "none" else ""
         m = NET_RE.search(v["line"])
         if m:
             host, port, reason = m.group(1).strip("[]").lower(), m.group(2), m.group(3)
@@ -444,17 +663,23 @@ def blocked_lines(violations: list, policy: dict) -> list:
             continue
         m = FS_RE.search(v["line"])
         if m:
-            path = m.group(2)
-            d = path if os.path.isdir(path) else os.path.dirname(path)
-            item = tilde(d)
+            # r1 M3: the exact item the agent touched, never a folder above it, shell-quoted (an agent picks the name)
+            path = os.path.normpath(m.group(2))
+            item = tilde(path)
             key = ("fs", item, proj)
             if key in seen:
                 continue
             seen.add(key)
-            if under(item, ALWAYS_DENIED) or item in ("~", "/"):
-                out.append(f"# {tilde(path)}: never allowed")
+            shown = shlex.quote(item)
+            if any(c in item for c in "\n\r\0") or "\x1b" in item:
+                out.append(f"# a path with control characters: never printed (in {tilde(os.path.dirname(path))})")
+            elif under(item, ALWAYS_DENIED) or item in ("~", "/"):
+                out.append(f"# {shown}: never allowed")
+            elif hits_protected(item):
+                out.append(f"# {shown}: never allowed (the sandbox's own files, an agent's config or a folder on "
+                           "PATH)")
             else:
-                out.append(f"lane-control sandbox allow {item} --write{flag}")
+                out.append(f"lane-control sandbox allow {shown} --write{flag}")
     return out
 
 

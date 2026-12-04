@@ -156,6 +156,30 @@ Exit 0 when something changed, 1 when nothing did.
 }
 
 
+# The top help screen stays one screen (62 lines): these verbs share a line there; `lane-control <group> --help`
+# lists each one (SRT-3 r1 n1).
+SCREEN = {"sandbox": ((("selftest", "inspect", "close"), "[<lane>]", "the bwrap lanes: suite, clone, end"),
+                      (("allow", "deny"), "<item> [--write] [--project p]", "srt: deny wins"),
+                      (("blocked", "show", "off", "on", "mask", "relay"), "...",
+                       "srt: refused, policy, opt-out"))}
+
+
+def screen_rows(group: str) -> list:
+    """(usage, line) for the top help screen: a route alone, or verbs that share a line (SCREEN)."""
+    rows, done = [], set()
+    merged = {v: m for m in SCREEN.get(group, ()) for v in m[0]}
+    for (g, v), (_, _, _, line) in ROUTES.items():
+        if g != group or v in done:
+            continue
+        if v in merged:
+            verbs, args, what = merged[v]
+            done.update(verbs)
+            rows.append((f"lane-control {g} {'|'.join(verbs)} {args}".rstrip(), what))
+        else:
+            rows.append((usage(g, v), line))
+    return rows
+
+
 def canonical(group: str) -> str:
     return ALIASES.get(group, group)
 

@@ -29,25 +29,18 @@ what srt holds (the probes and results below); SRT-3 runs the agents under it (`
 sandbox can write (`~/.local/state/lane-control/srt/run/`), and execs the agent under the pinned srt through
 core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one line saying so.
 
-- **Reads**: the home folder is denied, with carve-outs: each agent's own config and data (`~/.claude`,
-  `~/.claude.json`; `~/.config/opencode`, `~/.local/share/opencode`, `~/.local/state/opencode`), `~/.agents/bin`,
-  `~/.local/bin`, lane-control's tree, `~/.gitconfig`, `~/.config/git`, Orca's hook scripts and the plugin dirs Orca
-  names, the worktree, the project's beads repo and the dedicated gh dir. Always denied, whatever a layer says: browser
-  profiles (`~/.mozilla`, Chromium, Chrome, Brave, flatpak and snap apps), keyrings, `~/.ssh`, `~/.gnupg`,
-  `~/.config/gh` (your full token), Orca's runtime file (its token starts unsandboxed agents), `~/.aws`, `~/.kube`,
-  `~/.netrc`, `~/.password-store`, `~/.docker/config.json`.
-- **Writes**: the worktree, the shared `.git` (its `hooks` and `config` denied), the beads repo (its `.git/hooks`
-  and `.git/config` denied), the agent cache root
-  `~/.cache/lane-agents` (`XDG_CACHE_HOME`, `npm_config_cache`, `UV_CACHE_DIR`, `UV_TOOL_DIR`,
-  `UV_PYTHON_INSTALL_DIR`, `CARGO_HOME`, and `TMPDIR` under it), the agent's own data (OpenCode: its data and state
-  dirs; `~/.config/opencode` stays read-only, as Claude's settings do), and nothing on your PATH. `~/.claude` is
-  writable for Claude, but its `settings*.json`, `CLAUDE.md`, `hooks`, `commands`, `agents`, `skills`, `plugins`,
-  `output-styles` and `keybindings.json` are not, and `~/.claude.json` (your MCP servers and settings) is read-only:
-  probed, Claude works without writing it, and `claude mcp add --scope user` or a direct edit inside never reaches
-  your file (SRT-2 r2 M2). In the worktree, config no review sees is write-denied for every agent:
-  `.claude/settings.local.json`, `opencode.json`, `opencode.jsonc` and `.opencode/` (srt itself denies `.mcp.json`
-  and `.claude/commands` and `agents`); a project's tracked `.claude/settings.json` and skills stay writable, since
-  they reach you through a reviewed PR.
+- **Reads**: the home folder is denied, with carve-outs: the agent's own config and data only (Claude: `~/.claude`
+  but other projects' transcripts, `~/.claude.json`; OpenCode: `~/.config/opencode`, `~/.local/share/opencode`,
+  `~/.local/state/opencode`, and Claude's `skills` and `CLAUDE.md`, which it reads too; r1 M4: neither reads the other's
+  logins), `~/.agents/bin`, `~/.local/bin`, lane-control's tree, `~/.gitconfig`, `~/.config/git`, Orca's hook scripts
+  and the plugin dirs Orca names, the worktree, the git common dir, the project's beads repo and the dedicated gh dir.
+  Always denied, whatever a layer says: browser profiles (`~/.mozilla`, Chromium, Chrome, Brave, flatpak and snap
+  apps), keyrings, `~/.ssh`, `~/.gnupg`, `~/.config/gh` (your full token), Orca's runtime file (its token starts
+  unsandboxed agents), `~/.aws`, `~/.kube`, `~/.netrc`, `~/.password-store`, `~/.docker/config.json`, git's credential
+  stores (`~/.config/git/credentials`, `~/.git-credentials`), Claude's `.device-keys.json` (to OpenCode) and
+  OpenCode's `auth.json` (to Claude). Outside the home folder everything stays readable: `/tmp` (other sessions'
+  scratch files), `/run/user/<uid>` and the rest ("What it does not cover yet").
+- **Writes**: a short allowlist, below ("What an agent can write"); everything else it can read is read-only.
 - **Network**: the allowed domains only (the engine APIs, GitHub, the package registries); denied domains and IPs beat
   them; private ranges are denied by resolved address. Whole-process srt also holds WebFetch and MCP servers (e3a,
   e3b). **WebSearch** runs on Anthropic's side, where no sandbox reaches: when the policy denies any domain, lane-srt
@@ -79,9 +72,89 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
   exactly `127.0.0.1:<hook port>` and
   core/srt-inside/start listens on that port inside and carries each connection through srt's proxy. srt starts the
   agent in a new session, so the same helper passes pane resizes on (SIGWINCH).
-- **Fails closed**: no bwrap, socat, rg, node or pinned srt, a policy file that does not parse, or a start from the
-  home folder: one `lane-srt: refused:` line with the step, and the agent does not start.
-- `--version`, `-v`, `--help`, `-h` and `models` alone (Orca's probes) run plainly.
+- **Environment** (r1 m4): only the names an agent needs go in: the basics (`PATH`, `HOME`, the locale, the
+  terminal, `XDG_*`), `LANE_*`, Orca's hook and pane variables, `CLAUDE_*`, `ANTHROPIC_*`, `OPENCODE_*` and git's
+  author names, minus anything named like a token, key, secret or password; then the agent's own login variables
+  (Claude: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`; OpenCode: every `*_API_KEY`, its
+  providers' keys). `GH_TOKEN` and the like stay outside.
+- **Fails closed**: no bwrap, socat, rg, node or pinned srt, a policy file that does not parse, a start from the home
+  folder or from a folder that holds or lies inside what the sandbox protects (r1 m2: the policy, lane-control's state
+  and data, Orca's, an agent's config, `~/.local/bin`, `~/.agents`), or a worktree whose git records disagree (r1 B2,
+  below): one `lane-srt: refused:` line with the step, and the agent does not start.
+- A run that is killed leaves srt's empty placeholders in the worktree (`.bashrc`, `.gitconfig`, `.mcp.json`,
+  `.vscode`, `opencode.json`, ...): the next start in that worktree removes the empty, untracked ones (r1 m8), unless
+  another agent is running there.
+- Orca's probes run plainly: `--version`, `-v`, `--help` and `-h` alone, and for OpenCode `models` (for Claude it is
+  a prompt, r1 m1).
+
+## What an agent can write (SRT-3 r1)
+
+Everything an unsandboxed process later runs or obeys must be read-only inside: Claude's shell snapshots, which every
+other Claude session sources (r1 B1), a worktree's `commondir`, which the owner's next `git status` follows (B2), the
+beads repo's `.beads/hooks`, which bd runs (B3), instructions and scripts in `~/.claude` (M1), the tools in OpenCode's
+`bin/` (M2). A list of known bad places kept missing some, so lane-srt writes from an allowlist
+(core/srtpolicy.py `WRITES`); every path an agent can write, and why:
+
+| Path | Agent | Why |
+|---|---|---|
+| `{wt}` | every | the work itself |
+| `{cache}` | every | package and tool caches (XDG_CACHE_HOME, npm, uv, cargo): this project's agents only |
+| `{tmp}` | every | TMPDIR, this launch's alone |
+| `{outbox}` | every | this terminal's outbox: its `orca orchestration send` (the relay sends it) |
+| `{common}/objects` | every | git: objects a commit or fetch adds (a linked worktree) |
+| `{common}/refs` | every | git: branch and remote refs (a linked worktree) |
+| `{common}/logs` | every | git: reflogs (a linked worktree) |
+| `{gitdir}` | every | git: this worktree's own index, HEAD, FETCH_HEAD, ORIG_HEAD and reflog (its commondir, gitdir and config.worktree stay read-only) |
+| `{common}` | every | git, in the main checkout only (its git dir is the common dir): its config, hooks, info, modules and worktrees stay read-only |
+| `{beads}/.beads/embeddeddolt` | every | bd: the issue database |
+| `{beads}/.beads/backup` | every | bd: its backups |
+| `{beads}/.beads/interactions.jsonl` | every | bd: its interaction log |
+| `{beads}/.beads/last-touched` | every | bd: its last-touched marker |
+| `{beads}/.beads/.local_version` | every | bd: the version that last wrote the database (after an upgrade) |
+| `~/.claude/.credentials.json` | claude | Claude rewrites its login here when the token refreshes (in place): a refresh retires the old token, so a refresh it could not save would log the owner out |
+| `{claude_project}` | claude | Claude's transcripts for this worktree (Orca's transcript view and --resume read them); its memory/ stays read-only |
+| `~/.local/share/opencode` | opencode | OpenCode's database and auth.json (an OAuth refresh): SQLite makes its journal files next to the database, so the folder; every other entry in it is read-only |
+| `~/.local/state/opencode` | opencode | OpenCode's UI state, model choice and prompt history; plugin-meta.json and service.json stay read-only |
+| a dir the owner allowed (`sandbox allow <dir> --write`) | every | the owner's own choice; never the sandbox's files, an agent's config or a folder on PATH (r1 M3) |
+
+`{wt}` is the worktree, `{cache}` `~/.cache/lane-agents/<project>` (one per project, r1 m9: `XDG_CACHE_HOME`,
+`npm_config_cache`, `UV_CACHE_DIR`, `UV_TOOL_DIR`, `UV_PYTHON_INSTALL_DIR`, `CARGO_HOME`), `{tmp}` the launch's
+`TMPDIR` under it, `{outbox}` `~/.local/state/lane-control/srt/outbox/<terminal>`, `{common}` the git common dir,
+`{gitdir}` this worktree's entry in it (`<common>/worktrees/<lane>`), `{beads}` the project's beads repo, and
+`{claude_project}` `~/.claude/projects/<the worktree's path, each other character a dash>`.
+
+Read-only although they lie under a row above (srt's literal entries, so a name that is not there yet is covered too):
+the worktree's unreviewed config (`.claude/settings.local.json`, `opencode.json`, `opencode.jsonc`, `.opencode/`, and
+when the worktree has its own `.beads` folder, its `hooks`, `config.yaml` and `metadata.json`; srt itself denies `.mcp.json`,
+`.claude/commands` and `agents`, `.vscode`, `.idea`, shell rc files and the worktree's own `.git` hooks and config),
+`{gitdir}`'s `commondir`, `gitdir` and `config.worktree`, the main checkout's `config`, `config.worktree`, `hooks`,
+`info`, `modules`, `worktrees` and `commondir`, Claude's `memory/` for this worktree (loaded into every session there),
+and in OpenCode's folders `bin`, `plugin`, `plugins`, `snapshot`, `repos`, `plugin-meta.json`, `service.json` and any
+name lane-srt does not know at the launch. OpenCode's snapshots are off inside (`"snapshot": false` in its inline
+config): they are git repos in its data dir that an OpenCode outside runs git in later; it loses only its own undo of
+a session's edits. srt adds its own: `/tmp/claude`, and `~/.claude/debug` and `~/.npm/_logs` when they exist (logs).
+A write anywhere else in the home folder lands in srt's private tmpfs over it and is gone when the agent ends.
+
+How lane-srt holds the rest:
+- **Which project it is** comes from git's records, checked against each other (r1 B2): the worktree's git dir must be
+  the common dir's entry for it and that entry's `gitdir` must point back, the common dir must be a checkout's `.git`
+  and not inside the worktree. A lane that rewrote its `commondir` (to point at a copy with `core.fsmonitor`, or at
+  another project's opted-out repo) is refused, never started under that project's layer or opt-out.
+- **The beads repo** comes from the main checkout's `.beads` link (a lane cannot write the main checkout), never a
+  lane's own, and must be a git repo outside the protected paths.
+- **srt 0.0.83 binds the denied home's read carve-outs back after its writable ones**, read only: a readable folder
+  above a writable path would cover it (probed: `~/.claude` over Claude's project folder and credentials file, the
+  common dir over objects and refs). Such a folder is read through its entries instead (`split_reads`); an entry made
+  after the launch is not readable inside.
+
+What it costs, probed (Claude haiku and OpenCode 2 under lane-srt, a scratch linked worktree and beads repo):
+- Claude logs in, works and saves its transcript; it saves no shell snapshots, todos, history or statsig (refused,
+  and it does not mind). `git commit`, `fetch` and `push` work; `git push -u` pushes and exits 0 but cannot record
+  the upstream (`<common>/config` is read-only: git prints a hint), `git remote add` and `git config` are refused, and
+  git's automatic `pack-refs` prints `Unable to create .../packed-refs.lock` and goes on.
+- OpenCode does not start without `shell/<project>` (its commands' output, `sh_*.out`), so `shell/` is writable.
+
+
 
 ## Masked logins
 
@@ -93,7 +166,9 @@ keys and passwords Claude keeps there too, so an MCP server that needs one of th
 terminates TLS for the API hosts alone
 (`api.anthropic.com`; `opencode.ai`, `*.opencode.ai`, `api.openai.com`, `chatgpt.com`) and puts the real token back
 there, over a verified connection to the real host. Every other allowed host stays a plain tunnel. A host you deny
-drops out. Probed: Claude and OpenCode 2 sign in and work, and their own shells see sentinels only.
+drops out. Probed: Claude and OpenCode 2 sign in and work, and their own shells see sentinels only. The other agent's
+login file is not readable inside at all, masked or not (r1 M4: Claude's sandbox read OpenCode's `auth.json` in the
+clear before).
 
 The hosts where a token is refreshed (`platform.claude.com`, `auth.openai.com`) never get the real one: a refresh
 from inside carries a sentinel and is refused, so your own login is never rotated away under the sandbox's copy.
@@ -110,16 +185,22 @@ read and write dirs, and a `projects` map with the same lists per project. In on
 machine and project layers, against lane-srt's carve-outs and in srt itself, deny beats allow.
 
 - `lane-control sandbox allow <domain|ip|dir> [--write] [--project p]`: a dir is readable, with `--write` writable.
-- `lane-control sandbox deny <domain|ip|dir> [--write] [--project p]`: a dir with `--write` stays readable.
+- `lane-control sandbox deny <domain|ip|dir> [--write] [--project p]`: a dir with `--write` stays readable; a domain
+  takes its subdomains with it (`*.<domain>`), so a wildcard allow cannot let them through (r1 m6).
 - `lane-control sandbox blocked [--project p]`: what srt refused (its proxy's network denies and its write denies,
-  logged per launch in `~/.local/state/lane-control/srt/violations/<project>/`), one ready allow line per item. A
-  refused read is not logged by srt on Linux (the path is just not there): the lane names it in its report.
+  logged per launch in `~/.local/state/lane-control/srt/violations/<project>/`), one ready allow line per item: the
+  exact item, shell-quoted (an agent picks the name), never a folder above it (r1 M3). An item that is or holds the
+  sandbox's own files, an agent's config or a folder on PATH gets a `# ...: never allowed` line instead, and
+  `sandbox allow` refuses those, and every folder above one, too. A refused read is not logged by srt on Linux (the
+  path is just not there): the lane names it in its report. Inside a sandbox the log is not readable: `sandbox
+  blocked` there says so (r1 m5); it is the owner's command.
 - `lane-control sandbox off [--project p]` (the owner, typed in a terminal) and `on`: the opt-out, recorded in the
   policy file and shown by `sandbox show`; lane-srt then runs the agent plainly and says so on one line.
 - `lane-control sandbox show [--project p] [--json]`.
 
 A change applies at an agent's next start (an OpenCode one too: restart it). A lane names what it needed and was
-refused on its report's deviations line (`blocked: <item>`); the coordinator asks the owner one allow line.
+refused on its report's deviations line (`blocked: <item>`); the coordinator passes it on, quoted, as one allow line
+for the owner.
 
 ## Reporting from inside: the relay
 
@@ -130,7 +211,10 @@ the sandbox can write) and waits for the answer. The relay (core/scripts/lane-re
 lane-srt starts it when it is not running, `lane-control sandbox relay` runs it in a terminal) sends it with
 `orca orchestration send --from <that handle>` and the send flags as text: a body file is read inside, so nothing the
 sandbox cannot read goes out. `--to`, `--file`, `--payload` and the remote flags are refused. Every other verb
-(`check`, `ask`, `reply`) does not work inside: a coordinator's verbs are SRT-6.
+(`check`, `ask`, `reply`) does not work inside: a coordinator's verbs are SRT-6. The relay takes one message from each
+outbox in turn (a lane with many never holds up another's `worker_done`), at most 20 an outbox a minute (the rest wait
+in the outbox), and refuses a field over 120 KiB with its own reason: the Orca CLI takes at most 128 KiB in one
+argument (r1 m3).
 
 ## What it does not cover yet
 
@@ -144,6 +228,21 @@ sandbox cannot read goes out. `--to`, `--file`, `--payload` and the remote flags
   agent reads its defaults there.
 - OpenCode's `auth.json` and Claude's credentials file are readable to the agent's own shell unless the owner masks
   logins, and masked OAuth logins are not refreshed inside ("Masked logins"); macOS is untested.
+- **Git run outside in a worktree an agent wrote runs the agent's code** (r1 B2, third route, probed by the review):
+  inside, `git init nested`, `core.fsmonitor` set in its config, one commit and `git add nested` (a gitlink); outside,
+  `git status` in the worktree recursed into it and ran the script. srt's nested `.git/config` deny covers only repos
+  there at the launch. No deny in the common dir closes it. It is the owner's decision; one way: Orca's and
+  lane-control's own git calls in worktrees run with `core.fsmonitor` off and no submodule recursion
+  (`git -c core.fsmonitor=false -c status.submoduleSummary=false status --ignore-submodules=all`), and a person's own
+  git in a lane's worktree counts as running the lane's code. Until the owner decides, it stays open.
+- The same holds for bd: a lane worktree has no `.beads` of its own (bd finds the main checkout's link), so one an
+  agent makes there (`bd init`, a `.beads/hooks/on_create`) is what a bd run outside in that worktree would use, and
+  its hook would run. Denying the name is no fix: srt's placeholder at `.beads` would hide the link from the lane's
+  own bd.
+- Claude's process can write its own login file (a refresh needs it): an agent could put another account's login
+  there, which your next plain `claude` would use. The token route (lc-a0jb.16) closes it.
+- Everything outside the home folder is readable, `/tmp` included (every other session's scratch files and reports)
+  and `/run/user/<uid>` (r1 m9). Each project has its own cache root now; `/tmp/claude` (srt's) is shared.
 - OpenCode's `acp` server (Agent Client Protocol) takes no `--standalone`; Orca's terminals do not start it, and
   where it runs (if Orca's chat view uses it) is not probed.
 - The owner's local MCP servers start inside with the agent: one that writes outside the allowed dirs fails there

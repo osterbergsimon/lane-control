@@ -34,6 +34,12 @@ FLAGS = {"type": "--type", "subject": "--subject", "body": "--body", "task_id": 
 TYPES = ("status", "dispatch", "worker_done", "merge_ready", "escalation", "handoff", "decision_gate", "question")
 HANDLE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 MAX = 256 * 1024
+# One argument to the Orca CLI holds at most 128 KiB (Linux's MAX_ARG_STRLEN): a longer field is refused with its own
+# reason, never sent half (r1 m3).
+FIELD_MAX = 120 * 1024
+# At most RATE messages an outbox a minute; the rest wait in the outbox for a later sweep (r1 m3).
+RATE = int(os.environ.get("LANE_RELAY_RATE", "20"))
+SENT: dict = {}  # outbox name -> monotonic times of its sends in the last minute
 POLL = float(os.environ.get("LANE_RELAY_POLL", "1"))
 
 
@@ -95,6 +101,9 @@ def argv_for(handle: str, send: dict) -> list:
             v = send[k]
             if not isinstance(v, str) or "\0" in v:
                 raise ValueError(f"{k}: text only")
+            if len(v.encode()) > FIELD_MAX:
+                raise ValueError(f"{k} is {len(v.encode()) // 1024} KiB: the Orca CLI takes at most "
+                                 f"{FIELD_MAX // 1024} KiB in one field; shorten it")
             argv.append(f"{flag}={v}")
     return argv
 
@@ -139,20 +148,33 @@ def handle_one(box: Path, path: Path, run=subprocess.run) -> dict:
     return res
 
 
-def sweep(run=subprocess.run) -> int:
-    n = 0
+def sweep(run=subprocess.run, now=time.monotonic) -> int:
+    """Send what the outboxes hold, one message an outbox in turn (a lane with many messages never holds up another's
+    worker_done), at most RATE an outbox a minute. Returns how many were handled."""
     root = P.outbox_root()
     if not root.is_dir():
         return 0
-    for box in sorted(root.iterdir()):
-        if not HANDLE.match(box.name) or box.is_symlink() or not box.is_dir():
-            continue
-        for path in sorted(box.glob("*.msg.json")):
+    boxes = [b for b in sorted(root.iterdir()) if HANDLE.match(b.name) and not b.is_symlink() and b.is_dir()]
+    queues = {b: sorted(b.glob("*.msg.json")) for b in boxes}
+    n = 0
+    while any(queues.values()):
+        for box in boxes:
+            q = queues[box]
+            if not q:
+                continue
+            path = q.pop(0)
             if not path.is_file() or path.is_symlink():  # a dir or a link: refused once, then left alone
                 if not (box / f"{path.name[:-len('.msg.json')]}.result.json").exists():
                     write_result(box, path.name[:-len(".msg.json")],
                                  {"rc": 2, "stdout": "", "stderr": "the relay refused it: not a plain file\n"})
                 continue
+            t = now()
+            recent = [x for x in SENT.get(box.name, []) if t - x < 60]
+            if len(recent) >= RATE:
+                SENT[box.name] = recent
+                queues[box] = []  # this outbox waits for a later sweep
+                continue
+            SENT[box.name] = [*recent, t]
             handle_one(box, path, run)
             n += 1
     return n

@@ -1663,10 +1663,13 @@ class SrtBlockedTests(unittest.TestCase):
 
     def test_the_coordinator_asks_the_owner_one_allow_line(self):
         t = flat(NATIVE / "coordinator.md")
-        for needle in ("lane-control sandbox blocked --project {{PROJECT}}",
-                       "`Allow <item> for {{PROJECT}}? lane-control sandbox allow <item> --project {{PROJECT}}`",
+        for needle in ("pass the lane's item on, quoted",
+                       "`Allow <item> for {{PROJECT}}? lane-control sandbox allow '<item>' --project {{PROJECT}}`",
+                       "which is the owner's: inside a sandbox its log is not readable",
                        "Never run allow, deny or off yourself"):
             self.assertIn(needle, t)
+        # r1 m5: the coordinator runs inside a sandbox too, where `sandbox blocked` finds nothing
+        self.assertNotIn("run `lane-control sandbox blocked", t)
 
 
 class OrcaCanaryTests(unittest.TestCase):

@@ -24,6 +24,8 @@ what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come aft
   home folder refuses with the exact step, and the agent does not start. The owner's opt-out
   (`lane-control sandbox off [--project p]`) runs the agent plainly, said on one line.
 - `--version`, `-v`, `--help`, `-h` and `models` alone (Orca's probes) run plainly."""
+import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -114,23 +116,55 @@ def git(*args, cwd: Path) -> "str | None":
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def gitpath(c: str, cwd: Path) -> "Path | None":
+    return ((cwd / c) if c and not os.path.isabs(c) else Path(c)).resolve() if c else None
+
+
 def where(cwd: Path) -> dict:
-    """The worktree, the git common dir, the project's name and its beads repo."""
+    """The worktree, its git dir, the git common dir, the project's name and its beads repo, or 'untrusted': why git's
+    records disagree. commondir and a worktree's gitdir are files an agent could rewrite (r1 B2), so each is checked
+    against the other side: the common dir is not inside the worktree, the worktree's git dir is the common dir's
+    entry for it and that entry points back here, and the main checkout's .git is the common dir. The beads repo is
+    taken from the main checkout's .beads link, never a lane's (a lane cannot write the main checkout)."""
+    out = {"worktree": cwd, "gitdir": None, "common": None, "project": None, "beads": None, "untrusted": ""}
     top = git("rev-parse", "--show-toplevel", cwd=cwd)
-    wt = Path(top) if top else cwd
-    common = None
-    c = git("rev-parse", "--git-common-dir", cwd=cwd)
-    if c:
-        common = (cwd / c).resolve() if not os.path.isabs(c) else Path(c).resolve()
-    main = common.parent if common and common.name == ".git" else (common or wt)
-    beads = None
-    link = wt / ".beads"
-    if link.is_symlink() or link.is_dir():
+    if not top:
+        return out
+    wt = Path(top).resolve()
+    gd = gitpath(git("rev-parse", "--absolute-git-dir", cwd=cwd), cwd)
+    common = gitpath(git("rev-parse", "--git-common-dir", cwd=cwd), cwd)
+    out.update(worktree=wt, gitdir=gd, common=common)
+    if not gd or not common:
+        out["untrusted"] = "git gives no git dir here"
+        return out
+    if (common == wt or wt in common.parents) and common != (wt / ".git").resolve():
+        out["untrusted"] = f"its git common dir {common} is inside the worktree"
+        return out
+    if gd != common:  # a linked worktree
+        back = gd / "gitdir"
+        try:
+            points = Path(back.read_text().strip()).resolve()
+        except OSError:
+            points = None
+        if gd.parent != common / "worktrees" or points != wt / ".git":
+            out["untrusted"] = f"{gd} is not {common}'s entry for {wt}"
+            return out
+    elif gd != (wt / ".git").resolve():
+        out["untrusted"] = f"{wt}/.git is not its git dir {gd}"
+        return out
+    if common.name != ".git" or (common.parent / ".git").resolve() != common:
+        out["untrusted"] = f"{common} is not a checkout's .git"
+        return out
+    main = common.parent
+    out["project"] = main.name
+    link = main / ".beads"
+    if link.is_symlink():
         target = link.resolve()
-        beads = target.parent if target.name == ".beads" else target
-        if beads == wt or wt in beads.parents:
-            beads = None  # inside the worktree already
-    return {"worktree": wt, "common": common, "project": main.name if top else None, "beads": beads}
+        repo = target.parent if target.name == ".beads" else None
+        if (repo and (repo / ".git").exists() and repo != main and main not in repo.parents
+                and not P.hits_protected(str(repo), with_path=False)):
+            out["beads"] = repo
+    return out
 
 
 def install_root(binary: str) -> list:
@@ -193,6 +227,60 @@ def srt_package() -> "tuple[str | None, str]":
     return str(pkg), ""
 
 
+# What srt leaves in the worktree while it runs (its placeholders for the files it denies there, and lane-srt's own
+# literal denies): a normal end removes them, a killed run does not (r1 m8).
+LEFTOVERS = (".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile", ".ripgreprc", ".gitconfig", ".gitmodules",
+             ".mcp.json", ".vscode", ".idea", ".claude/commands", ".claude/agents", *P.WORKTREE_CONFIG,
+             *P.BEADS_CONFIG)
+
+
+def clear_leftovers(wt: Path) -> list:
+    """Remove empty, untracked placeholders a killed run left in the worktree; returns what was removed."""
+    tracked = set((git("ls-files", "--", *LEFTOVERS, cwd=wt) or "").splitlines())
+    gone = []
+    for n in LEFTOVERS:
+        p = wt / n
+        if n in tracked or p.is_symlink():
+            continue
+        try:
+            if p.is_file() and p.stat().st_size == 0:
+                p.unlink()
+            elif p.is_dir() and not any(p.iterdir()):
+                p.rmdir()
+            else:
+                continue
+        except OSError:
+            continue
+        gone.append(n)
+    for d in (".claude", ".beads"):
+        p = wt / d
+        try:
+            if gone and p.is_dir() and not p.is_symlink() and not any(p.iterdir()) and d not in tracked:
+                p.rmdir()
+        except OSError:
+            pass
+    return gone
+
+
+def hold_worktree(wt: Path) -> None:
+    """A lock per worktree, held by this launch until the agent ends (the fd survives exec): the first launch in a
+    worktree clears what a killed one left; a second one running beside it never removes the first one's
+    placeholders (removing a mountpoint here would unmount it in the other sandbox)."""
+    d = P.state_dir() / "run"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key = hashlib.sha256(str(wt).encode()).hexdigest()[:16]
+    fd = os.open(str(d / f"worktree-{key}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        gone = clear_leftovers(wt)
+        if gone:
+            say(f"removed what a killed run left in the worktree: {', '.join(gone)}")
+    except OSError:
+        pass
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    os.set_inheritable(fd, True)
+
+
 def ensure_relay() -> None:
     cmd = os.environ.get("LANE_SRT_RELAY_CMD")  # tests: a stub in place of `lane-relay ensure`
     try:
@@ -214,7 +302,7 @@ def main(argv: list) -> int:
     real = real_agent(agent)
     if not real:
         return refuse(f"{agent} is not on PATH (or LANE_SRT_REAL_{agent.upper()} is not executable)")
-    if args in P.PASS_THROUGH:
+    if args in P.PASS_THROUGH[agent]:
         return plain(real, args)
     cwd = Path.cwd()
     loc = where(cwd)
@@ -222,6 +310,13 @@ def main(argv: list) -> int:
     home = P.home().resolve()
     if wt.resolve() in (home, Path("/")) or wt.resolve() in home.parents:
         return refuse(f"{wt} is your home or above it: start agents in a project folder")
+    hit = P.hits_protected(str(wt), with_path=False)
+    if hit:  # r1 m2: started there, the sandbox could write the policy, the agents' config or a tool on PATH
+        return refuse(f"{wt} holds or is inside what the sandbox protects ({P.tilde(hit)}): start agents in a project "
+                      "folder")
+    if loc["untrusted"]:  # r1 B2: never take the project (its opt-out, its allows) from a file an agent could write
+        return refuse(f"this worktree's git records disagree ({loc['untrusted']}); the owner checks "
+                      f"`git worktree list` in the main checkout and repairs or removes it")
     try:
         policy = P.load()
     except P.PolicyError as e:
@@ -245,14 +340,19 @@ def main(argv: list) -> int:
         if "--standalone" not in args and has_standalone(real):
             args = ["--standalone", *args]
 
-    env = dict(os.environ)
-    handle = env.get("ORCA_TERMINAL_HANDLE") or ""
+    env = P.agent_env(os.environ, agent)  # r1 m4: only what an agent needs, never the owner's other tokens
+    handle = os.environ.get("ORCA_TERMINAL_HANDLE") or ""
     tag = P.safe(handle) if handle else f"pid{os.getpid()}"
-    tmpdir = f"{P.CACHE_ROOT}/tmp/{tag}"
+    cache = P.cache_root(loc["project"])
+    tmpdir = f"{cache}/tmp/{tag}"
     for k in (*P.CACHE_ENV.values(), f"tmp/{tag}"):
-        Path(P.expand(P.CACHE_ROOT), k).mkdir(parents=True, exist_ok=True, mode=0o700)
-    port = endpoint_port(env)
-    read_extra = [str(INSIDE), *install_root(real), *orca_reads(env, args)]
+        Path(P.expand(cache), k).mkdir(parents=True, exist_ok=True, mode=0o700)
+    if agent == "claude":  # its transcripts for this worktree: the one folder under ~/.claude it writes; its memory/
+        # (read only inside) is made here, since bwrap cannot make a placeholder for it under the read-only ~/.claude
+        Path(P.expand(P.claude_project_dir(str(wt))), "memory").mkdir(parents=True, exist_ok=True, mode=0o700)
+    hold_worktree(wt)
+    port = endpoint_port(dict(os.environ))
+    read_extra = [str(INSIDE), *install_root(real), *orca_reads(dict(os.environ), args)]
     exe = os.path.realpath(sys.executable)
     if (exe + "/").startswith(str(home) + "/"):
         read_extra.append(str(Path(exe).parent.parent))
@@ -261,8 +361,9 @@ def main(argv: list) -> int:
         outbox = P.outbox_root() / P.safe(handle)
         outbox.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(P.outbox_root(), 0o700)
-    ctx = {"project": loc["project"], "worktree": str(wt), "tmpdir": tmpdir, "hook_port": port,
+    ctx = {"project": loc["project"], "worktree": str(wt), "tmpdir": tmpdir, "hook_port": port, "cache": cache,
            "common": str(loc["common"]) if loc["common"] else None,
+           "gitdir": str(loc["gitdir"]) if loc["gitdir"] else None,
            "beads": str(loc["beads"]) if loc["beads"] else None,
            "outbox": str(outbox) if outbox else None, "read_extra": read_extra}
     try:
@@ -280,6 +381,7 @@ def main(argv: list) -> int:
     # srt keeps its bridge sockets in TMPDIR (a long path breaks them) and sets its own inside: the inner start sets
     # the agent's from this one
     env["LANE_SRT_TMPDIR"] = env.pop("TMPDIR")
+    env["LANE_SRT_INSIDE"] = "1"  # lane-control's own commands say what they cannot do in here
     if outbox:
         env["LANE_OUTBOX"] = str(outbox)
         env["ORCA_CLI_COMMAND"] = str(INSIDE / "bin" / "orca")
@@ -301,7 +403,8 @@ def main(argv: list) -> int:
             denies = {pat: act for pat, act in v.items() if pat != "*"}
             # OpenCode obeys the last rule that matches: what was given keeps its order, our denies come last
             perm[k] = {**{pat: act for pat, act in cur.items() if pat not in denies}, **denies}
-        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({**given, "permission": perm}, separators=(",", ":"))
+        extra = {k: v for k, v in r["opencode"].items() if k != "permission"}  # ours win: snapshots stay off
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({**given, **extra, "permission": perm}, separators=(",", ":"))
     agent_args = list(args)
     if r["claude"] is not None:
         agent_args = ["--settings", json.dumps(r["claude"], separators=(",", ":")), *agent_args]
