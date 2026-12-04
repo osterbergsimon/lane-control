@@ -2869,6 +2869,13 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertIn("expected <claude|opencode>/<model>", r.stderr)
         self.assertFalse((d / ".git").exists())
 
+    def test_refresh_name_is_stored(self):
+        self.run_setup("--name", "A")
+        self.assertEqual(self.e.run(str(self.repo), "--refresh", "--name", "B", adapt=True).returncode, 0)
+        self.assertEqual(self.e.settings(self.repo)["name"], "B")
+        self.e.run(str(self.repo), "--refresh", adapt=True)
+        self.assertIn("B coordinator;", (self.repo / ".lane-control" / "coordinator.md").read_text())
+
     def test_refresh_name_on_a_project_never_set_up_stores_nothing(self):
         r = self.e.run(str(self.repo), "--refresh", "--name", "Z", adapt=True)
         self.assertEqual(r.returncode, 1)

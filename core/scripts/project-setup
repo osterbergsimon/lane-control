@@ -3533,13 +3533,19 @@ def forced_start(place: Place, repo: Path, project: str, yes: bool) -> str:
     return "y typed in a terminal"
 
 
-def native_project(repo: Path, name: str = "") -> dict:
-    """A native project's stored choices, for refresh, pause and wake: pins, mode, project name."""
+def native_project(repo: Path, name: str = "", uses_mode: bool = False) -> dict:
+    """A native project's stored choices, for refresh, pause and wake: pins, mode, project name. uses_mode: the caller
+    renders or starts with the mode (--refresh, project-pause start), so a store with no mode beside Orca + Cotal's
+    personas is refused as a plain setup run refuses it (cotal_leftovers), not widened to auto (EASE-3b review M1)."""
     st = settings(repo)
     validate_settings(repo, st)
     if "models" not in st:
         raise Fail(f"{repo} is not set up on native Orca yet (its settings store has no models): run project-setup "
                    "on it first")
+    if uses_mode and not st.get("permission_mode") and (repo / ".cotal" / "agents").exists():
+        raise Fail(f"the settings store has no permission mode (the Orca + Cotal personas in {repo / '.cotal' / 'agents'} "
+                   "had different ones), and the default auto may be wider than one of them: run project-setup "
+                   f"{repo} --permission-mode <mode> first. Nothing was started or rendered")
     pins = {}
     for role in ("coordinator", "reviewer"):
         spec = st["models"].get(role) or DEFAULT_PINS[role]
@@ -3614,12 +3620,9 @@ def native_refresh(repo: Path, a, tiers: Path) -> int:
 
 
 def native_refresh_steps(repo: Path, a, tiers: Path) -> int:
-    """native_refresh without the after-setup hooks."""
-    root = attached_to(repo)
-    if root is not None:
-        raise Fail(f"{repo} is attached to the project at {root}, not a project of its own: run --refresh on {root}")
+    """native_refresh without the after-setup hooks (native_main has refused an attached repo already)."""
+    p = native_project(repo, a.name or "", uses_mode=True)  # its refusals first: a refused refresh writes nothing
     drop_design_lead_settings(repo)
-    p = native_project(repo, a.name or "")
     table = store_table(repo)
     try:
         tier_text = table.read_text() if table.exists() else tiers.read_text()
@@ -3657,7 +3660,7 @@ def resume_standing(repo: Path, force: bool = False, yes: bool = False) -> int:
     global ORCA
     add_orca_cli_to_path()
     ORCA = orca_cli()
-    p = native_project(repo)
+    p = native_project(repo, uses_mode=True)
     if not (repo / ADAPTED / "coordinator.md").is_file():
         raise Fail(f"{repo} has no rendered persona in {ADAPTED}/: run project-setup on it first")
     pins = p["pins"]

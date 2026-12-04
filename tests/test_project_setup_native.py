@@ -1087,6 +1087,20 @@ class RetireDesignLeadTests(Case):
         self.assertIn("app design lead", [x["title"] for x in self.e.stub_state()["terminals"]])
 
 
+def drop_mode_beside_cotal_personas(e, repo):
+    """The mixed-mode Orca + Cotal state: a store with models and no permission_mode (the personas' modes differed),
+    beside .cotal/agents. Returns the store's settings.json."""
+    store = e.store(repo) / "settings.json"
+    st = json.loads(store.read_text())
+    del st["permission_mode"]
+    store.write_text(json.dumps(st))
+    agents = repo / ".cotal" / "agents"
+    agents.mkdir(parents=True)
+    for n, mode in (("coordinator", "default"), ("reviewer", "bypassPermissions")):
+        (agents / f"{n}.md").write_text(f"---\nagent: claude\nmodel: opus\npermission_mode: {mode}\n---\n")
+    return store
+
+
 class RefreshTests(Case):
     def test_refresh_rerenders_with_the_stored_pins_and_hooks(self):
         r = self.e.run(str(self.repo), "--coordinator", "opencode/gw/m1", "--no-start")
@@ -1135,6 +1149,25 @@ class RefreshTests(Case):
         r = self.e.run(str(self.repo), "--refresh", adapt=True)
         self.assertEqual(r.returncode, 1)
         self.assertIn("not set up", r.stderr)
+
+    def test_refresh_of_a_store_without_a_mode_beside_cotal_personas_is_not_widened_to_auto(self):
+        # review round 2, M1: the same guard as a plain run, not a silent `auto` in the persona
+        self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
+        persona = self.repo / ".lane-control" / "coordinator.md"
+        before = persona.read_text()
+        store = drop_mode_beside_cotal_personas(self.e, self.repo)
+        raw = store.read_bytes()
+        r = self.e.run(str(self.repo), "--refresh", adapt=True)
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        lines = [l for l in r.stderr.splitlines() if l and ": note:" not in l]
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertIn(f"run project-setup {self.repo} --permission-mode <mode> first", lines[0])
+        self.assertEqual(persona.read_text(), before)
+        self.assertEqual(store.read_bytes(), raw)  # nothing written
+        self.assertEqual(self.e.run(str(self.repo), "--no-start", "--permission-mode", "default").returncode, 0)
+        r = self.e.run(str(self.repo), "--refresh", adapt=True)  # stored now: refresh keeps it
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("permission mode is `default`", persona.read_text())
 
 
 class PauseTests(Case):
@@ -1239,6 +1272,19 @@ class PauseTests(Case):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         coord = [x for x in self.e.sessions() if x["role"] == "coordinator"][-1]
         self.assertEqual((coord["bin"], opt(coord["argv"], "--session")), ("opencode2", "ses_42"))
+
+    def test_start_of_a_store_without_a_mode_beside_cotal_personas_is_not_widened_to_auto(self):
+        # review round 2, M1: project-pause start refuses as a plain setup run does, and starts nothing
+        self.e.pause("stop", str(self.repo), "--no-handover")
+        drop_mode_beside_cotal_personas(self.e, self.repo)
+        n = len(self.e.sessions())
+        r = self.e.pause("start", str(self.repo))
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        lines = [l for l in r.stderr.splitlines() if l and ": note:" not in l]
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertIn(f"run project-setup {self.repo} --permission-mode <mode> first", lines[0])
+        self.assertEqual(len(self.e.sessions()), n)
+        self.assertNotIn("app coordinator", self.titles())
 
     def test_start_when_running_starts_nothing(self):
         r = self.e.pause("start", str(self.repo))
