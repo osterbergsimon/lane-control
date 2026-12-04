@@ -67,6 +67,9 @@ says whether model-env, which sets the auto-mode classifier model explicitly, st
 7. The ci-presence user timer (every 15 minutes and at boot), if systemd --user works; otherwise a warning and the
    CI limits stay the slice unit's own. An older timer that sets the CI slice (ci-cpu) is reported with the command
    to stop it, and ci-presence is not installed beside it.
+8. The srt readiness check (`lane-control sandbox check`, core/scripts/sandbox-probe; LANE_SANDBOX_PROBE names another
+   command), report only: `sandbox (srt): ready` or `not ready` and one `sandbox (srt): todo` line per thing to do
+   (the NixOS package line, the AppArmor fix, a failing probe). It turns no sandbox on (SRT-3 does).
 --check only reads: whether --folder has the rendered persona and the anchor as setup writes it (exit 1 if not).
 Exit: 0 done (warnings included); 1 a step failed, or --check found something; 2 usage or an unknown harness.
 """
@@ -324,6 +327,29 @@ def bd_version_step():
         return say("bd", "too old", f"(bd {'.'.join(map(str, have))} is older than the {floor} lane-control needs; "
                                     "update it the way you installed it. Nothing was changed)")
     say("bd", "exists", f"({'.'.join(map(str, have))}, floor {floor})")
+
+
+def sandbox_step():
+    """The srt readiness check (SRT-2): its verdict and each thing to do. Report only; never turns a sandbox on."""
+    probe = os.environ.get("LANE_SANDBOX_PROBE") or str(HERE / "sandbox-probe")
+    log = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "lane-control" / "srt-check.log"
+    try:  # one log, rewritten by each check: a not-ready check leaves no temp dir behind
+        r = subprocess.run([*shlex.split(probe), "check", "--json", "--log", str(log)], capture_output=True, text=True,
+                           timeout=900, stdin=subprocess.DEVNULL)
+        res = json.loads(r.stdout)
+        steps = res["steps"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
+        return say("sandbox (srt)", "unknown", f"(the readiness check did not answer: {type(e).__name__}; run "
+                                               "lane-control sandbox check)")
+    bad = [s for s in steps if s.get("state") not in ("ok", "warn")]
+    say("sandbox (srt)", "ready" if res.get("ready") else "not ready",
+        "(nothing is turned on yet)" if res.get("ready") else
+        "(" + "; ".join(f"{s['step']} {s['state']}" for s in bad) + ": lanes are not sandboxed with srt until this "
+        "is ready; nothing was changed)")
+    for fix in dict.fromkeys(s["fix"] for s in steps if s.get("fix") and s.get("state") != "ok"):
+        say("sandbox (srt)", "todo", fix)
+    if res.get("log") and not res.get("ready"):
+        say("sandbox (srt)", "log", res["log"])
 
 
 def cleanup_step():
@@ -833,6 +859,7 @@ def main(argv) -> int:
     try:
         usage_feed()
         bd_version_step()
+        sandbox_step()
         cleanup_step()
         folder_step(folder)
         persona = persona_step(harness, model, folder)

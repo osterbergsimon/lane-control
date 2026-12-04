@@ -1724,18 +1724,31 @@ class MachineCheckTests(BudgetTest):
         self.assertIn(changed.strip(), r.stdout)
 
 
+SANDBOX_READY = {"ready": True, "steps": [{"step": "bwrap", "state": "ok", "detail": "/usr/bin/bwrap", "fix": ""}]}
+
+
 class MachineSetupBase(BudgetTest):
     def setUp(self):
         super().setUp()
         self.orca()
         self.systemctl()
         self.gh({"runners": {}})
+        self.sandbox_probe(SANDBOX_READY)  # SRT-2: the srt readiness check is a stub here, never a real srt or npm
         self.folder = self.home / "machine"
         self.feed = self.home / ".claude" / "usage-history.jsonl"
         self.feed.parent.mkdir(parents=True)
         self.feed.write_text("{}\n")
 
     MODELS = ("--machine-coordinator", "claude/sonnet", "--automation-model", "sonnet")
+
+    def sandbox_probe(self, answer):
+        """LANE_SANDBOX_PROBE: a stub `sandbox-probe` that logs its arguments and prints `answer` (JSON, or text)."""
+        (self.tmp / "sandbox.json").write_text(answer if isinstance(answer, str) else json.dumps(answer))
+        write_exec(self.bin / "sandbox-probe-stub", f"""#!/bin/sh
+            echo "$@" >> "{self.tmp / 'sandbox.log'}"
+            cat "{self.tmp / 'sandbox.json'}"
+            """)
+        self.env["LANE_SANDBOX_PROBE"] = str(self.bin / "sandbox-probe-stub")
 
     def setup_machine(self, *args):
         """machine-setup with both models named (there is no default, E1); a flag in args wins over them."""
@@ -1841,6 +1854,37 @@ class MachineSetupTests(MachineSetupBase):
         self.assertIn("bd: missing", r.stdout)
         self.assertIn("1.0.4", r.stdout)
         self.assertIn("install", r.stdout)
+
+    def test_sandbox_readiness_is_reported_and_changes_nothing(self):
+        # SRT-2: machine setup runs the srt readiness check (read only) and says its verdict
+        r = self.setup_machine("--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("sandbox (srt): ready (nothing is turned on yet)", r.stdout)
+        args = (self.tmp / "sandbox.log").read_text().split()
+        self.assertEqual(args[:3], ["check", "--json", "--log"])
+        self.assertTrue(args[3].endswith("/lane-control/srt-check.log"), args)  # one log, never a temp dir per run
+        self.assertTrue(Path(args[3]).is_relative_to(self.home), args)
+
+    def test_sandbox_not_ready_names_each_thing_to_do_and_setup_still_succeeds(self):
+        fix = ("add to your NixOS configuration: environment.systemPackages = with pkgs; [ bubblewrap ]; then sudo "
+               "nixos-rebuild switch")
+        self.sandbox_probe({"ready": False, "log": "/tmp/lc-srt-check-x/probe.log", "steps": [
+            {"step": "bwrap", "state": "missing", "detail": "not on PATH", "fix": fix},
+            {"step": "socat", "state": "ok", "detail": "/usr/bin/socat", "fix": ""},
+            {"step": "launch", "state": "skipped", "detail": "needs the steps above", "fix": ""}]})
+        r = self.setup_machine("--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("sandbox (srt): not ready (bwrap missing; launch skipped: lanes are not sandboxed with srt until "
+                      "this is ready; nothing was changed)", r.stdout)
+        self.assertIn(f"sandbox (srt): todo {fix}", r.stdout)
+        self.assertIn("sandbox (srt): log /tmp/lc-srt-check-x/probe.log", r.stdout)  # n1: where to look
+
+    def test_sandbox_check_that_does_not_answer_is_unknown_not_a_failure(self):
+        self.sandbox_probe("Traceback: boom")
+        r = self.setup_machine("--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("sandbox (srt): unknown (the readiness check did not answer: JSONDecodeError; run lane-control "
+                      "sandbox check)", r.stdout)
 
     def test_bd_too_old(self):
         self.bd_stub("1.0.3")
