@@ -61,12 +61,13 @@ says whether model-env, which sets the auto-mode classifier model explicitly, st
    only, report only), `machine check` every 30 minutes (machine-check: budget step, memory or runner state
    changed) and `away watchdog` every 15 minutes (away-watchdog: finds a stalled away-improve cycle; its agent
    sends the messages with `away-watchdog --send` from its own terminal, since a precheck has none). The machine check's session passes the change on to the machine coordinator, since an automation
-   cannot wake a session it did not start. An automation of ours whose precheck or prompt points elsewhere (a moved
-   checkout) is repaired in place, and a `machine check` that was disabled, or whose schedule is less often than hourly, is enabled and
+   cannot wake a session it did not start. An automation of this folder is found by its name with case, `-` and `_`
+   ignored, so a hand-made `night-manager` is adopted under its own name and no second one is added; one in another
+   folder is adopted only when its precheck or prompt is lane-control's. Its precheck and prompt are changed only
+   where they are lane-control's own text from another tree or an earlier version; the owner's own text is kept and
+   said. A `machine check` that was disabled, or whose schedule is less often than hourly, is enabled and
    rescheduled: it is the budget step watcher (at least hourly whenever agents run, whatever the owner's presence).
-   An automation is found by its name with case, `-` and `_` ignored, so one an earlier hand-made setup made
-   (`night-manager`, `lane-sweep`) is adopted under its own name and repaired like ours; no second one is added. The
-   folder's other automations (`orca-update`, say) are named and left as they are.
+   The folder's other automations (`orca-update`, say) are named and left as they are.
 6. Workspace cleanup, report only: whether Orca's cleanup rules would remove a merged lane's worktree (`orca-ide
    workspace cleanup preview`, which removes nothing). When no rule is on, or a project has cleanup off, it says in one
    line where in Orca's Settings to turn on "Delete merged workspaces" and the recommended "Delete released
@@ -79,9 +80,10 @@ says whether model-env, which sets the auto-mode classifier model explicitly, st
    command), report only: `sandbox (srt): ready` or `not ready` and one `sandbox (srt): todo` line per thing to do
    (the NixOS package line, the AppArmor fix, a failing probe). It turns no sandbox on (SRT-3 does).
 --check only reads: whether --folder has settings.md and the anchor as setup writes it (exit 1 if not).
---refresh writes the persona files (settings.md, the old render's few lines, the persona hook) and the anchor only:
-no automation, start, Orca folder or timer, and nothing else in the folder; it notes the folder for lane-control update.
-With --dry-run it says what it would change and writes nothing. The model is the one settings.md (or an older render)
+--refresh writes the persona files (settings.md, the old render's few lines, the persona hook) and the anchor, and
+adopts the folder's automations as step 5 says (none made; the owner's own prompts kept); no start, Orca folder or
+timer, and nothing else in the folder; it notes the folder for lane-control update. With --dry-run it says what it
+would change, each automation included (Orca is only read), and writes nothing. The model is the one settings.md (or an older render)
 names, else --machine-coordinator.
 Exit: 0 done (warnings included); 1 a step failed, or --check found something; 2 usage or an unknown harness.
 """
@@ -541,7 +543,10 @@ def refresh(folder: Path, flag: "str | None", dry_run: bool, from_lane: bool = F
         for step, state, detail in persona_plan(harness, model, folder):
             say(step, state if state in ("exists", "as it is") or state.startswith("would") else f"would {state}",
                 detail)
-        say("automations", "would be adopted", "(by name, repaired in place; none made)")
+        try:
+            automations_step(folder, from_lane=from_lane, create=False, dry_run=True)
+        except (Fail, AutomationFail) as e:
+            say("automations", "unknown", f"({e})")
         say("dry-run", "done", "nothing was written")
         return 0
     folder.mkdir(parents=True, exist_ok=True)
@@ -593,11 +598,12 @@ def start_step(harness: str, model: str, mode: str, folder: Path, persona: Path,
     return "created " + str((made.get("terminal") or {}).get("handle") or "")
 
 
-def automation_specs() -> list:
-    s = LC / "core" / "scripts"
+def automation_specs(lc: Path = None) -> list:
+    lc = lc or LC
+    s = lc / "core" / "scripts"
     q = shlex.quote
-    NIGHT_DOC = LC / "orchestrators" / "native-orca" / "night-manager.md"
-    night = (f"You are this machine's night manager. Follow {NIGHT_DOC} exactly; lane-control is {LC}. "
+    NIGHT_DOC = lc / "orchestrators" / "native-orca" / "night-manager.md"
+    night = (f"You are this machine's night manager. Follow {NIGHT_DOC} exactly; lane-control is {lc}. "
              "Be brief: you spend budget nobody is watching.")
     sweep = (f"Run {q(str(s / 'lane-sweep'))} --changes: the lane findings that are new since the last sweep "
              f"(it removes nothing). Send each line to the coordinator its owner= names, the way the Messages "
@@ -620,6 +626,32 @@ def automation_specs() -> list:
 def same_name(name) -> str:
     """An automation's name for matching: case, `-` and `_` ignored ("night-manager" is "night manager")."""
     return " ".join(re.sub(r"[-_\s]+", " ", str(name or "")).lower().split())
+
+
+TREE = "/LANE-CONTROL-TREE"  # where an earlier text named its lane-control tree: any path matches there
+EARLIER_PROMPTS = {  # lane-control's own earlier prompts (beside each spec's current one, from any tree)
+    "away watchdog": (f"Run {TREE}/core/scripts/away-watchdog --last. Its UNADDRESSED lines are away-improve problems "
+                      "that reached nobody who can act (the watchdog sends everything else itself). Add them, dated, "
+                      "to notes.md in this folder and end your answer with them unchanged, so the owner sees them in "
+                      "this run. Send nothing to anyone by a name or a title; merge, start or stop nothing. Then end.",)}
+
+
+def lane_controls(text, templates) -> bool:
+    """True when text is exactly one of the templates with any lane-control tree in place of TREE (quotes aside): a
+    text lane-control wrote, from this tree or an earlier one. The owner's own text is never one."""
+    if not isinstance(text, str):
+        return False
+    for t in templates:
+        pat = re.escape(t.replace("'", "")).replace(re.escape(TREE), r"/[^\n]*?")
+        if re.fullmatch(pat, text.replace("'", "")):
+            return True
+    return False
+
+
+def ours_now(name: str) -> tuple:
+    """(precheck templates, prompt templates) lane-control wrote for the automation `name`, from any tree."""
+    spec = next(x for x in automation_specs(Path(TREE)) if x[0] == name)
+    return (spec[2],), (spec[4], *EARLIER_PROMPTS.get(name, ()))
 OLDER_CI_TIMERS = ("ci-cpu.timer", "ci-cpu-mode.timer")
 
 
@@ -694,44 +726,75 @@ def hourly(rrule) -> bool:
 
 
 def automations_step(folder: Path, from_lane: bool = False, provider: str = "claude",
-                     models: "Models | None" = None, create: bool = True) -> int:
+                     models: "Models | None" = None, create: bool = True, dry_run: bool = False) -> int:
     """How many automations it created. The first create that Orca refuses stops the step before a second one: Orca
     checks the provider id before anything is sent, so a wrong id creates nothing (said as failed, the run goes on).
-    create False (machine refresh): those already there are adopted by name and repaired in place, none is made."""
+    create False (machine refresh): those already there are adopted by name, none is made. An adopted automation's
+    precheck and prompt are changed only where they are lane-control's own (from any tree, this version or an earlier
+    one); the owner's own text is kept and said. Only this folder's automations are adopted (and one elsewhere whose
+    precheck or prompt is lane-control's). dry_run: Orca is only read; each change is said as `would be`."""
     created = 0
     models = models or Models()
+    here = os.path.realpath(str(folder))
     rows = [a for a in orca("automations", "list").get("automations", []) or [] if isinstance(a, dict)]
-    have = {}
-    for a in rows:  # the first of a name wins; an earlier hand-made one (night-manager) is ours under its own name
-        have.setdefault(same_name(a.get("name")), a)
     specs = automation_specs()
-    creating = create and provider == "claude" and any(same_name(name) not in have for name, *_ in specs)
+    mine = {same_name(n) for n, *_ in specs}
+
+    def where(a):
+        w = (a.get("workspace") or {}).get("path") or a.get("workspacePath")
+        return os.path.realpath(str(w)) if w else None
+
+    def lane_control_made(a):
+        pcs, prompts = ours_now(next(n for n, *_ in specs if same_name(n) == same_name(a.get("name"))))
+        return lane_controls((a.get("precheck") or {}).get("command"), pcs) or lane_controls(a.get("prompt"), prompts)
+
+    have, elsewhere = {}, []
+    for a in rows:  # the first of a name wins; an earlier hand-made one (night-manager) is ours under its own name
+        if same_name(a.get("name")) not in mine:
+            continue
+        if where(a) not in (None, here) and not lane_control_made(a):
+            elsewhere.append(f"{a.get('name')} ({where(a)})")
+            continue
+        have.setdefault(same_name(a.get("name")), a)
+    if elsewhere:
+        say("automations", "left as they are", f"(another folder's, not adopted: {', '.join(elsewhere)})")
+    creating = create and not dry_run and provider == "claude" and any(same_name(n) not in have for n, *_ in specs)
     ours = [have[same_name(name)] for name, *_ in specs if same_name(name) in have]
     model, no_model = automation_model(models, creating, ours) if creating or models.replace else ("", None)
-    mine = {same_name(n) for n, *_ in specs}
-    others = [a.get("name") for a in rows if same_name(a.get("name")) not in mine
-              and os.path.realpath(str((a.get("workspace") or {}).get("path") or a.get("workspacePath") or "")) == str(folder)]
+    others = [a.get("name") for a in rows if same_name(a.get("name")) not in mine and where(a) == here]
     if others:
         say("automations", "left as they are", f"(not lane-control's: {', '.join(map(str, others))})")
+    would = "would be " if dry_run else ""
     for name, trigger, precheck, timeout, prompt in specs:
         if same_name(name) in have:
             a = have[same_name(name)]
             if a.get("name") != name:
-                say(name, "adopted", f"(automation {a.get('name')!r}, {a.get('id')}: kept under its own name, no second "
-                                     "one made)")
-            if not no_model:
+                say(name, would + "adopted", f"(automation {a.get('name')!r}, {a.get('id')}: kept under its own name, "
+                                             "no second one made)")
+            if not no_model and not dry_run:
                 model_step(name, a, models, model)
             pc = a.get("precheck") or {}
             back = name == WATCHER and a.get("enabled") is False
             late = name == WATCHER and not hourly(a.get("rrule"))
             if back or late:  # lc-0hb: the budget step watcher runs at least hourly whatever the owner's presence
-                orca("automations", "edit", a["id"], *(["--enabled"] if back else []),
-                     *(["--trigger", trigger] if late else []))
-                say(name, "restored", f"(automation {a['id']}: " + ", ".join(
+                if not dry_run:
+                    orca("automations", "edit", a["id"], *(["--enabled"] if back else []),
+                         *(["--trigger", trigger] if late else []))
+                say(name, would + "restored", f"(automation {a['id']}: " + ", ".join(
                     (["enabled again"] if back else []) + ([f"schedule {a.get('rrule')!r} back to {trigger!r}"] if late else []))
                     + "; the budget step watcher runs at least hourly, whatever the owner's presence)")
-            if pc.get("command") == precheck and pc.get("timeoutSeconds") == timeout and a.get("prompt") == prompt:
-                if not (back or late):
+            pcs, prompts = ours_now(name)
+            pc_ours = pc.get("command") == precheck or lane_controls(pc.get("command"), pcs)
+            fix_pc = pc_ours and (pc.get("command") != precheck or pc.get("timeoutSeconds") != timeout)
+            fix_prompt = a.get("prompt") != prompt and lane_controls(a.get("prompt"), prompts)
+            kept = [w for w, mine_ in (("precheck", pc_ours), ("prompt", a.get("prompt") == prompt
+                                                               or lane_controls(a.get("prompt"), prompts))) if not mine_]
+            if kept:
+                say(name, "left as it is", f"(automation {a['id']}: its {' and '.join(kept)} "
+                    f"{'are' if len(kept) > 1 else 'is'} the owner's own, kept; lane-control changes only its own "
+                    "text there)")
+            if not (fix_pc or fix_prompt):
+                if not (back or late or kept):
                     say(name, "exists", "(automation)")
                 continue
             if from_lane:
@@ -739,13 +802,17 @@ def automations_step(folder: Path, from_lane: bool = False, provider: str = "cla
                                            "this run is from a lane worktree, which would be removed with its lane: "
                                            "run machine-setup from the main checkout to repair it)")
                 continue
-            orca("automations", "edit", a["id"], "--precheck", precheck, "--precheck-timeout", str(timeout),
-                 "--prompt", prompt)
-            say(name, "repaired", f"(automation {a['id']}: precheck and prompt now point at {LC}; was "
-                                  f"{pc.get('command') or 'no precheck'})")
+            parts = (["precheck"] if fix_pc else []) + (["prompt"] if fix_prompt else [])
+            if not dry_run:
+                orca("automations", "edit", a["id"],
+                     *(["--precheck", precheck, "--precheck-timeout", str(timeout)] if fix_pc else []),
+                     *(["--prompt", prompt] if fix_prompt else []))
+            say(name, would + "repaired", f"(automation {a['id']}: {', '.join(parts)} now lane-control's at {LC}; "
+                                          f"was {pc.get('command') or 'no precheck'})")
             continue
-        if not create:
-            say(name, "missing", "(lane-control machine setup makes it; a refresh makes none)")
+        if not create or dry_run:
+            say(name, "missing", "(lane-control machine setup makes it; a refresh makes none)" if not create
+                else "(would be created)")
             continue
         if provider == "claude" and no_model:
             continue  # said once, below; the others are still looked at
@@ -916,7 +983,8 @@ def main(argv) -> int:
     ap.add_argument("--check", action="store_true",
                     help="say whether the machine coordinator's persona and its anchor are in --folder; changes nothing")
     ap.add_argument("--refresh", action="store_true",
-                    help="the persona files and anchor only, in --folder; nothing else (lane-control update runs it)")
+                    help="the persona files and anchor in --folder, and its automations adopted (lane-control's "
+                         "own text repaired, the owner's kept, none made); lane-control update runs it")
     ap.add_argument("--dry-run", action="store_true", help="with --refresh: say what it would change; write nothing")
     ap.add_argument("--sandbox", action="store_true",
                     help="the OpenCode lane sandbox only: set it up, or with --check say what it needs (read only)")
