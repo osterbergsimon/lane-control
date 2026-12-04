@@ -84,7 +84,7 @@ More: [roles](../core/roles.md), [model routing](../core/model-routing.md), [nat
 | This machine's settings and state | `~/.config/lane-control/`: `machine.conf`, `limits.sh` (optional, yours), the away file, away-improve's files, `hosts/<host>.json`, `tunnels/<host>.env` | `lane-control machine setup`, you, `lane-away`, `lane-control ratchet`, `lane-control project setup`, `lane-tunnel` |
 | The model environment (optional, for a gateway) | the one source `~/.config/lane-control/model-env.conf`, and from it `model-env.sh`, `~/.config/fish/conf.d/lane-control-models.fish` and the `env` block of Claude's user settings (what it wrote there is noted in `model-env.written.json`) | `model-env`, only when you run it |
 | Budget config and weekly ceiling | `~/.config/rove/playbook.conf.sh` (an old folder name, still the default) and the ceiling file it names | you ([getting started](getting-started.md), step 2.2) |
-| In a project's repo | `AGENTS.lane-control.md` plus one pointer line in `AGENTS.md`, and the lane files in `.lane-control/`; the rendered personas there are not committed | `lane-control project setup`, committing only on your yes |
+| In a project's repo | `AGENTS.lane-control.md` plus one pointer line in `AGENTS.md`, and the lane files in `.lane-control/`; the generated `settings.md` there is not committed | `lane-control project setup`, committing only on your yes |
 | Beads: issues and memories | a private repo `<project>-beads` in `~/code/`; the project's `.beads` is a git-ignored link to it | you, or `lane-control project setup` on your yes |
 | On a box | the desktop's installed tree at the same sha, in the box's own `~/.local/share/lane-control/<sha>/` and `current` | `lane-control project setup <repo> <host>`, on every run (kept when the box has that sha) |
 
@@ -134,7 +134,7 @@ More: [machine caps](../core/machine.md#machine-caps), [the limits example](../c
   cleanup rules and installs the `ci-presence` timer.
 - **`lane-control project setup <project>`** (once per project): onboards the repo (an adapting agent and a reviewer write the lane
   files; committed only on your yes), installs the main checkout's newer last commit as the machine's tree (as `lane-control
-  install` does; elsewhere it keeps the installed one and runs its setup), links the lane tools, installs the skills, renders the personas, writes the tier table
+  install` does; elsewhere it keeps the installed one and runs its setup), links the lane tools and the skills, writes settings.md (the personas are read in place), writes the tier table
   and starts the coordinator. Today onboarding a new project needs Claude. Onboarding on OpenCode is parked, so do not
   expect it soon: PR #66 was parked after review round 7, with findings still open.
 - **`lane-control project refresh <project>`**: after lane-control changed. Updates the tools, skills and personas,

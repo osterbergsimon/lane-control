@@ -319,6 +319,55 @@ class Restart(Spawn):
             self.assertIn("restart is for a person at a terminal", r.stderr)
         self.assertEqual((self.sent(), len(self.started())), ([], 1))
 
+    def test_an_agent_is_told_in_one_line_the_command_the_owner_runs(self):
+        # lc-85bq: from an agent session it says, in one line, what the owner runs, and that a persona change needs none
+        self.setup_project()
+        r = self.spawn("coordinator", "restart", str(self.repo), env_extra={"CLAUDECODE": "1"})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        lines = [l for l in r.stderr.splitlines() if l.strip()]
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertIn("the owner runs `lane-control coordinator restart app` in an Orca terminal", lines[0])
+        self.assertIn("`lane-control coordinator reread", lines[0])
+        self.assertIn("Nothing was sent or started", lines[0])
+
+    def test_reread_tells_the_running_coordinator_at_its_own_run_and_restarts_nothing(self):
+        self.setup_project()
+        n = len(self.started())
+        r = self.spawn("coordinator", "reread", str(self.repo), env_extra={"CLAUDECODE": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        (m,) = self.sent()
+        rid = self.e.settings(self.repo)["runs"]["coordinator"]
+        self.assertEqual((m["to"], m["subject"]), (f"run:{rid}", "lane-control updated: reread your persona"))
+        self.assertIn(str(self.repo / ".lane-control" / "settings.md"), m["body"])
+        self.assertEqual(len(self.started()), n)
+        self.assertFalse([c for c in self.e.calls() if c.startswith("orca terminal send")])
+
+    def test_reread_from_a_checkout_names_the_installed_persona(self):
+        # review r1 m4: something installed is what every session reads, wherever the command runs from
+        self.setup_project()
+        env = self.env()
+        data = Path(env.get("XDG_DATA_HOME") or Path(env["HOME"]) / ".local" / "share") / "lane-control"
+        if not (data / "current").exists():
+            sha = "a" * 40
+            (data / sha).mkdir(parents=True)
+            (data / sha / ".lane-control-sha").write_text(sha + "\n")
+            (data / "current").symlink_to(sha)
+        r = self.spawn("coordinator", "reread", str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        (m,) = self.sent()
+        self.assertIn(f"`{data / 'current' / 'orchestrators' / 'native-orca' / 'personas' / 'coordinator.md'}`",
+                      m["body"])
+        self.assertNotIn(str(ROOT / "orchestrators"), m["body"])
+
+    def test_reread_outside_an_orca_terminal_sends_nothing_and_says_so(self):
+        # review r1 m1: Orca sends only from its own terminals; update names the coordinator it could not tell
+        self.setup_project()
+        r = self.spawn("coordinator", "reread", str(self.repo), env_extra={"ORCA_TERMINAL_HANDLE": None})
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("Orca terminal", r.stderr)
+        self.assertIn("Nothing was sent", r.stderr)
+        self.assertEqual(self.sent(), [])
+
     def test_the_order_claims_no_owner(self):
         self.setup_project()
         self.e.set_state(replies=self.READY)
@@ -951,8 +1000,8 @@ class Machine(Spawn):
         super().setUp()
         self.folder = self.e.home / "machine-coordinator"
         (self.folder / ".lane-control").mkdir(parents=True)
-        (self.folder / ".lane-control" / "machine-coordinator.md").write_text(
-            "---\nname: machine-coordinator\nagent: claude\nmodel: opus\n---\nYou are the machine coordinator.\n")
+        (self.folder / ".lane-control" / "settings.md").write_text(  # EASE-2: its values; the persona read in place
+            "---\nagent: claude\nmodel: opus\n---\n# Machine coordinator: lane-control settings\n")
         self.e.trust(self.folder)
 
     def machine(self):
@@ -973,6 +1022,37 @@ class Machine(Spawn):
         self.assertEqual(code, 1)
         self.assertIn("never starts a second one", err)
         self.assertEqual(len(self.machine()), 1)
+
+    def test_a_folder_with_only_an_older_render_is_refused_with_the_refresh_that_moves_it(self):
+        own = self.folder / ".lane-control"
+        (own / "settings.md").unlink()
+        (own / "machine-coordinator.md").write_text("---\nname: machine-coordinator\nrole: machine-coordinator\n"
+                                                    "agent: claude\nmodel: opus\n---\nold\n")
+        r = self.spawn("coordinator", "start", "machine")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"run lane-control machine refresh --folder {self.folder} first", r.stderr)
+        self.assertEqual(self.machine(), [])
+
+    def test_reread_tells_the_running_machine_coordinator_by_orca_message(self):
+        self.assertEqual(self.spawn("coordinator", "start", "machine").returncode, 0)
+        r = self.spawn("coordinator", "reread", "machine", env_extra={"CLAUDECODE": "1"})  # an agent may run it
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("reread: sent machine coordinator", r.stdout)
+        (m,) = self.sent()
+        self.assertEqual(m["subject"], "lane-control updated: reread your persona")
+        self.assertIn(str(self.folder / ".lane-control" / "settings.md"), m["body"])
+        self.assertTrue(any("orchestration send" in c and "--type handoff" in c for c in self.e.calls()))
+        self.assertFalse([c for c in self.e.calls() if c.startswith("orca terminal send")])
+
+    def test_a_machine_reread_orca_refuses_is_one_line_and_exit_1(self):
+        # review r1 m1: Orca's refusal there is said like any other, never a traceback
+        self.assertEqual(self.spawn("coordinator", "start", "machine").returncode, 0)
+        st = json.loads(self.e.state.read_text())
+        self.e.state.write_text(json.dumps({**st, "send_fails": True}))
+        r = self.spawn("coordinator", "reread", "machine")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("stub: send failed", r.stderr)
 
     def test_the_permission_mode_is_the_given_one(self):
         r = self.spawn("coordinator", "start", "machine", "--permission-mode", "default")
@@ -1005,7 +1085,7 @@ class Machine(Spawn):
         self.assertTrue(rec["outcome"].startswith("created"), rec)
 
     def test_no_persona_says_to_set_the_machine_up(self):
-        (self.folder / ".lane-control" / "machine-coordinator.md").unlink()
+        (self.folder / ".lane-control" / "settings.md").unlink()
         r = self.spawn("coordinator", "start", "machine")
         self.assertEqual(r.returncode, 1)
         self.assertIn("lane-control machine setup", r.stderr)

@@ -16,8 +16,9 @@
 Native Orca (docs/superpowers/specs/2026-11-19-native-orca-setup-design.md, section 11): the same onboarding (an
 adapting agent and a reviewer, committed only on the owner's yes; the role files go to .lane-control/additions/ and
 AGENTS.lane-control.md gets the lane-control and native-orca sections, AGENTS.md one pointer line to it), then the
-personas of the coordinator, reviewer, design reviewer and debugger rendered into .lane-control/<role>.md with the
-project's additions at the end (kept out of git by .git/info/exclude), the persona hook of the coordinator's harness
+project's settings written to .lane-control/settings.md (its name, paths, models, tier table, mode, budget, hooks and
+extras; kept out of git by .git/info/exclude) beside its own project.md and additions/, while the personas of the
+coordinator, reviewer, design reviewer and debugger are read in place from the installed tree (.../current), the persona hook of the coordinator's harness
 (core/harnesses/), the design kit (the component-gallery skill, the frontend brief, design-shots and the design
 skills from core/design-skills.tsv, for Claude and OpenCode), and the coordinator started in its own Orca terminal
 titled "<project> coordinator", which makes the session's own Orca Run before the agent starts (its id goes in the
@@ -67,9 +68,11 @@ adapted files and generated sections with AGENTS.md's pointer line, orca.yaml, t
 coordinator. --private globs apply to every repo of the project, each relative to its own root. The attached repos are kept in the project's settings store and covered by later runs, --refresh and --show.
 A repo that is its own project, or attached to another, is refused. Lanes branch from each repo's own default branch.
 
---refresh is for a project set up earlier, after lane-control's personas or skill changed: it re-renders the personas
-in .lane-control/ (the stored pins, the current additions), reinstalls the skills and hooks, leaves the project's
-tier table alone and says which running sessions keep the old text until restarted. No adapting or reviewing
+--refresh is for a project set up earlier, after lane-control changed: it writes .lane-control/settings.md again (the
+stored pins), links the skills and installs the hooks again, leaves the project's tier table alone, and replaces a
+persona rendered there by an older version (the coordinator's by a few lines that send a running session to the
+files it now reads). `lane-control update` runs it for every project; --dry-run says what it would change and
+writes nothing. No adapting or reviewing
 agent, no Orca worktree, no commit but a retired design lead's move on the owner's yes.
 
 The tier table is decided once per project: a full --tiers, else the defaults (orchestrators/native-orca/templates/lanes.tsv). A re-run keeps the
@@ -192,7 +195,7 @@ def _hooks():
 
 HOOKS = _hooks()
 HEALTH = _boxhealth()  # a listening port is not proof (BOX-1, lc-l78): --check reads units, sockets, runtimes, SHELL
-LC = HERE  # the path personas and ~/.agents/bin name: .../lane-control/current once use_install() ran
+LC = INSTALL.named(HERE)  # the path personas and ~/.agents/bin name: .../lane-control/current when installed
 TREE = HERE  # the installed tree it points at (what a box is sent)
 LC_SHA = None  # its sha; None for a plain copy that is neither a checkout nor an install
 GENERATED = DOC.GENERATED  # the generated coordination's own file, at the repo root; AGENTS.md only points to it
@@ -229,19 +232,6 @@ def harness_model(spec: str) -> tuple:
 DESIGN_KIT = "docs/superpowers/specs/2026-11-21-design-kit-design.md"  # the design lead's retirement (owner, 2026-11-21)
 RETIRED = ("the design lead is retired (owner, 2026-11-21): frontend work runs as ordinary lanes with the design kit, "
            f"and every frontend lane gets the design reviewer ({DESIGN_KIT})")
-
-
-ATTACHED_RULE = ("- This project also has attached repos, which you open lanes in: {paths}. Each keeps its own beads\n"
-                 "  workspace and default branch; start a lane there with `worker-start --worktree new-top-level --repo\n"
-                 "  path:<attached repo>` (the native-orca-lanes skill, \"A lane in an attached repo\").\n")
-
-
-def render_persona(text: str, harness: str, model: str, mode: str, project: str, tiers: str = "",
-                   reviewer: str = "", attached: tuple = ()) -> str:
-    rule = ATTACHED_RULE.format(paths=", ".join(f"`{a}`" for a in attached)) if attached else ""
-    return (text.replace("{{ATTACHED}}\n", rule).replace("{{HARNESS}}", harness).replace("{{MODEL}}", model)
-            .replace("{{PROJECT}}", project).replace("{{MODE}}", mode).replace("{{TIERS}}", tiers)
-            .replace("{{REVIEWER}}", reviewer).replace("{{LANE_CONTROL}}", str(LC)))
 
 
 def orca_cli() -> str:
@@ -447,7 +437,7 @@ def drift_line(repo: Path) -> "str | None":
     return None
 
 
-def copy_to_host(place: "Place") -> None:
+def copy_to_host(place: "Place", repo: "str | None" = None) -> None:
     """The whole installed tree, at the same sha, to the host's own .../lane-control/<sha> with its `current` switched
     (a tar over ssh's stdin; core/install.py box_script). Sent every run: the host keeps it when it has that sha."""
     if not LC_SHA:
@@ -467,8 +457,17 @@ def copy_to_host(place: "Place") -> None:
         raise Fail(f"copying lane-control to {place.host} failed" + (f": {said[-1].strip()}" if said else ""))
     state = "exists" if copy.stdout.strip().startswith("exists") else "copied"
     say("lane-control", state, f"{LC_SHA} on {place.host} (its .../lane-control/current)")
-    write_atomic(config_home() / "lane-control" / "boxes" / f"{env_name(place.host)}.json",  # for lane-control doctor
-                 json.dumps({"host": place.host, "lane_control": LC_SHA}, indent=2).encode())
+    f = config_home() / "lane-control" / "boxes" / f"{env_name(place.host)}.json"  # for lane-control doctor and update
+    try:
+        was = json.loads(f.read_text())
+        repos = [r for r in was.get("repos") or [] if isinstance(r, str)]
+        at = {k: v for k, v in (was.get("refreshed") or {}).items() if k in repos}
+    except (OSError, ValueError, AttributeError):
+        repos, at = [], {}
+    repos += [repo] if repo and repo not in repos else []
+    at.update({repo: LC_SHA} if repo else {})  # each project's own: the tree moves for all, a refresh for one
+    write_atomic(f, json.dumps({"host": place.host, "lane_control": LC_SHA, "repos": repos, "refreshed": at},
+                               indent=2).encode())
 
 
 LOCAL_ONLY_FLAGS = {"--no-desktop-lanes": False, "--pair-by-hand": False, "--no-machine-setup": False, "--orca-port": True, "--host": True,
@@ -586,7 +585,7 @@ class Place:
             return None, "its processes are on another host"
         want, marker = Path(checkout).resolve(), f"LANE_ROLE={role}".encode()
         here = f"ORCA_TERMINAL_HANDLE={handle}".encode() if handle else None
-        persona = f"your persona, {Path(checkout) / ADAPTED / f'{role}.md'}"  # NATIVE_KICKOFF and NATIVE_RESUME
+        marks = [f"your persona, {Path(checkout) / name}" for name in (SETTINGS_MD, f"{ADAPTED}/{role}.md")]  # kickoffs (older too)
         recorded, doubt = recorded_ids(want, role), ""
         try:
             pids = [d for d in Path(os.environ.get("LANE_PROC_DIR") or "/proc").iterdir() if d.name.isdigit()]
@@ -602,7 +601,7 @@ class Place:
             if not is_agent(argv):
                 continue
             sid = resumed_id(argv)
-            if not in_terminal and (any(persona in a for a in argv) or (sid and sid in recorded)):
+            if not in_terminal and (any(m in a for m in marks for a in argv) or (sid and sid in recorded)):
                 return True, ""
             named = not in_terminal and title is not None and title in flag_values(argv, "--name")
             try:
@@ -990,28 +989,58 @@ def lane_tools(home: Path):
     say("lane-tools", "created" if fresh else ("updated" if changed else "exists"), f"{names} in {bin_dir}")
 
 
+SKILL_DIRS = {"native-orca-lanes": Path("orchestrators/native-orca/skills/native-orca-lanes"),  # with its briefs
+              "component-gallery": Path("core/skills/component-gallery"),  # with DESIGN.md
+              "away-improve": Path("orchestrators/native-orca/skills/away-improve")}  # with its templates
+
+
+def skill_link_state(home: Path, name: str) -> str:
+    """What link_skill would do for ~/.agents/skills/<name>, read only: exists, create or update."""
+    link, target = home / ".agents" / "skills" / name, LC / SKILL_DIRS[name]
+    if link.is_symlink() and os.readlink(link) == str(target):
+        return "exists"
+    return "update" if link.is_symlink() or link.exists() else "create"
+
+
+def link_skill(home: Path, name: str) -> str:
+    """~/.agents/skills/<name> as a link to the skill's folder in the installed tree (.../current/...), read in place,
+    so an update changes it for every project at once; Claude's (~/.claude/skills) and OpenCode's skill folders link
+    to that. Claude has no skill-path setting, and links need no change to OpenCode's own config (which has one), so
+    both get links. A folder an older version copied there is replaced: it held only lane-control's files."""
+    state = skill_link_state(home, name)
+    link, target = home / ".agents" / "skills" / name, LC / SKILL_DIRS[name]
+    if state != "exists":
+        link.parent.mkdir(parents=True, exist_ok=True)
+        tmp, aside = (link.parent / f".{name}.{os.getpid()}.{x}" for x in ("tmp", "old"))
+        if tmp.is_symlink() or tmp.exists():
+            tmp.unlink()
+        tmp.symlink_to(target)  # the link first; the copy goes only once the link is in its place (review r1 n2)
+        copy = link.is_dir() and not link.is_symlink()
+        if copy:
+            os.rename(link, aside)
+        os.replace(tmp, link)
+        if copy:
+            shutil.rmtree(aside)
+    for agent_dir in (home / ".claude" / "skills", Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+                      / "opencode" / "skills"):
+        a = agent_dir / name
+        if not a.is_symlink() and not a.exists():
+            agent_dir.mkdir(parents=True, exist_ok=True)
+            a.symlink_to(link)
+            state = "created" if state == "create" else state
+    return {"create": "created", "update": "updated"}.get(state, state)
+
+
 def native_skills():
-    """The skills lanes use (native-orca-lanes, component-gallery, away-improve and the design skills), with the
-    machine's lane tools. Orca's own orchestration guide stays Orca's (`orca-ide skills get orchestration`)."""
+    """The skills lanes use (native-orca-lanes, component-gallery, away-improve), each a link into the installed tree,
+    the design skills, and the machine's lane tools. Orca's own orchestration guide stays Orca's (`orca-ide skills
+    get orchestration`)."""
     home = Path(os.environ.get("HOME", str(Path.home())))
     lane_tools(home)
     root = home / ".agents" / "skills"
-    fresh = not (root / "native-orca-lanes").exists()
-    changed = install_skill(home, "native-orca-lanes",
-                            {"SKILL.md": (NATIVE / "skills" / "native-orca-lanes" / "SKILL.md").read_text(),
-                             "brief.md": (NATIVE / "templates" / "lane-brief.md").read_text(),
-                             "frontend-brief.md": (HERE / "core" / "templates" / "frontend-brief.md").read_text()})
-    changed |= install_skill(home, "component-gallery",
-                             {"SKILL.md": (HERE / "core" / "skills" / "component-gallery" / "SKILL.md").read_text(),
-                              "DESIGN.md": (HERE / "core" / "templates" / "DESIGN.md").read_text()})
-    changed |= install_skill(home, "away-improve",
-                             {"SKILL.md": (NATIVE / "skills" / "away-improve" / "SKILL.md").read_text(),
-                              "away-innovation.md": (HERE / "core" / "templates" / "away-innovation.md").read_text(),
-                              "away-scout-brief.md": (HERE / "core" / "templates" / "away-scout-brief.md").read_text(),
-                              "away-build-brief.md": (HERE / "core" / "templates" / "away-build-brief.md").read_text(),
-                              "away-entry.md": (HERE / "core" / "templates" / "away-entry.md").read_text()})
-    state = "created" if fresh else ("updated" if changed else "exists")
-    say("skills", state, f"native-orca-lanes, component-gallery, away-improve in {root}")
+    states = [link_skill(home, n) for n in SKILL_DIRS]
+    state = next((s for s in ("created", "updated") if s in states), "exists")
+    say("skills", state, f"{', '.join(SKILL_DIRS)} in {root}: links into {LC}")
     design_skills(home)
     return state
 
@@ -1050,32 +1079,6 @@ def design_skills(home: Path) -> None:
     states = [s.split(" ")[0] for _, s in done]
     overall = next((s for s in ("missing", "created", "updated", "removed") if s in states), "exists")
     say("design-skills", overall, ", ".join(f"{n} {s}" for n, s in done) + f" in {home / '.agents' / 'skills'}")
-
-
-def install_skill(home: Path, name: str, want: dict, also: tuple = ()) -> bool:
-    """~/.agents/skills/<name> holding exactly `want`'s files, linked into Claude's and OpenCode's skill folders (and
-    the skills named in `also`, when they are there). True when anything was written."""
-    root = home / ".agents" / "skills"
-    changed = False
-    for fname, text in want.items():
-        f = root / name / fname
-        if not f.exists() or f.read_text() != text:
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(text)
-            changed = True
-    if (root / name).is_dir() and not (root / name).is_symlink():
-        for old in (root / name).iterdir():  # a file an older version installed (the away log template, say) goes
-            if old.name not in want and old.is_file() and not old.is_symlink():
-                old.unlink()
-                changed = True
-    for agent_dir in (home / ".claude" / "skills", home / ".config" / "opencode" / "skills"):
-        for n in (name, *also):
-            link = agent_dir / n
-            if not link.is_symlink() and not link.exists() and (root / n).exists():
-                agent_dir.mkdir(parents=True, exist_ok=True)
-                link.symlink_to(root / n)
-                changed = True
-    return changed
 
 
 def write_if_changed(path: Path, text: str) -> str:
@@ -2710,29 +2713,33 @@ def show(repo: Path) -> int:
     drift = drift_line(repo)
     if drift:
         print(drift)
-    print(f"rendered personas: {repo / ADAPTED} (<role>.md; additions in {repo / ADDITIONS})")
+    print(f"settings: {repo / SETTINGS_MD}; personas read in place from {LC / PERSONAS_REL} "
+          f"(additions in {repo / ADDITIONS})")
     return 0
 
 
 # --- native Orca (docs/superpowers/specs/2026-11-19-native-orca-setup-design.md, section 11) ------------------------
 
 BINARIES = {"claude": "claude", "opencode": "opencode2"}  # what each harness adapter starts
-NATIVE_ROLES = ("coordinator", "reviewer", "design-reviewer", "debugger")  # rendered into each project's .lane-control/
-ADDITIONS = f"{ADAPTED}/additions"  # the adapted text per role, kept and committed; rendered in on every setup and refresh
+NATIVE_ROLES = ("coordinator", "reviewer", "design-reviewer", "debugger")  # read in place from the installed tree
+ADDITIONS = f"{ADAPTED}/additions"  # the adapted text per role, kept and committed; read after the shared persona
+SETTINGS_MD = f"{ADAPTED}/settings.md"  # the project's own values, generated, never committed (EASE-2)
+PROJECT_MD = f"{ADAPTED}/project.md"  # the project's own notes for its coordinator, committed (adapted)
+PERSONAS_REL = Path("orchestrators") / "native-orca" / "personas"  # in the installed tree: one copy for every project
+MOVED = "<!-- lane-control: moved -->"  # first line of the few lines that replace an older version's rendered persona
 EXCLUDE_BEGIN = "# lane-control: begin (files project-setup writes in this checkout; never committed)"
 EXCLUDE_END = "# lane-control: end"
 LOCAL_FILES = ("/.claude/settings.local.json", "/.opencode/plugins/lane-persona.js",  # the second: LANE_OPENCODE_PLUGIN=project
                "/.opencode/plugins/lane-away-guard.js",  # the same for the away-improve guard
-               *(f"/{ADAPTED}/{r}.md" for r in NATIVE_ROLES),
+               f"/{SETTINGS_MD}", *(f"/{ADAPTED}/{r}.md" for r in NATIVE_ROLES),  # the roles': an older version's
                f"/{ADAPTED}/design-lead.md",  # the retired design lead's rendered persona, removed once it stops
                "/CLAUDE.local.md")  # the coordinator's persona anchor (core/anchor.py)
 NATIVE_REVIEW_NOTE = f"""
-Native Orca: the coordinator and reviewer files are in {ADDITIONS}/ (appended to the rendered personas);
-{ADAPTED}/<role>.md are rendered personas, not adapted files: never ask for them there."""
+Native Orca: the coordinator and reviewer files are in {ADDITIONS}/ (read after the shared personas);
+{SETTINGS_MD} is generated, not an adapted file: never ask for it."""
 NATIVE_PLACEMENT = f"""
-- Native Orca: write the coordinator and reviewer templates to {ADDITIONS}/<its name> (they are appended
-  to the rendered personas there, which are {ADAPTED}/<role>.md and not yours to write); the other templates go to
-  {ADAPTED}/<its name>."""
+- Native Orca: write the coordinator and reviewer templates to {ADDITIONS}/<its name> (each is read after the
+  shared persona of its role); the other templates go to {ADAPTED}/<its name>. {SETTINGS_MD} is not yours to write."""
 
 
 def native_module(name: str):
@@ -2744,8 +2751,63 @@ def native_module(name: str):
     return mod
 
 
+def persona_files(repo: Path, role: str = "coordinator") -> list:
+    """What a session of this role reads as its persona, in order, each in place: the shared persona in the installed
+    tree, the project's settings.md, its project.md (the coordinator's) and its additions for the role. LANE_PERSONA
+    names all of them (core/harnesses/persona-hook.sh and lane-persona.js skip one that is not there)."""
+    own = [repo / SETTINGS_MD] + ([repo / PROJECT_MD] if role == "coordinator" else []) + [repo / ADDITIONS / f"{role}.md"]
+    return [LC / PERSONAS_REL / f"{role}.md", *own]
+
+
+def hooks_line(entries: list) -> str:
+    """The owner's lifecycle hooks by event, names only ('none' without any)."""
+    out = []
+    for ev in EXTRAS.EVENTS:
+        names = [EXTRAS.ident(e) for e in entries if e.get("kind") == "hook" and e.get("event") == ev]
+        if names:
+            out.append(f"{ev}: {', '.join(names)}")
+    return "; ".join(out) or "none"
+
+
+def settings_text(repo: Path, project: str, pins: dict, mode: str, attached: tuple = ()) -> str:
+    """.lane-control/settings.md: the project's own values for its coordinator (and the reviewers it briefs), plain,
+    written by setup, refresh and update. The personas are the installed tree's, read in place."""
+    (ch, cm), (rh, rm) = pins["coordinator"], pins["reviewer"]
+    q, lc, personas = shlex.quote, LC / "scripts" / "lane-control", LC / PERSONAS_REL
+    beads = repo / ".beads"
+    try:
+        beads_at = os.path.realpath(beads) if beads.is_symlink() else str(beads) if beads.exists() else "none"
+    except OSError:
+        beads_at = "unknown"
+    lines = ["---", f"agent: {ch}", f"model: {cm}", "---",
+             f"# {project}: lane-control settings",
+             "<!-- written by lane-control (project setup, refresh, update): never edit it; a setting changes with "
+             "lane-control project setup -->", "",
+             f"Your persona is `{personas / 'coordinator.md'}`, read in place: read it in full first, then this file, "
+             f"then `{PROJECT_MD}` and `{ADDITIONS}/coordinator.md` when they exist. The additions never relax a rule "
+             "of the persona.", "",
+             f"- Project: `{project}`; you are the session `{session_title('coordinator', project)}`, in `{repo}`.",
+             f"- lane-control: `{LC}` (`<lane-control>` in the persona and skills); its command is `{lc}`.",
+             f"- Coordinator: {ch}/{cm}. The project's Claude permission mode is `{mode}`; Orca has no permission-mode "
+             "flag for workers, so tell the owner if a lane needs another mode.",
+             f"- Reviewers: {rh}/{rm} by default (a reviewer, the design reviewer, a debugger lane). Their personas: "
+             f"`{personas}/<role>.md` (reviewer, design-reviewer, debugger), each followed by "
+             f"`{ADDITIONS}/<role>.md` when it exists: put both at the start of the spec.",
+             f"- Tier table: `{store_table(repo)}` (`~/.agents/bin/lane-tier <table> <tier>`).",
+             f"- Beads: `{beads_at}` (`.beads` in this checkout).",
+             f"- Budget: `{lc} budget --project {q(project)}`.",
+             f"- Lifecycle hooks (the owner's): {hooks_line(project_extras(repo))}.",
+             f"- Gate before a merge: `{lc} project gate . <n> --head <full head sha> --lane <KEY> --issue <id>`."]
+    if attached:
+        lines.append("- Attached repos, which you open lanes in: " + ", ".join(f"`{a}`" for a in attached)
+                     + ". Each keeps its own beads workspace and default branch (the native-orca-lanes skill, \"A lane "
+                     "in an attached repo\").")
+    return "\n".join(lines) + "\n" + extras_section(repo)
+
+
 def additions(repo: Path, role: str) -> str:
-    """The project's additions for a role, front matter dropped, as the rendered persona's last part ('' if none)."""
+    """A custom persona's additions (an extra, core/extras.py renders it), front matter dropped ('' if none). The
+    native personas are read in place and their additions beside them: nothing of theirs is copied."""
     f = repo / ADDITIONS / f"{role}.md"
     try:
         text = f.read_text()
@@ -2760,15 +2822,6 @@ def additions(repo: Path, role: str) -> str:
         return ""
     return (f"\n\n# Additions for this project\n<!-- from {ADDITIONS}/{role}.md, rendered in by project-setup: edit "
             f"that file, not this one -->\n\n{body}\n")
-
-
-def native_persona(repo: Path, role: str, harness: str, model: str, mode: str, project: str,
-                   attached: tuple = ()) -> str:
-    """One role's persona for this project: render_persona's values, then the project's additions at the end."""
-    text = render_persona((NATIVE / "personas" / f"{role}.md").read_text(), harness, model, mode, project,
-                          str(store_table(repo)), str(repo / ADAPTED / "reviewer.md"), attached=attached)
-    extras = extras_section(repo) if role == "coordinator" else ""
-    return text.rstrip("\n") + "\n" + extras + additions(repo, role)
 
 
 def project_extras(repo: Path) -> list:
@@ -2866,29 +2919,101 @@ def refuse_tracked(repo: Path, roles) -> None:
                    "commit, and run again. Nothing was rendered")
 
 
+def moved_text(repo: Path, role: str) -> str:
+    """The few lines that replace an older version's rendered persona of a role: a session started with it (its
+    LANE_PERSONA or its spec names that file) is sent to the files it now reads."""
+    files = ", ".join(f"`{f}`" for f in persona_files(repo, role))
+    return (f"{MOVED}\nYour persona is no longer this file. Read these now, in full and in this order, and follow them "
+            f"(each is read in place, so they are always current): {files}.\n")
+
+
+def rendered_by_us(f: Path, role: str) -> bool:
+    """An older version's rendered persona (its front matter names the role), or the lines that replaced one."""
+    try:
+        text = f.read_text()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return text.startswith((f"---\nname: {role}\nrole: {role}\n", MOVED))
+
+
+MOVED_KEPT = 24 * 3600  # a worker's moved lines stay this long: one started before the update may still reread them
+
+
+def old_renders(repo: Path) -> list:
+    """(role, file, what to do) for each rendered persona an older version left in .lane-control/: it becomes the
+    moved lines (a running session may still read it). The coordinator's go at its next start (drop_moved), a
+    worker's at the first refresh a day later (review r1 m5)."""
+    out = []
+    for role in NATIVE_ROLES:
+        f = repo / ADAPTED / f"{role}.md"
+        if f.is_symlink() or not f.is_file() or tracked(repo, f) or not rendered_by_us(f, role):
+            continue
+        if f.read_text() != moved_text(repo, role):
+            out.append((role, f, "moved"))
+        elif role != "coordinator" and time.time() - f.stat().st_mtime > MOVED_KEPT:
+            out.append((role, f, "removed"))
+    return out
+
+
+def persona_plan(repo: Path, project: str, pins: dict, mode: str, attached: tuple = ()) -> list:
+    """(step, state, detail) of what native_personas would write, read only (--refresh --dry-run)."""
+    f = repo / SETTINGS_MD
+    want = settings_text(repo, project, pins, mode, attached)
+    state = "exists" if f.is_file() and f.read_text() == want else "update" if f.exists() else "create"
+    out = [("settings", state, str(f))]
+    out += [(f"persona {role}", "would be " + what, f"{f.relative_to(repo)} (now read in place from "
+             f"{LC / PERSONAS_REL / (role + '.md')})") for role, f, what in old_renders(repo)]
+    for name in (PROJECT_MD, *(f"{ADDITIONS}/{role}.md" for role in NATIVE_ROLES)):
+        if (repo / name).is_file():
+            out.append(("kept", "as it is", name))
+    a = load_anchor()
+    try:
+        anchor_state = a.check(repo / a.FILE, anchor_block(repo, project))
+    except a.AnchorError as e:
+        anchor_state = f"stale ({e})"
+    out.append(("persona anchor", "exists" if anchor_state == "ok" else "create" if not (repo / a.FILE).exists()
+                else "update", str(repo / a.FILE)))
+    return out
+
+
 def native_personas(repo: Path, project: str, pins: dict, mode: str, tier_text: str,
                     attached: tuple = ()) -> list:
-    """The project roles rendered into .lane-control/ (reviewer, design reviewer and debugger pinned like the reviewer);
-    returns the roles whose persona existed and changed."""
-    roles = {"coordinator": pins["coordinator"],
-             "reviewer": pins["reviewer"], "design-reviewer": pins["reviewer"], "debugger": pins["reviewer"]}
+    """The project's settings.md written (the personas are the installed tree's, read in place), an older version's
+    rendered personas replaced, the tier table and the extras; returns ["coordinator"] when the coordinator's extras
+    changed (it reads them only at its start), else []."""
     refuse_tracked(repo, NATIVE_ROLES)
-    before = (repo / ADAPTED / "coordinator.md").exists()
-    say("git-exclude", exclude_local(repo), "rendered personas, .claude/settings.local.json and a project-level "
+    before = (repo / SETTINGS_MD).exists() or (repo / ADAPTED / "coordinator.md").exists()
+    say("git-exclude", exclude_local(repo), "settings.md, .claude/settings.local.json and a project-level "
                                             "OpenCode plugin (.git/info/exclude)")
-    changed = []
-    for role, (h, m) in roles.items():
-        f = repo / ADAPTED / f"{role}.md"
-        state = write_if_changed(f, native_persona(repo, role, h, m, mode, project, attached))
-        say(f"persona {role}", state, f"{h}/{m}")
-        if state == "updated":
-            changed.append(role)
     say("tiers", write_if_changed(store_table(repo), tier_text), str(store_table(repo)))
-    if apply_extras(repo) and before and "coordinator" not in changed:
-        changed.append("coordinator")  # its extras changed: it loads them at its next start
+    extras_changed = apply_extras(repo) and before
+    (ch, cm), (rh, rm) = pins["coordinator"], pins["reviewer"]
+    say("settings", write_if_changed(repo / SETTINGS_MD, settings_text(repo, project, pins, mode, attached)),
+        f"{repo / SETTINGS_MD} (coordinator {ch}/{cm}, reviewers {rh}/{rm})")
+    say("personas", "exists", f"(read in place: {LC / PERSONAS_REL}, {', '.join(NATIVE_ROLES)}; an update changes "
+                              "them for every project at once)")
+    for role, f, what in old_renders(repo):
+        if what == "moved":
+            write_atomic(f, moved_text(repo, role).encode(), stat.S_IMODE(f.stat().st_mode))
+        else:
+            f.unlink()
+        say(f"persona {role}", what, f"{f.relative_to(repo)}: an older version's render"
+            + (" (now a few lines that send a running session to its files; gone at "
+               + ("its next start)" if role == "coordinator" else "a refresh a day from now)") if what == "moved"
+               else ", sent to its files a day ago"))
     persona_anchor(repo, project)
     record_version(repo, before)
-    return changed
+    return ["coordinator"] if extras_changed else []
+
+
+def drop_moved(repo: Path) -> None:
+    """At a coordinator's start: the moved lines are gone (the new session reads its files)."""
+    f = repo / ADAPTED / "coordinator.md"
+    try:
+        if not f.is_symlink() and f.is_file() and f.read_text().startswith(MOVED):
+            f.unlink()
+    except (OSError, UnicodeDecodeError):
+        pass
 
 
 def load_anchor():
@@ -2902,8 +3027,7 @@ def load_anchor():
 
 def anchor_block(repo: Path, project: str) -> str:
     a = load_anchor()
-    return a.project_block(repo, repo / ADAPTED / "coordinator.md", session_title("coordinator", project),
-                           a.imports_for(repo))
+    return a.project_block(repo, persona_files(repo), session_title("coordinator", project), a.imports_for(repo))
 
 
 def persona_anchor(repo: Path, project: str) -> None:
@@ -2934,7 +3058,7 @@ def check_local(a) -> int:
     repo = Path(top.stdout.strip()).resolve()
     try:
         st = settings(repo)
-        anchor, persona = load_anchor(), repo / ADAPTED / "coordinator.md"
+        anchor, persona = load_anchor(), repo / SETTINGS_MD
         fix = f"project-setup {shlex.quote(str(repo))}" + (" --refresh" if "models" in st else "")
         has = persona.is_file()
         say("check persona", "ok" if has else "missing", f"({persona})" if has else f"(no {persona}: {fix})")
@@ -3138,11 +3262,12 @@ TITLES = {"coordinator": "{project} coordinator"}  # peers find them by these
 STANDING = tuple(TITLES)
 RUN_WAIT = float(os.environ.get("LANE_RUN_WAIT") or 20)  # seconds a start waits for the session's Run (slow hosts: more)
 NATIVE_KICKOFF = {
-    "coordinator": ("Read your persona, {persona}, then AGENTS.md and AGENTS.lane-control.md and `bd recall "
-                    "handover-latest`; then tell the owner in one line that you are ready, and wait for them."),
+    "coordinator": ("Read your persona, {persona}, and the files it names first, then AGENTS.md and AGENTS.lane-control.md "
+                    "and `bd recall handover-latest`; then tell the owner in one line that you are ready, and wait for "
+                    "them."),
 }
-NATIVE_RESUME = ("You are back after a pause. Reread your persona, {persona}; then resume from `bd recall "
-                 "{handover}`, `orca-ide orchestration run-current` and `orca-ide worktree list`, and tell the "
+NATIVE_RESUME = ("You are back after a pause. Reread your persona, {persona}, and the files it names; then resume "
+                 "from `bd recall {handover}`, `orca-ide orchestration run-current` and `orca-ide worktree list`, and tell the "
                  "owner in one line that you are back.")
 HANDOVERS = {"coordinator": "handover-latest"}  # project-pause stop asks for these
 
@@ -3270,7 +3395,8 @@ def launcher(repo: Path, role: str, pin: tuple, mode: str, checkout: Path, title
     makes it), then the harness with the markers, started as the adapter says. Orca types --command into the login
     shell, so it only gets `sh <this file>`; the first message and the JSON go in here, quoted for sh."""
     harness, model = pin
-    cmd = load_harness(harness).start_command(role, repo / ADAPTED / f"{role}.md", model, mode)
+    cmd = load_harness(harness).start_command(role, persona_files(repo, role), model, mode)
+    drop_moved(repo)
     if harness == "claude" and role == "coordinator":  # its own extras, given at launch: no lane reads them (lc-7c6)
         at = cmd.index("claude") + 3  # after `claude --model <model>`: every flag here takes its own value
         cmd[at:at] = EXTRAS.launch_args(store_dir(repo))
@@ -3609,14 +3735,28 @@ def after_setup(repo: Path, project: str, mode: str) -> bool:
 
 
 def native_refresh(repo: Path, a, tiers: Path) -> int:
-    """Re-render the personas (stored pins, current additions) and the hooks, and install the skills and the lane
-    tools (design-shots among them; the design skills are fetched from upstream). Nothing is adapted or started; the
-    only commit is a retired design lead's additions moving into DESIGN.md, on the owner's yes. A running session
-    rereads its persona at its next compaction, or on a restart. Last, the owner's
-    after-setup hooks run (core/hooks.py); one that fails makes refresh exit 1."""
+    """Write settings.md again (stored pins) and the hooks, link the skills and install the lane tools (design-shots
+    among them; the design skills are fetched from upstream). Nothing is adapted or started; the only commit is a
+    retired design lead's additions moving into DESIGN.md, on the owner's yes. The personas are read in place: a
+    running session rereads them at its next compaction, or when `lane-control coordinator reread` tells it. Last, the
+    owner's after-setup hooks run (core/hooks.py); one that fails makes refresh exit 1."""
     code = native_refresh_steps(repo, a, tiers)
     project = a.name or settings(repo).get("name") or repo.name
     return 1 if not after_setup(repo, project, "refresh") else code
+
+
+def native_refresh_plan(repo: Path, a) -> int:
+    """--refresh --dry-run: what a refresh would change in the project's persona files and the skill links, read only.
+    Extras, hooks and the design skills are checked by the refresh itself (it says what it does)."""
+    p = native_project(repo, a.name or "", uses_mode=True)
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    rows = persona_plan(repo, p["project"], p["pins"], p["mode"], p["attached"])
+    rows += [(f"skill {n}", skill_link_state(home, n), f"{home / '.agents' / 'skills' / n} -> {LC / SKILL_DIRS[n]}")
+             for n in SKILL_DIRS]
+    for step, state, detail in rows:
+        say(step, state if state in ("exists", "as it is") or state.startswith("would") else f"would {state}", detail)
+    say("dry-run", "done", "nothing was written; extras, hooks and the design skills are applied by the refresh itself")
+    return 0
 
 
 def native_refresh_steps(repo: Path, a, tiers: Path) -> int:
@@ -3644,10 +3784,11 @@ def native_refresh_steps(repo: Path, a, tiers: Path) -> int:
         return 1 if repo in EXTRAS_FAILED else 0
     todo = [session_title(r, p["project"]) for r in changed if r in live]
     if todo:
-        say("restart", "needed", "; ".join(todo) + ": the persona or its extras changed. The persona is given again at "
-            "the next compaction; the extras only at a start: restart (lane-control coordinator restart)")
+        say("restart", "needed", "; ".join(todo) + ": its extras changed, which it reads only at its start: the owner "
+            f"runs `lane-control coordinator restart {p['project']}` in an Orca terminal")
     else:
-        say("restart", "none", "no changed standing session is running")
+        say("restart", "none", "the personas are read in place (lane-control update tells a running coordinator to "
+            "reread them); no extras changed for a running session")
     if a.name:
         settings(repo, name=a.name)
     return 1 if repo in EXTRAS_FAILED else 0
@@ -3661,11 +3802,13 @@ def resume_standing(repo: Path, force: bool = False, yes: bool = False) -> int:
     add_orca_cli_to_path()
     ORCA = orca_cli()
     p = native_project(repo, uses_mode=True)
-    if not (repo / ADAPTED / "coordinator.md").is_file():
-        raise Fail(f"{repo} has no rendered persona in {ADAPTED}/: run project-setup on it first")
+    if not (repo / SETTINGS_MD).is_file():
+        how = "lane-control project refresh" if (repo / ADAPTED / "coordinator.md").is_file() else "project-setup"
+        raise Fail(f"{repo} has no {SETTINGS_MD}: run {how} {shlex.quote(str(repo))} first (lane-control update "
+                   "does it for every project)")
     pins = p["pins"]
     native_preflight({pins["coordinator"][0]}, LOCAL)
-    kickoffs = {r: NATIVE_RESUME.format(persona=repo / ADAPTED / f"{r}.md", handover=HANDOVERS[r]) for r in STANDING}
+    kickoffs = {r: NATIVE_RESUME.format(persona=repo / SETTINGS_MD, handover=HANDOVERS[r]) for r in STANDING}
     kickoffs["coordinator"] = with_handoff(kickoffs["coordinator"], handoff_text(repo))
     place = Place()
     force = forced_start(place, repo, p["project"], yes) if force else ""
@@ -3717,6 +3860,8 @@ def native_main(a, tiers: Path) -> int:
                            f"--{'show' if a.show else 'refresh'} on {root}")
             if a.show:
                 return show(repo)
+            if getattr(a, "dry_run", False):
+                return native_refresh_plan(repo, a)
             host_hygiene()
             say("repo", "exists", str(repo))
             return native_refresh(repo, a, tiers)
@@ -3812,7 +3957,7 @@ def native_main(a, tiers: Path) -> int:
             say("start", "skipped", "--no-start")
             return 0 if after_setup(repo, project, "setup") else 1
         global COORDINATOR_KICKOFF, LEFTOVER_DELIVERED
-        persona = {r: repo / ADAPTED / f"{r}.md" for r in STANDING}
+        persona = {r: repo / SETTINGS_MD for r in STANDING}
         COORDINATOR_KICKOFF = NATIVE_KICKOFF["coordinator"].format(persona=persona["coordinator"])
         kickoffs = {"coordinator": with_handoff(coordinator_kickoff(), handoff_text(repo))}
         LEFTOVER_DELIVERED = start_standing(place, repo, project, pins, cfg["mode"], repo_id, kickoffs)
@@ -4128,17 +4273,21 @@ if len(srv) == 1:
 out["shell"] = list(shells())
 out["server_shell"] = server_shell(srv[0]["pid"]) if len(srv) == 1 else None  # what the running server started with
 out["orcad_unit"] = os.path.isfile(os.path.join(conf, "systemd", "user", "orcad.service"))
-def anchor(folder, persona, name):  # "unset" without a rendered persona; else whether the anchor is in the folder
+def anchor(folder, personas, name):  # "unset" with no persona files; else whether the anchor is in the folder
     f = os.path.expanduser(folder)
-    if not os.path.isfile(os.path.join(f, ".lane-control", persona)):
+    if not any(os.path.isfile(os.path.join(f, ".lane-control", p)) for p in personas):  # settings.md, or an older render
         return "unset"
     try:
         with open(os.path.join(f, name), errors="replace") as h:
             return "ok" if "<!-- lane-control:persona-anchor begin" in h.read() else "missing"
     except OSError:
         return "missing"
-out["anchors"] = {"project": anchor(sys.argv[4], "coordinator.md", "CLAUDE.local.md"),
-                  "machine": anchor("~/machine-coordinator", "machine-coordinator.md", "CLAUDE.local.md")}
+try:  # where machine setup noted the machine coordinator's folder (core/machineconf.py), else the default
+    mc = str(json.load(open(os.path.join(conf, "lane-control", "machine.json"))).get("folder") or "~/machine-coordinator")
+except (OSError, ValueError, AttributeError):
+    mc = "~/machine-coordinator"
+out["anchors"] = {"project": anchor(sys.argv[4], ("settings.md", "coordinator.md"), "CLAUDE.local.md"),
+                  "machine": anchor(mc, ("settings.md", "machine-coordinator.md"), "CLAUDE.local.md")}
 print(json.dumps(out))
 '''  # what --check asks the box in one ssh call: names and yes/no only, never a value
 
@@ -4889,7 +5038,7 @@ def native_on_host(a, argv: list, host: str, value_flags: set) -> int:
         if not LOCAL.found():
             raise Fail("Orca CLI not found here (orca-ide; or set ORCA_CLI)")
         if not a.show:  # the copy needs no Orca server on the host yet; --show sends nothing
-            copy_to_host(place)
+            copy_to_host(place, a.target)
         rest = host_argv(argv, value_flags, host)
         if a.show or a.refresh:  # the host's own --show or --refresh, and nothing else: no server, link or machine
             return reexec(place, rest)
@@ -5226,8 +5375,11 @@ def main(argv=None) -> int:
     again = ap.add_mutually_exclusive_group()
     again.add_argument("--readapt", action="store_true", help=rare("adapt the project again although it was done before"))
     again.add_argument("--refresh", action="store_true",
-                       help="a project set up before: render its personas and skills again after a lane-control "
-                            "update; keeps its tier table, starts and commits nothing")
+                       help="a project set up before: write its settings.md and link its skills again after a "
+                            "lane-control update; keeps its tier table, starts and commits nothing")
+    ap.add_argument("--dry-run", action="store_true",
+                    help=rare("with --refresh: say what it would change in the persona files and skill links; "
+                              "writes nothing"))
     again.add_argument("--show", action="store_true",
                        help="print the project's settings store (settings.json, lanes.tsv) and stop; "
                             "writes nothing")
@@ -5340,8 +5492,17 @@ def main(argv=None) -> int:
             print(f"project-setup: {' '.join(ignored)} has no effect with --refresh: it renders the pins and mode "
                   "the settings store has; run without --refresh to change them", file=sys.stderr)
             return 2
+    if a.dry_run and (not a.refresh or host):
+        print("project-setup: --dry-run goes with --refresh, on this machine", file=sys.stderr)
+        return 2
+    if (a.check and not host) or a.dry_run:  # read only: nothing installed or switched; the paths setup would name
+        global LC
+        if INSTALL.installed():
+            LC = INSTALL.data_root() / "current"
     if a.check:
         return check_host(a, host) if host else check_local(a)
+    if a.dry_run:
+        return native_main(a, tiers)
     if not a.show:  # before the host copy and before anything is rendered; --show sends and switches nothing
         try:
             use_install("core/scripts/project-setup", argv)

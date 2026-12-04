@@ -1,0 +1,1 @@
+../../../../core/templates/frontend-brief.md

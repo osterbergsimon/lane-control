@@ -379,7 +379,7 @@ class Anchor(Case):
     def setUp(self):
         super().setUp()
         self.anchor = self.repo / "CLAUDE.local.md"
-        self.persona = self.repo / ".lane-control" / "coordinator.md"
+        self.persona = self.repo / ".lane-control" / "settings.md"  # EASE-2: named after the shared persona
 
     def setup_project(self, *args, adapt=False):
         r = self.e.run(str(self.repo), *(args or ("--no-start",)), adapt=adapt)
@@ -394,7 +394,7 @@ class Anchor(Case):
         r = self.setup_project()
         self.assertIn("persona anchor: created", r.stdout)
         text = self.anchor.read_text()
-        for needed in (BEGIN, END, str(self.persona), "in full before anything else", "app coordinator",
+        for needed in (BEGIN, END, str(self.persona), "in full and in that order before anything else", "app coordinator",
                        str(self.repo)):
             self.assertIn(needed, text)
         self.assertLess(len(text), 1200)
@@ -413,12 +413,12 @@ class Anchor(Case):
         text = self.anchor.read_text()
         self.assertTrue(text.startswith(BEGIN))
         self.assertTrue(text.endswith("# Mine\nUse the dev database.\n"), text)
-        self.anchor.write_text(text.replace("in full before anything else", "sometime") + "More.\n")
+        self.anchor.write_text(text.replace("in full and in that order before anything else", "sometime") + "More.\n")
         r = self.setup_project("--refresh", adapt=True)
         self.assertIn("persona anchor: updated", r.stdout)
         new = self.anchor.read_text()
         self.assertEqual((new.count(BEGIN), new.count(END)), (1, 1))
-        self.assertIn("in full before anything else", new)
+        self.assertIn("in full and in that order before anything else", new)
         self.assertTrue(new.endswith("Use the dev database.\nMore.\n"), new)
 
     def test_a_project_that_relies_on_agents_md_keeps_it(self):

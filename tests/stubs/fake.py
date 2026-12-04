@@ -242,6 +242,8 @@ def orca():
             page.update(more)
         out({"ok": True, "result": page})
     if cmd == "orchestration send":
+        if state.get("send_fails"):
+            out({"ok": False, "error": {"message": "stub: send failed"}}, 1)
         sent = state.setdefault("sent", [])
         mid = f"msg_{len(sent) + 1}"
         frm = opt("--from") or os.environ.get("ORCA_TERMINAL_HANDLE")

@@ -29,7 +29,8 @@ MODES = ("--check", "--refresh", "--show", "--remove-host")  # project-setup's f
 ROUTES = {
     ("project", "setup"): ("project-setup", [], "[<repo>] [<host>]", "set one up (default: this folder)"),
     ("project", "check"): ("project-setup", ["--check"], "[<repo>] [<host>]", "what setup needs; changes nothing"),
-    ("project", "refresh"): ("project-setup", ["--refresh"], "<repo> [<host>]", "render personas, skills again"),
+    ("project", "refresh"): ("project-setup", ["--refresh"], "<repo> [<host>] [--dry-run]",
+                             "settings.md, skill links again"),
     ("project", "show"): ("project-setup", ["--show"], "<repo> [<host>]", "print the project's settings"),
     ("project", "remove-host"): ("project-setup", ["--remove-host"], "<host>", "undo a box's desktop lanes"),
     ("project", "rest"): ("project-pause", ["rest"], "<project>", "leave it alone; no agent stops"),
@@ -48,6 +49,8 @@ ROUTES = {
                                  "stop, start on its own ready reply"),
     ("coordinator", "status"): ("lane-spawn", ["coordinator", "status"], "<project>|machine",
                                 "running, dead or cannot tell"),
+    ("coordinator", "reread"): ("lane-spawn", ["coordinator", "reread"], "<project>|machine",
+                                "tell it to reread its persona files"),
     ("lane", "new"): ("lane-spawn", ["lane", "new"], "<project> <issue> [--tier T] [--note N]",
                       "send its coordinator a request"),
     ("lane", "list"): ("lane-spawn", ["lane", "list"], "<project>", "lane, issue, PR, CI, idle time"),
@@ -58,6 +61,8 @@ ROUTES = {
     ("lane", "started"): ("lane-sandbox", ["started"], "<worktree> --nonce N --dispatch D", "sandboxed, or stopped"),
     ("lane", "approve-ci"): ("lane-sandbox", ["approve-ci"], "<lane> <sha>", "a person: let a CI change through"),
     ("machine", "setup"): ("machine-setup", [], "[--host <host>] [--check]", "set it up once; --check reads only"),
+    ("machine", "refresh"): ("machine-setup", ["--refresh"], "[--folder <dir>] [--dry-run]",
+                             "persona; adopts its automations"),
     ("machine", "report"): ("machine-check", ["--peek"], "[--last]", "budget, memory, runners; read only"),
     ("machine", "extras"): ("lane-extras", ["machine"], "add|list|remove ...", "extras for every project here"),
     ("sandbox", "selftest"): ("lane-sandbox", ["selftest"], "", "the adversarial suite; a skip fails"),
@@ -159,7 +164,8 @@ Exit 0 when something changed, 1 when nothing did.
 
 # The top help screen stays one screen (62 lines): these verbs share a line there; `lane-control <group> --help`
 # lists each one (SRT-3 r1 n1).
-SCREEN = {"sandbox": ((("selftest", "inspect", "close"), "[<lane>]", "the bwrap lanes: suite, clone, end"),
+SCREEN = {"project": ((("rest", "wake"), "<project>", "leave it alone; wake: undo"),),
+          "sandbox": ((("selftest", "inspect", "close"), "[<lane>]", "the bwrap lanes: suite, clone, end"),
                       (("allow", "deny"), "<item> [--write] [--project p]", "srt: deny wins"),
                       (("blocked", "show", "off", "on", "mask", "walk", "relay"), "...",
                        "srt: refused, policy, opt-out"))}

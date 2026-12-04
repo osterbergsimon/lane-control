@@ -22,11 +22,16 @@ class AnchorError(Exception):
     """The file is left as it is: a link, not text, or an anchor with one of its two marks gone."""
 
 
-def _block(title: str, folder: Path, persona: Path, others: str, imports: tuple = ()) -> str:
+def _block(title: str, folder: Path, persona, others: str, imports: tuple = ()) -> str:
+    """persona: one file, or the files read as the persona in order (the shared one in the installed tree, then the
+    folder's own settings.md and the rest), each named as it is read: in place."""
+    files = [persona] if isinstance(persona, (str, os.PathLike)) else list(persona)
+    what = (f"your persona, `{files[0]}`, in full before anything else, and follow it." if len(files) == 1 else
+            f"your persona, `{files[0]}`, then {', '.join(f'`{f}`' for f in files[1:])} (those that exist), each in "
+            "full and in that order before anything else, and follow them.")
     lines = [HEAD,
              f"## Coordinator of this folder: `{title}`",
-             f"If you are the session the owner talks to as `{title}`, working in `{folder}`, read your persona, "
-             f"`{persona}`, in full before anything else, and follow it.",
+             f"If you are the session the owner talks to as `{title}`, working in `{folder}`, read {what}",
              f"{others} is not the coordinator: ignore this note."]
     if imports:  # outside backticks, or Claude would not follow them
         lines += ["This file would stop Claude reading the files below by itself, so they are imported here:",
@@ -34,13 +39,13 @@ def _block(title: str, folder: Path, persona: Path, others: str, imports: tuple 
     return "\n".join((*lines, END)) + "\n"
 
 
-def machine_block(folder: Path, persona: Path, title: str, imports: tuple = ()) -> str:
+def machine_block(folder: Path, persona, title: str, imports: tuple = ()) -> str:
     return _block(title, folder, persona,
                   "A session given a job of its own (an Orca automation: night manager, lane sweep or machine check; a "
                   "worker with a Task; a sub-agent; a headless run), or one working in another folder,", imports)
 
 
-def project_block(folder: Path, persona: Path, title: str, imports: tuple = ()) -> str:
+def project_block(folder: Path, persona, title: str, imports: tuple = ()) -> str:
     return _block(title, folder, persona,
                   "A session given a job of its own (a worker with a Task, a reviewer, a sub-agent, a headless run), or "
                   "one working in another folder,", imports)
