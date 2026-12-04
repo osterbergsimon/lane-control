@@ -8,6 +8,7 @@ import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on
 import json
 import re
 import shlex
+import signal
 import os
 import pty
 import shutil
@@ -42,11 +43,61 @@ def write_exec(path: Path, text: str):
     path.chmod(0o755)
 
 
+TEST_ROOTS: list = []  # every test's temp folder: no lane-relay started under one outlives the file
+
+
+def relays_under(roots) -> list:
+    """The pids of `lane-relay serve` processes (any tree's copy) whose HOME lies under one of roots."""
+    out = []
+    if not os.path.isdir("/proc"):
+        return out
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            cmd = Path(f"/proc/{d}/cmdline").read_bytes().split(b"\0")
+            if b"serve" not in cmd or not any(c.endswith(b"lane-relay") for c in cmd):
+                continue
+            env = Path(f"/proc/{d}/environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        home = next((e[5:].decode(errors="replace") for e in env if e.startswith(b"HOME=")), "")
+        if any(home == r or home.startswith(r + "/") for r in roots):
+            out.append(int(d))
+    return out
+
+
+def stop_relays(roots) -> list:
+    """Stop every relay under roots (TERM, then KILL); the pids it found."""
+    pids = relays_under(roots)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        end = time.time() + 5
+        while time.time() < end and relays_under(roots):
+            time.sleep(0.05)
+        if not relays_under(roots):
+            break
+    return pids
+
+
+def tearDownModule():
+    left = stop_relays(TEST_ROOTS)
+    if left:
+        raise AssertionError(f"lane-relay outlived its test: pids {left} (stopped now)")
+
+
 class HomeCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
+        TEST_ROOTS.append(str(self.tmp))
+        # a relay a test started (ensure detaches it into a session of its own) is stopped with the test
+        self.addCleanup(stop_relays, [str(self.tmp)])
         self.home = self.tmp / "home"
         self.home.mkdir()
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("ORCA_")}  # never the real Orca
