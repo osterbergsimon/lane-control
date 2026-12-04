@@ -43,18 +43,25 @@ def harnesses() -> dict:
     return {name: load_harness(name) for name in harnesses_names()}
 
 
-def check_role_and_persona(role: str, persona: Path) -> Path:
-    """The shared checks of start_command: a known role and an absolute persona path."""
+def check_role_and_persona(role: str, persona) -> str:
+    """The shared checks of start_command: a known role and one absolute persona path, or several (the shared persona,
+    then the project's own files), each absolute and without ':'. Returns LANE_PERSONA's value: the paths joined by ':'
+    (persona-hook.sh and lane-persona.js read each in place, in that order)."""
     if role not in ROLES:
         raise ValueError(f"unknown lane role {role!r} (roles: {', '.join(sorted(ROLES))})")
-    persona = Path(persona)
-    if not persona.is_absolute():
-        raise ValueError(f"LANE_PERSONA must be an absolute path, got {str(persona)!r}")
-    return persona
+    paths = [Path(persona)] if isinstance(persona, (str, os.PathLike)) else [Path(p) for p in persona]
+    if not paths:
+        raise ValueError("LANE_PERSONA needs at least one file")
+    for p in paths:
+        if not p.is_absolute():
+            raise ValueError(f"LANE_PERSONA must be an absolute path, got {str(p)!r}")
+        if ":" in str(p):
+            raise ValueError(f"LANE_PERSONA paths are joined by ':', so one cannot hold it: {str(p)!r}")
+    return ":".join(map(str, paths))
 
 
-def env_prefix(role: str, persona: Path, model: str) -> list:
-    """The shared start of every start command, after the shared checks (role, absolute persona, a model)."""
+def env_prefix(role: str, persona, model: str) -> list:
+    """The shared start of every start command, after the shared checks (role, absolute persona files, a model)."""
     persona = check_role_and_persona(role, persona)
     if not isinstance(model, str) or not model.strip():
         raise ValueError("a model is required (an empty one would start the harness on its own default)")

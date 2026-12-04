@@ -250,6 +250,17 @@ def old_copies() -> bool:
 MOVES = "this machine moves to the install: personas, hooks and ~/.agents/bin now point at {current}, not at {here}"
 
 
+def stable(here: Path) -> Path:
+    """The path to name for this tree, without installing anything: .../current when it is the installed current tree
+    (what use() names too), else the folder itself. Persona files and hooks are read through it, so an update moves
+    them for every session at once."""
+    here = Path(here).resolve()
+    cur = data_root() / "current"
+    if tree_sha(here) and cur.resolve() == here:
+        return cur
+    return here
+
+
 class Use:
     """The tree a run of project-setup or machine-setup uses: `tree` (real folder), `stable` (the path personas, hooks
     and links name), `sha` (None when lane-control runs from a plain copy that is neither a checkout nor an install),

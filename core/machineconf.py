@@ -62,6 +62,37 @@ def path() -> Path:
     return Path(v) if v else Path.home() / ".config" / "lane-control" / "machine.conf"
 
 
+def folder_record() -> Path:
+    """Where machine setup and machine refresh note the machine coordinator's folder (lane-control update reads it)."""
+    v = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(v) if v else Path.home() / ".config") / "lane-control" / "machine.json"
+
+
+def coordinator_folder(given: "str | None" = None) -> Path:
+    """The machine coordinator's folder: `given` (--folder), else the one machine setup or refresh last noted, else
+    MACHINE_COORDINATOR_FOLDER in machine.conf, else ~/machine-coordinator."""
+    if not given:
+        try:
+            given = json.loads(folder_record().read_text()).get("folder")
+        except (OSError, ValueError, AttributeError):
+            given = None
+    if not given:
+        try:
+            given = load().get("MACHINE_COORDINATOR_FOLDER")
+        except (ConfError, OSError, ValueError):
+            given = None
+    return Path(os.path.expanduser(given or "~/machine-coordinator")).resolve()
+
+
+def note_folder(folder: Path) -> None:
+    """Notes the machine coordinator's folder (only a path: no secret), so update and coordinator start find it."""
+    f = folder_record()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f".{f.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"folder": str(folder)}) + "\n")
+    os.replace(tmp, f)
+
+
 def load(p: "Path | None" = None) -> dict:
     """{KEY: value} for KEYS, numbers as int (a missing or junk number takes its default and says so on warnings)."""
     p = Path(p) if p else path()

@@ -6,6 +6,8 @@ manager, lane sweep and machine check automations, the presence-based CI limits 
                 [--automation-provider claude|opencode] [--automation-model MODEL [--replace-automation-model]]
                 [--no-model-check] [--trust-folder] [--no-start]
   machine-setup --check [--folder DIR]
+  machine-setup --refresh [--folder DIR] [--dry-run]   the persona files and anchor only, for a machine coordinator
+                                                    set up before (lane-control update runs it)
   machine-setup --sandbox | --check --sandbox      the OpenCode lane sandbox only (core/scripts/lane-sandbox): pins,
                                                     probe, selftest, the PATH detector (asks); --check reads only and
                                                     names the exact custom command to set in Orca
@@ -33,10 +35,14 @@ says whether model-env, which sets the auto-mode classifier model explicitly, st
    missing: fill in COORDINATORS and RUNNER_REPOS by hand.
 2. The usage feed (~/.claude/usage-history.jsonl, written by Claude's status line) must exist and be written in the
    last hour; if not it says so and how to turn it on, and budget steps are unknown until it is.
-3. The machine coordinator's private folder (--folder, default ~/machine-coordinator; never push it to a public
-   remote) with notes.md, added to Orca as a folder project. Its persona (orchestrators/native-orca/personas/) is
-   rendered to <folder>/.lane-control/machine-coordinator.md, with <folder>/.lane-control/additions/
-   machine-coordinator.md appended when that exists; the harness's persona hook is installed. <folder>/CLAUDE.local.md
+3. The machine coordinator's private folder (--folder, else the one the last run noted in
+   ~/.config/lane-control/machine.json, else MACHINE_COORDINATOR_FOLDER in machine.conf, else ~/machine-coordinator;
+   any existing folder works, a repo of the owner's too; never push it to a public remote) with notes.md, added to Orca
+   as a folder project. Its persona (orchestrators/native-orca/personas/machine-coordinator.md) is read in place from
+   the installed tree; its own values (model, notes, lane-control's path) go to <folder>/.lane-control/settings.md,
+   and <folder>/.lane-control/additions/machine-coordinator.md is read after them when it exists. An older version's
+   rendered <folder>/.lane-control/machine-coordinator.md becomes a few lines that send a running session to those
+   files. The harness's persona hook is installed. <folder>/CLAUDE.local.md
    gets a persona anchor (core/anchor.py): a few lines that tell a session the owner started by hand there to read
    the persona, and an automation's or worker's session to ignore them. The rest of that file is kept. Where the folder
    is in a git repo, git does not see the file: it is listed in .git/info/exclude unless already ignored; a committed
@@ -57,8 +63,10 @@ says whether model-env, which sets the auto-mode classifier model explicitly, st
    sends the messages with `away-watchdog --send` from its own terminal, since a precheck has none). The machine check's session passes the change on to the machine coordinator, since an automation
    cannot wake a session it did not start. An automation of ours whose precheck or prompt points elsewhere (a moved
    checkout) is repaired in place, and a `machine check` that was disabled, or whose schedule is less often than hourly, is enabled and
-   rescheduled: it is the budget step watcher (at least hourly whenever agents run, whatever the owner's presence). One an earlier hand-made setup made (`night-manager`, `lane-sweep`) is reported
-   with the command to remove it, and no second one is added.
+   rescheduled: it is the budget step watcher (at least hourly whenever agents run, whatever the owner's presence).
+   An automation is found by its name with case, `-` and `_` ignored, so one an earlier hand-made setup made
+   (`night-manager`, `lane-sweep`) is adopted under its own name and repaired like ours; no second one is added. The
+   folder's other automations (`orca-update`, say) are named and left as they are.
 6. Workspace cleanup, report only: whether Orca's cleanup rules would remove a merged lane's worktree (`orca-ide
    workspace cleanup preview`, which removes nothing). When no rule is on, or a project has cleanup off, it says in one
    line where in Orca's Settings to turn on "Delete merged workspaces" and the recommended "Delete released
@@ -70,7 +78,11 @@ says whether model-env, which sets the auto-mode classifier model explicitly, st
 8. The srt readiness check (`lane-control sandbox check`, core/scripts/sandbox-probe; LANE_SANDBOX_PROBE names another
    command), report only: `sandbox (srt): ready` or `not ready` and one `sandbox (srt): todo` line per thing to do
    (the NixOS package line, the AppArmor fix, a failing probe). It turns no sandbox on (SRT-3 does).
---check only reads: whether --folder has the rendered persona and the anchor as setup writes it (exit 1 if not).
+--check only reads: whether --folder has settings.md and the anchor as setup writes it (exit 1 if not).
+--refresh writes the persona files (settings.md, the old render's few lines, the persona hook) and the anchor only:
+no automation, start, Orca folder or timer, and nothing else in the folder; it notes the folder for lane-control update.
+With --dry-run it says what it would change and writes nothing. The model is the one settings.md (or an older render)
+names, else --machine-coordinator.
 Exit: 0 done (warnings included); 1 a step failed, or --check found something; 2 usage or an unknown harness.
 """
 import argparse
@@ -100,7 +112,7 @@ import modelenv  # noqa: E402
 ROLE = "machine-coordinator"
 TITLE = "machine coordinator"
 PERSONA = ROOT / "orchestrators" / "native-orca" / "personas" / f"{ROLE}.md"
-LC = ROOT  # the path the persona, automations and timer name: .../lane-control/current once main() installed it
+LC = install.stable(ROOT)  # the path the persona, automations and timer name: .../lane-control/current when installed
 
 
 def ask(question: str):
@@ -190,14 +202,18 @@ def conf_models() -> dict:
 
 
 def persona_pin(folder: Path) -> "str | None":
-    """harness/model from the machine coordinator's rendered persona: what the last run used."""
-    try:
-        text = (folder / ".lane-control" / f"{ROLE}.md").read_text()
-    except (OSError, UnicodeDecodeError):
-        return None
-    head = re.match(r"---\n(.*?)\n---\n", text, re.S)
-    found = [re.search(rf"^{k}: (\S+)$", head.group(1), re.M) for k in ("agent", "model")] if head else [None]
-    return "/".join(m.group(1) for m in found) if all(found) else None
+    """harness/model from the machine coordinator's settings.md (or an older version's rendered persona): what the
+    last run used."""
+    for name in ("settings.md", f"{ROLE}.md"):
+        try:
+            text = (folder / ".lane-control" / name).read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        head = re.match(r"---\n(.*?)\n---\n", text, re.S)
+        found = [re.search(rf"^{k}: (\S+)$", head.group(1), re.M) for k in ("agent", "model")] if head else [None]
+        if all(found):
+            return "/".join(m.group(1) for m in found)
+    return None
 
 
 def ask_value(question: str) -> str:
@@ -371,40 +387,108 @@ def folder_step(folder: Path):
     say("orca folder", "created", str(folder))
 
 
-def render(harness: str, model: str, folder: Path) -> str:
-    text = (PERSONA.read_text().replace("{{HARNESS}}", harness).replace("{{MODEL}}", model)
-            .replace("{{NOTES}}", str(folder / "notes.md")).replace("{{LANE_CONTROL}}", str(LC)))
-    left = sorted(set(re.findall(r"\{\{[A-Z_]+\}\}", text)))
-    if left:
-        raise Fail(f"{PERSONA}: placeholders machine-setup does not fill: {', '.join(left)}")
-    add = folder / ".lane-control" / "additions" / f"{ROLE}.md"
+MOVED = "<!-- lane-control: moved -->"  # first line of the few lines that replace an older version's render
+
+
+def persona_files(folder: Path) -> list:
+    """What the machine coordinator reads as its persona, in order, each in place (LANE_PERSONA names them all)."""
+    own = folder / ".lane-control"
+    return [LC / "orchestrators" / "native-orca" / "personas" / f"{ROLE}.md", own / "settings.md",
+            own / "additions" / f"{ROLE}.md"]
+
+
+def settings_text(harness: str, model: str, folder: Path) -> str:
+    files = persona_files(folder)
+    return "\n".join(["---", f"agent: {harness}", f"model: {model}", "---",
+                      "# Machine coordinator: lane-control settings",
+                      "<!-- written by lane-control (machine setup, machine refresh, update): never edit it -->", "",
+                      f"Your persona is `{files[0]}`, read in place: read it in full first, then this file, then "
+                      f"`{files[2]}` when it exists.", "",
+                      f"- You are the session `{TITLE}`, in `{folder}`, on {harness}/{model}.",
+                      f"- Your notes (private; never push them to a public remote): `{folder / 'notes.md'}`.",
+                      f"- lane-control: `{LC}` (`<lane-control>` in the persona); its command is "
+                      f"`{LC / 'scripts' / 'lane-control'}`."]) + "\n"
+
+
+def old_render(folder: Path) -> "Path | None":
+    """An older version's rendered persona in the folder (not yet the moved lines), else None."""
+    f = folder / ".lane-control" / f"{ROLE}.md"
+    try:
+        if f.is_symlink() or not f.is_file():
+            return None
+        text = f.read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return f if text.startswith(f"---\nname: {ROLE}\nrole: {ROLE}\n") else None
+
+
+def moved_text(folder: Path) -> str:
+    return (f"{MOVED}\nYour persona is no longer this file. Read these now, in full and in this order, and follow them "
+            f"(each is read in place, so they are always current): "
+            + ", ".join(f"`{f}`" for f in persona_files(folder)) + ".\n")
+
+
+def persona_plan(harness: str, model: str, folder: Path) -> list:
+    """(step, state, detail) of what persona_step and anchor_step would write, read only (--refresh --dry-run)."""
+    f = folder / ".lane-control" / "settings.md"
+    want = settings_text(harness, model, folder)
+    out = [("settings", "exists" if f.is_file() and f.read_text() == want else "update" if f.exists() else "create",
+            str(f))]
+    if old_render(folder):
+        out.append(("persona", "would be moved", f"{old_render(folder)} (now read in place from {persona_files(folder)[0]})"))
+    add = persona_files(folder)[2]
     if add.is_file():
-        text = text.rstrip("\n") + "\n\n" + add.read_text()
-    return text
+        out.append(("kept", "as it is", str(add)))
+    try:
+        state = anchor.check(folder / anchor.FILE, anchor_block(folder))
+    except anchor.AnchorError as e:
+        state = f"stale ({e})"
+    out.append(("persona anchor", {"ok": "exists", "missing": "create"}.get(state, "update"), str(folder / anchor.FILE)))
+    return out
 
 
-def persona_step(harness: str, model: str, folder: Path) -> Path:
-    dest = folder / ".lane-control" / f"{ROLE}.md"
-    text = render(harness, model, folder)
+def persona_step(harness: str, model: str, folder: Path) -> list:
+    """settings.md written, an older render replaced by the moved lines, the persona hook installed. Returns the
+    persona files (the start command's LANE_PERSONA)."""
+    dest = folder / ".lane-control" / "settings.md"
+    text = settings_text(harness, model, folder)
     if dest.is_file() and dest.read_text() == text:
-        say("persona", "exists", str(dest))
+        say("settings", "exists", str(dest))
     else:
         what = "updated" if dest.exists() else "created"
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + ".tmp")
         tmp.write_text(text)
         tmp.replace(dest)
-        say("persona", what, str(dest))
+        say("settings", what, str(dest))
+    say("persona", "in place", str(persona_files(folder)[0]))
+    old = old_render(folder)
+    if old:
+        tmp = old.with_name(old.name + ".tmp")
+        tmp.write_text(moved_text(folder))
+        tmp.replace(old)
+        say("persona", "moved", f"{old}: an older version's render (now a few lines that send a running session to "
+                                "its files; gone at its next start)")
     changes = harnesses.load_harness(harness).install_persona_hook(folder)
     for c in changes:
         say("persona hook", "created", c)
     if not changes:
         say("persona hook", "exists", harness)
-    return dest
+    return persona_files(folder)
+
+
+def drop_moved(folder: Path) -> None:
+    """At the machine coordinator's start: the moved lines go (the new session reads its files)."""
+    f = folder / ".lane-control" / f"{ROLE}.md"
+    try:
+        if not f.is_symlink() and f.is_file() and f.read_text().startswith(MOVED):
+            f.unlink()
+    except (OSError, UnicodeDecodeError):
+        pass
 
 
 def anchor_block(folder: Path) -> str:
-    return anchor.machine_block(folder, folder / ".lane-control" / f"{ROLE}.md", TITLE, anchor.imports_for(folder))
+    return anchor.machine_block(folder, persona_files(folder), TITLE, anchor.imports_for(folder))
 
 
 def anchor_step(folder: Path):
@@ -418,10 +502,18 @@ def anchor_step(folder: Path):
     say("persona anchor", state, str(f) + (f" (git does not see it: ignored by {ignored})" if ignored else ""))
 
 
+def hide_settings(folder: Path) -> None:
+    """settings.md is generated: git does not see it where the folder is in a repo (as the anchor)."""
+    try:
+        anchor.hide(folder / ".lane-control" / "settings.md")
+    except (anchor.AnchorError, OSError):
+        pass
+
+
 def check(folder: Path) -> int:
-    """--check: the machine coordinator's persona and its anchor. Reads only. 0 when both are there and as setup
+    """--check: the machine coordinator's settings.md and its anchor. Reads only. 0 when both are there and as setup
     writes them, 1 otherwise."""
-    persona = folder / ".lane-control" / f"{ROLE}.md"
+    persona = folder / ".lane-control" / "settings.md"
     has = persona.is_file()
     say("check persona", "ok" if has else "missing", f"({persona})" if has else f"(no {persona}: run machine-setup)")
     f = folder / anchor.FILE
@@ -433,6 +525,31 @@ def check(folder: Path) -> int:
     ok = has and state == "ok"
     say("check", "ok" if ok else "missing", "(nothing was changed)")
     return 0 if ok else 1
+
+
+def refresh(folder: Path, flag: "str | None", dry_run: bool) -> int:
+    """--refresh: the persona files and the anchor of a machine coordinator set up before, in any folder; nothing
+    else. Its model: what settings.md (or an older render) names, else --machine-coordinator."""
+    pin = persona_pin(folder) or flag
+    if not pin:
+        print(f"machine-setup: {folder} has no machine coordinator settings or persona that names a model: run "
+              "lane-control machine setup there, or pass --machine-coordinator HARNESS/MODEL", file=sys.stderr)
+        return 1
+    harness, model = harness_model(pin)
+    if dry_run:
+        for step, state, detail in persona_plan(harness, model, folder):
+            say(step, state if state in ("exists", "as it is") or state.startswith("would") else f"would {state}",
+                detail)
+        say("dry-run", "done", "nothing was written")
+        return 0
+    folder.mkdir(parents=True, exist_ok=True)
+    persona_step(harness, model, folder)
+    hide_settings(folder)
+    anchor_step(folder)
+    machineconf.note_folder(folder)
+    say("machine coordinator", "refreshed", f"{folder} ({harness}/{model}); automations, terminal and timer left as "
+                                            "they are")
+    return 0
 
 
 def start_step(harness: str, model: str, mode: str, folder: Path, persona: Path, trust: bool, force: bool = False):
@@ -462,6 +579,7 @@ def start_step(harness: str, model: str, mode: str, folder: Path, persona: Path,
         except ps.Fail as e:
             raise Fail(str(e)) from None
     cmd = harnesses.load_harness(harness).start_command(ROLE, persona, model, mode)
+    drop_moved(folder)
     if harness == "claude":
         cmd += ["--name", TITLE]
     made = orca("terminal", "create", "--worktree", f"path:{folder}", "--title", TITLE, "--command", shlex.join(cmd))
@@ -493,9 +611,9 @@ def automation_specs() -> list:
             ("away watchdog", "*/15 * * * *", q(str(s / "away-watchdog")), 300, watch)]
 
 
-# Names an earlier hand-made setup used: found, reported with the commands to switch, never doubled.
-OLDER_AUTOMATIONS = {"night manager": ("night-manager",), "lane sweep": ("lane-sweep",),
-                     "machine check": ("machine-check",), "away watchdog": ()}
+def same_name(name) -> str:
+    """An automation's name for matching: case, `-` and `_` ignored ("night-manager" is "night manager")."""
+    return " ".join(re.sub(r"[-_\s]+", " ", str(name or "")).lower().split())
 OLDER_CI_TIMERS = ("ci-cpu.timer", "ci-cpu-mode.timer")
 
 
@@ -575,14 +693,25 @@ def automations_step(folder: Path, from_lane: bool = False, provider: str = "cla
     checks the provider id before anything is sent, so a wrong id creates nothing (said as failed, the run goes on)."""
     created = 0
     models = models or Models()
-    have = {a.get("name"): a for a in orca("automations", "list").get("automations", []) or []}
-    creating = provider == "claude" and any(
-        name not in have and not any(o in have for o in OLDER_AUTOMATIONS[name]) for name, *_ in automation_specs())
-    ours = [have[name] for name, *_ in automation_specs() if name in have]
+    rows = [a for a in orca("automations", "list").get("automations", []) or [] if isinstance(a, dict)]
+    have = {}
+    for a in rows:  # the first of a name wins; an earlier hand-made one (night-manager) is ours under its own name
+        have.setdefault(same_name(a.get("name")), a)
+    specs = automation_specs()
+    creating = provider == "claude" and any(same_name(name) not in have for name, *_ in specs)
+    ours = [have[same_name(name)] for name, *_ in specs if same_name(name) in have]
     model, no_model = automation_model(models, creating, ours) if creating or models.replace else ("", None)
-    for name, trigger, precheck, timeout, prompt in automation_specs():
-        if name in have:
-            a = have[name]
+    mine = {same_name(n) for n, *_ in specs}
+    others = [a.get("name") for a in rows if same_name(a.get("name")) not in mine
+              and os.path.realpath(str((a.get("workspace") or {}).get("path") or a.get("workspacePath") or "")) == str(folder)]
+    if others:
+        say("automations", "left as they are", f"(not lane-control's: {', '.join(map(str, others))})")
+    for name, trigger, precheck, timeout, prompt in specs:
+        if same_name(name) in have:
+            a = have[same_name(name)]
+            if a.get("name") != name:
+                say(name, "adopted", f"(automation {a.get('name')!r}, {a.get('id')}: kept under its own name, no second "
+                                     "one made)")
             if not no_model:
                 model_step(name, a, models, model)
             pc = a.get("precheck") or {}
@@ -607,12 +736,6 @@ def automations_step(folder: Path, from_lane: bool = False, provider: str = "cla
                  "--prompt", prompt)
             say(name, "repaired", f"(automation {a['id']}: precheck and prompt now point at {LC}; was "
                                   f"{pc.get('command') or 'no precheck'})")
-            continue
-        older = [have[o] for o in OLDER_AUTOMATIONS[name] if o in have]
-        if older:
-            o = older[0]
-            say(name, "found older", f"automation {o.get('name')!r} ({o['id']}) does this job; not adding a second. "
-                                     f"To switch: orca-ide automations remove {o['id']}  then run machine-setup again")
             continue
         if provider == "claude" and no_model:
             continue  # said once, below; the others are still looked at
@@ -767,7 +890,8 @@ def main(argv) -> int:
     ap = argparse.ArgumentParser(prog="machine-setup", description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host")
-    ap.add_argument("--folder", default="~/machine-coordinator")
+    ap.add_argument("--folder", help="the machine coordinator's folder (default: the one noted by the last run, else "
+                                     "MACHINE_COORDINATOR_FOLDER in machine.conf, else ~/machine-coordinator)")
     ap.add_argument("--machine-coordinator", metavar="HARNESS/MODEL", help="no default (see above)")
     ap.add_argument("--permission-mode", default="auto")
     ap.add_argument("--automation-provider", choices=AUTOMATION_PROVIDERS,
@@ -781,6 +905,9 @@ def main(argv) -> int:
     ap.add_argument("--no-start", action="store_true")
     ap.add_argument("--check", action="store_true",
                     help="say whether the machine coordinator's persona and its anchor are in --folder; changes nothing")
+    ap.add_argument("--refresh", action="store_true",
+                    help="the persona files and anchor only, in --folder; nothing else (lane-control update runs it)")
+    ap.add_argument("--dry-run", action="store_true", help="with --refresh: say what it would change; write nothing")
     ap.add_argument("--sandbox", action="store_true",
                     help="the OpenCode lane sandbox only: set it up, or with --check say what it needs (read only)")
     a = ap.parse_args(argv)
@@ -808,11 +935,17 @@ def main(argv) -> int:
             print("machine-setup: --check reads this machine only; for a box's anchors run project-setup --check "
                   "<repo> <host>", file=sys.stderr)
             return 2
-        return check(Path(os.path.expanduser(a.folder)).resolve())
+        return check(machineconf.coordinator_folder(a.folder))
+    if a.dry_run and not a.refresh:
+        print("machine-setup: --dry-run goes with --refresh", file=sys.stderr)
+        return 2
     if a.host:
         return on_host(a.host, argv)
-    folder = Path(os.path.expanduser(a.folder)).resolve()
+    folder = machineconf.coordinator_folder(a.folder)
     global LC
+    if a.refresh and a.dry_run:  # nothing installed or switched: the stable path it would name
+        LC = install.data_root() / "current" if install.installed() else ROOT
+        return refresh(folder, a.machine_coordinator, True)
     try:
         u = install.use(ROOT, ask=ask)
     except install.InstallError as e:
@@ -828,6 +961,12 @@ def main(argv) -> int:
     say("lane-control", u.state, f"{u.sha or ''} at {u.stable}".strip())
     for n in u.notes:
         print(f"machine-setup: note: {n}", file=sys.stderr)
+    if a.refresh:
+        try:
+            return refresh(folder, a.machine_coordinator, False)
+        except (Fail, ValueError, OSError, SystemExit2) as e:
+            print(f"machine-setup: {e}", file=sys.stderr)
+            return 1
     warning = lane_worktree_warning(ROOT, installed=bool(u.sha))
     if warning:
         say("lane-control", "warning", warning)
@@ -863,7 +1002,9 @@ def main(argv) -> int:
         cleanup_step()
         folder_step(folder)
         persona = persona_step(harness, model, folder)
+        hide_settings(folder)
         anchor_step(folder)
+        machineconf.note_folder(folder)
         if a.no_start:
             say(TITLE, "skipped", "(--no-start)")
         else:

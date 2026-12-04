@@ -118,6 +118,20 @@ class PersonaHookTests(TempDirTest):
         self.assertLessEqual(len(out), self.CLAUDE_HOOK_CAP)
         self.assertIn(str(self.persona), out)
 
+    def test_hook_reads_a_list_of_files_in_place_in_order(self):
+        # EASE-2: LANE_PERSONA is the shared persona, then the project's files, joined by ':'; a missing one is skipped.
+        settings = self.t / "settings.md"
+        settings.write_text("project: shop\n")
+        files = [self.persona, self.t / "missing.md", settings]
+        r = self.hook(clean_env(LANE_ROLE="coordinator", LANE_PERSONA=":".join(map(str, files))))
+        self.assertEqual((r.returncode, r.stdout), (0, PERSONA_TEXT + "\n" + "project: shop\n"))
+        self.persona.write_text("rule\n" * 3000)  # read in place: a changed file is what the next start sees
+        r = self.hook(clean_env(LANE_ROLE="coordinator", LANE_PERSONA=":".join(map(str, files))))
+        head = r.stdout.partition("\n\n")[0]
+        self.assertIn(f"{self.persona}, {settings}", head)
+        self.assertNotIn("missing.md", head)
+        self.assertLessEqual(len(r.stdout), self.CLAUDE_HOOK_CAP)
+
     def test_hook_exit_zero_always(self):
         unreadable = self.t / "secret.md"
         unreadable.write_text(PERSONA_TEXT)
@@ -408,6 +422,14 @@ class ClaudeAdapterTests(HomeTest):
             self.a.start_command("worker", p, "opus", None)
         with self.assertRaises(ValueError):
             self.a.start_command("coordinator", Path("rel/coordinator.md"), "opus", None)
+
+    def test_start_command_takes_a_list_of_persona_files(self):
+        files = (Path("/lc/current/personas/coordinator.md"), Path("/abs/.lane-control/settings.md"))
+        self.assertEqual(self.a.start_command("coordinator", files, "opus", None)[2],
+                         "LANE_PERSONA=/lc/current/personas/coordinator.md:/abs/.lane-control/settings.md")
+        for bad in ((Path("rel/x.md"),), (Path("/a:b/x.md"),), ()):
+            with self.assertRaises(ValueError):
+                self.a.start_command("coordinator", bad, "opus", None)
 
     def test_claude_hook_added_once(self):
         changes = self.a.install_persona_hook(self.checkout)
@@ -1030,6 +1052,14 @@ console.log(JSON.stringify(out));
         pkg = load_harnesses_pkg()
         record = self.home / ".local" / "state" / "lane-control" / "sessions" / pkg.encode_path(self.t.resolve())
         self.assertEqual((record / "coordinator.opencode").read_text(), "ses_1\n")  # in this test's HOME (lc-oh7l)
+
+    def test_plugin_reads_a_list_of_files_in_place(self):
+        # EASE-2: the shared persona and the project's files, joined by ':', read on every call; a missing one skipped.
+        settings = self.t / "settings.md"
+        settings.write_text("project: shop\n")
+        listed = ":".join(map(str, (self.persona, self.t / "missing.md", settings)))
+        out = self.run_plugin(self.plugin_env(LANE_ROLE="coordinator", LANE_PERSONA=listed))
+        self.assertEqual(out["compaction"], [{"type": "text", "text": PERSONA_TEXT + "\n" + "project: shop\n"}])
 
     def test_plugin_silent_without_markers(self):
         envs = ({}, {"LANE_ROLE": "coordinator"}, {"LANE_PERSONA": str(self.persona)})

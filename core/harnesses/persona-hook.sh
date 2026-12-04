@@ -3,13 +3,15 @@
 # session its persona back at start, on resume, after /clear and after every compaction. What it prints becomes the
 # session's context.
 #
-# It prints $LANE_PERSONA only when LANE_ROLE and LANE_PERSONA are both set and the file is readable. The env vars
-# are the marker: a worker started in the same checkout does not have them, so it never gets this persona
+# It prints $LANE_PERSONA only when LANE_ROLE and LANE_PERSONA are both set. LANE_PERSONA is one file or several
+# joined by ':' (the shared persona in the installed tree, then the project's settings.md and its own files), each
+# read in place at every start, so an update is seen at the next one; a file that is missing or unreadable is skipped.
+# The env vars are the marker: a worker started in the same checkout does not have them, so it never gets this persona
 # (core/reliability.md 11). It never fails the session and always exits 0.
 #
 # Claude keeps at most 10,000 characters of a hook's output. A longer persona is not cut silently: the hook prints
-# a first line telling the session to read the whole file now, then as much of the persona as fits, cut at a line
-# end (measured in bytes, so multibyte text stays within the cap too).
+# a first line telling the session to read the files now, then as much of them as fits, cut at a line end (measured
+# in bytes, so multibyte text stays within the cap too).
 #
 # A marked session also records its own id (from the hook's JSON on stdin) in
 # ${XDG_STATE_HOME:-~/.local/state}/lane-control/sessions/<checkout, each byte not a letter or digit as ->/
@@ -31,17 +33,40 @@ record_session() {
 }
 record_session
 
-[ -f "$LANE_PERSONA" ] && [ -r "$LANE_PERSONA" ] || exit 0
+files=""
+names=""
+rest=$LANE_PERSONA:
+while [ -n "$rest" ]; do
+    f=${rest%%:*}
+    rest=${rest#*:}
+    [ -n "$f" ] && [ -f "$f" ] && [ -r "$f" ] || continue
+    files="$files$f
+"
+    names="${names:+$names, }$f"
+done
+[ -n "$files" ] || exit 0
+
+all() {
+    first=1
+    printf '%s' "$files" | while IFS= read -r f; do
+        [ "$first" = 1 ] || printf '\n'
+        first=0
+        cat -- "$f" 2>/dev/null
+    done
+}
 
 whole=9800 # bytes printed as they are; a little under the cap
-size=$(wc -c <"$LANE_PERSONA" 2>/dev/null) || exit 0
+size=$(all | wc -c) || exit 0
 if [ "$size" -le "$whole" ]; then
-    cat -- "$LANE_PERSONA" 2>/dev/null
+    all
     exit 0
 fi
 header="[lane-control] Your persona is longer than a session-start hook can show, so only its start is below."
-header="$header Read the whole file now, before anything else, and follow it: $LANE_PERSONA"
+case "$names" in
+*", "*) header="$header Read these files now, in full and in this order, before anything else, and follow them: $names" ;;
+*) header="$header Read the whole file now, before anything else, and follow it: $names" ;;
+esac
 budget=$((9400 - ${#header}))
 printf '%s\n\n' "$header"
-[ "$budget" -gt 0 ] && head -c "$budget" -- "$LANE_PERSONA" 2>/dev/null | sed '$d'
+[ "$budget" -gt 0 ] && all | head -c "$budget" 2>/dev/null | sed '$d'
 exit 0
