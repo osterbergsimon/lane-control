@@ -11,10 +11,10 @@
 #   if [ "$LANE_PRESENCE" = away ]; then LANE_HEAVY_SLOTS=3; fi
 # Settings come only from this file; the same names in the environment are ignored.
 #
-# Memory: lane slots, light slots, the CI slice and LANE_RESERVE_GB fit in memory together (from about 4G of memory
+# Memory: lane slots, the light slot, the CI slice and LANE_RESERVE_GB fit in memory together (from about 4G of memory
 # up). Slots keep the machine out of OOM (mostly CI's); the budget is guarded by the agent caps and budget steps, not
-# by slots. On 46G the defaults are day 2 x 10G lanes + light 2 x 2G + CI 10G, night or away 3 x 6G lanes + light 4G
-# + CI 14G. A running job keeps its limit when presence changes; a new lane job also waits until its limit fits beside
+# by slots. On 46G the defaults are day 2 x 12G lanes + light 2G + CI 8G, night or away 3 x 8G lanes + light 2G +
+# CI 12G. A running job keeps its limit when presence changes; a new lane job also waits until its limit fits beside
 # the running ones in the lane pool (slots x limit), so a mix of day and night jobs stays within it. CI waits for a
 # slot only: its slice holds the sum. The slot directory's *.gb (a running lane job's limit) and *.admit (admission
 # turns) files may be deleted when no job runs. The fit assumes the CI slice's MemoryMax is LANE_CI_MEM_GB; lane-heavy
@@ -22,25 +22,28 @@
 
 # --- Memory kept for the desktop and agent sessions ---
 # LANE_RESERVE_GB=10         # Default: 10, or memory GB/4 if that is lower; one not below memory is refused. Two
-#                            # thirds of the rest go to lanes (build and light slots), one third to CI; at night or
+#                            # thirds of the rest go to lane builds, one third to CI and the light slot; at night or
 #                            # away CI also takes a fifth of the reserve (the desktop is idle), by day it gives a
 #                            # fifth back.
 
 # --- Heavy work (lane-heavy) ---
 # LANE_HEAVY_SLOTS=2         # builds or full test suites running at once on this machine. Default: cores/6, or
 #                            # memory GB/16 if that is lower, at least 1; one more at night or away.
-# LANE_HEAVY_MEM_GB=10       # memory limit of one job; 0 = no limit. Default: the lanes' share less the light slots,
-#                            # shared between the slots; one you set is taken as given. The job may not swap: past the
-#                            # limit it is killed and reported, not left to thrash.
+# LANE_HEAVY_MEM_GB=12       # memory limit of one job; 0 = no limit. Default: the lanes' share, shared between the
+#                            # slots. The job may not swap: past the limit it is killed and reported, not left to
+#                            # thrash.
 # LANE_HEAVY_POLL_SECS=2     # how often a waiting job looks for a free slot.
 # LANE_HEAVY_STALL_MIN=20    # `lane-heavy --status` marks a slot holder NO-CPU when its job's tree used under 1 s of cpu
 #                            # a minute for this many minutes. It never kills one.
+# LANE_HEAVY_MAX_CPU_PRESSURE=50  # no new build slot while /proc/pressure/cpu `some avg60` is over this percent and a
+#                            # CI job runs (a CI slot is held, or a GitHub runner on this machine has a Runner.Worker
+#                            # process); 0 = never. Running jobs, CI and light work are not touched. The figure also
+#                            # counts tasks a cpu quota holds back (the CI slice's too), so cores may be free.
 
 # --- Light work (lane-heavy --light): worktree setup, which never waits behind builds, nor builds behind it ---
 # Dependency installs and fetches only: each is held to one cpu, so a build put there only runs slowly. Slots x memory
-# comes out of the lanes' share before the build slots share the rest.
-# LANE_LIGHT_SLOTS=2         # installs and fetches running at once, beside the build slots. Default 2; 1 where the
-#                            # lanes' share is under 16G.
+# comes out of CI's share down to CI's last 1G, and only what is left over out of the build slots'.
+# LANE_LIGHT_SLOTS=1         # installs and fetches running at once, beside the build slots. Default 1.
 # LANE_LIGHT_MEM_GB=2        # memory limit of one; 0 = no limit (and nothing counted). Default 2; 1 where the lanes'
 #                            # share is under 8G. Measured installs took about 1G.
 
@@ -48,9 +51,10 @@
 # LANE_CI_SLOTS=2            # CI jobs running at once, beside the lane slots. Default 2.
 # LANE_CI_SLICE=ci.slice     # systemd user slice a CI job's scope joins; its MemoryMax and CPUQuota hold all CI
 #                            # together. Default ci.slice.
-# LANE_CI_MEM_GB=10          # memory for all CI together: what the CI slice's MemoryMax should be, and each CI
+# LANE_CI_MEM_GB=8           # memory for all CI together: what the CI slice's MemoryMax should be, and each CI
 #                            # job's own limit (one job alone may use it all; the slice holds the sum, so an overrun
-#                            # hits only CI). 0 = no limit. Default: CI's share of memory.
+#                            # hits only CI). 0 = no limit. Default: CI's share of memory less the light slot; one
+#                            # you set is taken as given, so leave the light slot room.
 # LANE_CI_CPU_PCT=400        # CPU for all CI together, for the slice's CPUQuota. Default: a third of the cores by
 #                            # day, two thirds at night or away (100 per core). lane-heavy does not set the slice;
 #                            # whatever does (a user timer, `systemctl --user set-property --runtime`) reads these two.

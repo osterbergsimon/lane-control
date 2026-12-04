@@ -48,7 +48,13 @@
 #   mixed set of old and new sizes cannot go over the pool; the next job waits until enough of the old ones are done.
 #   Each lane job writes its limit beside its slot (heavy.N.gb); admissions take turns on heavy.admit. Both live in
 #   the slot directory, as the holder files do, and may be deleted when no job runs. The light slots have no such sum:
-#   their memory comes out of the lanes' share when the default limits are worked out (lane-limits.sh).
+#   their memory comes out of CI's share when the default limits are worked out (lane-limits.sh).
+# - CPU pressure: no new build slot is granted while /proc/pressure/cpu `some avg60` is over
+#   LANE_HEAVY_MAX_CPU_PRESSURE (50; 0 turns this off) and a CI job runs: a CI slot is held, or a self-hosted GitHub
+#   runner on this machine runs a job (a Runner.Worker process). A saturated cpu fails CI's timing tests while memory
+#   looks fine. The waiter says so. A running job is never stopped, CI and light jobs are never held this way, and
+#   without pressure figures nothing is. A sandboxed lane's slot, which its broker takes, is not held either. The
+#   figure also counts tasks a cpu quota holds back, CI's own slice included, so it can be high with cores free.
 # - Out of memory: when the scope was OOM-killed it prints `OUT OF MEMORY` and keeps the exit code (often 137 or 143,
 #   which otherwise look like a hang or a crash; reliability.md section 17). When only the kernel's machine-wide OOM
 #   counter moved during a failed job, it prints `POSSIBLE OUT OF MEMORY`.
@@ -145,10 +151,19 @@ holder_line() {
   return 3
 }
 
+# busy_slot <slot file>: another process holds its lock. Probing a free slot takes the lock for a moment, so look under
+# the pool's admission lock.
+busy_slot() {
+  local fd
+  { exec {fd}<"$1"; } 2>/dev/null || return 1
+  if flock -n "$fd"; then exec {fd}>&-; return 1; fi
+  exec {fd}>&-
+}
+
 # Each pool is looked at under its admission lock: probing a free slot takes its lock for a moment, and a job being
 # admitted at that moment would find it busy.
 status() {
-  local pool f lock fd busy=0 rc=0
+  local pool f lock busy=0 rc=0
   if [ -e "$LANE_STATE_DIR" ]; then
     state_dir_ours && command -v flock >/dev/null || { say "cannot read the slots in $LANE_STATE_DIR"; return 1; }
   fi
@@ -157,9 +172,7 @@ status() {
     [ -z "$lock" ] || flock -w 10 "$lock"
     for f in "$LANE_STATE_DIR/$pool".*; do
       case ${f##*.} in '' | *[!0-9]*) continue ;; esac
-      { exec {fd}<"$f"; } 2>/dev/null || continue
-      if flock -n "$fd"; then exec {fd}>&-; continue; fi   # free: whatever its files say is old
-      exec {fd}>&-
+      busy_slot "$f" || continue   # free: whatever its files say is old
       busy=1
       holder_line "$f" || rc=$?
     done
@@ -227,19 +240,49 @@ take_slot() {
 # while it holds the admission lock. A busy slot with no readable size (a job with no limit, or one that could not
 # write the file) counts as the waiting job's own limit.
 held_gb() {
-  local f n gb fd sum=0
+  local f n gb sum=0
   for f in "$LANE_STATE_DIR/$slot_prefix".*; do
     n=${f##*.}
     case $n in '' | *[!0-9]*) continue ;; esac
     [ "$n" != "$slot_no" ] || continue
-    { exec {fd}<"$f"; } 2>/dev/null || continue
-    if flock -n "$fd"; then exec {fd}>&-; continue; fi   # free
-    exec {fd}>&-
+    busy_slot "$f" || continue
     gb=$(cat "$f.gb" 2>/dev/null)
     case $gb in '' | *[!0-9]* | ???????*) gb=$LANE_HEAVY_MEM_GB ;; esac   # digits, and a sane length
     sum=$((sum + 10#$gb))
   done
   echo "$sum"
+}
+
+# ci_job_runs: a CI job holds a CI slot, or a GitHub runner's worker (it lasts one job) runs: CI need not use the gate.
+ci_job_runs() {
+  local f comm lock rc=1
+  { exec {lock}<"$LANE_STATE_DIR/ci-heavy.admit"; } 2>/dev/null || lock=
+  [ -z "$lock" ] || flock -w 10 "$lock"
+  for f in "$LANE_STATE_DIR"/ci-heavy.*; do
+    case ${f##*.} in '' | *[!0-9]*) continue ;; esac
+    ! busy_slot "$f" || { rc=0; break; }
+  done
+  [ -z "$lock" ] || exec {lock}>&-
+  [ "$rc" -ne 0 ] || return 0
+  for f in "$LANE_PROC_DIR"/[0-9]*/comm; do
+    comm=
+    { read -r comm <"$f"; } 2>/dev/null
+    [ "$comm" != Runner.Worker ] || return 0
+  done
+  return 1
+}
+
+# cpu_pressed: no new build slot now: some task waited for a cpu for more than LANE_HEAVY_MAX_CPU_PRESSURE percent of
+# the last minute, and a CI job runs. Sets $pressure to that figure. Shell builtins only while the figure is low:
+# lane-wait tells a waiting gate from a working one by its child processes.
+cpu_pressed() {
+  local max=${LANE_HEAVY_MAX_CPU_PRESSURE:-50} kind= avg10 avg60= rest
+  [ "$max" -gt 0 ] || return 1
+  { read -r kind avg10 avg60 rest <"$LANE_PROC_DIR/pressure/cpu"; } 2>/dev/null
+  pressure=${avg60#avg60=}
+  [[ $kind = some && $pressure =~ ^([0-9]{1,3})\.([0-9][0-9])$ ]] || return 1
+  [ $((10#${BASH_REMATCH[1]}${BASH_REMATCH[2]})) -gt $((max * 100)) ] || return 1
+  ci_job_runs
 }
 
 # set_name: the name --status gives this job, in $name. Only plain characters: it is printed into other sessions'
@@ -275,23 +318,28 @@ record_holder() {
   trap 'rm -f -- "${holder:?}.holder" "${holder:?}.cpu" 2>/dev/null' EXIT
 }
 
-# admit: a free slot and, for a lane job, room in the lane pool beside the running jobs' limits. A job that took its
-# slot under other limits (a day job of 10G when night brings 3 x 6G) keeps its limit, so at 23:00 or 07:00 the
-# counts alone could put more limits than the pool on the machine. CI counts slots only: its slice holds the sum.
-# One admission at a time per pool, under a lock of its own.
+# admit: a free slot and, for a lane job, no cpu pressure beside a CI job and room in the lane pool beside the running
+# jobs' limits. A job that took its slot under other limits (a day job of 12G when night brings 3 x 8G) keeps its limit,
+# so at 23:00 or 07:00 the counts alone could put more limits than the pool on the machine. CI counts slots only: its
+# slice holds the sum. One admission at a time per pool, under a lock of its own. Sets $why, and $pressed when the cpu
+# pressure is what holds the job.
 admit() {
   local lock held pool=$((LANE_HEAVY_SLOTS * LANE_HEAVY_MEM_GB)) ok=1
+  slot_no=
   local f="$LANE_STATE_DIR/$slot_prefix.admit"
   { [ -e "$f" ] || : >>"$f"; } 2>/dev/null
   { exec {lock}<"$f"; } 2>/dev/null || lock=   # without it, admission still works, only unserialized
   [ -z "$lock" ] || flock "$lock"
+  pressed=
   if ! take_slot; then
     why="all $LANE_HEAVY_SLOTS $kind slot(s) on this machine are busy"; ok=
+  elif [ "$slot_prefix" = heavy ] && cpu_pressed; then
+    why="CPU pressure is some avg60 $pressure, over $LANE_HEAVY_MAX_CPU_PRESSURE (LANE_HEAVY_MAX_CPU_PRESSURE), while a CI job runs: no new build slot until one of the two ends"
+    pressed=1 ok=
   elif [ "$slot_prefix" = heavy ] && [ "$LANE_HEAVY_MEM_GB" -gt 0 ]; then
     held=$(held_gb)
     if [ $((held + LANE_HEAVY_MEM_GB)) -gt "$pool" ]; then
       why="running lane jobs hold ${held}G of the ${pool}G pool, no room for ${LANE_HEAVY_MEM_GB}G more"; ok=
-      exec {slot_fd}>&-; exec {slot_fd}</dev/null
     else
       # In a slot directory this job cannot write, its slot keeps the previous holder's size, or none (counted as
       # the waiting job's own); the pool is then a little off for this job's life only. The job still runs.
@@ -300,7 +348,11 @@ admit() {
   elif [ "$slot_prefix" = heavy ]; then
     { rm -f -- "${LANE_STATE_DIR:?}/${slot_prefix:?}.${slot_no:?}.gb"; } 2>/dev/null   # no limit: counts as a waiting job's own
   fi
-  [ -z "$ok" ] || record_holder
+  if [ -n "$ok" ]; then
+    record_holder
+  elif [ -n "$slot_no" ]; then
+    exec {slot_fd}>&-; exec {slot_fd}</dev/null; slot_no=   # a free slot this job may not have yet
+  fi
   [ -z "$lock" ] || exec {lock}>&-
   [ -n "$ok" ]
 }
@@ -372,7 +424,7 @@ slot_prefix=heavy mem_setting=LANE_HEAVY_MEM_GB kind=heavy-work holds=1
 [ -z "$ci" ] || slot_prefix=ci-heavy mem_setting=LANE_CI_MEM_GB kind="CI heavy-work"
 [ -z "$light" ] || slot_prefix=light mem_setting=LANE_LIGHT_MEM_GB kind=light holds=light
 
-slot_no= why= name=
+slot_no= why= name= pressed= pressure=
 set_name
 if ! command -v flock >/dev/null; then
   say "no flock on this host: running without the machine-wide limit"
@@ -380,9 +432,11 @@ elif ! state_dir_usable; then
   say "cannot use $LANE_STATE_DIR: running without the machine-wide limit"
 elif ! admit; then
   say "$why: waiting for a turn (lane-heavy --status names the holders)"
+  told=$pressed
   # Limits are read again on each poll (quietly: the first read said what was wrong): a slot that opens at night,
   # when the owner leaves or when the budget stops is one this waiter can take.
   until admit; do
+    [ -z "$pressed" ] || [ -n "$told" ] || { say "$why: still waiting"; told=1; }
     sleep "$LANE_HEAVY_POLL_SECS"
     . "${self%/*}/lane-limits.sh" 2>/dev/null
     pool_limits
