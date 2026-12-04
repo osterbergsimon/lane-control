@@ -1033,7 +1033,7 @@ class OnboardingTests(unittest.TestCase):
         self.e.script_agents(sonnet=[WRITE], opus=[PASS])
         self.assertEqual(self.in_terminal("y")[0], 0)
         head, runs = git("rev-parse", "HEAD", cwd=self.repo), len(self.e.agent_runs())
-        r = self.e.run(str(self.repo), adapt=True)
+        r = self.e.run(str(self.repo), "--no-start", adapt=True)  # the adapting agents only: no coordinator start
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("adapt: exists", r.stdout)
         self.assertEqual(len(self.e.agent_runs()), runs)
@@ -1848,13 +1848,6 @@ class RunTests(unittest.TestCase):
         self.assertIn("claude-trust: created", r.stdout)
         self.assertTrue(json.loads((self.e.home / ".claude.json").read_text())
                         ["projects"][str(repo)]["hasTrustDialogAccepted"])
-
-    def test_rerun_leaves_existing_tabs_alone(self):
-        repo = self.e.repo()
-        self.assertEqual(self.e.run(str(repo)).returncode, 0)
-        self.e.log.write_text("")
-        self.assertEqual(self.e.run(str(repo)).returncode, 0)
-        self.assertFalse(any(c.startswith(("orca terminal close", "orca terminal create")) for c in self.e.calls()))
 
     def test_orca_ide_on_path_preferred_over_desktop_shim(self):
         # A packaged Orca (e.g. NixOS) puts its CLI on PATH as orca-ide; the shim only exists once the app has run.

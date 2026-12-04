@@ -84,6 +84,11 @@ class Env:
         # The design skills table (core/design-skills.tsv) names upstream repos: tests install none unless they ask.
         (self.home / "design-skills.tsv").write_text("# none\n")
         self.env["LANE_DESIGN_SKILLS"] = str(self.home / "design-skills.tsv")
+        # The running agents, as /proc shows them (LANE_PROC_DIR): none, so this machine's own agents never count as
+        # a project's coordinator (a run here and in CI then decide alike).
+        (self.home / "no-agents").mkdir()  # a subclass may point LANE_PROC_DIR at a proc folder of its own
+        self.env["LANE_PROC_DIR"] = str(self.home / "no-agents")
+        self.env.pop("LANE_ROLE", None)
 
     def run(self, *args, adapt=False, env_extra=None):
         """adapt False: only the Orca setup steps; True: the onboarding flow in front of them too."""
