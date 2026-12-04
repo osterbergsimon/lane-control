@@ -286,8 +286,10 @@ def tilde(p: str) -> str:
 
 # What holds the sandbox's own files or what an unsandboxed process runs or obeys: no `sandbox allow` names one of
 # these, something inside one or a folder above one, and no agent starts there (r1 M3, m2). The deny floor
-# (ALWAYS_DENIED) and, for allow, every folder on PATH come on top.
-PROTECTED = ("~/.config/lane-control", "~/.local/state/lane-control", "~/.local/share/lane-control", "~/.config/orca",
+# (ALWAYS_DENIED) and, for allow, every folder on PATH come on top. The agents' cache, TMPDIR and data roots are here
+# too (r3 m2): each holds every project's or terminal's own folder, and an allow there would undo r2 m4.
+PROTECTED = (CACHE_ROOT, TMP_ROOT, DATA_ROOT, "~/.config/lane-control", "~/.local/state/lane-control",
+             "~/.local/share/lane-control", "~/.config/orca",
              "~/.orca", "~/.agents", "~/.local/bin", "~/.claude", "~/.claude.json", "~/.config/opencode",
              "~/.local/share/opencode", "~/.local/state/opencode", "~/.config/systemd", "~/.config/autostart",
              "~/.config/environment.d", "~/.config/fish", "~/.config/nix", "~/.config/home-manager", "~/.bashrc",
@@ -322,8 +324,8 @@ def hits_protected(path: str, with_path: bool = True) -> "str | None":
 # hooks, info, modules, worktrees and commondir, bd its .beads hooks and config, and something unsandboxed runs git in
 # every checkout and worktree (Orca's status, the owner, lane-control). So no `sandbox allow --write` names a path in or
 # above a git dir, a git work tree (a main checkout, another worktree) or a beads workspace, and `sandbox blocked`
-# never offers one. The home itself is not taken as a work tree (a home kept in git: its .git is denied anyway).
-GUARD_DEPTH = 6
+# never offers one. The home itself is not taken as a work tree (a home kept in git: its .git is denied anyway). Every
+# folder below is looked at, however deep (r3 m1: a depth limit let a checkout 7 folders down through), up to a budget.
 GUARD_BUDGET = 20000  # folders looked at below a path; more, and it is refused: name a folder further down
 
 
@@ -352,23 +354,21 @@ def git_guard(path: str) -> "str | None":
                 return f"it is in the git checkout or git dir {tilde(str(a))}"
         if not os.path.isdir(cand) or os.path.islink(cand):
             continue
-        todo, seen = [(cand, 0)], 0
+        todo, seen = [cand], 0
         while todo:
-            d, depth = todo.pop()
+            d = todo.pop()
             seen += 1
             if seen > GUARD_BUDGET:
                 return f"it holds more than {GUARD_BUDGET} folders: name a folder further down"
             if d != cand and _repo_at(Path(d)):
                 return f"it holds the git checkout or git dir {tilde(d)}"
-            if depth >= GUARD_DEPTH:
-                continue
             try:
                 with os.scandir(d) as it:
                     for x in it:
                         if x.name in (".git", ".beads"):
                             return f"it holds {tilde(x.path)}"
                         if x.is_dir(follow_symlinks=False):
-                            todo.append((x.path, depth + 1))
+                            todo.append(x.path)
             except OSError:
                 continue
     return None
@@ -597,7 +597,9 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
     deny_read = list(dict.fromkeys(["~", *always, *deny["read"]]))
     wt, common, gitdir, beads = ctx["worktree"], ctx.get("common"), ctx.get("gitdir"), ctx.get("beads")
     cache = ctx.get("cache") or cache_root(ctx.get("project"))
-    writes = [w for w, _ in writable(agent, {**ctx, "cache": cache})] + list(allow["write"])
+    # a write allow the policy file holds that `sandbox allow` refuses now (an older entry, a hand edit) is dropped
+    dropped = [w for w in allow["write"] if hits_protected(w, with_path=False)]
+    writes = [w for w, _ in writable(agent, {**ctx, "cache": cache})] + [w for w in allow["write"] if w not in dropped]
     lit = []  # literal denies: a path that is not there yet is denied too
     lit += [f"{wt}/{n}" for n in WORKTREE_CONFIG]
     own = os.path.join(expand(wt), ".beads")
@@ -672,6 +674,9 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
     if gh_ok:
         env["GH_CONFIG_DIR"] = expand(gh)
     notes = [mask_note] if mask_note else []
+    if dropped:
+        notes.append(f"not writable, though the policy allows it (the sandbox's own files, an agent's config or every "
+                     f"launch's cache, TMPDIR or data): {', '.join(dropped)}")
     claude = None
     if agent == "claude":
         env["DISABLE_AUTOUPDATER"] = "1"

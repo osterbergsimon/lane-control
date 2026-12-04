@@ -17,8 +17,10 @@ what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come aft
   its read and edit tools its auth.json, and webfetch the denied domains (websearch off then), merged after any
   rules already given. Its status plugin's fetch to 127.0.0.1 reaches the same forwarder as Claude's hook.
 - OpenCode keeps its own database per project inside (OPENCODE_DB under ~/.local/share/lane-agents/<project>): an
-  OpenCode outside obeys rows of the owner's (r2 M5); the owner's API-key logins are copied in at each start when
-  logins are not masked.
+  OpenCode outside obeys rows of the owner's (r2 M5). Nothing outside opens it (r3 M1): its first `models` step and the
+  owner's API-key logins (logins not masked) go in inside, in core/srt-inside/start.
+- Outside, lane-srt writes only where no sandbox writes (the state folder), or makes a folder that never follows a
+  link (r3 B1; docs/sandbox.md, 'What lane-srt and the relay write outside').
 - Started in the main checkout, an agent gets its .git read only (r2 M4); a worktree whose index holds a repo of its
   own that the project's .gitmodules does not name is refused (r2 M2: git status outside would obey its config).
 - Orca's status hook (curl --noproxy to 127.0.0.1:<port>) reaches Orca through srt's proxy: the port is allowed and
@@ -92,7 +94,8 @@ def has_standalone(real: str) -> bool:
         known = {}
     if key not in known:
         try:
-            out = subprocess.run([real, "--help"], capture_output=True, text=True, timeout=20,
+            P.state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+            out = subprocess.run([real, "--help"], capture_output=True, text=True, timeout=20, cwd=str(P.state_dir()),
                                  stdin=subprocess.DEVNULL).stdout
         except (OSError, subprocess.TimeoutExpired):
             return False
@@ -261,7 +264,9 @@ def clear_leftovers(wt: Path) -> list:
     gone = []
     for n in names:
         p = wt / n
-        if n in tracked or p.is_symlink():
+        # r3 n1: a link anywhere between the worktree and the name (a .beads or .claude moved aside and linked
+        # elsewhere) is never followed: the file it reaches is not the placeholder
+        if n in tracked or any(q.is_symlink() for q in (p, *p.parents) if q != wt and wt in q.parents):
             continue
         try:
             if p.is_file() and p.stat().st_size == 0:
@@ -321,10 +326,40 @@ def nested_repos(wt: Path) -> list:
     return [x for x in links if x not in named]
 
 
-def excludes_file(wt: Path, tmpdir: str, names: list) -> "str | None":
+def write_private(path: Path, text: str) -> None:
+    """A file in a folder only lane-srt writes (the state folder's run/), made new and moved into place: never written
+    through a link (r3 B1)."""
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def fresh_dir(p: Path) -> None:
+    """A folder lane-srt makes outside in a folder a sandbox writes ({cache}, Claude's project folder): a link a sandbox
+    left at the name is removed, never followed (r3 B1 audit); mkdir itself never follows one."""
+    try:
+        if p.is_symlink():
+            p.unlink()
+        p.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError:
+        pass
+
+
+def excludes_file(wt: Path, tag: str, names: list) -> "str | None":
     """For git inside (r2 m3): the excludes in force here, plus the placeholders srt and lane-srt put in the worktree
     (untracked character devices that `git add -A` refuses). Given as core.excludesFile through GIT_CONFIG_* inside
-    only."""
+    only. Written in the state folder's run/, where no sandbox writes, and readable inside through a carve-out for this
+    one file (r3 B1: in TMPDIR, a link the last run there left sent the write to any file of the owner's)."""
     given = git("config", "--get", "--path", "core.excludesFile", cwd=wt)
     xdg = os.environ.get("XDG_CONFIG_HOME") or str(P.home() / ".config")
     src = Path(given) if given else Path(xdg) / "git" / "ignore"
@@ -332,10 +367,11 @@ def excludes_file(wt: Path, tmpdir: str, names: list) -> "str | None":
         text = src.read_text(errors="replace") if src.is_file() else ""
     except OSError:
         text = ""
-    f = Path(P.expand(tmpdir)) / ".lane-srt-git-excludes"
+    f = P.state_dir() / "run" / f"{tag}-git-excludes"
     try:
-        f.write_text(text + ("\n" if text and not text.endswith("\n") else "")
-                     + "# lane-srt: srt's placeholders in this worktree\n" + "".join(f"/{n}\n" for n in names))
+        f.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        write_private(f, text + ("\n" if text and not text.endswith("\n") else "")
+                      + "# lane-srt: srt's placeholders in this worktree\n" + "".join(f"/{n}\n" for n in names))
     except OSError:
         return None
     return str(f)
@@ -365,73 +401,48 @@ def hold_worktree(wt: Path) -> None:
 OPENCODE_KEYS_SQL = "select * from credential where json_extract(value, '$.type') = 'key'"
 
 
-def opencode_data(real: str, project: "str | None", policy: dict) -> str:
-    """Before an OpenCode start (r2 M5): the data folder's writable entries, and this project's own database. On a
-    project's first start the database is made by OpenCode outside (`models`, from the state folder, never the
-    worktree), and the owner is told once what that means. With logins unmasked, the owner's API-key logins are
-    copied into it at each start (an OAuth login never is: a refresh inside would retire the owner's token).
-    Returns why it cannot start, or ''."""
+def opencode_data(project: "str | None", policy: dict, real: str) -> "str | None":
+    """Before an OpenCode start (r2 M5, r3 M1): the data folder's writable entries and the folder of this project's
+    own database. Nothing outside opens that database or runs OpenCode on it: every running OpenCode sandbox of the
+    project writes it. The first start's `models` step (which makes it) and the copy of the owner's API-key logins
+    (an OAuth login never is: a refresh inside would retire the owner's token) run inside, in core/srt-inside/start.
+    Returns what goes in for that (the key rows, read here from the owner's database, which no sandbox writes), or
+    None when logins are masked (OpenCode inside makes its database from the masked auth.json)."""
     data = Path(P.expand("~/.local/share/opencode"))
     for n in P.OPENCODE_DATA_WRITE:
         (data / n).mkdir(parents=True, exist_ok=True, mode=0o700)
     db = Path(P.expand(P.opencode_db(project)))
-    db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for x in (db, *(db.with_name(db.name + s) for s in ("-wal", "-shm", "-journal"))):
-        if x.is_symlink():  # the folder is the sandbox's to write: a link there is never followed outside
-            x.unlink()
+    db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)  # its parent no sandbox writes
     masked = policy.get("mask_logins") is True
-    if not db.exists():
+    if not os.path.lexists(db):
         say(f"OpenCode keeps its own database for {project or 'this folder'} under the sandbox "
             f"({P.tilde(str(db))}): sessions made inside are not in your OpenCode outside, and an OAuth login (OpenAI, "
-            f"say) is made once here: OPENCODE_DB={P.tilde(str(db))} {Path(real).name} --standalone auth login. "
+            f"say) is made once, under the sandbox, in this folder: lane-srt {Path(real).name} auth login openai "
+            "--method chatgpt-headless. "
             + ("Logins come from auth.json, masked (docs/sandbox.md, 'OpenCode's database')." if masked else
                "Your API-key logins are copied in at each start (docs/sandbox.md, 'OpenCode's database')."))
-        if masked:
-            return ""
-        env = {**P.agent_env(os.environ, "opencode"), "OPENCODE_DB": str(db), "OPENCODE_DISABLE_AUTOUPDATE": "1"}
-        P.state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            subprocess.run([real, "--standalone", "models"], cwd=str(P.state_dir()), env=env, capture_output=True,
-                           timeout=120, stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        if not db.exists():  # it makes it inside then (importing auth.json); the keys are copied at the next start
-            say("OpenCode did not make its database outside: it makes it inside; your API-key logins are copied in "
-                "from the next start")
-            return ""
-    if not masked:
-        copy_keys(data / "opencode.db", db)
-    return ""
+    if masked:
+        return None
+    return json.dumps(owner_keys(data / "opencode.db"), separators=(",", ":"))
 
 
-def copy_keys(src: Path, dst: Path) -> int:
-    """The owner's API-key logins (rows of OpenCode's credential table whose value is of type key) into this project's
-    database, as they are; how many. Nothing is printed or kept elsewhere."""
+def owner_keys(src: Path) -> dict:
+    """The owner's API-key logins (rows of OpenCode's credential table whose value is of type key), read only:
+    {cols, rows}. Nothing is printed or kept on disk; the start inside writes them into the project's database."""
     import sqlite3
-    if not src.is_file() or not dst.is_file():
-        return 0
+    out = {"cols": [], "rows": []}
+    if not src.is_file():
+        return out
     try:
         a = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=5)
         try:
             cur = a.execute(OPENCODE_KEYS_SQL)
-            cols = [c[0] for c in cur.description]
-            rows = cur.fetchall()
+            out = {"cols": [c[0] for c in cur.description], "rows": [list(r) for r in cur.fetchall()]}
         finally:
             a.close()
-        b = sqlite3.connect(str(dst), timeout=5)
-        try:
-            b.execute("pragma trusted_schema=off")
-            have = [r[1] for r in b.execute("pragma table_info(credential)")]
-            if not rows or have != cols:
-                return 0
-            b.executemany(f"insert or replace into credential ({', '.join(cols)}) values "
-                          f"({', '.join('?' * len(cols))})", rows)
-            b.commit()
-        finally:
-            b.close()
     except sqlite3.Error:
-        return 0
-    return len(rows)
+        pass
+    return out
 
 
 def local_settings_off(args: list) -> list:
@@ -450,7 +461,8 @@ def local_settings_off(args: list) -> list:
             val = a.split("=", 1)[1]
         if val is not None:
             given = True
-            kept = ",".join(x for x in val.split(",") if x.strip() and x.strip() != "local") or "user,project"
+            # r3 n2: what was asked, less local; none left is none (Claude takes an empty list), never user,project
+            kept = ",".join(x.strip() for x in val.split(",") if x.strip() and x.strip() != "local")
             out += ["--setting-sources", kept]
         else:
             out.append(a)
@@ -536,16 +548,18 @@ def main(argv: list) -> int:
     tag = P.safe(handle) if handle else f"pid{os.getpid()}"
     cache = P.cache_root(loc["project"])
     tmpdir = P.tmp_dir(loc["project"], tag)  # r2 m4: outside the cache root, so no other launch reads it
+    Path(P.expand(cache)).mkdir(parents=True, exist_ok=True, mode=0o700)  # its parent no sandbox writes
     for k in P.CACHE_ENV.values():
-        Path(P.expand(cache), k).mkdir(parents=True, exist_ok=True, mode=0o700)
-    Path(P.expand(tmpdir)).mkdir(parents=True, exist_ok=True, mode=0o700)
+        if k:
+            fresh_dir(Path(P.expand(cache), k))
+    Path(P.expand(tmpdir)).mkdir(parents=True, exist_ok=True, mode=0o700)  # its parent no sandbox writes
     if agent == "claude":  # its transcripts for this worktree: the one folder under ~/.claude it writes; its memory/
         # (read only inside) is made here, since bwrap cannot make a placeholder for it under the read-only ~/.claude
-        Path(P.expand(P.claude_project_dir(str(wt))), "memory").mkdir(parents=True, exist_ok=True, mode=0o700)
+        Path(P.expand(P.claude_project_dir(str(wt)))).mkdir(parents=True, exist_ok=True, mode=0o700)
+        fresh_dir(Path(P.expand(P.claude_project_dir(str(wt))), "memory"))
+    oc_keys = None
     if agent in ("opencode", "opencode2"):
-        err = opencode_data(real, loc["project"], policy)
-        if err:
-            return refuse(err)
+        oc_keys = opencode_data(loc["project"], policy, real)
     links = nested_repos(wt)
     if links:  # r2 M2: refused at the start; one made during a run is the owner's to look at (docs/sandbox.md)
         return refuse(f"this worktree's index holds a repo of its own that the project's .gitmodules does not name "
@@ -553,8 +567,13 @@ def main(argv: list) -> int:
                       f"looks at it, then removes it: git rm --cached <path> and the folder's .git")
     make_claude_dir(wt)
     hold_worktree(wt)
+    try:
+        names = json.loads(leftovers_file(wt).read_text()).get("names", [])
+    except (OSError, ValueError, AttributeError):
+        names = absent(wt)
+    exc = excludes_file(wt, tag, names)
     port = endpoint_port(dict(os.environ))
-    read_extra = [str(INSIDE), *install_root(real), *orca_reads(dict(os.environ), args)]
+    read_extra = [str(INSIDE), *install_root(real), *orca_reads(dict(os.environ), args), *([exc] if exc else [])]
     exe = os.path.realpath(sys.executable)
     if (exe + "/").startswith(str(home) + "/"):
         read_extra.append(str(Path(exe).parent.parent))
@@ -585,12 +604,8 @@ def main(argv: list) -> int:
     # the agent's from this one
     env["LANE_SRT_TMPDIR"] = env.pop("TMPDIR")
     env["LANE_SRT_INSIDE"] = "1"  # lane-control's own commands say what they cannot do in here
-    rec = leftovers_file(wt)
-    try:
-        names = json.loads(rec.read_text()).get("names", [])
-    except (OSError, ValueError, AttributeError):
-        names = absent(wt)
-    exc = excludes_file(wt, tmpdir, names)
+    if oc_keys is not None:  # the start inside makes the database and copies them in (r3 M1), then drops this
+        env["LANE_SRT_OPENCODE_KEYS"] = oc_keys
     if exc and "GIT_CONFIG_COUNT" not in env:
         env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.excludesFile", GIT_CONFIG_VALUE_0=exc)
     if outbox:

@@ -23,6 +23,9 @@ what srt holds (the probes and results below); SRT-3 runs the agents under it (`
    `GH_CONFIG_DIR=~/.config/lane-control/gh gh auth login --with-token < <token file>` (you type this; the token
    file is yours to delete after).
 
+Before relying on it against a hostile agent, read "What it does not cover yet": a repo an agent nests in its worktree
+still runs code outside (r3 n3).
+
 ## lane-srt: what an agent gets
 
 `lane-srt <agent> [args]` (core/scripts/lane-srt) reads the policy, writes srt's settings for this launch where no
@@ -87,7 +90,10 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
 - srt puts empty placeholders in the worktree for the names it denies there (`.bashrc`, `.gitconfig`, `.gitmodules`,
   `.mcp.json`, `.vscode`, `opencode.json`, ...). Inside, git ignores them (r2 m3): lane-srt gives git inside
   `core.excludesFile` through `GIT_CONFIG_*`, a copy of the excludes in force plus those names, so `git status` lists
-  none of them and `git add -A` works. A run that is killed leaves them: the next start removes the ones that run's
+  none of them and `git add -A` works. The copy is written where no sandbox writes
+  (`~/.local/state/lane-control/srt/run/<terminal>-git-excludes`) and is readable inside through a carve-out for that
+  one file (r3 B1: in the terminal's TMPDIR, a link the last run there left sent lane-srt's write into any file of
+  yours). A run that is killed leaves them: the next start removes the ones that run's
   start recorded as absent, if still empty and untracked (r1 m8); a file of yours with such a name that was there
   before is never touched (r2 n1). Nothing is removed while another agent runs there.
 - The worktree's `.claude` folder is made before the start when it is missing (r2 m6): srt's placeholder for
@@ -158,6 +164,27 @@ config): they are git repos in its data dir that an OpenCode outside runs git in
 a session's edits. srt adds its own: `/tmp/claude`, and `~/.claude/debug` and `~/.npm/_logs` when they exist (logs).
 A write anywhere else in the home folder lands in srt's private tmpfs over it and is gone when the agent ends.
 
+### What lane-srt and the relay write outside (r3 B1)
+
+Outside the sandbox, lane-srt and the relay write as you. A file written into a folder a sandbox writes would follow a
+link an agent left there (r3 B1: lane-srt's git excludes in TMPDIR overwrote any file of yours). So everything they
+write lies where no sandbox writes, or is made so that no link is followed:
+
+| What | Where | How it holds |
+|---|---|---|
+| srt's settings per launch, the git excludes copy (read only inside, that one file), the worktree's lock and its placeholder record | `~/.local/state/lane-control/srt/run/` | no sandbox writes the state folder; the excludes file is made new and moved into place |
+| `opencode-flags.json` (which OpenCode takes `--standalone`), `terminals/<handle>.json` (each terminal's Orca, for the relay) | `~/.local/state/lane-control/srt/` | the state folder; the record is made new and moved into place |
+| the violation log per launch (core/srt-run.mjs) | `~/.local/state/lane-control/srt/violations/<project>/` | the state folder |
+| the relay's lock, pid file, `relay.jsonl` and `relay.log` | `~/.local/state/lane-control/srt/` | the state folder |
+| the relay's answer, `<id>.result.json`, and the removal of a sent `<id>.msg.json` | the terminal's outbox (a sandbox writes it) | made with `O_CREAT\|O_EXCL\|O_NOFOLLOW` or not at all; an unlink never follows a link |
+| the outbox, the TMPDIR, the cache root, OpenCode's database folder, `log`, `shell`, `tool-output` (folders) | the state folder, `~/.cache/lane-agents-tmp/<project>/`, `~/.cache/lane-agents/`, `~/.local/share/lane-agents/<project>/`, `~/.local/share/opencode/` | made in a folder no sandbox writes |
+| the cache's subfolders (`npm`, `uv`, ...), Claude's `memory/` for the worktree (folders) | the project's cache root, Claude's folder for the worktree (a sandbox writes them) | a link at the name is removed first; mkdir never follows one |
+| the worktree's `.claude` (a folder) | the worktree | made only when no such name is there, link or not |
+| the removal of the empty placeholders a killed run left | the worktree | never through a link at the name or in any folder between it and the worktree (r3 n1) |
+
+Nothing outside opens a project's OpenCode database (r3 M1, "OpenCode's database"): the start inside makes it and
+writes the keys into it.
+
 How lane-srt holds the rest:
 - **Which project it is** comes from git's records, checked against each other (r1 B2): the worktree's git dir must be
   the common dir's entry for it and that entry's `gitdir` must point back, the common dir must be a checkout's `.git`
@@ -201,16 +228,23 @@ the data folder is read only but for `log`, `shell` and `tool-output` (the live 
 project's own database is written). What it costs:
 - **Sessions made inside are not in your OpenCode outside** (and yours are not inside); `opencode -s <id>` under
   lane-srt resumes them.
-- **Logins.** On a project's first start lane-srt makes the database with `opencode2 --standalone models` outside,
-  from its state folder (never the worktree), which imports `auth.json` (stale for OpenCode 2: it was last written
-  by OpenCode 1), and says once what this section says. With logins unmasked, your **API-key logins** (OpenCode Go)
-  are copied from your database into the project's at each start. An **OAuth login** (OpenAI's) is never copied: a
-  refresh inside would retire the token your OpenCode outside holds. Log in once per project, outside, into the
-  project's database: `OPENCODE_DB=~/.local/share/lane-agents/<project>/opencode/opencode.db opencode2 --standalone
-  auth login`. With logins masked nothing is copied: OpenCode inside makes its database itself from the masked
-  `auth.json`, so only what `auth.json` holds signs in there.
+- **Nothing outside opens it** (r3 M1): every OpenCode sandbox of the project writes it, so an OpenCode outside on it
+  would obey what an agent planted (above), and lane-srt's own write into it could follow a link. Before, lane-srt
+  ran the first start's `models` outside on it, and this section told you to log in outside on it.
+- **Logins.** On a project's first start the database is made inside, before the agent, by
+  `opencode2 [--standalone] models` (core/srt-inside/start), which imports `auth.json` (stale for OpenCode 2: it
+  was last written by OpenCode 1); lane-srt says once what this section says. With logins unmasked, your **API-key
+  logins** (OpenCode Go) are read outside from your database (read only; no sandbox writes it), handed to the start
+  inside in its environment (never the agent's) and written into the project's database there, at each start. An
+  **OAuth login** (OpenAI's) is never copied: a refresh inside would retire the token your OpenCode outside holds.
+  Log in once per project, **under the sandbox**, in a folder of the project:
+  `~/.local/share/lane-control/current/core/scripts/lane-srt opencode2 auth login openai --method chatgpt-headless`
+  (it prints a link and a code to enter in your browser; or `--method key`). The browser method
+  (`chatgpt-browser`) cannot work there: its callback listens on the sandbox's own loopback, which your browser
+  cannot reach. With logins masked nothing is copied: OpenCode inside makes its database itself from the masked
+  `auth.json`, so only what `auth.json` holds, and a login made under the sandbox, sign in there.
 - A project's agents share its database, as they share its cache: what one plants there, the next OpenCode of that
-  project under lane-srt obeys (inside its sandbox, never outside). Delete the folder to start it afresh.
+  project under lane-srt obeys, inside its sandbox; nothing outside reads it. Delete the folder to start it afresh.
 - `lane-srt opencode models` (Orca's probe) still runs plainly, and without `--standalone` it asks your background
   service: it reads your database, not the project's.
 
@@ -253,7 +287,11 @@ machine and project layers, against lane-srt's carve-outs and in srt itself, den
   sandbox's own files, an agent's config or a folder on PATH, or (r2 M1) that is in or above a git dir (its `config`,
   `hooks`, `info`, `modules`, `worktrees`, `commondir`), a checkout or another worktree, or a beads workspace (bd's
   `hooks`, `config.yaml`, `metadata.json`) gets a `# ...: never allowed` line instead, and `sandbox allow --write`
-  refuses those, and every folder above one, too. So the honest refusal a lane meets most (`git push -u` cannot save
+  refuses those, and every folder above one, however deep below it lies (r3 m1; past 20000 folders it is refused:
+  name a folder further down), too. Every launch's TMPDIR, cache and data roots (`~/.cache/lane-agents-tmp`,
+  `~/.cache/lane-agents`, `~/.local/share/lane-agents`) are never offered or allowed (r3 m2: another terminal's TMPDIR
+  allowed would undo r2 m4), nor a folder above them (`~/.cache`); such an entry already in the file is dropped at
+  the launch, with a line saying so. So the honest refusal a lane meets most (`git push -u` cannot save
   the upstream in `.git/config`) never becomes an allow line: an agent that wrote `.git/config` could set
   `core.fsmonitor`, which every git outside then runs (probed by the review). `/etc`, `/usr`, `/nix`, `/boot` and
   `/root` are never allowed either. A refused read is not logged by srt on Linux (the

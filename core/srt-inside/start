@@ -9,13 +9,20 @@ The helper (a grandchild, so the agent never has to reap it) does two things for
   Orca through srt's proxy (HTTP CONNECT with the proxy's credentials from HTTP_PROXY), where lane-srt allowed
   exactly 127.0.0.1:P.
 - srt starts bwrap with --new-session, so a resized pane sends the agent no SIGWINCH: the helper polls the terminal's
-  size and sends the agent SIGWINCH when it changes."""
+  size and sends the agent SIGWINCH when it changes.
+
+Before that, for OpenCode with logins unmasked (lane-srt passes LANE_SRT_OPENCODE_KEYS): the project's own database
+(OPENCODE_DB) is made on its first start (`<opencode> [--standalone] models`, which imports auth.json) and the owner's
+API-key logins lane-srt read outside are written into it. Here, inside, never outside (r3 M1): every OpenCode sandbox of
+the project writes that database, and an OpenCode outside obeys its rows."""
 import base64
 import fcntl
+import json
 import os
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import termios
 import threading
@@ -127,6 +134,45 @@ def helper(agent: int, port: "int | None") -> None:
                 pass
 
 
+def opencode_db(cmd: list, keys: str, tmp: str) -> None:
+    """The project's OpenCode database: made by OpenCode itself when it is not there yet, then the owner's API-key
+    rows written in (insert or replace, the same columns only). A trigger an agent left in it fires here, inside, and
+    is cut off after a few seconds' work."""
+    import sqlite3
+    db = os.environ.get("OPENCODE_DB")
+    try:
+        k = json.loads(keys)
+        cols, rows = list(k["cols"]), [list(r) for r in k["rows"]]
+    except (ValueError, KeyError, TypeError):
+        return
+    if not db:
+        return
+    if not os.path.lexists(db):
+        try:
+            subprocess.run([cmd[0], *(["--standalone"] if "--standalone" in cmd[1:] else []), "models"],
+                           cwd=tmp or None, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=120)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not rows or not os.path.isfile(db):
+        return
+    end = time.monotonic() + 5
+    try:
+        b = sqlite3.connect(db, timeout=5)
+        try:
+            b.set_progress_handler(lambda: time.monotonic() > end, 10000)
+            b.execute("pragma trusted_schema=off")
+            if [r[1] for r in b.execute("pragma table_info(credential)")] != cols:
+                return
+            b.executemany(f"insert or replace into credential ({', '.join(cols)}) values "
+                          f"({', '.join('?' * len(cols))})", rows)
+            b.commit()
+        finally:
+            b.close()
+    except sqlite3.Error:
+        pass
+
+
 def main(argv: list) -> int:
     port = None
     if argv[:1] == ["--hook-port"]:
@@ -138,6 +184,9 @@ def main(argv: list) -> int:
     tmp = os.environ.pop("LANE_SRT_TMPDIR", "")
     if tmp:
         os.environ["TMPDIR"] = tmp  # srt sets its own TMPDIR inside; the agent's is in its cache root (lane-srt)
+    keys = os.environ.pop("LANE_SRT_OPENCODE_KEYS", None)  # never in the agent's environment
+    if keys is not None:
+        opencode_db(cmd, keys, tmp)
     agent = os.getpid()
     if os.fork() == 0:
         os.setsid()
