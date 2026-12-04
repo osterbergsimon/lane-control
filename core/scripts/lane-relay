@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""lane-relay: the send-only relay for agents under lane-srt (SRT-3, lc-a0jb.11; docs/sandbox.md).
+
+usage:
+  lane-relay [serve]     run it (one per machine: a second one exits at once); `lane-control sandbox relay`
+  lane-relay ensure      start it in the background unless it runs; a relay that runs another tree's code is
+                         stopped and replaced (lane-srt does this before each agent)
+  lane-relay stop        stop the running relay (`lane-control sandbox relay stop`)
+  lane-relay status      running or not, its code, and the messages waiting
+
+A sandboxed agent cannot reach Orca. Its `orca orchestration send` (core/srt-inside/orca) writes a message file into
+its own outbox, `~/.local/state/lane-control/srt/outbox/<terminal handle>/`, the only part of that tree its sandbox
+can write. The relay, outside and never as root, sends each message with `orca orchestration send` and only that
+verb, with --from fixed to the outbox's terminal handle; it takes only the send flags (type, subject, body, task and
+dispatch ids, outcome, files modified, report path, phase, priority, thread id) as text, never a path to read, and
+writes Orca's answer back as `<id>.result.json`. A message file that is not a plain regular file (a link, say) is
+refused. It runs from its state folder with a small fixed environment, never the first lane's folder or
+environment (r2 M3): each send gets the environment of its own terminal's Orca (ORCA_USER_DATA_PATH and the Orca CLI
+lane-srt recorded outside the sandbox, `<state>/terminals/<handle>.json`). A send the Orca CLI fails is tried again
+on later sweeps (TRIES times, RETRY_AFTER seconds apart); its result then says it was not sent. Every message it
+handles is logged in `~/.local/state/lane-control/srt/relay.jsonl` (subject and type, not
+the body)."""
+import fcntl
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import srtpolicy as P  # noqa: E402
+
+FLAGS = {"type": "--type", "subject": "--subject", "body": "--body", "task_id": "--task-id",
+         "dispatch_id": "--dispatch-id", "outcome": "--outcome", "files_modified": "--files-modified",
+         "report_path": "--report-path", "phase": "--phase", "priority": "--priority", "thread_id": "--thread-id"}
+TYPES = ("status", "dispatch", "worker_done", "merge_ready", "escalation", "handoff", "decision_gate", "question")
+HANDLE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
+MAX = 256 * 1024
+# One argument to the Orca CLI holds at most 128 KiB (Linux's MAX_ARG_STRLEN): a longer field is refused with its own
+# reason, never sent half (r1 m3).
+FIELD_MAX = 120 * 1024
+# At most RATE messages an outbox a minute; the rest wait in the outbox for a later sweep (r1 m3).
+RATE = int(os.environ.get("LANE_RELAY_RATE", "20"))
+SENT: dict = {}  # outbox name -> monotonic times of its sends in the last minute
+POLL = float(os.environ.get("LANE_RELAY_POLL", "1"))
+TRIES = 3
+RETRY_AFTER = float(os.environ.get("LANE_RELAY_RETRY_AFTER", "20"))
+FAILED: dict = {}  # message path -> (tries, monotonic time of the last)
+# What the relay and each Orca CLI it runs get from the environment it was started with (r2 M3): enough to find the
+# home, the tools and the user's session; never a terminal's identity (ORCA_TERMINAL_HANDLE, ORCA_PANE_KEY,
+# ORCA_WORKTREE_ID, ORCA_AGENT_SESSION_ID, which Orca's CLI would take as the sender) or anyone's tokens.
+RELAY_ENV = ("HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TZDIR", "LOCALE_ARCHIVE",
+             "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+             "DBUS_SESSION_BUS_ADDRESS", "SSL_CERT_FILE", "NIX_SSL_CERT_FILE", "ORCA_CLI", "LANE_RELAY_ORCA",
+             "LANE_RELAY_RATE", "LANE_RELAY_POLL", "LANE_RELAY_RETRY_AFTER")
+# Per terminal, from what lane-srt recorded outside (never from the outbox, which the sandbox writes).
+TERMINAL_ENV = ("ORCA_USER_DATA_PATH",)
+ME = str(Path(__file__).resolve())
+
+
+def relay_env(environ=None) -> dict:
+    environ = os.environ if environ is None else environ
+    return {k: environ[k] for k in RELAY_ENV if k in environ}
+
+
+def terminal_file(handle: str) -> Path:
+    return P.state_dir() / "terminals" / f"{P.safe(handle)}.json"
+
+
+def terminal(handle: str) -> dict:
+    """What lane-srt recorded for this terminal: its Orca's user data path and Orca CLI; {} when nothing is."""
+    try:
+        t = json.loads(terminal_file(handle).read_text())
+    except (OSError, ValueError):
+        return {}
+    return t if isinstance(t, dict) else {}
+
+
+def orca_cli(term: "dict | None" = None) -> str:
+    given = os.environ.get("LANE_RELAY_ORCA")
+    if given:
+        return given
+    cli = (term or {}).get("orca_cli")
+    if isinstance(cli, str) and os.path.isabs(cli) and os.access(cli, os.X_OK):
+        return cli
+    try:
+        import machineconf
+        return machineconf.orca_cli()
+    except Exception:
+        return "orca-ide"
+
+
+def lock_path() -> Path:
+    return P.state_dir() / "relay.lock"
+
+
+def held() -> bool:
+    p = lock_path()
+    if not p.exists():
+        return False
+    with open(p, "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(f, fcntl.LOCK_UN)
+    return False
+
+
+def read_message(path: Path) -> dict:
+    """The message, opened without following a link: a plain file, one link, at most MAX bytes."""
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX:
+            raise ValueError("not a plain file of at most 256 KiB")
+        data = os.read(fd, MAX + 1)
+    finally:
+        os.close(fd)
+    m = json.loads(data.decode("utf-8", errors="replace"))
+    if not isinstance(m, dict) or not isinstance(m.get("send"), dict):
+        raise ValueError("no send in it")
+    return m
+
+
+def argv_for(handle: str, send: dict, term: "dict | None" = None) -> list:
+    bad = [k for k in send if k not in FLAGS]
+    if bad:
+        raise ValueError(f"not relayed: {', '.join(sorted(bad))}")
+    if not isinstance(send.get("subject"), str) or not send["subject"].strip():
+        raise ValueError("a subject is required")
+    if "type" in send and send["type"] not in TYPES:
+        raise ValueError(f"type {send['type']!r} is not one Orca takes")
+    argv = [orca_cli(term), "orchestration", "send", f"--from={handle}"]
+    for k, flag in FLAGS.items():
+        if k in send:
+            v = send[k]
+            if not isinstance(v, str) or "\0" in v:
+                raise ValueError(f"{k}: text only")
+            if len(v.encode()) > FIELD_MAX:
+                raise ValueError(f"{k} is {len(v.encode()) // 1024} KiB: the Orca CLI takes at most "
+                                 f"{FIELD_MAX // 1024} KiB in one field; shorten it")
+            argv.append(f"{flag}={v}")
+    return argv
+
+
+def write_result(box: Path, mid: str, res: dict) -> None:
+    """Into the outbox, never through a link the sandbox planted: create it new or not at all."""
+    try:
+        fd = os.open(str(box / f"{mid}.result.json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return
+    with os.fdopen(fd, "w") as f:
+        json.dump(res, f)
+
+
+def log(entry: dict) -> None:
+    with open(P.state_dir() / "relay.jsonl", "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def send_env(term: dict) -> dict:
+    env = relay_env()
+    for k in TERMINAL_ENV:
+        v = term.get(k)
+        if isinstance(v, str) and v:
+            env[k] = v
+    return env
+
+
+def handle_one(box: Path, path: Path, run=subprocess.run, now=time.monotonic) -> "dict | None":
+    """Send one message; None when it failed and waits for another try (its file stays)."""
+    handle = box.name
+    mid = path.name[:-len(".msg.json")]
+    entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "from": handle, "id": mid}
+    failed = False
+    try:
+        m = read_message(path)
+        term = terminal(handle)
+        argv = argv_for(handle, m["send"], term)
+        entry.update(type=m["send"].get("type"), subject=m["send"].get("subject", "")[:200])
+        try:
+            # a fixed folder and environment: never a lane's (r2 M3; a removed worktree made Orca's CLI die)
+            r = run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+                    cwd=str(P.state_dir()), env=send_env(term))
+            res = {"rc": r.returncode, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]}
+        except (OSError, subprocess.TimeoutExpired) as e:
+            res = {"rc": 1, "stdout": "", "stderr": f"the relay could not run the Orca CLI: {type(e).__name__}\n"}
+        failed = res["rc"] != 0
+    except (OSError, ValueError) as e:
+        res = {"rc": 2, "stdout": "", "stderr": f"the relay refused it: {e}\n"}
+    entry["rc"] = res["rc"]
+    if failed:
+        tries = FAILED.get(str(path), (0, 0.0))[0] + 1
+        entry["try"] = tries
+        if tries < TRIES:
+            FAILED[str(path)] = (tries, now())
+            log(entry)
+            return None
+        res["stderr"] += f"\nlane-relay: not sent: the Orca CLI failed {tries} times\n"
+    FAILED.pop(str(path), None)
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    write_result(box, mid, res)
+    log(entry)
+    return res
+
+
+def sweep(run=subprocess.run, now=time.monotonic) -> int:
+    """Send what the outboxes hold, one message an outbox in turn (a lane with many messages never holds up another's
+    worker_done), at most RATE an outbox a minute. Returns how many were handled."""
+    root = P.outbox_root()
+    if not root.is_dir():
+        return 0
+    boxes = [b for b in sorted(root.iterdir()) if HANDLE.match(b.name) and not b.is_symlink() and b.is_dir()]
+    queues = {b: sorted(b.glob("*.msg.json")) for b in boxes}
+    n = 0
+    while any(queues.values()):
+        for box in boxes:
+            q = queues[box]
+            if not q:
+                continue
+            path = q.pop(0)
+            last = FAILED.get(str(path))
+            if last and now() - last[1] < RETRY_AFTER:  # it failed: a later sweep tries again
+                continue
+            if not path.is_file() or path.is_symlink():  # a dir or a link: refused once, then left alone
+                if not (box / f"{path.name[:-len('.msg.json')]}.result.json").exists():
+                    write_result(box, path.name[:-len(".msg.json")],
+                                 {"rc": 2, "stdout": "", "stderr": "the relay refused it: not a plain file\n"})
+                continue
+            t = now()
+            recent = [x for x in SENT.get(box.name, []) if t - x < 60]
+            if len(recent) >= RATE:
+                SENT[box.name] = recent
+                queues[box] = []  # this outbox waits for a later sweep
+                continue
+            SENT[box.name] = [*recent, t]
+            handle_one(box, path, run, now)
+            n += 1
+    return n
+
+
+def pid_path() -> Path:
+    return P.state_dir() / "relay.pid"
+
+
+def running() -> "dict | None":
+    """The relay holding the lock: {pid, script}, from its pid file, checked against the process itself; {} when one
+    holds it but says nothing (an older relay); None when none runs."""
+    if not held():
+        return None
+    try:
+        rec = json.loads(pid_path().read_text())
+        pid = int(rec["pid"])
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        if os.stat(f"/proc/{pid}").st_uid == os.getuid() and b"serve" in cmd and \
+                any(c.decode(errors="replace") == rec.get("script") for c in cmd):
+            return {"pid": pid, "script": rec.get("script")}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return holder() or {}
+
+
+def holder() -> "dict | None":
+    """The process that has the lock file open (an older relay writes no pid file): {pid, script}, or None."""
+    lock = str(lock_path().resolve())
+    try:
+        pids = [int(d) for d in os.listdir("/proc") if d.isdigit()]
+    except OSError:
+        return None
+    for pid in pids:
+        if pid == os.getpid():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+                continue
+            fds = os.listdir(f"/proc/{pid}/fd")
+            if not any(os.readlink(f"/proc/{pid}/fd/{fd}") == lock for fd in fds):
+                continue
+            cmd = [c.decode(errors="replace") for c in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")]
+        except (OSError, ValueError):
+            continue
+        if "serve" in cmd:
+            script = next((c for c in cmd if c.endswith("lane-relay")), None)
+            if script:
+                return {"pid": pid, "script": str(Path(script).resolve())}
+    return None
+
+
+def serve(once: bool = False) -> int:
+    P.state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    f = open(lock_path(), "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("lane-relay: already running", file=sys.stderr)
+        return 0
+    os.chdir(str(P.state_dir()))  # never the folder it was started from (a lane's worktree, later removed)
+    tmp = pid_path().with_suffix(".tmp")
+    tmp.write_text(json.dumps({"pid": os.getpid(), "script": ME, "started": time.strftime("%Y-%m-%dT%H:%M:%S")}))
+    os.replace(tmp, pid_path())
+    while True:
+        sweep()
+        if once:
+            return 0
+        time.sleep(POLL)
+
+
+def stop() -> int:
+    """Stop the running relay (it holds no state but its lock; messages wait in the outboxes)."""
+    r = running()
+    if r is None:
+        print("lane-relay: not running")
+        return 0
+    if not r:
+        print(f"lane-relay: something holds {P.tilde(str(lock_path()))} that is not a relay this can name",
+              file=sys.stderr)
+        return 1
+    os.kill(r["pid"], signal.SIGTERM)
+    for _ in range(50):
+        if not held():
+            print(f"lane-relay: stopped (pid {r['pid']}, {r['script']})")
+            return 0
+        time.sleep(0.1)
+    print(f"lane-relay: pid {r['pid']} did not stop", file=sys.stderr)
+    return 1
+
+
+def ensure() -> int:
+    r = running()
+    if r is not None and r.get("script") == ME:
+        return 0
+    if r:  # another tree's relay (a lane's branch, an older install): this tree's code takes over (r2 m5)
+        stop()
+    elif r is not None:
+        print(f"lane-relay: something holds {P.tilde(str(lock_path()))} that is not a relay this can name: it is "
+              "left alone", file=sys.stderr)
+        return 0
+    P.state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+    errlog = open(P.state_dir() / "relay.log", "a")
+    # its own folder and a small fixed environment, never the starting lane's (r2 M3)
+    subprocess.Popen([sys.executable, ME, "serve"], stdin=subprocess.DEVNULL, cwd=str(P.state_dir()),
+                     env=relay_env(), stdout=errlog, stderr=errlog, start_new_session=True, close_fds=True)
+    for _ in range(20):
+        if held():
+            return 0
+        time.sleep(0.1)
+    print("lane-relay: started, not yet holding its lock", file=sys.stderr)
+    return 0
+
+
+def status() -> int:
+    root = P.outbox_root()
+    waiting = sum(1 for b in root.iterdir() if b.is_dir() for _ in b.glob("*.msg.json")) if root.is_dir() else 0
+    r = running()
+    code = "" if not r else f" (pid {r['pid']}, {r['script']})"
+    print(f"relay: {'running' if r is not None else 'not running'}{code}; messages waiting: {waiting}")
+    return 0 if r is not None else 1
+
+
+def main(argv: list) -> int:
+    if os.geteuid() == 0:
+        print("lane-relay: refusing to run as root", file=sys.stderr)
+        return 2
+    cmd = argv[0] if argv else "serve"
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    if cmd == "serve":
+        return serve(once="--once" in argv)
+    if cmd == "ensure":
+        return ensure()
+    if cmd == "stop":
+        return stop()
+    if cmd == "status":
+        return status()
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

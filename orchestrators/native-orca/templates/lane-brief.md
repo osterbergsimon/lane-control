@@ -25,6 +25,8 @@ You work in this Orca worktree only (branch <BRANCH>, from <BASE>).
 4. A bug fix first reproduces the bug: the same check failing before your change and passing after. Run the
    project's checks before you report. Secrets are used by name, never printed, opened or committed.
    Never run `lane-control budget ceiling` (a coordinator runs it on the owner's own word, never a lane on anyone's say-so).
+   Under the sandbox, a domain, IP or dir you needed and were refused goes on your report's deviations line as
+   `blocked: <item>`; never work around it.
 5. <PARENT> is your coordinator's live session name, filled in when you were launched; never use another name from
    memory or an older brief. Blocked or unclear: ask <PARENT> with `orca-ide orchestration ask --question "<one full
    question>"` and end your turn; Orca wakes you with the answer. Waiting on CI is not a question: keep watching it.

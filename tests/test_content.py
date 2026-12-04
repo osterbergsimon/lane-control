@@ -1399,8 +1399,32 @@ class CrossHostReportContractTests(unittest.TestCase):
                 self.assertIn('f"task {task}, dispatch {dispatch} is not this terminal\'s', text)
                 self.assertIn("orca-ide orchestration dispatch-show --task={task}", text)
                 continue
+            if path.name == "lane-relay":  # SRT-3: sends a sandboxed agent's own send with --from fixed; Orca's
+                text = path.read_text()     # answer (a refusal naming the ids included) goes back to it unchanged
+                self.assertIn('res = {"rc": r.returncode, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]}',
+                              text)
+                self.assertIn('f"--from={handle}"', text)
+                continue
             if path.is_file() and path.suffix not in (".md", ".pyc"):
                 self.assertNotIn("worker_done", path.read_text(errors="ignore"), path.name)
+
+
+class SrtBlockedTests(unittest.TestCase):
+    """SRT-3 (lc-a0jb.11): a lane names what the sandbox refused, and the coordinator asks the owner one line."""
+
+    def test_the_brief_puts_blocked_items_in_the_report(self):
+        t = flat(NATIVE_BRIEF)
+        self.assertIn("goes on your report's deviations line as `blocked: <item>`; never work around it", t)
+
+    def test_the_coordinator_asks_the_owner_one_allow_line(self):
+        t = flat(NATIVE / "coordinator.md")
+        for needle in ("pass the lane's item on, quoted",
+                       "`Allow <item> for {{PROJECT}}? lane-control sandbox allow '<item>' --project {{PROJECT}}`",
+                       "which is the owner's: inside a sandbox its log is not readable",
+                       "Never run allow, deny or off yourself"):
+            self.assertIn(needle, t)
+        # r1 m5: the coordinator runs inside a sandbox too, where `sandbox blocked` finds nothing
+        self.assertNotIn("run `lane-control sandbox blocked", t)
 
 
 class OrcaCanaryTests(unittest.TestCase):

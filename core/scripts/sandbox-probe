@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """sandbox-probe: Anthropic's sandbox-runtime (srt) on this machine (SRT-2, lc-a0jb.9; docs/sandbox.md).
 
-  sandbox-probe check [--json] [--log FILE]
-        (lane-control sandbox check) readiness, read only: srt's tools on PATH (bwrap, socat, rg), user namespaces,
-        the pinned srt (lane-control's data dir, else installed for this run into a temp prefix with npm), a real
-        srt launch, and the srt probe suite (groups c and d). Prints each step and exactly what to do for each one
-        that is not ready. Exit 0 ready, 1 not ready. It never turns a sandbox on and writes nothing outside its
-        temp dir.
+  sandbox-probe check [--json] [--log FILE] [--install]
+        (lane-control sandbox check) readiness: srt's tools on PATH (bwrap, socat, rg), user namespaces, the pinned
+        srt (lane-control's data dir, else installed for this run into a temp prefix with npm; --install, machine
+        setup's run, lays it in the data dir, where lane-srt uses it), a real srt launch, and the srt probe suite
+        (groups c and d). Then whether agents run under srt (SRT-3): the policy file, Orca's custom command per
+        agent (read only: setting it is the owner's step, printed as a todo line) and the relay. Prints each step
+        and exactly what to do for each one that is not ready. Exit 0 ready (srt works here), 1 not ready. It
+        never edits Orca's settings and, without --install, writes nothing outside its temp dir.
   sandbox-probe run [--claude] [--only a,b,c,d,e] [--bwrap PATH] [--srt PATH] [--log FILE] [--json FILE] [--keep]
         the probe suite, one row per claim: pass, fail or unknown. --bwrap runs srt with that bwrap first on PATH (a
         machine where it is not on PATH yet, such as NixOS without the package); --claude adds groups a, b, e and
@@ -19,6 +21,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -44,13 +47,19 @@ def no_bwrap_path(work: Path) -> str:
     return S.path_without("bwrap", os.environ.get("PATH", ""), Path(work) / "no-bwrap")
 
 
-def get_srt(work: Path, given: "str | None", log) -> "tuple[str, str]":
-    """(srt, how it was found): --srt, LANE_SRT, the data dir's pinned install, or a temp install for this run."""
+def get_srt(work: Path, given: "str | None", log, keep: bool = False) -> "tuple[str, str]":
+    """(srt, how it was found): --srt, LANE_SRT, the data dir's pinned install, or an install: into the data dir with
+    keep (machine setup: lane-srt runs that one), else into a temp prefix for this run."""
     if given:
         return given, "--srt"
     found, where = S.find_srt()
     if found:
         return found, where
+    if keep:
+        prefix = S.pinned_prefix()
+        srt = S.install(prefix, log)
+        shutil.rmtree(prefix / "npm-cache", ignore_errors=True)
+        return srt, f"installed now in {prefix}"
     return S.install(work / "srt-prefix", log), f"installed for this run in {work / 'srt-prefix'}"
 
 
@@ -60,7 +69,7 @@ def world(work: Path, srt: str, log, path: str):
     return p, S.Runner(srt, work / "runs", env, log)
 
 
-def readiness(work: Path, log, probes=None) -> dict:
+def readiness(work: Path, log, probes=None, keep: bool = False) -> dict:
     """Each step: {'step', 'state' (ok|missing|fail|warn|skipped), 'detail', 'fix'}; 'ready' is all ok or warn."""
     steps = []
 
@@ -98,7 +107,7 @@ def readiness(work: Path, log, probes=None) -> dict:
         step("launch", "skipped", "needs the steps above")
         return {"ready": False, "steps": steps}
     try:
-        srt, how = get_srt(work, None, log)
+        srt, how = get_srt(work, None, log, keep)
     except (S.SrtError, OSError) as e:
         step("srt", "fail", str(e), "check the network to the npm registry, then run this check again")
         return {"ready": False, "steps": steps}
@@ -130,26 +139,65 @@ def readiness(work: Path, log, probes=None) -> dict:
     return {"ready": not bad and all(s["state"] in ("ok", "warn") for s in steps), "steps": steps, "probes": rows}
 
 
+def agents_part() -> dict:
+    """Whether agents run under srt: the policy file, Orca's custom command per agent (read only), the relay."""
+    import srtpolicy as P
+    relay = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "lane-relay"), "status"],
+                           capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    pol = P.policy_path()
+    try:
+        st, who = P.state(P.load(), None)
+    except P.PolicyError as e:
+        st, who = "unreadable", str(e)
+    return {"policy": str(pol), "policy_exists": pol.exists(), "sandbox": st, "off_by": who,
+            "orca": [{"agent": ag, "label": label, "custom_command": want, "state": state}
+                     for ag, label, want, state in P.orca_steps()],
+            "relay": (relay.stdout or relay.stderr).strip()}
+
+
+def print_agents(part: dict) -> None:
+    import srtpolicy as P
+    print(f"sandbox policy: {P.tilde(part['policy'])}" + ("" if part["policy_exists"] else
+                                                          " (not written yet: the repo's defaults; machine setup "
+                                                          "writes it)") + f"; sandbox {part['sandbox']}" +
+          (f" ({part['off_by']})" if part["off_by"] else ""))
+    for o in part["orca"]:
+        print(f"agents under srt, {o['label']}: {o['state']}")
+        if o["state"] != "set":
+            print(f"todo: in Orca, set Settings -> Agents -> {o['label']} -> custom command to exactly: "
+                  f"{o['custom_command']} (the owner's step; lane-control never edits Orca's settings)")
+    print(f"sandbox {part['relay']}")
+
+
 def cmd_check(a) -> int:
     work = Path(tempfile.mkdtemp(prefix="lc-srt-check-"))
     log = Log(a.log, fresh=True) if a.log else Log(work / "probe.log")  # --log: one file, rewritten each check
     try:
-        r = readiness(work, log)
+        r = readiness(work, log, keep=a.install)
     except Exception as e:  # the check reports; it never leaves a traceback for the owner to read
         r = {"ready": False, "steps": [{"step": "check", "state": "fail", "detail": f"{type(e).__name__}: {e}",
                                         "fix": f"report it with the log {log.path}"}]}
     if not r["ready"] or a.log:
         r["log"] = str(log.path)
     keep = not r["ready"] and not a.log  # with --log nothing in the temp dir is needed: no dir is left behind
+    try:
+        part = agents_part()
+    except Exception as e:  # never a traceback: the srt part above is the verdict
+        part = None
+        why = f"{type(e).__name__}: {e}"
     if a.json:
-        print(json.dumps(r, indent=2))
+        print(json.dumps(dict(r, agents=part), indent=2))
     else:
         for s in r["steps"]:
             print(f"sandbox {s['step']}: {s['state']} ({s['detail']})")
         todo = [s["fix"] for s in r["steps"] if s["fix"] and s["state"] != "ok"]
         for t in dict.fromkeys(todo):
             print(f"todo: {t}")
-        print("sandbox: ready (nothing is turned on yet)" if r["ready"] else "sandbox: not ready (nothing was changed)")
+        print("sandbox: ready (srt works here)" if r["ready"] else "sandbox: not ready (nothing was changed)")
+        if part:
+            print_agents(part)
+        else:
+            print(f"agents under srt: cannot tell ({why})")
     for d in ("srt-prefix", "world", "no-bwrap"):
         shutil.rmtree(work / d, ignore_errors=True)
     if not keep:
@@ -214,6 +262,8 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("check", help="readiness, read only")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--install", action="store_true",
+                   help="install the pinned srt into lane-control's data dir when it is missing (machine setup)")
     p.add_argument("--log")
     p = sub.add_parser("run", help="the probe suite")
     p.add_argument("--claude", action="store_true", help="also the Claude groups (a, b, e): model calls")

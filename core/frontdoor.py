@@ -65,6 +65,17 @@ ROUTES = {
     ("sandbox", "close"): ("lane-sandbox", ["close"], "<lane> [--discard|--done]", "end a sandboxed lane"),
     ("sandbox", "check"): ("lane-sandbox", ["check"], "[<lane> --sha S -- <cmd>]",
                            "srt readiness; a lane: rerun check"),
+    ("sandbox", "allow"): ("sandbox-policy", ["allow"], "<item> [--write] [--project p]",
+                           "agents may reach it (srt)"),
+    ("sandbox", "deny"): ("sandbox-policy", ["deny"], "<item> [--write] [--project p]",
+                          "deny beats allow (srt)"),
+    ("sandbox", "blocked"): ("sandbox-policy", ["blocked"], "[--project p]", "what srt refused: allow lines"),
+    ("sandbox", "off"): ("sandbox-policy", ["off"], "[--project p]", "the owner's opt-out (a person)"),
+    ("sandbox", "on"): ("sandbox-policy", ["on"], "[--project p]", "undo off"),
+    ("sandbox", "show"): ("sandbox-policy", ["show"], "[--project p] [--json]", "the srt policy in force"),
+    ("sandbox", "mask"): ("sandbox-policy", ["mask"], "on|off", "logins as srt's sentinels"),
+    ("sandbox", "walk"): ("sandbox-policy", ["walk"], "<seconds>|default [--project p]", "a start's look for repos"),
+    ("sandbox", "relay"): ("lane-relay", [], "[stop|status]", "the send-only relay: run or stop it"),
     ("lessons", "search"): ("lane-lessons", ["search"], "<words...>", "notes in the lessons store"),
     ("lessons", "read"): ("lane-lessons", ["read"], "<path>", "one note a search found"),
     ("lessons", "add"): ("lane-lessons", ["add"], "--topic F --title T ...", "a coordinator: one new note"),
@@ -86,12 +97,13 @@ GROUPS = {"project": "a project and its coordinator",
           "lessons": "the lessons store, where this machine names one (LESSONS_STORE)",
           "budget": "the budget: each step now, the thresholds, the one way to set a ceiling",
           "ratchet": "the ratchet, unattended improvement (presence is lane-away)",
-          "sandbox": "the OpenCode lane sandbox, and srt readiness (check with no lane)"}
+          "sandbox": "srt for every agent (lane-srt); with a lane: the old bwrap one"}
 ALIASES = {"improve": "ratchet"}  # the name before the owner's rename (2026-11-26): works, and says the new one
 OLD = ("project-setup", "project-pause", "machine-setup", "machine-check", "lane-improve")
 # scripts only their forms run (lc-wja, lc-7c6, lc-3lm0, lc-vlt6): no old name to hint at (budget-state is run by
 # scripts and personas by its own name, as always)
-NEW = ("lane-spawn", "lane-extras", "lane-sandbox", "budget-state", "budget-ceiling", "lane-wait", "lane-lessons")
+NEW = ("lane-spawn", "lane-extras", "lane-sandbox", "budget-state", "budget-ceiling", "lane-wait", "lane-lessons",
+       "sandbox-policy", "lane-relay")
 INTERNAL = ("--via-host", "--box-pairing")  # project-setup run by another project-setup: never a person
 
 # `<verb> --help` for the forms whose script has no help of its own for that verb (review M1); the others pass it on.
@@ -143,6 +155,30 @@ Exit 0 when something changed, 1 when nothing did.
 
   --last   what the automation's last check found and passed on (machine-check --last)""",
 }
+
+
+# The top help screen stays one screen (62 lines): these verbs share a line there; `lane-control <group> --help`
+# lists each one (SRT-3 r1 n1).
+SCREEN = {"sandbox": ((("selftest", "inspect", "close"), "[<lane>]", "the bwrap lanes: suite, clone, end"),
+                      (("allow", "deny"), "<item> [--write] [--project p]", "srt: deny wins"),
+                      (("blocked", "show", "off", "on", "mask", "walk", "relay"), "...",
+                       "srt: refused, policy, opt-out"))}
+
+
+def screen_rows(group: str) -> list:
+    """(usage, line) for the top help screen: a route alone, or verbs that share a line (SCREEN)."""
+    rows, done = [], set()
+    merged = {v: m for m in SCREEN.get(group, ()) for v in m[0]}
+    for (g, v), (_, _, _, line) in ROUTES.items():
+        if g != group or v in done:
+            continue
+        if v in merged:
+            verbs, args, what = merged[v]
+            done.update(verbs)
+            rows.append((f"lane-control {g} {'|'.join(verbs)} {args}".rstrip(), what))
+        else:
+            rows.append((usage(g, v), line))
+    return rows
 
 
 def canonical(group: str) -> str:

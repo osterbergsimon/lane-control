@@ -295,12 +295,10 @@ class Dispatch(unittest.TestCase):
         for flag in ("--help", "-h"):
             self.assertEqual(self.run_([self.cli, flag]).stdout, out.stdout)
         t = out.stdout
-        self.assertLessEqual(len(t.splitlines()), 62)  # one screen (CLI-2 added the coordinator and lane groups, SBX-2
-        #                                                  the sandbox group and lane started|approve-ci, BUD-1 budget,
-        #                                                  BM-1 lessons)
+        self.assertLessEqual(len(t.splitlines()), 62)  # one screen (SRT-3 r1 n1: verbs share a line, F.SCREEN)
         self.assertLessEqual(max(len(x) for x in t.splitlines()), 100, t)  # review n2
-        for (g, v) in F.ROUTES:
-            self.assertIn(f"lane-control {g} {v}", t)
+        for (g, v) in F.ROUTES:  # each verb, alone or in a shared a|b|c form
+            self.assertRegex(t, rf"lane-control {g} (\S+\|)?{re.escape(v)}(\||\s|$)")
         for cmd in ("install", "status", "doctor", "prune"):
             self.assertRegex(t, rf"\n  lane-control {cmd}\b")
         for old in F.OLD:

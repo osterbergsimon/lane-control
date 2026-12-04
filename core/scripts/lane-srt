@@ -1,0 +1,654 @@
+#!/usr/bin/env python3
+"""lane-srt: run an agent as a whole process under Anthropic's sandbox-runtime (srt) (SRT-3, lc-a0jb.11;
+docs/sandbox.md).
+
+  lane-srt claude [args]                  Orca's custom command for Claude (Settings -> Agents -> Claude)
+  lane-srt opencode2 --standalone [args]  ... for OpenCode 2
+  lane-srt opencode [args]                ... for OpenCode
+
+It reads the policy (~/.config/lane-control/sandbox-policy.json, core/srtpolicy.py), writes srt's settings for this
+launch where no sandbox can write, and execs the agent under the pinned srt through core/srt-run.mjs, which also logs
+what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come after the agent name, unchanged.
+
+- Claude runs with --settings that turn its own sandbox off (it cannot nest under srt) and deny Read of its
+  credentials file; WebSearch is denied too when the policy denies any domain (no sandbox can filter it).
+- OpenCode runs with --standalone when it takes it (added if missing: without it OpenCode 2's tools run in the
+  machine's background service, outside), never --server; OPENCODE_CONFIG_CONTENT gets permission rules that deny
+  its read and edit tools its auth.json, and webfetch the denied domains (websearch off then), merged after any
+  rules already given. Its status plugin's fetch to 127.0.0.1 reaches the same forwarder as Claude's hook.
+- OpenCode keeps its own database per project inside (OPENCODE_DB under ~/.local/share/lane-agents/<project>): an
+  OpenCode outside obeys rows of the owner's (r2 M5). Nothing outside opens it (r3 M1): its first `models` step and the
+  owner's API-key logins (logins not masked) go in inside, in core/srt-inside/start.
+- Outside, lane-srt writes only where no sandbox writes (the state folder), or makes a folder that never follows a
+  link (r3 B1; docs/sandbox.md, 'What lane-srt and the relay write outside').
+- Outside, lane-srt runs no git and reads no git config value (r4): which project and checkout a folder is comes from
+  the settings store and the main checkout's own worktree entries (core/gitrecords.py); no index is parsed (r5). A
+  folder that is no known project's checkout gets no git setup and no project (said on its one line).
+- Started in the main checkout, an agent gets its .git read only (r2 M4); a folder holding a repo of its own (a `.git`
+  below it, found on disk) that the project does not name is refused (r2 M2, r5 B1: git status outside would obey its
+  config), and so is a folder holding a known project's checkout (r5 M1: its sandbox would write that checkout's git
+  records). The walk skips no folder and is held by its time (r6: 10 s, `lane-control sandbox walk` per project). A
+  named submodule's git dir (config, hooks, info) and its `.git` file are read only inside, and each must point into a
+  git dir no sandbox writes, or the start is refused (r6).
+- Orca's status hook (curl --noproxy to 127.0.0.1:<port>) reaches Orca through srt's proxy: the port is allowed and
+  a forwarder inside listens on it (core/srt-inside/start).
+- Reporting: inside, `orca` and `orca-ide` are a shim that writes `orchestration send` into this terminal's outbox;
+  the relay (core/scripts/lane-relay, one per machine, started here when it is not running) sends it.
+- Fails closed: a missing bwrap, socat, rg, node or pinned srt, a policy file that cannot be read, or a run from the
+  home folder refuses with the exact step, and the agent does not start. The owner's opt-out
+  (`lane-control sandbox off [--project p]`) runs the agent plainly, said on one line.
+- `--version`, `-v`, `--help`, `-h` and `models` alone (Orca's probes) run plainly."""
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+sys.path.insert(0, str(ROOT / "core"))
+import gitrecords as G  # noqa: E402
+import srt as S  # noqa: E402
+import srtpolicy as P  # noqa: E402
+
+INSIDE = ROOT / "core" / "srt-inside"
+RUNNER = ROOT / "core" / "srt-run.mjs"
+
+
+def say(msg: str) -> None:
+    print(f"lane-srt: {msg}", file=sys.stderr, flush=True)
+
+
+def refuse(msg: str) -> int:
+    say(f"refused: {msg} (the agent did not start)")
+    return 2
+
+
+def is_me(p: Path) -> bool:
+    try:
+        r = p.resolve()
+        return r == Path(__file__).resolve() or INSIDE in r.parents
+    except OSError:
+        return False
+
+
+def real_agent(agent: str) -> "str | None":
+    """The agent binary: LANE_SRT_REAL_<AGENT>, else the first on PATH that is not lane-srt or the inside shims."""
+    given = os.environ.get("LANE_SRT_REAL_" + agent.upper())
+    if given:
+        return given if os.access(given, os.X_OK) else None
+    for d in os.environ.get("PATH", "").split(":"):
+        f = Path(d or ".") / agent
+        if f.is_file() and os.access(f, os.X_OK) and not is_me(f):
+            return str(f)
+    return None
+
+
+def has_standalone(real: str) -> bool:
+    """Whether this OpenCode takes --standalone (OpenCode 2 does, 1 does not): its --help, kept per binary."""
+    try:
+        st = os.stat(real)
+    except OSError:
+        return False
+    key = f"{os.path.realpath(real)}:{st.st_mtime_ns}:{st.st_size}"
+    cache = P.state_dir() / "opencode-flags.json"
+    try:
+        known = json.loads(cache.read_text())
+    except (OSError, ValueError):
+        known = {}
+    if key not in known:
+        try:
+            P.state_dir().mkdir(parents=True, exist_ok=True, mode=0o700)
+            out = subprocess.run([real, "--help"], capture_output=True, text=True, timeout=20, cwd=str(P.state_dir()),
+                                 stdin=subprocess.DEVNULL).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        known = {key: "--standalone" in out}
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps(known))
+        except OSError:
+            pass
+    return bool(known[key])
+
+
+def plain(real: str, args: list, why: str = "") -> int:
+    if why:
+        say(why)
+    os.execv(real, [real, *args])
+    return 0  # not reached
+
+
+def where(cwd: Path) -> dict:
+    """The worktree, its git dir, the git common dir, the project's name and its beads repo, or 'untrusted': why git's
+    records disagree. Never from git run here, nor from a file in the folder alone (r4: in a folder that is no known
+    checkout, every git record is the agent's, and git outside would obey them): the project and its main checkout come
+    from the settings store, a linked worktree from the main checkout's `.git/worktrees/<id>/` entry that names it
+    (no sandbox writes either), and the worktree's own `.git` file and the entry's commondir must agree with it (r1
+    B2). A folder in no known checkout: itself, no git dir, no project. The beads repo is taken from the main
+    checkout's .beads link, never a lane's (a lane cannot write the main checkout)."""
+    out = {"worktree": Path(os.path.realpath(cwd)), "gitdir": None, "common": None, "project": None, "beads": None,
+           "untrusted": "", "checkouts": G.known_checkouts(P.config_dir())}
+    found = G.locate(cwd, out["checkouts"])
+    if not found:
+        return out
+    out.update(worktree=found["worktree"], gitdir=found["gitdir"], common=found["common"], project=found["project"],
+               untrusted=found["untrusted"])
+    if out["untrusted"]:
+        return out
+    main = found["main"]
+    link = main / ".beads"
+    if link.is_symlink():
+        target = link.resolve()
+        repo = target.parent if target.name == ".beads" else None
+        if (repo and (repo / ".git").exists() and repo != main and main not in repo.parents
+                and not P.hits_protected(str(repo), with_path=False)):
+            out["beads"] = repo
+    return out
+
+
+def install_root(binary: str) -> list:
+    """What must be readable for the agent's own binary to run: the folder its link is in (bwrap cannot mount onto a
+    link itself), and its real file's package or folder."""
+    out = [os.path.dirname(os.path.abspath(binary))]
+    rp = os.path.realpath(binary)
+    parts = Path(rp).parts
+    if "node_modules" in parts:
+        i = parts.index("node_modules")
+        out.append(str(Path(*parts[:i + 1])))  # the whole node_modules: the agent's native packages sit next to it
+    else:
+        out.append(str(Path(rp).parent))
+    return out
+
+
+def endpoint_port(env: dict) -> "str | None":
+    """Orca's status hook port: the endpoint file Orca's hook sources (current after an Orca restart), else the env."""
+    f = env.get("ORCA_AGENT_HOOK_ENDPOINT")
+    port = env.get("ORCA_AGENT_HOOK_PORT")
+    if f:
+        try:
+            for line in Path(f).read_text().splitlines():
+                k, eq, v = line.partition("=")
+                if eq and k.strip() == "ORCA_AGENT_HOOK_PORT":
+                    port = v.strip().strip("'\"")
+        except OSError:
+            pass
+    return port if port and port.isdigit() else None
+
+
+def orca_reads(env: dict, args: list) -> list:
+    """Orca's files the agent needs inside: the hook endpoint file and the plugin dirs Orca names, never the rest of
+    Orca's user data (its runtime file holds the token that starts unsandboxed agents)."""
+    ud = env.get("ORCA_USER_DATA_PATH")
+    out = []
+    names = [env.get(k) for k in ("ORCA_AGENT_HOOK_ENDPOINT", "ORCA_CLAUDE_AGENT_VIEW_PLUGIN_DIR",
+                                  "ORCA_CLAUDE_HOOK_PLUGIN_DIR", "ORCA_OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_DIR")]
+    names += [args[i + 1] for i, a in enumerate(args[:-1]) if a == "--plugin-dir"]
+    for n in names:
+        if not n:
+            continue
+        p = os.path.realpath(n)
+        if ud and (p + "/").startswith(os.path.realpath(ud) + "/") and not p.endswith("orca-runtime.json"):
+            out.append(p)
+    return out
+
+
+def srt_package() -> "tuple[str | None, str]":
+    """The pinned srt package dir, or (None, the step)."""
+    given = os.environ.get("LANE_SRT_PKG")
+    pkg = Path(given) if given else S.pinned_prefix() / "node_modules" / "@anthropic-ai" / "sandbox-runtime"
+    try:
+        v = json.loads((pkg / "package.json").read_text()).get("version")
+    except (OSError, ValueError):
+        return None, (f"srt {S.VERSION} is not installed in {P.tilde(str(S.pinned_prefix()))}: run "
+                      "`lane-control machine setup` (it installs the pinned srt)")
+    if v != S.VERSION:
+        return None, f"{P.tilde(str(pkg))} is srt {v}, the pin is {S.VERSION}: run `lane-control machine setup`"
+    return str(pkg), ""
+
+
+# What srt leaves in the worktree while it runs (its placeholders for the files it denies there, and lane-srt's own
+# literal denies): a normal end removes them, a killed run does not (r1 m8).
+LEFTOVERS = (".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile", ".ripgreprc", ".gitconfig", ".gitmodules",
+             ".mcp.json", ".vscode", ".idea", ".claude/commands", ".claude/agents", *P.WORKTREE_CONFIG,
+             *P.BEADS_CONFIG)
+
+
+def leftovers_file(wt: Path) -> Path:
+    return P.state_dir() / "run" / f"worktree-{hashlib.sha256(str(wt).encode()).hexdigest()[:16]}.json"
+
+
+def absent(wt: Path) -> list:
+    """The placeholder names not in the worktree now: the ones a run started now may leave."""
+    return [n for n in LEFTOVERS if not os.path.lexists(wt / n)]
+
+
+def tracked_names(gitdir: "Path | None", common: "Path | None", names: list) -> "set | None":
+    """Which of names the worktree's index may record (a file, or a folder holding one), never by git (r4) and never by
+    parsing it (r5): core/gitrecords.py tracked_maybe. None when it cannot say: then nothing is removed."""
+    if not gitdir or not names:
+        return set()
+    return G.tracked_maybe(gitdir, common, names)
+
+
+def clear_leftovers(wt: Path, gitdir: "Path | None" = None, common: "Path | None" = None) -> list:
+    """Remove the placeholders the last run here may have left (the names absent at its start, as recorded then) that
+    are still empty and untracked; returns what was removed. A file of the owner's with such a name that was there at
+    that start is never touched (r2 n1). An index that cannot be read removes nothing."""
+    try:
+        rec = json.loads(leftovers_file(wt).read_text())
+        names = [n for n in rec.get("names", []) if n in LEFTOVERS]
+    except (OSError, ValueError, AttributeError):
+        return []
+    tracked = tracked_names(gitdir, common, names)
+    if tracked is None:
+        return []
+    gone = []
+    for n in names:
+        p = wt / n
+        # r3 n1: a link anywhere between the worktree and the name (a .beads or .claude moved aside and linked
+        # elsewhere) is never followed: the file it reaches is not the placeholder
+        if n in tracked or any(q.is_symlink() for q in (p, *p.parents) if q != wt and wt in q.parents):
+            continue
+        try:
+            if p.is_file() and p.stat().st_size == 0:
+                p.unlink()
+            elif p.is_dir() and not any(p.iterdir()):
+                p.rmdir()
+            else:
+                continue
+        except OSError:
+            continue
+        gone.append(n)
+    for d in (".beads",):
+        p = wt / d
+        try:
+            if gone and p.is_dir() and not p.is_symlink() and not any(p.iterdir()) and d not in tracked:
+                p.rmdir()
+        except OSError:
+            pass
+    return gone
+
+
+def make_claude_dir(wt: Path) -> None:
+    """The worktree's .claude, made when it is missing (r2 m6): srt's placeholder for .claude/settings.local.json
+    would otherwise make it an empty read-only folder inside, and the project's own .claude/settings.json and skills
+    could not be made. An empty folder: git does not see it."""
+    p = wt / ".claude"
+    if not os.path.lexists(p):
+        try:
+            p.mkdir(mode=0o755)
+        except OSError:
+            pass
+
+
+def named_submodules(loc: dict) -> set:
+    """The submodule paths the project names: the main checkout's `.gitmodules` (which a lane cannot write)."""
+    return G.gitmodules_paths(loc["common"].parent / ".gitmodules") if loc["common"] else set()
+
+
+def nested_repos(loc: dict, seconds: "float | None" = None) -> "list | G.WalkError":
+    """The folders below the worktree that hold a repo of their own (a `.git`, folder or file) that the project does not
+    name (r2 M2, r5 B1): git status outside, Orca's own included, goes into a gitlink's repo and obeys its config
+    (core.fsmonitor, filters), so code an agent wrote would run outside. Found on disk, never from the index (a sandbox
+    writes a lane's index; a gitlink with no `.git` on disk runs nothing). The project names its submodules (the main
+    checkout's `.gitmodules`, which a lane cannot write) and its own linked worktrees kept below (the main checkout's
+    entries, each agreeing with its `.git`); a folder that is no known checkout names none. A walk that cannot look at
+    all of it within the project's time (r6: no folder skipped, node_modules included) is returned (a WalkError), and
+    the start refused."""
+    wt, common = loc["worktree"], loc["common"]
+    allowed = named_submodules(loc)
+    if common:
+        for lwt, _, why in G.linked_worktrees(common):
+            if not why and wt in lwt.parents:
+                allowed.add(str(lwt.relative_to(wt)))
+    try:
+        return G.nested_gits(wt, None, allowed, seconds)
+    except G.WalkError as e:
+        return e
+
+
+def submodule_gits(loc: dict) -> "tuple[list, list]":
+    """(problems, .git files): each named submodule checked out here must point into a git dir no sandbox writes (r6):
+    a linked worktree's own `modules` folder (made here when missing, read only inside) or the main checkout's. The
+    `.git` files are denied for writing inside too."""
+    wt, gitdir, common = loc["worktree"], loc["gitdir"], loc["common"]
+    if not common:
+        return [], []
+    gitdirs = [common]
+    if gitdir and gitdir != common:
+        m = gitdir / "modules"
+        if not os.path.lexists(m):
+            try:
+                m.mkdir(mode=0o755)  # never through a link: mkdir follows none at the name
+            except OSError as e:
+                return [f"{P.tilde(str(m))} cannot be made ({e.strerror})"], []
+        if m.is_symlink() or not m.is_dir():
+            return [f"{P.tilde(str(m))} is not a folder"], []
+        gitdirs.insert(0, gitdir)
+    paths = named_submodules(loc)
+    problems = G.submodule_problems(wt, paths, gitdirs)
+    files = [f"{wt}/{r}/.git" for r in sorted(paths) if not any(x.startswith(f"{r}:") for x in problems)
+             and os.path.isfile(wt / r / ".git") and not os.path.islink(wt / r / ".git")]
+    return problems, files
+
+
+def checkouts_below(loc: dict) -> list:
+    """The known projects' main checkouts below the start folder (r5 M1): a sandbox there writes their `.git` (their
+    worktree entries, which name the project of a later start) and their files, so such a start is refused, whatever
+    is on disk below now (a checkout whose `.git` is gone included)."""
+    wt = loc["worktree"]
+    return [(main, name) for main, name in loc["checkouts"] if wt in main.parents]
+
+
+def fresh_dir(p: Path) -> None:
+    """A folder lane-srt makes outside in a folder a sandbox writes ({cache}, Claude's project folder): a link a sandbox
+    left at the name is removed, never followed (r3 B1 audit); mkdir itself never follows one."""
+    try:
+        if p.is_symlink():
+            p.unlink()
+        p.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError:
+        pass
+
+
+def hold_worktree(wt: Path, gitdir: "Path | None", common: "Path | None") -> None:
+    """A lock per worktree, held by this launch until the agent ends (the fd survives exec): the first launch in a
+    worktree clears what a killed one left; a second one running beside it never removes the first one's
+    placeholders (removing a mountpoint here would unmount it in the other sandbox)."""
+    d = P.state_dir() / "run"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    key = hashlib.sha256(str(wt).encode()).hexdigest()[:16]
+    fd = os.open(str(d / f"worktree-{key}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        gone = clear_leftovers(wt, gitdir, common)
+        if gone:
+            say(f"removed the empty placeholders the last run here left (it was ended before it could): "
+                f"{', '.join(gone)}")
+        leftovers_file(wt).write_text(json.dumps({"names": absent(wt)}))
+    except OSError:
+        pass
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    os.set_inheritable(fd, True)
+
+
+OPENCODE_KEYS_SQL = "select * from credential where json_extract(value, '$.type') = 'key'"
+
+
+def opencode_data(project: "str | None", policy: dict, real: str) -> "str | None":
+    """Before an OpenCode start (r2 M5, r3 M1): the data folder's writable entries and the folder of this project's
+    own database. Nothing outside opens that database or runs OpenCode on it: every running OpenCode sandbox of the
+    project writes it. The first start's `models` step (which makes it) and the copy of the owner's API-key logins
+    (an OAuth login never is: a refresh inside would retire the owner's token) run inside, in core/srt-inside/start.
+    Returns what goes in for that (the key rows, read here from the owner's database, which no sandbox writes), or
+    None when logins are masked (OpenCode inside makes its database from the masked auth.json)."""
+    data = Path(P.expand("~/.local/share/opencode"))
+    for n in P.OPENCODE_DATA_WRITE:
+        (data / n).mkdir(parents=True, exist_ok=True, mode=0o700)
+    db = Path(P.expand(P.opencode_db(project)))
+    db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)  # its parent no sandbox writes
+    masked = policy.get("mask_logins") is True
+    if not os.path.lexists(db):
+        say(f"OpenCode keeps its own database for {project or 'this folder'} under the sandbox "
+            f"({P.tilde(str(db))}): sessions made inside are not in your OpenCode outside, and an OAuth login (OpenAI, "
+            f"say) is made once, under the sandbox, in this folder: lane-srt {Path(real).name} auth login openai "
+            "--method chatgpt-headless. "
+            + ("Logins come from auth.json, masked (docs/sandbox.md, 'OpenCode's database')." if masked else
+               "Your API-key logins are copied in at each start (docs/sandbox.md, 'OpenCode's database')."))
+    if masked:
+        return None
+    return json.dumps(owner_keys(data / "opencode.db"), separators=(",", ":"))
+
+
+def owner_keys(src: Path) -> dict:
+    """The owner's API-key logins (rows of OpenCode's credential table whose value is of type key), read only:
+    {cols, rows}. Nothing is printed or kept on disk; the start inside writes them into the project's database."""
+    import sqlite3
+    out = {"cols": [], "rows": []}
+    if not src.is_file():
+        return out
+    try:
+        a = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=5)
+        try:
+            cur = a.execute(OPENCODE_KEYS_SQL)
+            out = {"cols": [c[0] for c in cur.description], "rows": [list(r) for r in cur.fetchall()]}
+        finally:
+            a.close()
+    except sqlite3.Error:
+        pass
+    return out
+
+
+def local_settings_off(args: list) -> list:
+    """Claude's setting sources without `local`, when the worktree has no .claude/settings.local.json: srt's
+    placeholder there (it is write-denied, SRT-2 r2 M2) is a device file, which Claude reports as a settings file it
+    could not read (probed). With none there, there is nothing local to load. A --setting-sources given is kept,
+    less `local`."""
+    out, given = [], False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        val = None
+        if a == "--setting-sources" and i + 1 < len(args):
+            val, i = args[i + 1], i + 1
+        elif a.startswith("--setting-sources="):
+            val = a.split("=", 1)[1]
+        if val is not None:
+            given = True
+            # r3 n2: what was asked, less local; none left is none (Claude takes an empty list), never user,project
+            kept = ",".join(x.strip() for x in val.split(",") if x.strip() and x.strip() != "local")
+            out += ["--setting-sources", kept]
+        else:
+            out.append(a)
+        i += 1
+    return out if given else ["--setting-sources", "user,project", *out]
+
+
+def record_terminal(handle: str) -> None:
+    """For the relay, outside every sandbox: this terminal's Orca (its user data path and CLI), so each send goes to
+    the Orca the terminal belongs to, never the first lane's (r2 M3)."""
+    rec = {"ORCA_USER_DATA_PATH": os.environ.get("ORCA_USER_DATA_PATH") or ""}
+    cli = os.environ.get("ORCA_CLI_COMMAND") or ""
+    if os.path.isabs(cli) and os.access(cli, os.X_OK) and not is_me(Path(cli)):
+        rec["orca_cli"] = cli
+    d = P.state_dir() / "terminals"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = d / f".{P.safe(handle)}.{os.getpid()}"
+    tmp.write_text(json.dumps(rec))
+    os.replace(tmp, d / f"{P.safe(handle)}.json")
+
+
+def ensure_relay() -> None:
+    cmd = os.environ.get("LANE_SRT_RELAY_CMD")  # tests: a stub in place of `lane-relay ensure`
+    try:
+        subprocess.run([cmd] if cmd else [sys.executable, str(HERE / "lane-relay"), "ensure"], capture_output=True,
+                       timeout=20, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        say("the relay could not be started: run `lane-control sandbox relay` (reports wait in the outbox)")
+
+
+def main(argv: list) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 2
+    agent, args = argv[0], argv[1:]
+    if agent not in P.AGENTS:
+        return refuse(f"unknown agent {agent!r}: claude, opencode or opencode2")
+    if os.geteuid() == 0:
+        return refuse("agents never run as root")
+    real = real_agent(agent)
+    if not real:
+        return refuse(f"{agent} is not on PATH (or LANE_SRT_REAL_{agent.upper()} is not executable)")
+    if args in P.PASS_THROUGH[agent]:
+        return plain(real, args)
+    cwd = Path.cwd()
+    loc = where(cwd)
+    wt = loc["worktree"]
+    home = P.home().resolve()
+    if wt.resolve() in (home, Path("/")) or wt.resolve() in home.parents:
+        return refuse(f"{wt} is your home or above it: start agents in a project folder")
+    hit = P.hits_protected(str(wt), with_path=False)
+    if hit:  # r1 m2: started there, the sandbox could write the policy, the agents' config or a tool on PATH
+        return refuse(f"{wt} holds or is inside what the sandbox protects ({P.tilde(hit)}): start agents in a project "
+                      "folder")
+    if loc["untrusted"]:  # r1 B2: never take the project (its opt-out, its allows) from a file an agent could write
+        return refuse(f"this worktree's git records disagree ({loc['untrusted']}); the owner checks "
+                      f"`git worktree list` in the main checkout and repairs or removes it")
+    below = checkouts_below(loc)
+    if below:  # r5 M1: before the opt-out, so no project (its opt-out, its allows) is ever taken from what it wrote
+        return refuse(f"{wt} holds the checkout of {', '.join(f'project {n} ({m})' for m, n in below)}: a sandbox "
+                      f"here would write its git records; start agents in that checkout or another project folder")
+    try:
+        policy = P.load()
+    except P.PolicyError as e:
+        return refuse(str(e))
+    st, who = P.state(policy, loc["project"])
+    if st == "off":
+        return plain(real, args, f"sandbox off ({who}, the owner's opt-out; `lane-control sandbox on` undoes it): "
+                                 f"{agent} runs unsandboxed")
+    links = nested_repos(loc, P.walk_seconds(policy, loc["project"]))
+    if isinstance(links, G.WalkError):
+        if links.too_big:  # r6: the time is the limit; the owner can give a project longer
+            flag = f" --project {loc['project']}" if loc["project"] else ""
+            more = max(30, int((P.walk_seconds(policy, loc["project"]) or G.WALK_SECONDS) * 3))
+            return refuse(f"looking through every folder of {wt} for a repo of its own stopped ({links}): to start "
+                          f"agents here the owner allows longer, `lane-control sandbox walk {more}{flag}`")
+        return refuse(f"lane-srt could not look at every folder in {wt} for a repo of its own: {links}; start agents "
+                      f"in a smaller project folder")
+    if links:  # r2 M2, r5 B1: refused at the start; one made during a run is the owner's to look at (docs/sandbox.md)
+        return refuse(f"{wt} holds a repo of its own that the project does not name ({', '.join(links)}): git status "
+                      f"outside, Orca's included, would obey its config if the index named it. The owner looks at it, "
+                      f"then removes the folder's .git (and git rm --cached <path> if the index names it)")
+    bad, sub_gits = submodule_gits(loc)
+    if bad:  # r6: git outside goes into a named submodule and obeys its git dir's config and hooks
+        return refuse(f"a submodule the project names is not safe to leave to git outside ({'; '.join(bad)}): the "
+                      f"owner looks at it, then removes the submodule's checkout here (git submodule deinit -f <path>) "
+                      f"or repairs it")
+    pkg, step = srt_package()
+    if not pkg:
+        return refuse(step)
+    missing = [t for t in (*S.tools(), "node") if not S.which(t)]
+    if missing:
+        return refuse(f"{', '.join(missing)} not on PATH; the owner's step: {S.install_line(missing)}")
+    if agent in ("opencode", "opencode2"):
+        # Without --standalone OpenCode 2 hands its work to the machine's background service, whose tools run outside
+        # (probed); --server names a server outside. (A --server spelled inside a prompt's text is refused too.)
+        if any(a == "--server" or a.startswith("--server=") for a in args):
+            return refuse("--server would run OpenCode's tools in a server outside the sandbox; lane-srt starts its "
+                          "own (--standalone)")
+        if "--standalone" not in args and has_standalone(real):
+            args = ["--standalone", *args]
+
+    env = P.agent_env(os.environ, agent)  # r1 m4: only what an agent needs, never the owner's other tokens
+    handle = os.environ.get("ORCA_TERMINAL_HANDLE") or ""
+    tag = P.safe(handle) if handle else f"pid{os.getpid()}"
+    cache = P.cache_root(loc["project"])
+    tmpdir = P.tmp_dir(loc["project"], tag)  # r2 m4: outside the cache root, so no other launch reads it
+    Path(P.expand(cache)).mkdir(parents=True, exist_ok=True, mode=0o700)  # its parent no sandbox writes
+    for k in P.CACHE_ENV.values():
+        if k:
+            fresh_dir(Path(P.expand(cache), k))
+    Path(P.expand(tmpdir)).mkdir(parents=True, exist_ok=True, mode=0o700)  # its parent no sandbox writes
+    if agent == "claude":  # its transcripts for this worktree: the one folder under ~/.claude it writes; its memory/
+        # (read only inside) is made here, since bwrap cannot make a placeholder for it under the read-only ~/.claude
+        Path(P.expand(P.claude_project_dir(str(wt)))).mkdir(parents=True, exist_ok=True, mode=0o700)
+        fresh_dir(Path(P.expand(P.claude_project_dir(str(wt))), "memory"))
+    oc_keys = None
+    if agent in ("opencode", "opencode2"):
+        oc_keys = opencode_data(loc["project"], policy, real)
+    make_claude_dir(wt)
+    hold_worktree(wt, loc["gitdir"], loc["common"])
+    try:
+        names = json.loads(leftovers_file(wt).read_text()).get("names", [])
+    except (OSError, ValueError, AttributeError):
+        names = absent(wt)
+    port = endpoint_port(dict(os.environ))
+    read_extra = [str(INSIDE), *install_root(real), *orca_reads(dict(os.environ), args)]
+    exe = os.path.realpath(sys.executable)
+    if (exe + "/").startswith(str(home) + "/"):
+        read_extra.append(str(Path(exe).parent.parent))
+    outbox = None
+    if handle:
+        outbox = P.outbox_root() / P.safe(handle)
+        outbox.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(P.outbox_root(), 0o700)
+        record_terminal(handle)
+    ctx = {"project": loc["project"], "worktree": str(wt), "tmpdir": tmpdir, "hook_port": port, "cache": cache,
+           "common": str(loc["common"]) if loc["common"] else None,
+           "gitdir": str(loc["gitdir"]) if loc["gitdir"] else None,
+           "sub_gits": sub_gits,
+           "beads": str(loc["beads"]) if loc["beads"] else None,
+           # r4: a folder in no known checkout: its own .git, if it has one, stays read only (no git setup, and the
+           # owner's git there obeys it)
+           "own_git": str(wt / ".git") if not loc["common"] and os.path.lexists(wt / ".git") else None,
+           "outbox": str(outbox) if outbox else None, "read_extra": read_extra}
+    try:
+        r = P.render(policy, agent, ctx)
+    except P.PolicyError as e:
+        return refuse(str(e))
+    run_dir = P.state_dir() / "run"
+    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    settings = run_dir / f"{tag}-{agent}.json"
+    settings.write_text(json.dumps(r["srt"], indent=1) + "\n")
+    os.chmod(settings, 0o600)
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    vlog = P.violations_dir(loc["project"] or "none") / f"{stamp}-{agent}-{tag}.jsonl"
+    env.update(r["env"])
+    # srt keeps its bridge sockets in TMPDIR (a long path breaks them) and sets its own inside: the inner start sets
+    # the agent's from this one
+    env["LANE_SRT_TMPDIR"] = env.pop("TMPDIR")
+    env["LANE_SRT_INSIDE"] = "1"  # lane-control's own commands say what they cannot do in here
+    if oc_keys is not None:  # the start inside makes the database and copies them in (r3 M1), then drops this
+        env["LANE_SRT_OPENCODE_KEYS"] = oc_keys
+    env.pop("LANE_SRT_GIT_PLACEHOLDERS", None)
+    if loc["common"]:  # r2 m3, r4: the start inside writes git's excludes for them (in force there, read there)
+        env["LANE_SRT_GIT_PLACEHOLDERS"] = json.dumps(names)
+    if outbox:
+        env["LANE_OUTBOX"] = str(outbox)
+        env["ORCA_CLI_COMMAND"] = str(INSIDE / "bin" / "orca")
+        env["PATH"] = f"{INSIDE / 'bin'}:{env.get('PATH', '')}"
+        ensure_relay()
+    if r["opencode"] is not None:  # merged over any inline config already given (Orca's or the owner's)
+        try:
+            given = json.loads(env.get("OPENCODE_CONFIG_CONTENT") or "{}")
+        except ValueError:
+            given = {}
+        given = given if isinstance(given, dict) else {}
+        perm = given.get("permission") if isinstance(given.get("permission"), dict) else {}
+        for k, v in r["opencode"]["permission"].items():
+            cur = perm.get(k)
+            if isinstance(v, str):
+                perm[k] = v
+                continue
+            cur = {"*": cur} if isinstance(cur, str) else cur if isinstance(cur, dict) and cur else {"*": v["*"]}
+            denies = {pat: act for pat, act in v.items() if pat != "*"}
+            # OpenCode obeys the last rule that matches: what was given keeps its order, our denies come last
+            perm[k] = {**{pat: act for pat, act in cur.items() if pat not in denies}, **denies}
+        extra = {k: v for k, v in r["opencode"].items() if k != "permission"}  # ours win: snapshots stay off
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({**given, **extra, "permission": perm}, separators=(",", ":"))
+    agent_args = list(args)
+    if r["claude"] is not None:
+        agent_args = ["--settings", json.dumps(r["claude"], separators=(",", ":")), *agent_args]
+        if not os.path.lexists(wt / ".claude" / "settings.local.json"):
+            agent_args = local_settings_off(agent_args)
+    inner = [sys.executable, str(INSIDE / "start"), *(["--hook-port", port] if port else []), "--", real, *agent_args]
+    proj = (f", project {loc['project']}" if loc["project"] else
+            f", no project: {wt} is no checkout of a project set up here, so no git setup")
+    say(f"{agent} under srt {S.VERSION} (policy {P.tilde(str(P.policy_path()))}{proj}); what it refuses: "
+        f"lane-control sandbox blocked")
+    for n in r["notes"]:
+        say(n)
+    run = os.environ.get("LANE_SRT_RUN")  # tests: a stub in place of node + srt-run.mjs
+    cmd = [run] if run else [S.which("node"), str(RUNNER)]
+    cmd += [pkg, str(settings), str(vlog), agent, "--", *inner]
+    os.execve(cmd[0], cmd, env)
+    return 0  # not reached
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

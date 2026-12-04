@@ -1,0 +1,25 @@
+{
+  "about": "lane-control's sandbox policy (SRT-3): every agent runs under srt with this. Deny beats allow everywhere. Change it with lane-control sandbox allow|deny|off|on|mask, read it with lane-control sandbox show. No agent can write this file.",
+  "sandbox": "on",
+  "mask_logins": false,
+  "allow": {
+    "domains": [
+      "api.anthropic.com", "claude.ai", "platform.claude.com", "console.anthropic.com", "statsig.anthropic.com",
+      "opencode.ai", "*.opencode.ai", "models.dev", "api.openai.com", "auth.openai.com", "chatgpt.com",
+      "github.com", "api.github.com", "codeload.github.com", "*.githubusercontent.com",
+      "registry.npmjs.org", "pypi.org", "files.pythonhosted.org", "crates.io", "index.crates.io",
+      "static.crates.io", "cache.nixos.org"
+    ],
+    "ips": [],
+    "read": [],
+    "write": []
+  },
+  "deny": {
+    "domains": [],
+    "ips": ["private"],
+    "read": [],
+    "write": []
+  },
+  "gh_dir": "~/.config/lane-control/gh",
+  "projects": {}
+}
