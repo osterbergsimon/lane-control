@@ -153,7 +153,7 @@ class OrchestratorChoiceTests(Case):
         st = self.e.settings(self.repo)
         self.assertEqual((st["orchestrator"], st["permission_mode"], st["private"]),
                          ("native-orca", "default", ["secrets/**"]))
-        self.assertTrue((self.repo / ".lane-control" / "coordinator.md").is_file())
+        self.assertTrue((self.repo / ".lane-control" / "settings.md").is_file())
 
     def test_a_cotal_project_from_before_the_store_stops_with_one_line_and_nothing_is_written(self):
         # review m3: its --private globs and mode are only in .cotal/, which nothing reads now
@@ -263,62 +263,114 @@ class RenderTests(Case):
             status = m.main([str(self.repo), *args])
         return m, status, err.getvalue()
 
-    def test_render_persona_renders_each_role_once(self):
-        seen = []
-        m = load()
-        real = m.render_persona
+    def settings_md(self):
+        return (self.repo / ".lane-control" / "settings.md").read_text()
 
-        def spy(text, *a, **kw):
-            seen.append(text)
-            return real(text, *a, **kw)
-        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch.object(m, "render_persona", spy), \
-                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
-            status = m.main([str(self.repo), "--skip-adapt", "--no-start", "--with", str(self.e.repo("api"))])
-        self.assertEqual(status, 0, err.getvalue())
-        self.assertEqual(len(seen), len(ROLES))
-        for text in seen:  # the native personas, as render_persona fills them
-            self.assertNotIn("{{DESIGN_ROUTE}}", text)
+    def test_settings_hold_the_projects_values_and_the_personas_are_read_in_place(self):
+        # EASE-2: one file of the project's own values; no role is rendered into the project
+        api = self.e.repo("api")
+        m, status, err = self.in_process("--skip-adapt", "--no-start", "--with", str(api))
+        self.assertEqual(status, 0, err)
+        text = self.settings_md()
+        self.assertNotIn("{{", text)
+        cur = self.e.home / ".local" / "share" / "lane-control" / "current"
+        for needle in ("agent: claude\nmodel: opus\n", f"`{cur}/orchestrators/native-orca/personas/coordinator.md`",
+                       f"`{self.e.store(self.repo) / 'lanes.tsv'}`", "permission mode is `auto`",
+                       "the session `app coordinator`", f"`{cur}/scripts/lane-control budget --project app`",
+                       f"`{api}`", "Lifecycle hooks (the owner's): none", ".lane-control/additions/<role>.md"):
+            self.assertIn(needle, text, needle)
+        for role in ROLES:
+            self.assertFalse(self.lane(role).exists(), role)
+        self.assertEqual([str(f) for f in m.persona_files(self.repo)],
+                         [f"{cur}/orchestrators/native-orca/personas/coordinator.md",
+                          str(self.repo / ".lane-control" / "settings.md"),
+                          str(self.repo / ".lane-control" / "project.md"),
+                          str(self.repo / ".lane-control" / "additions" / "coordinator.md")])
 
-    def test_four_roles_rendered_with_native_text_for_both_harnesses(self):
+    def test_settings_for_both_harnesses(self):
         for coord in ("claude/opus", "opencode/gw/m1"):
             r = self.e.run(str(self.repo), "--coordinator", coord, "--no-start")
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
             h, m = coord.split("/", 1)
-            for role in ROLES:
-                text = self.lane(role).read_text()
-                self.assertNotIn("{{", text, role)
-                for cotal in ("skill's section", "role `design`)", "cotal", "orca-cotal-lanes"):
-                    self.assertNotIn(cotal, text, (role, cotal))
-                self.assertIn(f"name: {role}", text)
-            coordinator = self.lane("coordinator").read_text()
-            self.assertIn(f"agent: {h}\nmodel: {m}\n", coordinator)
-            self.assertIn(f"`{self.e.store(self.repo) / 'lanes.tsv'}`", coordinator)
-            self.assertIn(str(self.repo / ".lane-control" / "reviewer.md"), coordinator)
-            self.assertNotIn("design lead", " ".join(coordinator.split()).lower())
+            text = self.settings_md()
+            self.assertIn(f"agent: {h}\nmodel: {m}\n", text)
+            self.assertIn(f"Coordinator: {h}/{m}.", text)
+            self.assertNotIn("design lead", " ".join(text.split()).lower())
+            self.assertNotIn("cotal", text.lower())
 
     def test_no_design_lead_renders_no_design_lead_persona(self):
         r = self.e.run(str(self.repo), "--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertFalse(self.lane("design-lead").exists())
-        self.assertNotIn("design lead", " ".join(self.lane("coordinator").read_text().split()).lower())
+        self.assertNotIn("design lead", " ".join(self.settings_md().split()).lower())
 
-    def test_additions_are_appended_after_the_persona(self):
+    def test_additions_are_read_after_the_persona_never_copied(self):
         add = self.repo / ".lane-control" / "additions"
         add.mkdir(parents=True)
-        (add / "coordinator.md").write_text("---\nlane_control_template: 1\nmax_lines: 30\n---\n"
-                                            "## First turn\nRead docs/plan.md first.\n")
+        (add / "coordinator.md").write_text("## First turn\nRead docs/plan.md first.\n")
         r = self.e.run(str(self.repo), "--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        text = self.lane("coordinator").read_text()
-        self.assertTrue(text.rstrip().endswith("Read docs/plan.md first."), text[-300:])
-        self.assertNotIn("max_lines", text)
-        self.assertLess(text.index("## Rules"), text.index("Read docs/plan.md first."))
-        self.assertNotIn("Read docs/plan.md first.", self.lane("reviewer").read_text())
-        (add / "coordinator.md").write_text("## First turn\nRead docs/new.md first.\n")
-        self.e.run(str(self.repo), "--no-start")
-        text = self.lane("coordinator").read_text()
-        self.assertIn("Read docs/new.md first.", text)
-        self.assertNotIn("docs/plan.md", text)
+        self.assertNotIn("docs/plan.md", self.settings_md())
+        self.assertIn("`.lane-control/additions/coordinator.md` when they exist", " ".join(self.settings_md().split()))
+        self.assertEqual((add / "coordinator.md").read_text(), "## First turn\nRead docs/plan.md first.\n")
+
+    def test_an_older_render_is_replaced_and_the_projects_own_files_are_kept(self):
+        # EASE-2 migration: the coordinator's render becomes a few lines that send a running session to its files
+        # (it still reads that path until its next start); the other roles' go; project.md, additions and the
+        # store stay as they are.
+        self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
+        own = {".lane-control/project.md": "facts\n", ".lane-control/additions/coordinator.md": "Read docs/a.md.\n",
+               ".lane-control/additions/reviewer.md": "Check the migrations.\n"}
+        for rel, text in own.items():
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / rel).write_text(text)
+        for role in ROLES:
+            self.lane(role).write_text(f"---\nname: {role}\nrole: {role}\nagent: claude\nmodel: opus\n---\nold\n")
+        (self.repo / ".lane-control" / "settings.md").unlink()
+        store = json.loads((self.e.store(self.repo) / "settings.json").read_text())
+        r = self.e.run(str(self.repo), "--refresh", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        moved = self.lane("coordinator").read_text()
+        self.assertTrue(moved.startswith("<!-- lane-control: moved -->\n"), moved)
+        self.assertIn(str(self.repo / ".lane-control" / "settings.md"), moved)
+        self.assertIn("persona coordinator: moved", r.stdout)
+        for role in ROLES[1:]:
+            self.assertFalse(self.lane(role).exists(), role)
+            self.assertIn(f"persona {role}: removed", r.stdout)
+        for rel, text in own.items():
+            self.assertEqual((self.repo / rel).read_text(), text, rel)
+        after = json.loads((self.e.store(self.repo) / "settings.json").read_text())
+        self.assertEqual({k: v for k, v in after.items() if k != "lane_control"},
+                         {k: v for k, v in store.items() if k != "lane_control"})
+        self.assertTrue((self.repo / ".lane-control" / "settings.md").is_file())
+        r = self.e.run(str(self.repo), "--refresh", adapt=True)  # once moved, it stays as it is until a start
+        self.assertNotIn("persona coordinator: moved", r.stdout)
+        self.assertEqual(self.lane("coordinator").read_text(), moved)
+
+    def test_a_role_file_that_is_no_render_is_left_alone(self):
+        self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
+        self.lane("reviewer").write_text("the owner's own notes\n")
+        r = self.e.run(str(self.repo), "--refresh", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.lane("reviewer").read_text(), "the owner's own notes\n")
+
+    def test_refresh_dry_run_says_what_it_would_change_and_writes_nothing(self):
+        self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
+        self.lane("coordinator").write_text("---\nname: coordinator\nrole: coordinator\n---\nold\n")
+        (self.repo / ".lane-control" / "settings.md").unlink()
+        (self.repo / ".lane-control" / "project.md").write_text("facts\n")
+
+        def files():
+            return {p: p.read_bytes() for p in [*self.repo.rglob("*"), *self.e.home.rglob("*")]
+                    if p.is_file() and ".git/" not in str(p) and "/orca-" not in str(p) and p != self.e.log}
+        before = files()
+        r = self.e.run(str(self.repo), "--refresh", "--dry-run", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        for needle in ("settings: would create", "persona coordinator: would be moved", "kept: as it is .lane-control/project.md",
+                       "skill native-orca-lanes: exists", "dry-run: done"):
+            self.assertIn(needle, r.stdout, needle)
+        self.assertEqual(files(), before)
+        self.assertEqual(self.e.run(str(self.repo), "--dry-run", adapt=True).returncode, 2)  # only with --refresh
 
     def test_rendered_personas_and_local_settings_stay_out_of_git(self):
         for _ in range(2):
@@ -332,7 +384,7 @@ class RenderTests(Case):
         self.assertTrue((self.repo / ".claude" / "settings.local.json").is_file())
 
     def test_a_tracked_cotal_adapted_file_is_refused_with_the_move_to_make(self):
-        self.lane("coordinator").parent.mkdir()
+        self.lane("coordinator").parent.mkdir(exist_ok=True)
         self.lane("coordinator").write_text("adapted by the Orca + Cotal setup\n")
         git("add", ".lane-control/coordinator.md", cwd=self.repo)
         git("commit", "-q", "-m", "adapted", cwd=self.repo)
@@ -520,7 +572,8 @@ class NativeOnboardingTests(Case):
         self.assertEqual(generated.count("<!-- orchestrator: native-orca -->"), 1)
         adapter_prompt = self.e.agent_runs()[0]["prompt"]
         self.assertIn(".lane-control/additions/", adapter_prompt)
-        self.assertIn("Read docs/plan.md.", (self.repo / ".lane-control" / "coordinator.md").read_text())
+        self.assertEqual((self.repo / ADDITION).read_text(), "## First turn\nRead docs/plan.md.\n")
+        self.assertTrue((self.repo / ".lane-control" / "settings.md").is_file())
 
 
 # --- Task 3.3 ------------------------------------------------------------------------------------------------------
@@ -545,8 +598,11 @@ class StartTests(Case):
         self.assertEqual(launcher[0], "sh")
         self.assertTrue(Path(launcher[1]).is_relative_to(self.e.store(self.repo)), launcher)
         s = self.session("coordinator")
-        persona = self.repo / ".lane-control" / "coordinator.md"
-        self.assertEqual((s["bin"], s["persona"], s["cwd"]), ("claude", str(persona), str(self.repo)))
+        persona = self.repo / ".lane-control" / "settings.md"
+        cur = self.e.home / ".local" / "share" / "lane-control" / "current"
+        listed = s["persona"].split(":")  # the shared persona, read in place, then the project's own files
+        self.assertEqual(listed[:2], [f"{cur}/orchestrators/native-orca/personas/coordinator.md", str(persona)])
+        self.assertEqual((s["bin"], s["cwd"]), ("claude", str(self.repo)))
         argv = s["argv"]
         self.assertEqual(argv[:4], ["--model", "opus", "--permission-mode", "auto"])
         self.assertEqual(opt(argv, "--name"), "app coordinator")
@@ -573,7 +629,7 @@ class StartTests(Case):
         s = self.session("coordinator")
         self.assertEqual(s["bin"], "opencode2")
         self.assertEqual(s["argv"][:2], ["--standalone", "--auto"])
-        self.assertIn(str(self.repo / ".lane-control" / "coordinator.md"), opt(s["argv"], "--prompt"))
+        self.assertIn(str(self.repo / ".lane-control" / "settings.md"), opt(s["argv"], "--prompt"))
         self.assertNotIn("--name", s["argv"])
 
     def test_an_opencode_coordinator_gets_the_project_level_plugin_in_its_checkout(self):
@@ -692,25 +748,29 @@ class NativeSkillTests(Case):
             self.assertEqual(link.resolve(), skill.resolve())
         self.assertIn("away-improve", r.stdout)
 
-    def test_a_file_an_older_install_left_in_the_skill_folder_is_removed(self):  # R1-09
+    def test_each_skill_is_a_link_into_the_installed_tree(self):
+        # EASE-2: read in place, so an update moves every project's skills at once; no copy to drift
         self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
-        stale = self.skill().parent / "away-improve" / "AWAY-LOG.md"
-        stale.write_text("an old template that says the log lives at the root of the branch\n")
-        (self.skill().parent / "away-improve" / "sub").mkdir()
-        r = self.e.run(str(self.repo), "--refresh", adapt=True)
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertFalse(stale.exists())
-        self.assertTrue((self.skill().parent / "away-improve" / "away-entry.md").exists())
-        self.assertTrue((self.skill().parent / "away-improve" / "sub").is_dir())  # only files go
+        cur = self.e.home / ".local" / "share" / "lane-control" / "current"
+        for name, rel in (("native-orca-lanes", "orchestrators/native-orca/skills/native-orca-lanes"),
+                          ("component-gallery", "core/skills/component-gallery"),
+                          ("away-improve", "orchestrators/native-orca/skills/away-improve")):
+            link = self.skill().parent / name
+            self.assertTrue(link.is_symlink(), name)
+            self.assertEqual(os.readlink(link), str(cur / rel))
 
-    def test_refresh_puts_back_a_changed_or_missing_skill_file(self):
+    def test_a_skill_folder_an_older_version_copied_becomes_the_link(self):  # R1-09: nothing stale stays
         self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
-        (self.skill() / "brief.md").unlink()
-        (self.skill() / "SKILL.md").write_text("old\n")
+        old = self.skill().parent / "away-improve"
+        old.unlink()
+        old.mkdir()
+        (old / "SKILL.md").write_text("old\n")
+        (old / "AWAY-LOG.md").write_text("an old template that says the log lives at the root of the branch\n")
         r = self.e.run(str(self.repo), "--refresh", adapt=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertTrue((self.skill() / "brief.md").exists())
-        self.assertNotEqual((self.skill() / "SKILL.md").read_text(), "old\n")
+        self.assertTrue(old.is_symlink())
+        self.assertFalse((old / "AWAY-LOG.md").exists())
+        self.assertTrue((old / "away-entry.md").exists())
         self.assertIn("skills: updated", r.stdout)
 
 
@@ -847,7 +907,7 @@ class DesignSkillsTests(Case):
         self.assertIn("frontend-design missing", r.stdout)
         self.assertFalse((self.skills() / "frontend-design").exists())
         self.assertEqual(list((self.e.home / ".agents" / "skill-sources").glob("*")), [])
-        self.assertTrue((self.repo / ".lane-control" / "coordinator.md").exists())
+        self.assertTrue((self.repo / ".lane-control" / "settings.md").exists())
 
     def test_an_existing_claude_skill_of_that_name_is_left_alone(self):
         # review m6
@@ -1112,9 +1172,9 @@ class RefreshTests(Case):
         self.e.log.unlink()
         r = self.e.run(str(self.repo), "--refresh", adapt=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        text = (self.repo / ".lane-control" / "coordinator.md").read_text()
+        text = (self.repo / ".lane-control" / "settings.md").read_text()
         self.assertIn("agent: opencode\nmodel: gw/m1\n", text)  # the stored pin, kept
-        self.assertIn("Read docs/refreshed.md.", text)
+        self.assertEqual((add / "coordinator.md").read_text(), "## First turn\nRead docs/refreshed.md.\n")
         plugin = Path(self.e.env["XDG_CONFIG_HOME"]) / "opencode" / "plugins" / "lane-persona.js"
         self.assertTrue(plugin.is_file())
         self.assertEqual(self.e.creates(), [])  # a refresh starts nothing
@@ -1131,10 +1191,11 @@ class RefreshTests(Case):
 
     def test_refresh_says_it_installs_the_lane_tools(self):
         doc = " ".join(load().native_refresh.__doc__.split())
-        self.assertIn("install the skills and the lane tools (design-shots among them", doc)
+        self.assertIn("link the skills and install the lane tools (design-shots among them", doc)
         self.assertNotIn("not refreshed", doc)
 
-    def test_refresh_names_running_sessions_to_restart(self):
+    def test_refresh_needs_no_restart_for_a_changed_persona(self):
+        # EASE-2: the persona files are read in place; only an extras change needs a start (test_extras covers it)
         self.assertEqual(self.e.run(str(self.repo)).returncode, 0)
         add = self.repo / ".lane-control" / "additions"
         add.mkdir(parents=True)
@@ -1142,8 +1203,7 @@ class RefreshTests(Case):
         r = self.e.run(str(self.repo), "--refresh", adapt=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         line = next(l for l in r.stdout.splitlines() if l.startswith("restart:"))
-        self.assertIn("app coordinator", line)
-        self.assertNotIn("design lead", line)
+        self.assertIn("restart: none the personas are read in place", line)
 
     def test_refresh_of_a_project_never_set_up_is_refused(self):
         r = self.e.run(str(self.repo), "--refresh", adapt=True)
@@ -1153,7 +1213,7 @@ class RefreshTests(Case):
     def test_refresh_of_a_store_without_a_mode_beside_cotal_personas_is_not_widened_to_auto(self):
         # review round 2, M1: the same guard as a plain run, not a silent `auto` in the persona
         self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
-        persona = self.repo / ".lane-control" / "coordinator.md"
+        persona = self.repo / ".lane-control" / "settings.md"
         before = persona.read_text()
         store = drop_mode_beside_cotal_personas(self.e, self.repo)
         raw = store.read_bytes()
@@ -1435,7 +1495,8 @@ class ReviewFixTests(Case):
         self.assertEqual(status, 0, err.getvalue() + out.getvalue())
         committed = git("show", "--name-only", "--format=", "HEAD", cwd=self.repo).splitlines()
         self.assertEqual(sorted(committed), sorted(["AGENTS.md", GENERATED, ADDITION, ".lane-control/project.md"]))
-        self.assertIn("Read docs/plan.md.", (self.repo / ".lane-control" / "coordinator.md").read_text())
+        self.assertEqual((self.repo / ADDITION).read_text(), "## First turn\nRead docs/plan.md.\n")
+        self.assertFalse((self.repo / ".lane-control" / "coordinator.md").exists())
         review = [r for r in self.e.agent_runs() if "-p" in r["argv"]][1]["prompt"]
         self.assertIn(".lane-control/additions/", review)
 
@@ -1513,9 +1574,9 @@ class SeamTests(Case):
 
 class AnswersTests(Case):
     def test_answers_on_native_go_to_additions_never_to_the_rendered_persona(self):
-        # M3: rendered personas exist; the answers run edits the role file where the base prompt says.
+        # M3: a set-up project; the answers run edits the role file where the base prompt says.
         self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
-        rendered = (self.repo / ".lane-control" / "coordinator.md").read_text()
+        settings = (self.repo / ".lane-control" / "settings.md").read_text()
         adapt = {"write": {ADDITION: "## First turn\nRead docs/plan.md.\n", ".lane-control/project.md": "facts\n",
                            ".lane-control/SUGGESTIONS.md": "## AGENTS.md edits you would make\n- none\n\n"
                                                            "## Questions for the owner\n- Which port does it use?\n"}}
@@ -1531,17 +1592,16 @@ class AnswersTests(Case):
         runs = [r for r in self.e.agent_runs() if "-p" in r["argv"]]
         self.assertEqual(len(runs), 3)  # adapter, reviewer, answers
         self.assertIn(".lane-control/additions/", runs[2]["prompt"])
-        for run in (runs[0], runs[2]):  # R2-5: a running session's persona file stays readable throughout
-            self.assertIn("coordinator.md", run["lane_files"])
+        for run in (runs[0], runs[2]):  # R2-5: a running session's persona files stay readable throughout
+            self.assertIn("settings.md", run["lane_files"])
         committed = git("show", "--name-only", "--format=", "HEAD", cwd=self.repo).splitlines()
         self.assertIn(ADDITION, committed)
         self.assertNotIn(".lane-control/coordinator.md", committed)
         added = (self.repo / ADDITION).read_text()
         self.assertIn("Use port 8080.", added)
         self.assertNotIn("## Rules", added)
-        now = (self.repo / ".lane-control" / "coordinator.md").read_text()
-        self.assertTrue(now.startswith(rendered.split("# Additions for this project")[0][:200]))
-        self.assertIn("Use port 8080.", now)
+        self.assertFalse((self.repo / ".lane-control" / "coordinator.md").exists())  # it went to the additions
+        self.assertEqual((self.repo / ".lane-control" / "settings.md").read_text(), settings)
 
 
 class HostTests(Case):
@@ -2466,7 +2526,7 @@ class InstallTests(Case):
         r = self.e.run(str(self.repo), "--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn(f"lane-control: installed {self.head()} at {self.lc() / 'current'}", r.stdout)
-        text = self.lane("coordinator").read_text()
+        text = (self.repo / ".lane-control" / "settings.md").read_text()
         self.assertIn(str(self.lc() / "current"), text)
         self.assertNotIn(str(ROOT), text)
         self.assertEqual(os.readlink(self.lc() / "current"), self.head())
@@ -2506,7 +2566,7 @@ class InstallTests(Case):
         self.assertIn("this machine moves to the install", r.stderr)
         self.assertIn("lane-control: moved", r.stdout)
         self.assertTrue(tool.is_symlink())
-        self.assertIn(str(self.lc() / "current"), self.lane("coordinator").read_text())
+        self.assertIn(str(self.lc() / "current"), (self.repo / ".lane-control" / "settings.md").read_text())
 
     def test_the_persona_hook_names_current_not_the_checkout(self):
         r = self.e.run(str(self.repo), "--no-start")
@@ -2526,13 +2586,13 @@ class InstallTests(Case):
         tar = self.e.bin / "tar"
         tar.write_text("#!/bin/sh\necho 'tar: No space left on device' >&2\nexit 2\n")
         tar.chmod(0o755)
-        persona = self.lane("coordinator").read_text()
+        persona = (self.repo / ".lane-control" / "settings.md").read_text()
         r = self.e.run(str(self.repo), "--refresh", adapt=True)
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("nothing was changed", r.stderr)
         self.assertEqual(os.readlink(self.lc() / "current"), other)
         self.assertTrue((self.e.home / ".agents" / "bin" / "lane-heavy").is_symlink())
-        self.assertEqual(self.lane("coordinator").read_text(), persona)
+        self.assertEqual((self.repo / ".lane-control" / "settings.md").read_text(), persona)
 
     def test_a_lane_worktree_keeps_the_installed_tree_and_renders_from_it(self):
         self.e.run(str(self.repo), "--no-start")  # installs this checkout's HEAD (the tests say yes)
@@ -2556,8 +2616,8 @@ class InstallTests(Case):
         installed = self.e.home / ".agents" / "skills" / "native-orca-lanes" / "SKILL.md"
         self.assertNotIn("UNREVIEWED LANE RULE", installed.read_text())
         self.assertEqual(installed.read_text(), (self.lc() / head / skill).read_text())
-        self.assertNotIn("UNREVIEWED LANE RULE", self.lane("coordinator").read_text())
-        self.assertIn(str(self.lc() / "current"), self.lane("coordinator").read_text())
+        self.assertNotIn("UNREVIEWED LANE RULE", (self.lc() / "current" / persona).read_text())  # what is read
+        self.assertIn(str(self.lc() / "current"), (self.repo / ".lane-control" / "settings.md").read_text())
 
     def test_tests_never_install_into_a_real_xdg_data_home(self):
         sentinel = Path(self.e.home) / "sentinel-data"  # INST-1 review M1: stands in for a real XDG_DATA_HOME

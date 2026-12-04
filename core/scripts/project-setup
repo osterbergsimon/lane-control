@@ -5456,12 +5456,13 @@ def main(argv=None) -> int:
     if a.dry_run and (not a.refresh or host):
         print("project-setup: --dry-run goes with --refresh, on this machine", file=sys.stderr)
         return 2
-    if a.check:
-        return check_host(a, host) if host else check_local(a)
-    if a.dry_run:  # nothing installed or switched: the paths it would name are the installed tree's stable ones
+    if (a.check and not host) or a.dry_run:  # read only: nothing installed or switched; the paths setup would name
         global LC
         if INSTALL.installed():
             LC = INSTALL.data_root() / "current"
+    if a.check:
+        return check_host(a, host) if host else check_local(a)
+    if a.dry_run:
         return native_main(a, tiers)
     if not a.show:  # before the host copy and before anything is rendered; --show sends and switches nothing
         try:
