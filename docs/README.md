@@ -6,12 +6,14 @@ with the first one.
 ## Start here
 
 - [Getting started](getting-started.md): from an empty machine to a first merged lane, step by step. Read it first, and again when you set up a new machine.
+- [ONBOARDING.md](../ONBOARDING.md): the prompt a plain Claude Code or OpenCode session follows to set a project up and start its coordinator (`lane-control onboard` prints the line to give it).
 - [How the parts fit](how-it-fits.md): one page on every moving part: who does what, a box and its two tunnels, the automations and budgets. Read it when you are unsure which piece does what.
 - [The README](../README.md): what lane-control is, the layers, the doctrines and the map of files. Read it for the picture.
 
 ## Running projects
 
 - [The ratchet (unattended improvement)](away-improve.md): lets coordinators keep improving a product on its own branch while you are away. Read it before you switch `lane-control ratchet on`.
+- [The Orca plugin](../orchestrators/native-orca/plugin/README.md): the palette command and panel that start a project's coordinator, or onboard one. Read it before you install it: it says what it may do.
 - [Lane cleanup](orca-cleanup.md): how a merged lane's worktree is removed by Orca's own rule. Read it when setup says a cleanup rule is off.
 - [Asks for Orca upstream](orca-upstream-asks.md): what we would ask Orca to change, with the evidence and what we do meanwhile; recorded, not filed. Read it before you file anything at Orca.
 - [Issues doctrine](../core/issues.md): how beads issues are claimed, closed, parked and backed up. Read it when you move a project or restore beads.

@@ -1,0 +1,142 @@
+// `orca plugin test .` runs this in Node with the same runtime and checks Orca uses. The worker is stubbed.
+import { afterEach, assert, hostError, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import * as panel from './panel.tsx'
+import type { ProjectState, StartResult } from './protocol.ts'
+
+const CAPABILITIES = ['workspace:read', 'agent:launch']
+const ONBOARD: ProjectState = { kind: 'onboard', workspaceId: 'w1', name: 'demo', why: 'This project has no .lane-control/ folder.' }
+const setUp = (state: 'running' | 'stopped' | 'unknown'): ProjectState => ({
+  kind: 'set-up',
+  workspaceId: 'w1',
+  name: 'demo',
+  coordinator: { state, detail: '' },
+  lanes: [{ name: 'AB-1', branch: 'user/ab-1', worker: 'ready/live', outcome: 'in_progress', others: 1 }],
+  lanesNote: null,
+  budget: ['claude weekly=10 window=3 ceiling=80 step=0 none window_step=0']
+})
+const context = (workspaceId: string, title = 'a') => ({ context: { workspaceId, branch: 'main', displayName: 'demo', terminals: [{ id: 't1', title }] } })
+
+let view: TestPanel | undefined
+afterEach(() => view?.unmount())
+
+async function show(states: ProjectState[], answer: StartResult = { ok: true, did: 'onboarding', message: 'Started claude.' }) {
+  const asked: string[] = []
+  const host = mockHost({
+    capabilities: CAPABILITIES,
+    requests: {
+      'project.state': () => {
+        asked.push('state')
+        return states.length > 1 ? states.shift()! : states[0]!
+      },
+      'coordinator.start': ({ workspaceId }: { workspaceId: string }) => {
+        asked.push(`start ${workspaceId}`)
+        return answer
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  return { view, asked }
+}
+
+const startButton = (v: TestPanel) => v.find({ type: 'Button', text: /Start/ })
+const text = (v: TestPanel) => JSON.stringify(v.tree())
+const clean = (v: TestPanel) => {
+  assert.deepEqual(v.errors, [])
+  assert.deepEqual(v.warnings, [])
+  assert.deepEqual(v.refusals, [])
+}
+
+test('opening the panel only reads', async () => {
+  const { view, asked } = await show([setUp('stopped')])
+  assert.deepEqual(asked, ['state'])
+  clean(view)
+})
+
+test('a project without lane-control gets an empty state with the start button', async () => {
+  const { view, asked } = await show([ONBOARD])
+  assert.match(text(view), /lane-control is not set up here/)
+  assert.match(text(view), /no \.lane-control\/ folder/)
+  await view.press({ text: 'Start a coordinator' })
+  assert.deepEqual(asked, ['state', 'start w1', 'state'])
+  assert.match(text(view), /Started claude\./)
+  assert.equal(startButton(view)?.props.disabled, true) // not twice by two presses
+  await view.press({ label: 'Read the project again' })
+  assert.equal(startButton(view)?.props.disabled, false)
+  clean(view)
+})
+
+test('a set-up project shows its coordinator, lanes and budget', async () => {
+  const { view } = await show([setUp('stopped')])
+  const drawn = text(view)
+  for (const part of [/demo/, /not running/, /AB-1/, /ready\/live/, /1 more worker/, /weekly=10/]) assert.match(drawn, part)
+  assert.equal(startButton(view)?.props.disabled, false)
+  clean(view)
+})
+
+test('the start button is off while the coordinator runs', async () => {
+  const { view } = await show([setUp('running')])
+  assert.equal(startButton(view)?.props.disabled, true)
+  clean(view)
+})
+
+test('starting reads the project again and shows what was said', async () => {
+  const { view, asked } = await show([setUp('stopped'), setUp('running')], { ok: true, did: 'start', message: 'started demo coordinator' })
+  await view.press({ text: 'Start coordinator' })
+  assert.deepEqual(asked, ['state', 'start w1', 'state'])
+  assert.match(text(view), /started demo coordinator/)
+  clean(view)
+})
+
+test('a start that fails says why and leaves the button on', async () => {
+  const { view } = await show([setUp('unknown')], { ok: false, did: 'nothing', message: 'cannot tell if it runs' })
+  await view.press({ text: 'Start coordinator' })
+  assert.match(text(view), /Nothing was started/)
+  assert.match(text(view), /cannot tell if it runs/)
+  assert.equal(startButton(view)?.props.disabled, false)
+})
+
+test('another project in focus is read again; a retitled terminal is not', async () => {
+  const { view, asked } = await show([ONBOARD, ONBOARD, setUp('running')])
+  await view.emit('workspace.changed', context('w1'))
+  await view.emit('workspace.changed', context('w1', 'b'))
+  assert.deepEqual(asked, ['state'])
+  await view.press({ text: 'Start a coordinator' })
+  await view.emit('workspace.changed', context('w2'))
+  assert.deepEqual(asked, ['state', 'start w1', 'state', 'state'])
+  assert.ok(!/Started claude\./.test(text(view))) // that was said of the other project
+  clean(view)
+})
+
+test('the palette command’s start is read again', async () => {
+  const { view, asked } = await show([setUp('stopped'), setUp('running')])
+  await view.post('project.changed', { workspaceId: 'w1' })
+  assert.deepEqual(asked, ['state', 'state'])
+})
+
+test('no workspace, another host and an unreadable status have no start button', async () => {
+  const states: ProjectState[] = [
+    { kind: 'no-workspace' },
+    { kind: 'remote', name: 'demo', hostId: 'ssh:box' },
+    { kind: 'error', workspaceId: 'w1', name: 'demo', message: 'orca runtime not reachable' }
+  ]
+  for (const state of states) {
+    await view?.unmount()
+    const shown = await show([state])
+    assert.equal(startButton(shown.view), null, state.kind)
+    clean(shown.view)
+  }
+})
+
+test('a worker that does not answer is said, with a way to ask again', async () => {
+  const host = mockHost({
+    capabilities: CAPABILITIES,
+    requests: {
+      'project.state': () => {
+        throw hostError('timeout', 'no answer')
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  assert.match(text(view), /no answer/)
+  assert.ok(view.find({ label: 'Read the project again' }))
+})
