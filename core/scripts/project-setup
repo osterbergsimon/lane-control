@@ -3708,6 +3708,10 @@ def native_main(a, tiers: Path) -> int:
                 raise Fail(f"{d} is not an existing git repository; --{'show' if a.show else 'refresh'} only works on a "
                            "set-up project")
             repo = Path(top.stdout.strip())
+            root = attached_to(repo)
+            if root is not None:
+                raise Fail(f"{repo} is attached to the project at {root}, so it has no settings of its own: run "
+                           f"--{'show' if a.show else 'refresh'} on {root}")
             if a.show:
                 return show(repo)
             host_hygiene()

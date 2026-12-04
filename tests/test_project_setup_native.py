@@ -1273,8 +1273,8 @@ class RerunTests(Case):
         out = self.setup_in_terminal()  # onboarded and running: every step finds itself done
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), head)
         # tests/stubs/fake_agent.py stands in for claude both headless (-p) and as a started session
-        headless = [r for r in self.e.agent_runs() if "-p" in r["argv"]]
-        started = [r for r in self.e.agent_runs() if "-p" not in r["argv"]]
+        headless = [r for r in self.e.agent_runs(sessions=True) if "-p" in r["argv"]]
+        started = [r for r in self.e.agent_runs(sessions=True) if "-p" not in r["argv"]]
         self.assertEqual(len(headless), 2)  # the first run's adapter and reviewer only
         agents = (self.repo / "AGENTS.md").read_text()
         generated = (self.repo / GENERATED).read_text()

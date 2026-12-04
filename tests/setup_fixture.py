@@ -102,12 +102,12 @@ class Env:
         (self.bin / "claude").symlink_to(FAKE_AGENT)
         self.set_state(agent_steps=steps)
 
-    def agent_runs(self):
+    def agent_runs(self, sessions=False):
         """The headless agent runs (`claude -p`: the adapting agent and its reviewers), in order. The coordinator a
-        run starts also runs the stub agent, in its Orca terminal; it is not one of them."""
+        run starts also runs the stub agent, in its Orca terminal: with sessions=True those are listed too."""
         f = Path(str(self.log) + ".agents")
         rows = [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
-        return [r for r in rows if "-p" in r["argv"]]
+        return rows if sessions else [r for r in rows if "-p" in r["argv"]]
 
     def store(self, repo):
         """The project's settings store: outside the repo, under the temp HOME."""
