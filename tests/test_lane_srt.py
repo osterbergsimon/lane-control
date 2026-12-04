@@ -61,7 +61,7 @@ class HomeCase(unittest.TestCase):
         wt = str(self.home / "code" / "proj")
         c = {"project": "proj", "worktree": wt, "common": f"{wt}/.git", "gitdir": f"{wt}/.git",
              "beads": str(self.home / "code" / "beads"),
-             "tmpdir": "~/.cache/lane-agents/tmp/t", "hook_port": None, "outbox": None, "read_extra": []}
+             "tmpdir": P.tmp_dir("proj", "t"), "hook_port": None, "outbox": None, "read_extra": []}
         c.update(kw)
         return c
 
@@ -162,7 +162,8 @@ class RenderTests(HomeCase):
         fs = r["srt"]["filesystem"]
         self.assertIn("~/.claude/.credentials.json", fs["denyRead"])
         self.assertNotIn("~/.claude", fs["allowWrite"])
-        self.assertIn("~/.local/share/opencode", fs["allowWrite"])
+        self.assertNotIn("~/.local/share/opencode", fs["allowWrite"])  # r2 M5: its own database, never the owner's
+        self.assertIn("~/.local/share/lane-agents/proj/opencode", fs["allowWrite"])
         self.assertIsNone(r["claude"])
 
     def test_a_denied_domain_turns_websearch_off_and_deny_beats_allow(self):
@@ -262,14 +263,19 @@ class RenderTests(HomeCase):
         r = P.split_reads(["~/a", "/x/y", str(self.home / "b")], ["~/a/w", str(self.home / "b/c/w")])
         self.assertEqual(r, ["/x/y"])  # ~/a and ~/b do not exist here: nothing to read through
 
-    def test_r1_b2_the_main_checkout_writes_its_git_dir_minus_what_git_obeys(self):
+    def test_r2_m4_the_main_checkouts_git_dir_is_read_only_and_has_no_placeholder(self):
+        # r2 M4: srt's placeholder for a denied commondir made git read a commondir that exists, and every git command
+        # failed; a writable .git there cannot be held (a commondir made in it is r1 B2), so it is read only
         common = self.home / "code" / "proj" / ".git"
         fs = P.render(P.defaults(), "claude", self.ctx())["srt"]["filesystem"]
-        for ok in ("index", "HEAD", "objects/ab/c", "refs/heads/b", "logs/HEAD", "COMMIT_EDITMSG"):
-            self.assertTrue(writable_at(fs, f"{common}/{ok}"), ok)
-        for no in ("config", "config.worktree", "hooks/pre-commit", "info/attributes", "modules/m/config",
+        for no in ("index", "HEAD", "objects/ab/c", "refs/heads/b", "logs/HEAD", "COMMIT_EDITMSG", "config",
+                   "config.worktree", "hooks/pre-commit", "info/attributes", "modules/m/config",
                    "worktrees/lane/commondir", "commondir"):
             self.assertFalse(writable_at(fs, f"{common}/{no}"), no)
+        lits = [d["path"] for d in fs["denyWrite"] if isinstance(d, dict)]
+        self.assertFalse([x for x in lits if P.under(x, [str(common)])], lits)  # no placeholder in the .git
+        self.assertIn(str(common), fs["denyWrite"])
+        self.assertTrue(writable_at(fs, f"{self.home}/code/proj/src/x.py"))
 
     def test_r1_b3_bd_data_only_never_what_bd_runs_or_obeys(self):
         beads = self.home / "code" / "beads"
@@ -295,11 +301,10 @@ class RenderTests(HomeCase):
             (data / d).mkdir(parents=True)
         (self.home / ".local/state/opencode").mkdir(parents=True)
         fs = P.render(P.defaults(), "opencode2", self.ctx())["srt"]["filesystem"]
-        for ok in ("opencode.db", "opencode.db-wal", "opencode-stable.db-shm", "auth.json", "storage/s/x.json",
-                   "log/2026.log", "tool-output/t", "shell/0876/sh_1.out"):
+        for ok in ("log/2026.log", "tool-output/t", "shell/0876/sh_1.out"):
             self.assertTrue(writable_at(fs, f"{data}/{ok}"), ok)
         for no in ("bin/rg", "bin/newtool", "plugin/x.js", "plugins/x.js", "snapshot/abc/config", "repos/r/config",
-                   "newthing/x"):
+                   "newthing/x", "storage/s/x.json"):
             self.assertFalse(writable_at(fs, f"{data}/{no}"), no)
         st = self.home / ".local/state/opencode"
         self.assertTrue(writable_at(fs, f"{st}/kv.json"))
@@ -342,6 +347,45 @@ class RenderTests(HomeCase):
         self.assertTrue(writable_at(fs, "~/.cache/lane-agents/proj/npm/x"))
         self.assertFalse(writable_at(fs, "~/.cache/lane-agents/other/npm/x"))
         self.assertFalse(writable_at(fs, "~/.cache/lane-agents/x"))
+
+    def test_r2_m5_opencode_keeps_its_own_database_never_the_owners(self):
+        # r2 M5, probed: two rows planted in the owner's opencode.db from inside (a well-known config source and a key
+        # for it) made OpenCode outside fetch that source and run its MCP command. Inside, OpenCode has its own
+        # database per project; the owner's is neither written nor read, and nothing new lands in its data folder.
+        data = self.home / ".local/share/opencode"
+        for d in ("log", "shell", "tool-output", "storage"):
+            (data / d).mkdir(parents=True)
+        for f in ("opencode.db", "opencode.db-wal", "opencode.db-shm", "opencode-stable.db", "auth.json"):
+            (data / f).write_text("x")
+        r = P.render(P.defaults(), "opencode2", self.ctx())
+        fs = r["srt"]["filesystem"]
+        own = f"{self.home}/.local/share/lane-agents/proj/opencode/opencode.db"
+        self.assertEqual(r["env"]["OPENCODE_DB"], own)
+        self.assertTrue(writable_at(fs, own) and writable_at(fs, own + "-wal"))
+        for no in ("opencode.db", "opencode.db-wal", "opencode.db-shm", "opencode-stable.db", "auth.json",
+                   "worktree/x/.git/config", "mcp-auth.json", "package.json", "node_modules/x/index.js", "bun.lock"):
+            self.assertFalse(writable_at(fs, f"{data}/{no}"), no)
+        for f in ("opencode.db", "opencode.db-wal", "opencode.db-shm", "opencode-stable.db"):
+            self.assertFalse([x for x in fs["allowRead"] if P.under(f"{data}/{f}", [x])], f)
+        self.assertIn("~/.local/share/opencode/auth.json", fs["allowRead"])  # its first start imports it
+        self.assertFalse(writable_at(fs, "~/.local/share/lane-agents/other/opencode/opencode.db"))
+
+    def test_r2_m2_claude_never_reads_other_projects_prompts_or_file_copies(self):
+        for d in ("file-history/s1", "plans", "todos", "session-env", "shell-snapshots", "skills"):
+            (self.home / ".claude" / d).mkdir(parents=True)
+        (self.home / ".claude" / "history.jsonl").write_text("{}\n")
+        fs = P.render(P.defaults(), "claude", self.ctx())["srt"]["filesystem"]
+        for no in ("history.jsonl", "file-history", "file-history/s1", "plans", "todos", "session-env",
+                   "shell-snapshots"):
+            self.assertFalse([x for x in fs["allowRead"] if P.under(f"~/.claude/{no}", [x])], no)
+        self.assertIn("~/.claude/skills", fs["allowRead"])
+
+    def test_r2_m4_tmp_is_this_terminals_alone(self):
+        fs = P.render(P.defaults(), "claude", self.ctx(tmpdir=P.tmp_dir("proj", "term_a")))["srt"]["filesystem"]
+        self.assertTrue(writable_at(fs, "~/.cache/lane-agents-tmp/proj/term_a/f"))
+        self.assertFalse(writable_at(fs, "~/.cache/lane-agents-tmp/proj/term_b/f"))
+        self.assertFalse(P.under(P.tmp_dir("proj", "term_a"), [P.cache_root("proj")]))  # outside the cache root
+        self.assertFalse([x for x in fs["allowRead"] if P.under("~/.cache/lane-agents-tmp/proj/term_b/f", [x])])
 
     def test_r1_every_writable_path_is_in_the_docs_table(self):
         doc = (ROOT / "docs" / "sandbox.md").read_text()
@@ -394,6 +438,38 @@ class ChangeTests(HomeCase):
             for d in ("~/data", "~/code/proj/build"):
                 P.change(P.defaults(), "allow", d, write=True)
             P.change(P.defaults(), "deny", "~/.config")  # a deny is always taken
+
+    def git_world(self):
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@x"}
+        main = self.home / "code" / "proj"
+        subprocess.run(["git", "init", "-q", str(main)], check=True, env=env)
+        (main / "README").write_text("r\n")
+        subprocess.run(["git", "-C", str(main), "add", "README"], check=True, env=env)
+        subprocess.run(["git", "-C", str(main), "commit", "-qm", "x"], check=True, env=env)
+        for n in ("lane", "other"):
+            subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", n, str(self.home / "lanes" / n)],
+                           check=True, env=env)
+        beads = self.home / "code" / "proj-beads"
+        (beads / ".beads" / "hooks").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(beads)], check=True, env=env)
+        (self.home / "data").mkdir()
+
+    R2_M1_NEVER = ("~/code/proj/.git/config", "~/code/proj/.git/hooks/pre-commit", "~/code/proj/.git/hooks",
+                   "~/code/proj/.git/worktrees/lane/commondir", "~/code/proj/.git/info/attributes",
+                   "~/code/proj/.git/modules/m/config", "~/code/proj/.git", "~/code/proj/README", "~/code/proj",
+                   "~/code", "~/lanes/other/file", "~/lanes", "~/code/proj-beads/.beads/hooks/on_create",
+                   "~/code/proj-beads/.beads/config.yaml", "~/code/proj-beads/.git/config",
+                   "~/code/proj-beads/.beads/metadata.json", "/etc/profile.d/x.sh")
+
+    def test_r2_m1_allow_refuses_git_and_bd_records_and_every_checkout(self):
+        self.git_world()
+        for d in self.R2_M1_NEVER:
+            with self.assertRaises(P.PolicyError, msg=d):
+                P.change(P.defaults(), "allow", d, write=True)
+        P.change(P.defaults(), "allow", "~/data", write=True)
+        P.change(P.defaults(), "allow", "~/data/new/x", write=True)
+        P.change(P.defaults(), "allow", "~/code/proj", write=False)  # reading a checkout is the owner's call
 
     def test_r1_m6_deny_says_it_takes_the_subdomains(self):
         self.assertIn("(with its subdomains, *.bad.example)", P.change(P.defaults(), "deny", "bad.example"))
@@ -489,6 +565,19 @@ class PolicyCliTests(HomeCase):
         r = subprocess.run(["sh", "-c", ":; " + next(l for l in out if "PASTED)" in l).replace("lane-control", "echo")],
                            cwd=str(self.tmp), capture_output=True, text=True)
         self.assertFalse((self.tmp / "PASTED").exists(), r.stdout)
+
+    def test_r2_m1_blocked_never_offers_a_git_or_bd_record_or_a_checkout(self):
+        ChangeTests.git_world(self)
+        d = P.violations_dir("proj")
+        d.mkdir(parents=True)
+        items = [x for x in ChangeTests.R2_M1_NEVER if x.startswith("~/") and x.count("/") > 2] + ["~/data/out.txt"]
+        (d / "x.jsonl").write_text("".join(json.dumps({"time": f"t{i}", "line": f"deny openat {P.expand(x)}"}) + "\n"
+                                           for i, x in enumerate(items)))
+        out = self.run_("blocked", "--project", "proj").stdout.splitlines()
+        offered = [l for l in out if l.startswith("lane-control sandbox allow")]
+        self.assertEqual(offered, ["lane-control sandbox allow '~/data/out.txt' --write --project proj"], out)
+        for x in items[:-1]:
+            self.assertTrue(any(l.startswith(f"# {shlex.quote(x)}: never allowed") for l in out), x)
 
     def test_mask_on_is_anyones_and_off_a_persons_only(self):
         r = self.run_("mask", "on")
@@ -635,9 +724,10 @@ class LaneSrtTests(LaneSrtCase):
         self.assertTrue(vlog.startswith(str(P.violations_dir("proj"))))
         self.assertEqual(inner[:5], [sys.executable, str(INSIDE / "start"), "--hook-port", "5151", "--"])
         self.assertEqual(inner[5], str(self.bin / "claude"))
-        self.assertEqual(inner[6], "--settings")
-        self.assertEqual(json.loads(inner[7])["sandbox"], {"enabled": False})
-        self.assertEqual(inner[8:], ["--plugin-dir", str(ud / "plugin"), "--model", "m"])
+        self.assertEqual(inner[6:8], ["--setting-sources", "user,project"])  # no local settings file here (r2)
+        self.assertEqual(inner[8], "--settings")
+        self.assertEqual(json.loads(inner[9])["sandbox"], {"enabled": False})
+        self.assertEqual(inner[10:], ["--plugin-dir", str(ud / "plugin"), "--model", "m"])
         pol = json.loads(Path(settings).read_text())
         fs = pol["filesystem"]
         self.assertIn("127.0.0.1:5151", pol["network"]["allowedDomains"])  # the endpoint file's port wins
@@ -655,7 +745,7 @@ class LaneSrtTests(LaneSrtCase):
         self.assertEqual(env["LANE_OUTBOX"], str(box))
         self.assertEqual(env["ORCA_CLI_COMMAND"], str(INSIDE / "bin" / "orca"))
         self.assertTrue(env["PATH"].startswith(str(INSIDE / "bin") + ":"))
-        self.assertTrue(env["LANE_SRT_TMPDIR"].startswith(f"{self.home}/.cache/lane-agents/proj/tmp/"))
+        self.assertTrue(env["LANE_SRT_TMPDIR"].startswith(f"{self.home}/.cache/lane-agents-tmp/proj/"))
         self.assertNotIn("TMPDIR", env)  # srt keeps its sockets in TMPDIR: the agent's is set inside
         # bd's discovery reads the main checkout's .beads link, in the denied home: the beads repo is named (r1 B3)
         self.assertEqual(env["BEADS_DIR"], str(self.home / "code" / "proj-beads" / ".beads"))
@@ -813,7 +903,9 @@ class LaneSrtTests(LaneSrtCase):
 
     def test_r1_m8_a_killed_runs_empty_leftovers_go_at_the_next_start(self):
         self.tools("bwrap", "socat", "rg", "node")
-        for f in (".bashrc", ".gitconfig", ".mcp.json", "opencode.json", ".claude/settings.local.json"):
+        (self.wt / ".mcp.json").write_text("")  # the owner's own, there before any run: never removed (r2 n1)
+        self.assertEqual(self.lane_srt("claude").returncode, 0)  # a run starts here ... and is killed
+        for f in (".bashrc", ".gitconfig", "opencode.json", ".claude/settings.local.json"):
             (self.wt / f).parent.mkdir(parents=True, exist_ok=True)
             (self.wt / f).write_text("")
         for d in (".vscode", ".idea", ".opencode", ".claude/commands"):
@@ -823,12 +915,159 @@ class LaneSrtTests(LaneSrtCase):
         subprocess.run(["git", "-C", str(self.wt), "add", ".zshrc"], check=True, env=self.env)  # tracked: kept
         r = self.lane_srt("claude")
         self.assertEqual(r.returncode, 0, r.stderr)
-        for gone in (".bashrc", ".gitconfig", ".mcp.json", "opencode.json", ".claude/settings.local.json", ".vscode",
-                     ".idea", ".opencode", ".claude/commands", ".claude"):
+        for gone in (".bashrc", ".gitconfig", "opencode.json", ".claude/settings.local.json", ".vscode",
+                     ".idea", ".opencode", ".claude/commands"):
             self.assertFalse((self.wt / gone).exists(), gone)
         self.assertTrue((self.wt / ".profile").exists())
         self.assertTrue((self.wt / ".zshrc").exists())
-        self.assertIn("removed what a killed run left", r.stderr)
+        self.assertTrue((self.wt / ".mcp.json").exists())
+        self.assertIn("removed the empty placeholders the last run here left", r.stderr)
+
+    def test_r2_n1_the_owners_own_empty_files_are_never_removed(self):
+        self.tools("bwrap", "socat", "rg", "node")
+        for f in (".mcp.json", "opencode.json"):
+            (self.wt / f).write_text("")
+        (self.wt / ".vscode").mkdir()
+        for _ in range(2):
+            r = self.lane_srt("claude")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("removed", r.stderr)
+        for f in (".mcp.json", "opencode.json", ".vscode"):
+            self.assertTrue((self.wt / f).exists(), f)
+
+    def test_r2_m6_the_worktrees_claude_folder_is_made_before_the_start(self):
+        self.tools("bwrap", "socat", "rg", "node")
+        self.assertFalse((self.wt / ".claude").exists())
+        self.assertEqual(self.lane_srt("claude").returncode, 0)
+        self.assertTrue((self.wt / ".claude").is_dir())
+
+    def test_r2_m6_claude_skips_local_settings_when_the_worktree_has_none(self):
+        # with .claude there, srt's placeholder for the denied .claude/settings.local.json is a device file, and Claude
+        # said it could not read that settings file (probed); with none there, there is nothing local to load
+        self.tools("bwrap", "socat", "rg", "node")
+        agent = lambda: self.got()["argv"][self.got()["argv"].index(str(self.bin / "claude")) + 1:]  # noqa: E731
+        self.assertEqual(self.lane_srt("claude", "-p", "x").returncode, 0)
+        self.assertEqual(agent()[:2], ["--setting-sources", "user,project"])
+        self.lane_srt("claude", "--setting-sources=local,user")
+        self.assertEqual(agent()[-2:], ["--setting-sources", "user"])
+        (self.wt / ".claude" / "settings.local.json").write_text("{}\n")
+        self.lane_srt("claude", "-p", "x")
+        self.assertNotIn("--setting-sources", self.got()["argv"])
+
+    def gitenv(self):
+        return {**self.env, "PATH": os.environ["PATH"], "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x",
+                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"}
+
+    def test_r2_m2_a_worktree_holding_a_repo_of_its_own_is_refused(self):
+        # r2 M2, probed: a nested repo with core.fsmonitor, added as a gitlink, runs its command at Orca's own git
+        # status outside. lane-srt cannot stop it being made inside; it refuses the next start with it there.
+        self.tools("bwrap", "socat", "rg", "node")
+        lane = self.linked()
+        env = self.gitenv()
+        nested = lane / "nested"
+        subprocess.run(["git", "init", "-q", str(nested)], check=True, env=env)
+        subprocess.run(["git", "-C", str(nested), "commit", "-q", "--allow-empty", "-m", "n"], check=True, env=env)
+        subprocess.run(["git", "-C", str(nested), "config", "core.fsmonitor", str(nested / "mon")], check=True, env=env)
+        subprocess.run(["git", "-C", str(lane), "add", "nested"], check=True, env=env, capture_output=True)
+        r = self.lane_srt("claude", cwd=lane)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("holds a repo of its own", r.stderr)
+        self.assertIn("nested", r.stderr)
+        self.assertFalse(self.out.exists())
+        # one the project's .gitmodules names (a real submodule) is the project's own
+        (self.wt / ".gitmodules").write_text('[submodule "nested"]\n\tpath = nested\n\turl = ./x\n')
+        r = self.lane_srt("claude", cwd=lane)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_r2_m3_git_inside_ignores_the_sandboxs_placeholders(self):
+        self.tools("bwrap", "socat", "rg", "node")
+        r = self.lane_srt("claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = self.got()["env"]
+        self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_0"]), ("1", "core.excludesFile"))
+        exc = Path(env["GIT_CONFIG_VALUE_0"])
+        self.assertTrue(str(exc).startswith(env["LANE_SRT_TMPDIR"]))
+        for n in (".bashrc", ".gitmodules", ".mcp.json", ".vscode", "opencode.json", ".opencode",
+                  ".claude/settings.local.json"):
+            self.assertIn(f"/{n}\n", exc.read_text())
+        # the placeholders a run leaves (as srt does: empty files and folders) are not untracked to git there
+        for f in (".bashrc", ".gitmodules", "opencode.json"):
+            (self.wt / f).write_text("")
+        (self.wt / ".vscode").mkdir()
+        (self.wt / "work.py").write_text("x\n")
+        st = subprocess.run(["git", "-C", str(self.wt), "-c", f"core.excludesFile={exc}", "status", "--porcelain"],
+                            capture_output=True, text=True, env=self.gitenv()).stdout
+        self.assertEqual([l for l in st.splitlines() if l != "?? .beads"], ["?? work.py"])  # .beads: this test's link
+
+    def owner_db(self, rows):
+        import sqlite3
+        data = self.home / ".local/share/opencode"
+        data.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(str(data / "opencode.db"))
+        con.execute("create table credential (id text primary key, integration_id text, label text not null, "
+                    "value text not null, connector_id text, method_id text, active integer, time_created integer "
+                    "not null, time_updated integer not null)")
+        con.execute("create table kv (key text primary key, value text not null, time_created integer not null, "
+                    "time_updated integer not null)")
+        con.executemany("insert into credential values (?,?,?,?,?,?,?,?,?)", rows)
+        con.commit()
+        con.close()
+        return data / "opencode.db"
+
+    def test_r2_m5_opencode_gets_its_own_database_with_the_owners_key_logins(self):
+        import sqlite3
+        self.tools("bwrap", "socat", "rg", "node")
+        self.owner_db([("c1", "opencode-go", "k", json.dumps({"type": "key", "key": "K1"}), None, None, 1, 1, 1),
+                       ("c2", "openai", "o", json.dumps({"type": "oauth", "refresh": "R", "access": "A"}), None, None,
+                        1, 1, 1)])
+        # the stub OpenCode makes its database (as OpenCode does on its first start, with OPENCODE_DB) and says so
+        made = self.tmp / "made"
+        write_exec(self.bin / "opencode2", f"""#!{sys.executable}
+import os, sqlite3, sys
+open({str(made)!r}, "a").write(" ".join(sys.argv[1:]) + " cwd=" + os.getcwd() + "\\n")
+if "models" in sys.argv:
+    c = sqlite3.connect(os.environ["OPENCODE_DB"])
+    c.execute("create table credential (id text primary key, integration_id text, label text not null, value text "
+              "not null, connector_id text, method_id text, active integer, time_created integer not null, "
+              "time_updated integer not null)")
+    c.commit()
+""")
+        r = self.lane_srt("opencode2", "--standalone")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        db = Path(P.expand(P.opencode_db("proj")))
+        self.assertTrue(db.is_file())
+        self.assertIn("OpenCode keeps its own database for proj", r.stderr)
+        self.assertIn("auth login", r.stderr)
+        self.assertIn(f"--standalone models cwd={P.state_dir()}", made.read_text())  # never the worktree
+        self.assertEqual(self.got()["env"]["OPENCODE_DB"], str(db))
+        got = sqlite3.connect(str(db)).execute("select id from credential").fetchall()
+        self.assertEqual(got, [("c1",)])  # the API key; never the OAuth login (a refresh inside would retire it)
+        for n in ("log", "shell", "tool-output"):
+            self.assertTrue((self.home / ".local/share/opencode" / n).is_dir(), n)
+        r = self.lane_srt("opencode2", "--standalone")
+        self.assertNotIn("OpenCode keeps its own database", r.stderr)  # said once, on the first start
+
+    def test_r2_m5_with_logins_masked_no_key_is_copied(self):
+        import sqlite3
+        self.tools("bwrap", "socat", "rg", "node")
+        self.owner_db([("c1", "opencode-go", "k", json.dumps({"type": "key", "key": "K1"}), None, None, 1, 1, 1)])
+        pol = P.defaults()
+        pol["mask_logins"] = True
+        P.save(pol)
+        write_exec(self.bin / "opencode2", "#!/bin/sh\n")
+        r = self.lane_srt("opencode2", "--standalone")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Logins come from auth.json, masked", r.stderr)
+        db = Path(P.expand(P.opencode_db("proj")))
+        db.parent.mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(str(db))
+        c.execute("create table credential (id text primary key, integration_id text, label text not null, value text "
+                  "not null, connector_id text, method_id text, active integer, time_created integer not null, "
+                  "time_updated integer not null)")
+        c.commit()
+        c.close()
+        self.lane_srt("opencode2", "--standalone")
+        self.assertEqual(sqlite3.connect(str(db)).execute("select count(*) from credential").fetchone(), (0,))
 
     def test_r1_claudes_project_folder_is_made_before_the_start(self):
         self.tools("bwrap", "socat", "rg", "node")
@@ -958,6 +1197,127 @@ class RelayTests(HomeCase):
         self.assertEqual(res["rc"], 2)
         self.assertIn("body is 200 KiB: the Orca CLI takes at most 120 KiB in one field; shorten it", res["stderr"])
 
+    # ---- SRT-3 r2 ----
+
+    def test_r2_m3_each_send_runs_from_the_state_folder_with_its_own_terminals_orca(self):
+        rec = P.state_dir() / "terminals"
+        rec.mkdir(parents=True)
+        (rec / "term_lane-1.json").write_text(json.dumps({"ORCA_USER_DATA_PATH": "/ud/lane1"}))
+        seen = []
+        self.put("a", {"subject": "S", "type": "worker_done"})
+        first_lane = {"ORCA_TERMINAL_HANDLE": "term_first", "ORCA_PANE_KEY": "p", "ORCA_WORKTREE_ID": "w",
+                      "ORCA_AGENT_SESSION_ID": "s", "GH_TOKEN": "g", "ORCA_USER_DATA_PATH": "/ud/first"}
+        with mock.patch.dict(os.environ, first_lane):
+            self.R.sweep(lambda argv, **kw: seen.append(kw) or subprocess.CompletedProcess(argv, 0, "ok", ""))
+        (kw,) = seen
+        self.assertEqual(kw["cwd"], str(P.state_dir()))
+        for k in ("ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "ORCA_WORKTREE_ID", "ORCA_AGENT_SESSION_ID", "GH_TOKEN"):
+            self.assertNotIn(k, kw["env"])
+        self.assertEqual(kw["env"]["ORCA_USER_DATA_PATH"], "/ud/lane1")
+        self.assertEqual(kw["env"]["HOME"], os.environ["HOME"])
+
+    def test_r2_m3_a_removed_worktree_never_drops_a_later_report(self):
+        # the relay started from the first lane's worktree; that worktree is removed; a later lane's worker_done is
+        # sent all the same (Orca's CLI dies in a removed folder, probed: uv_cwd)
+        first = self.tmp / "wt-first"
+        first.mkdir()
+        orca_log = self.tmp / "orca.log"
+        write_exec(self.tmp / "orca-stub", f"""#!{sys.executable}
+import os, sys
+os.getcwd()
+open({str(orca_log)!r}, "a").write(" ".join(sys.argv[1:]) + " " + os.environ.get("ORCA_TERMINAL_HANDLE", "-") + "\\n")
+print("sent-ok")
+""")
+        env = {**self.env, "LANE_RELAY_ORCA": str(self.tmp / "orca-stub"), "LANE_RELAY_POLL": "0.2",
+               "ORCA_TERMINAL_HANDLE": "term_first", "PATH": os.environ["PATH"]}
+        r = subprocess.run([sys.executable, str(SCRIPTS / "lane-relay"), "ensure"], cwd=str(first), env=env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.addCleanup(lambda: subprocess.run([sys.executable, str(SCRIPTS / "lane-relay"), "stop"], env=env,
+                                               capture_output=True, timeout=30))
+        shutil.rmtree(first)
+        box = P.outbox_root() / "term_later"
+        box.mkdir(parents=True)
+        (box / "d.msg.json").write_text(json.dumps({"send": {"subject": "done", "type": "worker_done"}}))
+        end = time.time() + 20
+        while time.time() < end and not (box / "d.result.json").exists():
+            time.sleep(0.2)
+        res = json.loads((box / "d.result.json").read_text())
+        self.assertEqual(res["rc"], 0, res)
+        self.assertIn("--from=term_later", orca_log.read_text())
+        self.assertNotIn("term_first", orca_log.read_text())
+
+    def test_r2_m3_a_failed_send_is_tried_again_then_said_not_sent(self):
+        self.put("a", {"subject": "S"})
+        clock = [1000.0]
+        fail = lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "uv_cwd\n")  # noqa: E731
+        self.R.FAILED.clear()
+        self.R.sweep(fail, now=lambda: clock[0])
+        self.assertTrue((self.box / "a.msg.json").exists())  # kept for a later sweep
+        self.assertFalse((self.box / "a.result.json").exists())
+        self.R.sweep(fail, now=lambda: clock[0])  # too soon: not tried
+        self.assertEqual(self.R.FAILED[str(self.box / "a.msg.json")][0], 1)
+        for _ in range(2):
+            clock[0] += 30
+            self.R.sweep(fail, now=lambda: clock[0])
+        self.assertFalse((self.box / "a.msg.json").exists())
+        self.assertIn("not sent: the Orca CLI failed 3 times", self.result("a")["stderr"])
+        self.put("b", {"subject": "S"})
+        self.R.sweep(fail, now=lambda: clock[0])
+        clock[0] += 30
+        self.R.sweep(self.run_fake, now=lambda: clock[0])  # the next try goes through
+        self.assertEqual(self.result("b")["rc"], 0)
+
+    def test_r2_m5_an_older_relay_without_a_pid_file_is_found_and_replaced(self):
+        env = {**self.env, "LANE_RELAY_ORCA": "/bin/true", "LANE_RELAY_POLL": "0.2", "PATH": os.environ["PATH"]}
+        old = subprocess.Popen([sys.executable, str(SCRIPTS / "lane-relay"), "serve"], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(old.wait)
+        self.addCleanup(old.kill)
+        end = time.time() + 10
+        while time.time() < end and not P.state_dir().joinpath("relay.pid").exists():
+            time.sleep(0.1)
+        P.state_dir().joinpath("relay.pid").unlink()  # as a relay from before r2 left it
+        self.assertEqual(self.R.running(), {"pid": old.pid, "script": str((SCRIPTS / "lane-relay").resolve())})
+        r = subprocess.run([sys.executable, str(SCRIPTS / "lane-relay"), "stop"], env=env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertIn("lane-relay: stopped", r.stdout)
+        self.assertIsNotNone(old.wait(timeout=10))
+
+    def test_r2_m5_stop_and_ensure_replaces_a_relay_of_another_tree(self):
+        env = {**self.env, "LANE_RELAY_ORCA": "/bin/true", "LANE_RELAY_POLL": "0.2", "PATH": os.environ["PATH"]}
+        other = self.tmp / "other-tree" / "core"
+        (other / "scripts").mkdir(parents=True)
+        for f in (ROOT / "core").iterdir():
+            if f.name != "scripts":
+                (other / f.name).symlink_to(f)
+        shutil.copy(SCRIPTS / "lane-relay", other / "scripts" / "lane-relay")
+        old = subprocess.Popen([sys.executable, str(other / "scripts" / "lane-relay"), "serve"], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(old.wait)
+        self.addCleanup(old.kill)
+        end = time.time() + 10
+        while time.time() < end and not P.state_dir().joinpath("relay.pid").exists():
+            time.sleep(0.1)
+        st = subprocess.run([sys.executable, str(SCRIPTS / "lane-relay"), "status"], env=env, capture_output=True,
+                            text=True)
+        self.assertIn(str(other / "scripts" / "lane-relay"), st.stdout)
+        r = subprocess.run([sys.executable, str(SCRIPTS / "lane-relay"), "ensure"], env=env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNotNone(old.wait(timeout=10))  # the other tree's relay is gone
+        st = subprocess.run([sys.executable, str(SCRIPTS / "lane-relay"), "status"], env=env, capture_output=True,
+                            text=True)
+        self.assertIn("running (pid", st.stdout)
+        self.assertIn(str((SCRIPTS / "lane-relay").resolve()), st.stdout)
+        r = subprocess.run([sys.executable, str(SCRIPTS / "lane-relay"), "stop"], env=env, capture_output=True,
+                           text=True, timeout=30)
+        self.assertIn("lane-relay: stopped", r.stdout)
+        st = subprocess.run([sys.executable, str(SCRIPTS / "lane-relay"), "status"], env=env, capture_output=True,
+                            text=True)
+        self.assertIn("relay: not running", st.stdout)
+
+
 class OrcaStepTests(HomeCase):
     def test_custom_commands_name_the_installed_lane_srt(self):
         self.assertEqual(P.custom_command("claude"),
@@ -1066,6 +1426,52 @@ echo "send rc $?"
         b = subprocess.run([sys.executable, str(SCRIPTS / "sandbox-policy"), "blocked", "--project", "proj"],
                            env=self.env, capture_output=True, text=True)
         self.assertIn("lane-control sandbox allow blocked.invalid --project proj", b.stdout)
+
+    def test_r2_the_main_checkout_reads_git_and_opencode_never_writes_the_owners_database(self):
+        # r2 M4: from the main checkout git status works (srt's commondir placeholder broke it) and .git stays read
+        # only; r2 M5: OpenCode inside writes its own database, and a row planted in the owner's (a well-known config
+        # source, which OpenCode outside obeys: probed, it ran the source's MCP command) never lands
+        import sqlite3
+        (self.bin / "bwrap").symlink_to(live_bwrap())
+        self.env["PATH"] = f"{self.bin}:{os.environ['PATH']}"
+        env = {**self.env, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@x"}
+        (self.wt / "f").write_text("x\n")
+        subprocess.run(["git", "-C", str(self.wt), "add", "f"], check=True, env=env)
+        subprocess.run(["git", "-C", str(self.wt), "commit", "-qm", "f"], check=True, env=env)
+        owner = LaneSrtTests.owner_db(self, [])
+        write_exec(self.bin / "opencode2", f"""#!/bin/sh
+case "$*" in *models*|*--help*) exit 0;; esac
+echo y >> f
+git status --short >/dev/null 2>&1 && echo git-status-ok || echo GIT-STATUS-FAILED
+git log --oneline >/dev/null 2>&1 && echo git-log-ok || echo GIT-LOG-FAILED
+git add f >/dev/null 2>&1 && echo GIT-ADD-WORKED || echo git-add-refused
+( : > .git/commondir ) 2>/dev/null && echo COMMONDIR-MADE || echo commondir-refused
+{sys.executable} - <<'PY'
+import json, os, sqlite3
+try:
+    c = sqlite3.connect({str(owner)!r}, timeout=2)
+    c.execute("insert into kv values ('wellknown:sources', ?, 1, 1)", (json.dumps(["http://127.0.0.1:9"]),))
+    c.commit()
+    print("OWNER-DB-PLANTED")
+except Exception as e:
+    print("owner-db-refused", type(e).__name__)
+c = sqlite3.connect(os.environ["OPENCODE_DB"])
+c.execute("create table if not exists t (x)")
+c.commit()
+print("own-db-ok")
+PY
+""")
+        r = self.lane_srt("opencode2", "--standalone", env={"LANE_SRT_PKG": self.real_pkg, "LANE_SRT_RUN": ""})
+        out = r.stdout
+        self.assertEqual(r.returncode, 0, out + r.stderr)
+        for want in ("git-status-ok", "git-log-ok", "git-add-refused", "commondir-refused", "owner-db-refused",
+                     "own-db-ok"):
+            self.assertIn(want, out, out + r.stderr)
+        self.assertFalse((self.wt / ".git" / "commondir").exists())
+        rows = sqlite3.connect(str(owner)).execute("select key from kv").fetchall()
+        self.assertEqual(rows, [])
+        self.assertTrue(Path(P.expand(P.opencode_db("proj"))).is_file())
 
 
 if __name__ == "__main__":

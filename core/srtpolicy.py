@@ -33,6 +33,9 @@ ALWAYS_DENIED = (*S.DENIED_DIRS, *S.DENIED_FILES, "~/.config/orca/orca-runtime.j
 COMMON_READ = ("~/.agents/bin", "~/.local/bin", "~/.local/share/lane-control", "~/.gitconfig", "~/.config/git",
                "~/.orca/agent-hooks")
 CACHE_ROOT = "~/.cache/lane-agents"  # the agents' cache root (D7): never the real ~/.cache; a folder per project
+TMP_ROOT = "~/.cache/lane-agents-tmp"  # TMPDIR per launch, outside the cache root (r2 m4: never another launch's)
+# What agents keep per project that something outside must never obey (r2 M5): OpenCode's own database.
+DATA_ROOT = "~/.local/share/lane-agents"
 CACHE_ENV = {"XDG_CACHE_HOME": "", "npm_config_cache": "npm", "UV_CACHE_DIR": "uv", "CARGO_HOME": "cargo",
              "UV_TOOL_DIR": "uv-tools", "UV_PYTHON_INSTALL_DIR": "uv-python"}  # uvx MCP servers (probed: OpenCode)
 
@@ -61,15 +64,13 @@ WRITES = (
     # (path, for which agents (None: every agent), why)
     ("{wt}", None, "the work itself"),
     ("{cache}", None, "package and tool caches (XDG_CACHE_HOME, npm, uv, cargo): this project's agents only"),
-    ("{tmp}", None, "TMPDIR, this launch's alone"),
+    ("{tmp}", None, "TMPDIR, this terminal's alone (outside the cache root)"),
     ("{outbox}", None, "this terminal's outbox: its `orca orchestration send` (the relay sends it)"),
     ("{common}/objects", None, "git: objects a commit or fetch adds (a linked worktree)"),
     ("{common}/refs", None, "git: branch and remote refs (a linked worktree)"),
     ("{common}/logs", None, "git: reflogs (a linked worktree)"),
     ("{gitdir}", None, "git: this worktree's own index, HEAD, FETCH_HEAD, ORIG_HEAD and reflog (its commondir, "
                        "gitdir and config.worktree stay read-only)"),
-    ("{common}", None, "git, in the main checkout only (its git dir is the common dir): its config, hooks, info, "
-                       "modules and worktrees stay read-only"),
     ("{beads}/.beads/embeddeddolt", None, "bd: the issue database"),
     ("{beads}/.beads/backup", None, "bd: its backups"),
     ("{beads}/.beads/interactions.jsonl", None, "bd: its interaction log"),
@@ -80,18 +81,26 @@ WRITES = (
                                                  "save would log the owner out"),
     ("{claude_project}", ("claude",), "Claude's transcripts for this worktree (Orca's transcript view and --resume "
                                       "read them); its memory/ stays read-only"),
-    ("~/.local/share/opencode", ("opencode", "opencode2"), "OpenCode's database and auth.json (an OAuth refresh): "
-                                                           "SQLite makes its journal files next to the database, "
-                                                           "so the folder; every other entry in it is read-only"),
+    ("{agent_data}/opencode", ("opencode", "opencode2"), "OpenCode's own database for this project's agents "
+                                                         "(OPENCODE_DB): OpenCode outside obeys rows of its database "
+                                                         "(probed: a config source), so a sandboxed one never writes "
+                                                         "the owner's"),
+    ("~/.local/share/opencode/log", ("opencode", "opencode2"), "OpenCode's logs"),
+    ("~/.local/share/opencode/shell", ("opencode", "opencode2"), "the output of each command OpenCode ran (it does "
+                                                                 "not start without it), never run"),
+    ("~/.local/share/opencode/tool-output", ("opencode", "opencode2"), "tool output OpenCode keeps, never run"),
     ("~/.local/state/opencode", ("opencode", "opencode2"), "OpenCode's UI state, model choice and prompt history; "
                                                            "plugin-meta.json and service.json stay read-only"),
 )
-# In OpenCode's data and state folders, only these names are written (the folder itself is, for SQLite's journals);
-# every other entry there is denied as it is found at launch, and these always: tools it runs (bin), plugins, its
-# snapshot git repos (it runs git there: snapshots are off inside, OPENCODE_INLINE) and repos (r1 M2). shell/ holds
-# the output of each command it ran (sh_*.out, probed: it does not start without it), never run.
-OPENCODE_DATA_KEEP = ("auth.json", "opencode.db", "opencode-stable.db", "log", "storage", "tool-output", "shell")
-OPENCODE_DATA_DENY = ("bin", "plugin", "plugins", "snapshot", "repos")
+# OpenCode's real data folder is read only inside but for log, shell and tool-output (WRITES; lane-srt makes them):
+# its database there is the owner's, and OpenCode outside obeys its rows (r2 M5, probed: two rows planted from
+# inside, a well-known config source and a key for it, made OpenCode outside run that source's MCP command). Inside,
+# OpenCode keeps its own database per project (OPENCODE_DB, OPENCODE_DB_FILE under DATA_ROOT), and never reads the
+# owner's (OPENCODE_DB_SKIP).
+OPENCODE_DATA_WRITE = ("log", "shell", "tool-output")
+OPENCODE_DB_FILE = "opencode/opencode.db"
+OPENCODE_DB_SKIP = tuple(f"~/.local/share/opencode/{n}{x}" for n in ("opencode.db", "opencode-stable.db")
+                         for x in ("", "-wal", "-shm", "-journal"))
 # OpenCode's inline config inside: no snapshots (they are git repos in its data dir that an OpenCode outside runs
 # git in later; probed: it works without them, losing only its own undo of a session's edits).
 OPENCODE_INLINE = {"snapshot": False}
@@ -108,7 +117,10 @@ WORKTREE_CONFIG = (".claude/settings.local.json", "opencode.json", "opencode.jso
 BEADS_CONFIG = (".beads/hooks", ".beads/config.yaml", ".beads/metadata.json")
 # What git obeys or runs in a git dir an agent may write: denied as literal entries (r1 B2).
 GITDIR_DENY = ("commondir", "gitdir", "config.worktree")
-MAIN_GITDIR_DENY = ("config", "config.worktree", "hooks", "info", "modules", "worktrees", "commondir")
+# Started in the main checkout, an agent gets its .git read only (r2 M4): git status, log and diff work, a commit or a
+# pull does not. A writable .git there cannot be held: a commondir an agent made in it would send the owner's git to a
+# config it chose (r1 B2), and denying the name (srt's placeholder) breaks every git command (git reads a commondir
+# that exists).
 
 # Each agent reads its own config and data only (r1 M4: never another agent's logins).
 AGENTS = {
@@ -116,14 +128,18 @@ AGENTS = {
     # Claude's process and so to its Bash; its Read and Edit tools are denied it.
     "claude": {"needs": ("~/.claude/.credentials.json", "~/.claude/.device-keys.json"),
                "read": ("~/.claude", "~/.claude.json"),
-               # other projects' transcripts: never read (its own project folder is in WRITES)
-               "read_skip": ("~/.claude/projects",)},
+               # other projects' transcripts, prompts (history.jsonl), file copies, plans, todos and shell state:
+               # never read (its own project folder is in WRITES; r2 m2)
+               "read_skip": ("~/.claude/projects", "~/.claude/history.jsonl", "~/.claude/file-history",
+                             "~/.claude/plans", "~/.claude/todos", "~/.claude/session-env",
+                             "~/.claude/shell-snapshots", "~/.claude/paste-cache")},
     # OpenCode keeps every provider's key or login in auth.json and refreshes an OAuth login there: readable to its
     # process and bash, its read and edit tools denied it (OPENCODE_CONFIG_CONTENT, probed). It reads Claude's skills
     # and instructions too (unless OPENCODE_DISABLE_CLAUDE_CODE*), never Claude's logins.
     "opencode": {"needs": ("~/.local/share/opencode/auth.json",),
                  "read": ("~/.config/opencode", "~/.local/share/opencode", "~/.local/state/opencode",
-                          "~/.claude/skills", "~/.claude/CLAUDE.md")},
+                          "~/.claude/skills", "~/.claude/CLAUDE.md"),
+                 "read_skip": OPENCODE_DB_SKIP},
 }
 AGENTS["opencode2"] = AGENTS["opencode"]
 # Orca's probes and help, per agent: run plainly, never sandboxed (they start nothing). `models` is OpenCode's alone
@@ -178,17 +194,16 @@ def claude_project_dir(wt: str) -> str:
 
 def writable(agent: str, ctx: dict) -> list:
     """[(path, why)]: what this agent may write in this launch (WRITES, filled in; a row whose placeholder is unset is
-    left out). A linked worktree gets git's objects, refs, logs and its own git dir; the main checkout its common dir."""
+    left out). A linked worktree gets git's objects, refs, logs and its own git dir; the main checkout none of its .git."""
     wt, common, gitdir = ctx["worktree"], ctx.get("common"), ctx.get("gitdir")
     linked = bool(common and gitdir and str(gitdir) != str(common))
     vals = {"wt": wt, "cache": ctx.get("cache") or cache_root(ctx.get("project")), "tmp": ctx.get("tmpdir"),
+            "agent_data": data_root(ctx.get("project")),
             "outbox": ctx.get("outbox"), "beads": ctx.get("beads"), "claude_project": claude_project_dir(wt),
             "gitdir": gitdir if linked else None, "common": common}
     out = []
     for path, agents, why in WRITES:
         if agents and agent not in agents:
-            continue
-        if path == "{common}" and linked:
             continue
         if path.startswith("{common}/") and not linked:
             continue
@@ -201,6 +216,18 @@ def writable(agent: str, ctx: dict) -> list:
 
 def cache_root(project: "str | None") -> str:
     return f"{CACHE_ROOT}/{safe(project) if project else 'none'}"
+
+
+def data_root(project: "str | None") -> str:
+    return f"{DATA_ROOT}/{safe(project) if project else 'none'}"
+
+
+def tmp_dir(project: "str | None", tag: str) -> str:
+    return f"{TMP_ROOT}/{safe(project) if project else 'none'}/{safe(tag)}"
+
+
+def opencode_db(project: "str | None") -> str:
+    return f"{data_root(project)}/{OPENCODE_DB_FILE}"
 
 
 DOMAIN_RE = re.compile(r"^(\*\.)?([a-z0-9-]+\.)*[a-z0-9-]+(:\d{1,5})?$")
@@ -265,7 +292,7 @@ PROTECTED = ("~/.config/lane-control", "~/.local/state/lane-control", "~/.local/
              "~/.local/share/opencode", "~/.local/state/opencode", "~/.config/systemd", "~/.config/autostart",
              "~/.config/environment.d", "~/.config/fish", "~/.config/nix", "~/.config/home-manager", "~/.bashrc",
              "~/.bash_profile", "~/.profile", "~/.zshrc", "~/.zprofile", "~/.zshenv", "~/.xprofile",
-             "~/.pam_environment", "~/.gitconfig", "~/.config/git")
+             "~/.pam_environment", "~/.gitconfig", "~/.config/git", "/etc", "/usr", "/nix", "/boot", "/root")
 
 
 def protected(with_path: bool = True) -> list:
@@ -288,6 +315,62 @@ def hits_protected(path: str, with_path: bool = True) -> "str | None":
         for p in protected(with_path):
             if cand == p or cand.startswith(p + "/") or p.startswith(cand.rstrip("/") + "/"):
                 return p
+    return None
+
+
+# A write allow never reaches git's or bd's records (r2 M1): git obeys and runs a git dir's config, config.worktree,
+# hooks, info, modules, worktrees and commondir, bd its .beads hooks and config, and something unsandboxed runs git in
+# every checkout and worktree (Orca's status, the owner, lane-control). So no `sandbox allow --write` names a path in or
+# above a git dir, a git work tree (a main checkout, another worktree) or a beads workspace, and `sandbox blocked`
+# never offers one. The home itself is not taken as a work tree (a home kept in git: its .git is denied anyway).
+GUARD_DEPTH = 6
+GUARD_BUDGET = 20000  # folders looked at below a path; more, and it is refused: name a folder further down
+
+
+def _repo_at(d: Path) -> bool:
+    try:
+        return (os.path.lexists(d / ".git") or os.path.lexists(d / ".beads")
+                or ((d / "HEAD").is_file() and (d / "objects").is_dir() and (d / "refs").is_dir()))
+    except OSError:
+        return False
+
+
+def git_guard(path: str) -> "str | None":
+    """Why no write may be allowed at path: what git or bd record it is in or above; None when it touches none."""
+    e = expand(path).rstrip("/") or "/"
+    h = os.path.realpath(str(home()))
+    for cand in dict.fromkeys([e, os.path.realpath(e)]):
+        p = Path(cand)
+        if ".git" in p.parts:
+            return "it is in a git dir (git obeys and runs its config and hooks)"
+        if ".beads" in p.parts:
+            return "it is in a beads workspace (bd runs its hooks)"
+        for a in (p, *p.parents):
+            if str(a) in (h, "/") or a == Path(h).parent:
+                break
+            if _repo_at(a):
+                return f"it is in the git checkout or git dir {tilde(str(a))}"
+        if not os.path.isdir(cand) or os.path.islink(cand):
+            continue
+        todo, seen = [(cand, 0)], 0
+        while todo:
+            d, depth = todo.pop()
+            seen += 1
+            if seen > GUARD_BUDGET:
+                return f"it holds more than {GUARD_BUDGET} folders: name a folder further down"
+            if d != cand and _repo_at(Path(d)):
+                return f"it holds the git checkout or git dir {tilde(d)}"
+            if depth >= GUARD_DEPTH:
+                continue
+            try:
+                with os.scandir(d) as it:
+                    for x in it:
+                        if x.name in (".git", ".beads"):
+                            return f"it holds {tilde(x.path)}"
+                        if x.is_dir(follow_symlinks=False):
+                            todo.append((x.path, depth + 1))
+            except OSError:
+                continue
     return None
 
 
@@ -448,6 +531,9 @@ def change(policy: dict, verb: str, item: str, project: "str | None" = None, wri
         if hit:  # r1 M3: allowed, the sandbox could rewrite its own policy, a tool on PATH or an agent's config
             raise PolicyError(f"{value} is never allowed: it is, holds or lies inside {tilde(hit)}, which the sandbox "
                               "protects (its own files, the agents' config, folders on PATH)")
+        why = git_guard(value) if verb == "allow" and write else None
+        if why:  # r2 M1: git's and bd's records stay read only; a lane's own worktree is writable already
+            raise PolicyError(f"{value} is never allowed for writing: {why}")
         if verb == "allow":
             kinds = ["read", "write"] if write else ["read"]
         else:  # deny: neither; deny --write: read only
@@ -517,22 +603,22 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
     own = os.path.join(expand(wt), ".beads")
     if os.path.isdir(own) and not os.path.islink(own):
         lit += [f"{wt}/{n}" for n in BEADS_CONFIG]
+    main_git = []
     if common and gitdir and str(gitdir) != str(common):
         lit += [f"{gitdir}/{n}" for n in GITDIR_DENY]
     elif common:
-        lit += [f"{common}/{n}" for n in MAIN_GITDIR_DENY]
+        main_git = [common]  # r2 M4: the main checkout's .git, read only
     if agent == "claude":
         lit.append(f"{claude_project_dir(wt)}/memory")
     else:
-        for root, keep, deny_names in (("~/.local/share/opencode", OPENCODE_DATA_KEEP, OPENCODE_DATA_DENY),
-                                       ("~/.local/state/opencode", OPENCODE_STATE_KEEP, OPENCODE_STATE_DENY)):
+        for root, keep, deny_names in (("~/.local/state/opencode", OPENCODE_STATE_KEEP, OPENCODE_STATE_DENY),):
             try:
                 found = sorted(os.listdir(expand(root)))
             except OSError:
                 found = []
             kept = lambda n: any(n == k or n.startswith(k + "-") for k in keep)  # noqa: E731 (opencode.db-wal)
             lit += [f"{root}/{n}" for n in dict.fromkeys([*deny_names, *(n for n in found if not kept(n))])]
-    deny_write = list(dict.fromkeys([*deny["write"], *deny["read"]]))
+    deny_write = list(dict.fromkeys([*deny["write"], *deny["read"], *main_git]))
     deny_write += [{"path": expand(x), "literal": True} for x in dict.fromkeys(lit)]
     gh = policy.get("gh_dir") if isinstance(policy.get("gh_dir"), str) else None
     gh_ok = bool(gh) and os.path.isdir(expand(gh))
@@ -600,6 +686,7 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
     oc = None
     if agent in ("opencode", "opencode2"):
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+        env["OPENCODE_DB"] = expand(opencode_db(ctx.get("project")))  # r2 M5: never the owner's database
         auth = expand("~/.local/share/opencode/auth.json")
         perm = {"read": {"*": "allow", auth: "deny"}, "edit": {"*": "allow", auth: "deny"}}
         hosts = [d.split(":")[0] for d in denied if not d[:1].isdigit()]
@@ -685,6 +772,8 @@ def blocked_lines(violations: list, policy: dict) -> list:
             elif hits_protected(item):
                 out.append(f"# {shown}: never allowed (the sandbox's own files, an agent's config or a folder on "
                            "PATH)")
+            elif git_guard(item):  # r2 M1
+                out.append(f"# {shown}: never allowed ({git_guard(item)})")
             else:
                 out.append(f"lane-control sandbox allow {shown} --write{flag}")
     return out

@@ -74,7 +74,7 @@ ROUTES = {
     ("sandbox", "on"): ("sandbox-policy", ["on"], "[--project p]", "undo off"),
     ("sandbox", "show"): ("sandbox-policy", ["show"], "[--project p] [--json]", "the srt policy in force"),
     ("sandbox", "mask"): ("sandbox-policy", ["mask"], "on|off", "logins as srt's sentinels"),
-    ("sandbox", "relay"): ("lane-relay", ["serve"], "", "the send-only relay, here"),
+    ("sandbox", "relay"): ("lane-relay", [], "[stop|status]", "the send-only relay: run or stop it"),
     ("lessons", "search"): ("lane-lessons", ["search"], "<words...>", "notes in the lessons store"),
     ("lessons", "read"): ("lane-lessons", ["read"], "<path>", "one note a search found"),
     ("lessons", "add"): ("lane-lessons", ["add"], "--topic F --title T ...", "a coordinator: one new note"),
