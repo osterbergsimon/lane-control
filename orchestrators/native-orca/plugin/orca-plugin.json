@@ -1,0 +1,39 @@
+{
+  "manifestVersion": 2,
+  "id": "lane-control",
+  "name": "lane-control",
+  "version": "0.1.0",
+  "description": "Start a lane-control coordinator for the current project, and see its coordinator, lanes and budget.",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "lane-control",
+        "title": "lane-control",
+        "icon": "rocket",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "start-coordinator",
+        "title": "lane-control: start a coordinator",
+        "when": "workspace"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:launch"
+    }
+  ]
+}
