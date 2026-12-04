@@ -13,9 +13,15 @@ here; the relay checks it all again.
 
 A send the relay has not answered in time stays queued (it is sent when the relay runs). Any other verb is withdrawn
 then: its message file removed, so it never runs later with nobody reading its answer; when the relay has already
-taken it, this waits for its answer instead (r1 M4)."""
+taken it, this waits for its answer instead (r1 M4). Its message carries a deadline (the end of this wait) and this
+holds the file's lock while it waits; the relay runs it only before the deadline and while the lock is held, so a shim
+ended any way at all (its tool's timeout, an interrupt, a kill) leaves nothing that runs later; on TERM, INT or HUP it
+also withdraws it (r2 M6). The default wait, 100 s, ends before the two minutes Claude Code and OpenCode give a shell
+command, so its own "not run" line is seen."""
+import fcntl
 import json
 import os
+import signal
 import sys
 import time
 import uuid
@@ -23,7 +29,7 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import verbs as V  # noqa: E402
 
-WAIT = float(os.environ.get("LANE_RELAY_WAIT", "120"))
+WAIT = float(os.environ.get("LANE_RELAY_WAIT", "100"))  # under a tool's 120 s timeout (r2 M6)
 LONG = {"worker-start": 900.0}  # Orca waits for the worker's agent to be ready
 READ_MAX = 256 * 1024
 
@@ -91,11 +97,17 @@ def main(argv: list) -> int:
         return 2
     mid = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:12]}"
     tmp, final = os.path.join(box, f".{mid}.tmp"), os.path.join(box, f"{mid}.msg.json")
-    with open(tmp, "w") as f:
-        json.dump({"id": mid, "verb": verb, "args": args}, f)
+    wait = max(WAIT, LONG.get(verb, 0.0))
+    # the lock first, then the file appears: the relay runs a verb only while a shim holds it (r2 M6); kept open, so
+    # it is let go only when this process ends, however it ends
+    lock = open(tmp, "w")
+    fcntl.flock(lock, fcntl.LOCK_SH)
+    json.dump({"id": mid, "verb": verb, "args": args, "deadline": time.time() + wait}, lock)
+    lock.flush()
+    if verb != "send":
+        withdraw_on_signal(final)
     os.rename(tmp, final)
     res = os.path.join(box, f"{mid}.result.json")
-    wait = max(WAIT, LONG.get(verb, 0.0))
     r = wait_result(res, wait)
     if r is None and verb != "send":
         # r1 M4: a verb the shim gives up on is withdrawn, never run later with nobody reading its answer (a check
@@ -122,6 +134,20 @@ def main(argv: list) -> int:
     if r.get("stderr"):
         sys.stderr.write(r["stderr"])
     return int(r.get("rc", 1))
+
+
+def withdraw_on_signal(final: str) -> None:
+    """On TERM, INT or HUP (a tool's timeout, an interrupted turn), remove the message if the relay has not taken it,
+    then end as the signal would (r2 M6)."""
+    def on(sig, _frame):
+        try:
+            os.unlink(final)
+        except OSError:
+            pass
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on)
 
 
 def wait_result(res: str, seconds: float) -> "dict | None":

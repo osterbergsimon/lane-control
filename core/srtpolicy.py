@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -849,11 +850,10 @@ def custom_command(agent: str) -> str:
     return f"{launcher()} {ORCA_AGENTS[agent][1]}"
 
 
-def orca_overrides(user_data: "str | None" = None) -> "dict | None":
-    """Orca's agentCmdOverrides (Settings -> Agents -> <agent> -> custom command), read only: each profile's database
-    and its -wal are copied to a temp dir and the copy is read. user_data: that Orca's user data folder (the relay
-    passes a terminal's own; default this environment's). None when it cannot be read; DIFFER for an agent whose
-    profiles disagree."""
+def orca_profiles(user_data: "str | None" = None) -> "list | None":
+    """Orca's settings document of each profile (Settings), read only: each profile's database and its -wal are
+    copied to a temp dir and the copy is read. user_data: that Orca's user data folder (the relay passes a terminal's
+    own; default this environment's). None when it cannot be read or holds no profile."""
     import shutil
     import sqlite3
     ud = Path(user_data or os.environ.get("ORCA_USER_DATA_PATH") or
@@ -873,21 +873,59 @@ def orca_overrides(user_data: "str | None" = None) -> "dict | None":
                     for (payload,) in con.execute(
                             "SELECT payload FROM profile_state_documents WHERE domain = 'settings'"):
                         d = json.loads(payload)
-                        o = d.get("agentCmdOverrides") if isinstance(d, dict) else None
-                        if isinstance(o, dict):
-                            found.update({k: v.strip() for k, v in o.items() if isinstance(v, str)})
+                        if isinstance(d, dict):
+                            found.update(d)
                 finally:
                     con.close()
             except (sqlite3.Error, ValueError, OSError):
                 return None
         per.append(found)
-    if not per:
+    return per or None
+
+
+def per_agent(per: "list | None", value) -> "dict | None":
+    """{agent: what value(profile, agent) says}, over every profile: DIFFER where they disagree."""
+    if per is None:
         return None
     out = {}
-    for agent in set().union(*per):
-        vals = {p.get(agent, "") for p in per}
+    for agent in ORCA_AGENTS:
+        vals = {value(p, agent) for p in per}
         out[agent] = vals.pop() if len(vals) == 1 else DIFFER
     return out
+
+
+def orca_overrides(user_data: "str | None" = None) -> "dict | None":
+    """Orca's agentCmdOverrides (Settings -> Agents -> <agent> -> custom command), read only. None when it cannot be
+    read; DIFFER for an agent whose profiles disagree."""
+    per = orca_profiles(user_data)
+    if per is None:
+        return None
+    rows = []
+    for d in per:
+        o = d.get("agentCmdOverrides")
+        rows.append({k: v.strip() for k, v in o.items() if isinstance(v, str)} if isinstance(o, dict) else {})
+    out = {}
+    for agent in set().union(*rows):
+        vals = {p.get(agent, "") for p in rows}
+        out[agent] = vals.pop() if len(vals) == 1 else DIFFER
+    return out
+
+
+def surface_of(settings: dict, agent: str) -> str:
+    """How Orca starts this agent in a new agent tab, an `agent launch` without --surface and a worker-start (which
+    has no flag for it): `chat` or `terminal`, as Orca 1.4.286 decides it (its structured-native-chat-launch-route:
+    nativeChatProviders[agent] when it is a boolean, else agentDefaultSurface == chat; r2 M7)."""
+    per = settings.get("nativeChatProviders")
+    own = per.get(agent) if isinstance(per, dict) else None
+    if isinstance(own, bool):
+        return "chat" if own else "terminal"
+    return "chat" if settings.get("agentDefaultSurface") == "chat" else "terminal"
+
+
+def orca_surfaces(user_data: "str | None" = None) -> "dict | None":
+    """{agent: chat | terminal | DIFFER} for lane-srt's agents, from Orca's settings, read only (r2 M7). None when they
+    cannot be read."""
+    return per_agent(orca_profiles(user_data), surface_of)
 
 
 def orca_steps(user_data: "str | None" = None) -> list:
@@ -910,10 +948,41 @@ def orca_steps(user_data: "str | None" = None) -> list:
 # without them (r1 m4: the owner's GH_TOKEN made it say `logged in` with an empty dedicated dir).
 GH_ENV_DROP = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST")
 
+def token_in_dir(d: str) -> bool:
+    """Whether the gh dir's own hosts.yml holds a token for github.com (an `oauth_token:` with a value under it), the
+    only place gh inside can find one: no system credential store is reachable in the sandbox (no D-Bus, keyrings
+    unreadable; r2 m5). Only that it is there is looked at, never the value. Read only, never through a link."""
+    try:
+        fd = os.open(os.path.join(d, "hosts.yml"), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 256 * 1024:
+            return False
+        text = os.read(fd, st.st_size + 1).decode("utf-8", errors="replace")
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    top = None
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not line[0].isspace():
+            top = line.split(":", 1)[0].strip().strip("'\"")
+            continue
+        key, _, val = line.strip().partition(":")
+        if top == "github.com" and key == "oauth_token" and val.strip().strip("'\""):
+            return True
+    return False
+
+
 def gh_step(policy: "dict | None" = None, run=None) -> "tuple[str, str]":
-    """(state, todo) for gh and git push inside: `logged in` when the policy's dedicated gh dir (D8) holds a login gh
-    accepts for github.com (`gh auth status`, its output never shown: it names the account and the token's scopes),
-    else the owner's one step. Read only."""
+    """(state, todo) for gh and git push inside: `logged in` when the policy's dedicated gh dir (D8) holds a token in
+    its own hosts.yml (r2 m5: a token gh put in the system credential store never reaches the sandbox) and gh accepts
+    it for github.com (`gh auth status`, its output never shown: it names the account and the token's scopes), else
+    the owner's one step. Read only."""
     import shutil
     import subprocess
     try:
@@ -926,8 +995,10 @@ def gh_step(policy: "dict | None" = None, run=None) -> "tuple[str, str]":
     d = expand(gh)
     step = (f"for gh and git push inside, log a fine-grained GitHub token (the selected repos; contents and pull "
             f"requests read and write; no admin, no workflows) into the dedicated gh dir, never ~/.config/gh: "
-            f"GH_CONFIG_DIR={tilde(d)} gh auth login --with-token < <token file> (the owner types it; delete the "
-            f"token file after)")
+            f"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null GH_CONFIG_DIR={tilde(d)} gh auth login --insecure-storage "
+            f"--with-token < <token file> (the owner types it; the token goes into that dir, the only place gh inside "
+            f"reads, and the bus pointed nowhere keeps gh off your system credential store, where your own gh may "
+            f"keep its token; delete the token file after)")
     if not os.path.isdir(d):
         return f"not set up ({tilde(d)} is not there)", step
     exe = shutil.which("gh")
@@ -941,6 +1012,9 @@ def gh_step(policy: "dict | None" = None, run=None) -> "tuple[str, str]":
                 cwd=d)
     except (OSError, subprocess.TimeoutExpired):
         return "cannot tell (gh auth status did not answer)", ""
+    if r.returncode == 0 and not token_in_dir(d):
+        return (f"not logged in inside ({tilde(d)}: gh keeps its token in the system credential store, which the "
+                f"sandbox cannot reach)"), step
     if r.returncode == 0:
         return f"logged in ({tilde(d)})", ""
     return f"not logged in ({tilde(d)})", step

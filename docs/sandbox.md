@@ -20,8 +20,9 @@ what srt holds (the probes and results below); SRT-3 runs the agents under it (`
    in Orca then goes through `lane-srt`: lanes, reviewers, coordinators and your own tabs.
 4. Optional, for `gh` and `git push` inside: a fine-grained GitHub token over the selected repos (contents and pull
    requests, no admin, no workflows) logged in under the dedicated gh dir, never `~/.config/gh`:
-   `GH_CONFIG_DIR=~/.config/lane-control/gh gh auth login --with-token < <token file>` (you type this; the token
-   file is yours to delete after; "The gh token" below).
+   `DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null GH_CONFIG_DIR=~/.config/lane-control/gh gh auth login
+   --insecure-storage --with-token < <token file>` (you type this; the token file is yours to delete after; "The gh
+   token" below says why the token goes into that dir and never into your system credential store).
 5. To try it on one worker first, without the setting: `lane-srt trial` ("The trial path" below).
 
 Before relying on it against a hostile agent, read "What it does not cover yet": a repo an agent nests in its worktree
@@ -381,17 +382,31 @@ gets a lane's verbs.
   `--worktree` and `--agent` are required (Orca's defaults, and a retry's agent, could be anything). The agent must
   be one Orca runs under lane-srt: `claude`, `opencode` or `opencode2` whose custom command, in the coordinator
   terminal's own Orca settings, is lane-srt's (`lane-control sandbox check` shows each); `codex` or any other agent,
-  and one whose custom command is something else or cannot be read, is refused on one line (r1 M2). So before the
+  and one whose custom command is something else or cannot be read, is refused on one line (r1 M2). The settings
+  read are those of the Orca the CLI reaches: lane-srt's record of the terminal names its Orca's user data folder,
+  and with none recorded a worker-start is refused ("cannot tell which Orca", r2 m6), never checked against the
+  relay's own. And the agent must be one Orca starts **in a terminal**, not as a chat (r2 M7): a worker-start follows
+  the owner's Chat | CLI choice for new agent tabs and has no flag for it, and a chat worker has no terminal, so
+  lane-srt (if Orca's chat runs it at all) gives it no outbox and its report never comes back. The relay reads the
+  choice as Orca 1.4.286 makes it (`nativeChatProviders[<agent>]` when set, else `agentDefaultSurface`; Orca's
+  default is terminal) and refuses `chat`, profiles that differ, and settings it cannot read (s6-12). So before the
   switch a sandboxed coordinator starts no worker through the relay; the trial path below starts one by hand.
 - a new worktree (`new-child`) never runs Orca's setup hook: the relay always adds `--setup=skip` and refuses
   `--setup run|inherit` (r1 M3). The hook runs outside the sandbox, as you, from the new worktree's `orca.yaml`, and
   any branch can hold any `orca.yaml` (a sandbox writes the common dir's refs and objects). Probed for real (s6-11):
   a branch with a stub `orca.yaml` and `--setup run` ran its script outside; the same branch with `--setup skip`
   ran nothing. The lane runs the setup itself, inside its sandbox: the relay adds a line to the spec saying so (a
-  `--task` retry carries no new spec: tell that lane in a `send`). `--base-branch` is taken only as `origin/<branch>`,
-  which the relay fetches from origin outside just before (in the main checkout's git dir, which no sandbox writes;
-  no hooks, fsmonitor or submodules), so it is origin's branch, not a ref a lane moved. A local branch is refused.
-  `--setup`, `--base-branch`, `--name`, `--display-name` and `--comment` go with `new-child` only.
+  `--task` retry carries no new spec: tell that lane in a `send`). `--base-branch` is taken only in the form
+  `origin/<branch>` (a branch name: no revision expression, no local branch) and goes to Orca as given; **the relay
+  runs no git outside for it** (r2 M5). That is safe because the base is only content the new lane starts from, and
+  that content runs only inside: Orca's setup hook is always skipped from inside, so nothing in the branch runs
+  outside at the start, and what the lane then runs from it runs in its sandbox. A ref a lane moved gives the new
+  lane that lane's commits, which it could equally push to origin with the gh token. Before (r1 M3) the relay
+  fetched `origin/<branch>` outside first, as the owner, into the common dir whose `refs` and `logs` every lane in a
+  linked worktree writes: git followed what a lane planted there (a reflog linked to a file of the owner's got a line
+  appended; a ref reading `ref: MERGE_HEAD` put the main checkout into a merge). Orca's own `git worktree add` for
+  the new worktree runs outside in that common dir as any git of the owner's does (SRT-3's part, "What it does not
+  cover yet"). `--setup`, `--base-branch`, `--name`, `--display-name` and `--comment` go with `new-child` only.
 
 The relay logs each message in `~/.local/state/lane-control/srt/relay.jsonl`: verb, role, type, subject and ids,
 each cut to 200 characters (a reply's `--id` as `reply_to`), never a body, a spec or a reason (r1 m2). It takes one message from each outbox in turn (a lane with many never holds up
@@ -400,18 +415,30 @@ wait in the outbox. A `worker-start` runs beside the sweep (Orca waits up to 15 
 at a time per outbox, so a slow start never holds up a lane's report. Only a `send` is tried again; another verb may
 have taken effect.
 
-**When the relay is slow or down (r1 M4, m1).** A `send` the relay has not answered in two minutes stays queued and
-goes out when the relay runs. Any other verb the shim gives up on is withdrawn: the shim removes its message, so it
-never runs later with nobody reading its answer (Orca's `check` marks the mail it returns as handled). The relay
-claims a verb before it runs it (`<id>.msg.json` becomes `<id>.taken.json`); once claimed, the shim waits for its
-answer. A relay stopped while Orca runs a claimed verb (a `worker-start` takes minutes), or killed and started again,
-answers it with "may have run": look with `worker-list`, and after a lost `check`, `check --all` shows the mail it
-may have marked handled. `lane-control sandbox relay stop` waits for the message being run.
+**When the relay is slow or down (r1 M4, m1; r2 M6, m2, m4).** The shim waits 100 seconds (15 minutes for a
+`worker-start`), less than the two minutes Claude Code and OpenCode give a shell command, so its own line is seen
+and not the tool's timeout. A `send` the relay has not answered by then stays queued and goes out when the relay
+runs. Any other verb is never run with nobody reading its answer (Orca's `check` marks the mail it returns as
+handled): the shim writes a deadline into its message (the end of its wait) and holds a lock on the message file
+while it waits, which the kernel lets go when the shim ends, however it ends; the relay runs a verb that is not a
+send only before its deadline and while a shim holds its lock, and removes any other unrun, with one log line
+(`"rc": "not run"` and why). A shim that gives up removes its message itself, and so does one ended by TERM, INT or
+HUP (a tool's timeout, an interrupted turn); one that is killed leaves it unlocked. The relay claims a verb before
+it runs it (`<id>.msg.json` becomes `<id>.taken.json`, and the claim is recorded outside every sandbox,
+`~/.local/state/lane-control/srt/claims/`); once claimed, the shim waits for its answer. A relay stopped while Orca
+runs a claimed verb (a `worker-start` takes minutes), or killed and started again, answers what it claimed, and only
+that, with "may have run": look with `worker-list`, and after a lost `check`, `check --all` shows the mail it may have
+marked handled. A `.taken.json` in an outbox that no claim names (a lane can write one) is removed unanswered and
+unlogged. `lane-control sandbox relay stop` waits for the message being run, up to 225 seconds (the longest one can
+take: the relay's questions to Orca, 30 s each, and the Orca CLI's 120 s); a relay that still has not stopped is left
+to end by itself, and `ensure` starts no second one that would only exit on its lock (the next lane-srt start after
+it ended does).
 
-**No message stops the relay (r1 M1).** A message file that is not a plain JSON file of at most 256 KiB nesting at
-most 8 deep, or whose name is not a plain id (at most 120 characters), is moved aside into
-`~/.local/state/lane-control/srt/rejected/` with one log line, and the relay goes on with every other outbox; a
-restart never trips on it. Before, 100000 `[` or a folder with a 246-character name made the relay exit, and every
+**No message stops the relay (r1 M1, r2 m3).** A message file that is not a plain JSON file of at most 256 KiB nesting
+at most 8 deep, or whose name is not a plain id (at most 120 characters, no newline), is moved out of the outbox into
+`~/.local/state/lane-control/srt/rejected/` (no sandbox reaches it; a link is moved as a link, never followed) and
+removed there, with one log line (its name, its size and why); the relay goes on with every other outbox, and a
+restart never trips on it. What could not be removed stays there, and `lane-relay status` counts it. Before, 100000 `[` or a folder with a 246-character name made the relay exit, and every
 restart exit again, cutting every sandboxed agent off from Orca.
 
 **The owner's own sessions** are lanes: an Orca agent tab you open runs Orca's custom command, so it is under lane-srt
@@ -456,11 +483,17 @@ allow list, so reads work without a token (`git ls-remote`, `git fetch` of a pub
 
 1. Make a fine-grained GitHub token: the selected repos only; contents and pull requests read and write; no admin,
    no workflows.
-2. Log it in, typing it yourself: `GH_CONFIG_DIR=~/.config/lane-control/gh gh auth login --with-token < <token file>`.
-   Delete the token file after.
+2. Log it in, typing it yourself:
+   `DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null GH_CONFIG_DIR=~/.config/lane-control/gh gh auth login
+   --insecure-storage --with-token < <token file>`. Delete the token file after. `--insecure-storage` puts the token
+   in that dir's `hosts.yml`, the only place gh inside can find it: by default gh keeps it in the system credential
+   store, which no sandbox reaches (no D-Bus, keyrings unreadable), so gh inside would have no token while `gh auth
+   status` outside said logged in (r2 m5). The session bus pointed nowhere keeps that login off your credential
+   store entirely, where your own gh may keep its token for the same GitHub account.
 
-`lane-control sandbox check` says `gh inside (D8): logged in`, `not logged in` or `not set up`, with this step when
-it is needed; lane-srt says it at each start until the dir is there. bd inside writes the beads repo's database
+`lane-control sandbox check` says `gh inside (D8): logged in` only when the dir's own `hosts.yml` holds a token for
+github.com (only that one is there is looked at, never its value) and gh accepts it; else `not logged in`, `not
+logged in inside` (the token is in the credential store) or `not set up`, with this step when it is needed; lane-srt says it at each start until the dir is there. bd inside writes the beads repo's database
 (`{beads}/.beads/embeddeddolt` and the rows in the table above), never its `.beads/hooks`, `config.yaml` or the beads
 repo's `.git`: bd's auto-export `git add` fails there with a warning, and you push the beads repo yourself.
 
@@ -563,6 +596,13 @@ install).
   and `/run/user/<uid>` (r1 m9). Each project has its own cache root now; `/tmp/claude` (srt's) is shared.
 - OpenCode's `acp` server (Agent Client Protocol) takes no `--standalone`; Orca's terminals do not start it, and
   where it runs (if Orca's chat view uses it) is not probed.
+- **Orca's chats** (an agent tab opened as a chat, or any agent when your Chat | CLI choice for it is Chat): Orca
+  1.4.286 starts a chat's CLI through the same custom command as a terminal (its code: the structured session
+  resolves the program from `agentCmdOverrides`), with stream-json flags, and the chat has no terminal (s6-12: no
+  `ORCA_TERMINAL_HANDLE`). Under lane-srt such a chat gets no outbox, so it cannot reach Orca at all; whether
+  lane-srt and srt run cleanly under Orca's chat (stdio, its attachment dirs) is not probed (it needs the custom
+  command set, which only the owner sets). A sandboxed coordinator's worker-start refuses an agent Orca would start
+  as a chat (r2 M7); keep Chat | CLI at CLI for claude and opencode2 when you switch.
 - The owner's local MCP servers start inside with the agent: one that writes outside the allowed dirs fails there
   (probed: a uvx one wanted `~/.local/share/uv`, now in the cache root).
 
@@ -605,8 +645,9 @@ these are the live runs.
 | s6-8 | same coordinator: worker-read and `send --to dispatch:` of another Run's worker | refused: not a worker of this coordinator's Run, rc 2 |
 | s6-9 | same: `orca terminal send`, `worker-start --terminal` | refused inside, rc 2 |
 | s6-10 | gh, git and bd inside (a scratch project, its linked worktree, a scratch beads repo, a dedicated gh dir holding a fake token) | `GH_CONFIG_DIR` is the dedicated dir and gh reads its token there (GitHub answers: token invalid); `git ls-remote` of GitHub works; `git push` reaches GitHub and is refused for the fake token; `bd create` and `bd list` work and the issue is there outside; writing `.beads/config.yaml` or the gh dir is refused (read-only file system); a hook written to `.beads/hooks` (not there yet) lands nowhere outside |
-
 | s6-11 | Orca's setup hook (r1 M3), real Orca: a local branch with a stub `orca.yaml` whose setup writes a file outside the worktree, then `worker-start --worktree new-child --base-branch <that branch> --agent claude --model haiku`, once with `--setup run` (what the relay passed at fe81595) and once with `--setup skip` (what it passes now) | with `run` the stub's script ran outside the sandbox (its file was there); with `skip` nothing ran in 20 s, the stub `orca.yaml` in the new worktree all the same. Both workers reported and were released, their worktrees removed |
+| s6-12 | Chat or terminal (r2 M7), real Orca 1.4.286, no setting changed: its code, then a scratch worktree (`orca worktree create --setup skip`) and `orca agent launch --agent claude --surface chat` there with no prompt (no model turn), then `orca worktree rm --force --delete-branch` | the code: a worker-start follows the owner's Chat-or-CLI choice (`nativeChatProviders[agent]`, else `agentDefaultSurface`; no flag), and workers started from a persistent agent's home run as chats whatever the choice; a chat resolves its CLI through the custom command like a terminal. Live: the launch said `structured`; Orca ran `orca-provider-exec ... -- ~/.local/bin/claude --output-format stream-json --input-format stream-json ...` in the worktree (the custom command is unset on the probe machine), its environment with `ORCA_AGENT_SESSION_ID` and no `ORCA_TERMINAL_HANDLE`. The worktree, its branch, the chat and its processes were gone after |
+| s6-13 | gh's credential store (r2 m5), gh 2.102, a scratch `GH_CONFIG_DIR`, the session bus pointed nowhere (as inside), a fake token | `hosts.yml` holding `oauth_token`: `gh auth token` rc 0; the credential-store form (the user, no token): rc 1, "no oauth token found for github.com". `gh auth login --help`: "stored securely in the system credential store", plain text with `--insecure-storage`. A real login was not run (it needs a real token and would touch the owner's store) |
 
 Not probed: a push with a real token (there is no D8 token on the probe machine: `sandbox check` prints the step);
 a real OpenCode agent turn under lane-srt (s6-6: rerun it once an OpenCode key works).

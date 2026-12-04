@@ -2208,8 +2208,9 @@ class FakeOrca:
         return subprocess.CompletedProcess([], 0, json.dumps({"ok": True, "result": result}), "")
 
 
-def orca_settings(user_data: Path, overrides: dict) -> Path:
-    """An Orca profile database with these custom commands (agentCmdOverrides), as Orca keeps them."""
+def orca_settings(user_data: Path, overrides: dict, **more) -> Path:
+    """An Orca profile database with these custom commands (agentCmdOverrides) and any other settings, as Orca keeps
+    them."""
     import sqlite3
     db = user_data / "profiles" / "p1" / "profile-state.db"
     db.parent.mkdir(parents=True, exist_ok=True)
@@ -2218,7 +2219,7 @@ def orca_settings(user_data: Path, overrides: dict) -> Path:
     con = sqlite3.connect(str(db))
     con.execute("CREATE TABLE profile_state_documents (domain TEXT, payload TEXT)")
     con.execute("INSERT INTO profile_state_documents VALUES ('settings', ?)",
-                (json.dumps({"agentCmdOverrides": overrides}),))
+                (json.dumps({"agentCmdOverrides": overrides, **more}),))
     con.commit()
     con.close()
     return db
@@ -2267,8 +2268,18 @@ class CoordCase(HomeCase):
                                                         "launch_role": launch, "agent": "claude"}))
         return b
 
-    def put(self, box, name, verb, args, **extra):
-        (box / f"{name}.msg.json").write_text(json.dumps({"id": name, "verb": verb, "args": args, **extra}))
+    def put(self, box, name, verb, args, waited=True, **extra):
+        """A message as the shim writes it: a verb that is not a send with a deadline and its lock held while the test
+        runs, as a waiting shim holds it (r2 M6); waited=False: the shim is gone."""
+        import fcntl
+        if verb != "send" and waited:
+            extra.setdefault("deadline", time.time() + 300)
+        path = box / f"{name}.msg.json"
+        path.write_text(json.dumps({"id": name, "verb": verb, "args": args, **extra}))
+        if verb != "send" and waited:
+            f = open(path)
+            fcntl.flock(f, fcntl.LOCK_SH)
+            self.addCleanup(f.close)
 
     def result(self, box, name):
         return json.loads((box / f"{name}.result.json").read_text())
@@ -2558,11 +2569,11 @@ class RelayReviewR1Tests(CoordCase):
                          ["a.result.json", "b.result.json", "c.result.json"])  # nothing left to trip on
         self.assertIn("nests deeper than 8", self.result(self.lane, "a")["stderr"])
         self.assertIn("not JSON", self.result(self.lane, "c")["stderr"])
-        rejected = sorted((P.state_dir() / "rejected").iterdir())
-        self.assertEqual(len(rejected), 4)
-        self.assertTrue(any(r.is_dir() for r in rejected))
+        self.assertEqual(list((P.state_dir() / "rejected").iterdir()), [])  # removed, not kept (r2 m3)
         log = [json.loads(x) for x in (P.state_dir() / "relay.jsonl").read_text().splitlines()]
-        self.assertEqual(len([x for x in log if x.get("aside")]), 4)  # one line each
+        aside = [x for x in log if x.get("aside")]
+        self.assertEqual([x["aside"] for x in aside], ["removed"] * 4)  # one line each
+        self.assertIn("a folder", [x["size"] for x in aside])
         # and a relay started on it as a process never dies on it either
         (self.lane / "d.msg.json").write_text("[" * 100000)
         (self.lane / ("y" * 246 + ".msg.json")).mkdir()
@@ -2654,36 +2665,50 @@ class RelayReviewR1Tests(CoordCase):
         for n in "ef":
             self.assertIn("only with --worktree new-child", self.result(self.coord, n)["stderr"])
 
-    def test_r1_M3_an_origin_base_is_fetched_outside_first_over_whatever_a_lane_wrote_into_its_ref(self):
+    def test_r2_M5_an_origin_base_goes_to_orca_as_given_and_the_relay_runs_no_git_outside(self):
+        # the review's plants, made in the common dir a lane writes (its refs and logs): a reflog that is a link to a
+        # file of the owner's, and a ref that points at MERGE_HEAD. At fb50292 the relay's fetch outside followed both:
+        # a line appended to the owner's file, the main checkout put into a merge.
         origin = self.tmp / "origin.git"
         self.git("init", "-q", "--bare", str(origin))
         self.git("remote", "add", "origin", str(origin), cwd=self.main)
         self.git("commit", "-q", "--allow-empty", "-m", "base", cwd=self.main)
-        self.git("push", "-q", "origin", "HEAD:refs/heads/feature", cwd=self.main)
-        want = self.git("rev-parse", "HEAD", cwd=self.main)
-        # a lane writes the common dir's refs: it points origin/feature at its own commit (orca.yaml and all)
-        self.git("commit", "-q", "--allow-empty", "-m", "planted", cwd=self.lane_wt)
-        planted = self.git("rev-parse", "HEAD", cwd=self.lane_wt)
-        self.git("update-ref", "refs/remotes/origin/feature", planted, cwd=self.lane_wt)
-        seen = []
-
-        def orca(argv, **kw):
-            if argv[2] == "worker-start":
-                seen.append(self.git("rev-parse", "refs/remotes/origin/feature", cwd=self.main))
-            return self.orca(argv, **kw)
-        self.put(self.coord, "a", "worker-start", {"spec": "s", "agent": "claude", "worktree": "new-child",
-                                                   "base_branch": "origin/feature"})
-        self.R.sweep(orca)
+        for b in ("feature", "feature2"):
+            self.git("push", "-q", "origin", f"HEAD:refs/heads/{b}", cwd=self.main)
+        self.git("commit", "-q", "--allow-empty", "-m", "newer", cwd=self.main)
+        for b in ("feature", "feature2"):
+            self.git("push", "-q", "origin", f"HEAD:refs/heads/{b}", cwd=self.main)
+        self.git("update-ref", "refs/remotes/origin/feature", "HEAD~1", cwd=self.main)
+        common = self.main / ".git"
+        owner = self.home / "owner-file.txt"
+        owner.write_text("the owner's\n")
+        log = common / "logs" / "refs" / "remotes" / "origin" / "feature"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        if log.exists():
+            log.unlink()
+        log.symlink_to(owner)
+        (common / "refs" / "remotes" / "origin" / "feature2").write_text("ref: MERGE_HEAD\n")
+        for name, b in (("a", "origin/feature"), ("b", "origin/feature2")):
+            self.put(self.coord, name, "worker-start", {"spec": "s", "agent": "claude", "worktree": "new-child",
+                                                        "base_branch": b})
+        self.R.sweep(self.orca)
         self.R.wait_inflight(60)
-        self.assertEqual(self.result(self.coord, "a")["rc"], 0, self.result(self.coord, "a"))
-        self.assertEqual(seen, [want])
-        self.assertEqual(self.orca.calls[0][-2:], ["--base-branch=origin/feature", "--setup=skip"])
-        self.put(self.coord, "b", "worker-start", {"spec": "s", "agent": "claude", "worktree": "new-child",
-                                                   "base_branch": "origin/nowhere"})
-        self.R.sweep(orca)
+        self.R.sweep(self.orca)
         self.R.wait_inflight(60)
-        self.assertIn("could not fetch origin/nowhere first", self.result(self.coord, "b")["stderr"])
-        self.assertEqual(len(self.orca.calls), 1)
+        for name in "ab":
+            self.assertEqual(self.result(self.coord, name)["rc"], 0, self.result(self.coord, name))
+        self.assertEqual(owner.read_text(), "the owner's\n")  # nothing appended through the link
+        self.assertFalse((common / "MERGE_HEAD").exists())  # the main checkout is in no merge
+        self.assertEqual([c[-2] for c in self.orca.calls], ["--base-branch=origin/feature",
+                                                            "--base-branch=origin/feature2"])
+        # the form only: a branch name, never a revision expression or a local branch
+        for name, b in (("c", "origin/x.lock"), ("d", "feature"), ("e", "origin/feature\n")):
+            self.put(self.coord, name, "worker-start", {"spec": "s", "agent": "claude", "worktree": "new-child",
+                                                        "base_branch": b})
+            self.run_all()
+            self.assertIn("only origin/<branch>" if name != "e" else "is not a plain ref",
+                          self.result(self.coord, name)["stderr"], name)
+        self.assertEqual(len(self.orca.calls), 2)
 
     # ---- M4 ----
 
@@ -2728,6 +2753,8 @@ class RelayReviewR1Tests(CoordCase):
 
     def test_r1_M4_m1_a_claimed_message_left_by_a_killed_relay_is_answered_at_the_next_start(self):
         (self.coord / "a.taken.json").write_text(json.dumps({"verb": "check", "args": {}}))
+        (self.R.claims_dir() / "term_coord").mkdir(parents=True)
+        (self.R.claims_dir() / "term_coord" / "a").touch()  # the relay's own record of its claim (r2 m2)
         _, env = self.stub()
         r = self.relay(env, "serve", "--once")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -2803,6 +2830,242 @@ class RelayReviewR1Tests(CoordCase):
         for n in "abd":
             self.assertIn("status, question, handoff only", self.result(self.coord, n)["stderr"])
         self.assertIn("no --dispatch-id", self.result(self.coord, "c")["stderr"])
+
+
+class RelayReviewR2Tests(CoordCase):
+    """SRT-6 review r2: no check runs with nobody waiting for it (M6); a worker-start only for an agent Orca starts in a
+    terminal (M7); the log keeps a send's rc (m1); only the relay's own claims are answered (m2); refused files are
+    removed (m3); stop waits as long as a message can take (m4); the check and the CLI reach the same Orca (m6);
+    patterns end at the end (n1). M5 and m5 are with the r1 M3 and gh tests."""
+
+    def shim(self, box, *args, wait="30"):
+        env = {**self.env, "LANE_OUTBOX": str(box), "LANE_RELAY_WAIT": wait}
+        return subprocess.Popen([sys.executable, str(INSIDE / "orca"), "orchestration", *args], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def queued(self, box):
+        end = time.time() + 20
+        while time.time() < end:
+            q = list(box.glob("*.msg.json"))
+            if q:
+                return q
+            time.sleep(0.05)
+        self.fail("the shim queued nothing")
+
+    def log(self):
+        return [json.loads(x) for x in (P.state_dir() / "relay.jsonl").read_text().splitlines()]
+
+    # ---- M6 ----
+
+    def test_r2_M6_a_check_whose_shim_was_killed_never_runs_and_takes_no_mail(self):
+        p = self.shim(self.coord, "check")  # no relay running: its tool's timeout or an interrupt ends it
+        self.queued(self.coord)
+        p.kill()  # nothing it can do: the kernel lets its lock go
+        p.communicate(timeout=30)
+        self.assertEqual(len(list(self.coord.glob("*.msg.json"))), 1)  # left, with its deadline still ahead
+        self.run_all()  # at fb50292: Orca ran the check, its mail marked handled, an orphan result
+        self.assertEqual(self.orca.calls, [])
+        self.assertEqual(list(self.coord.iterdir()), [])
+        self.assertEqual(self.log()[-1]["rc"], "not run")
+        self.assertIn("no shim waits for it", self.log()[-1]["why"])
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):  # ended by a signal it can see: withdrawn at once
+            p = self.shim(self.coord, "check")
+            self.queued(self.coord)
+            p.send_signal(sig)
+            p.communicate(timeout=30)
+            self.assertEqual(list(self.coord.glob("*.msg.json")), [], sig)
+        self.run_all()
+        self.assertEqual(self.orca.calls, [])
+
+    def test_r2_M6_past_its_deadline_or_without_one_a_check_never_runs(self):
+        self.put(self.coord, "a", "check", {}, deadline=time.time() - 1)  # a shim still holds it, but gave up
+        self.put(self.coord, "b", "check", {}, deadline=None)  # an older shim's, or one no shim wrote
+        self.put(self.coord, "c", "check", {}, deadline=time.time() + 100000)  # no shim waits that long
+        self.put(self.coord, "d", "check", {}, waited=False, deadline=time.time() + 60)  # its shim is gone
+        self.put(self.coord, "e", "check", {})  # a waiting shim's
+        for _ in range(5):
+            self.run_all()
+        self.assertEqual([c[2] for c in self.orca.calls], ["check"])
+        self.assertEqual(sorted(x.name for x in self.coord.iterdir()), ["e.result.json"])
+        why = {x["id"]: x["why"] for x in self.log() if x.get("rc") == "not run"}
+        self.assertIn("deadline passed", why["a"])
+        self.assertIn("no deadline", why["b"])
+        self.assertIn("more than", why["c"])
+        self.assertIn("no shim waits", why["d"])
+        # a send needs neither: it goes out when the relay runs, whoever waits
+        self.put(self.lane, "s", "send", {"subject": "S"})
+        self.run_all()
+        self.assertEqual([c[2] for c in self.orca.calls], ["check", "send"])
+
+    def test_r2_M6_the_shims_own_wait_ends_before_a_tools_two_minutes(self):
+        import importlib.machinery
+        import importlib.util
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LANE_RELAY_WAIT", None)
+            loader = importlib.machinery.SourceFileLoader("inside_orca", str(INSIDE / "orca"))
+            mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("inside_orca", loader))
+            loader.exec_module(mod)
+        self.assertLess(mod.WAIT, 120)  # at fb50292: 120, the same as Claude Code's and OpenCode's default
+        self.assertLessEqual(max(mod.LONG.values()) + 30, self.R.MAX_WAIT)
+
+    # ---- M7 ----
+
+    def test_r2_M7_a_worker_start_only_for_an_agent_orca_starts_in_a_terminal(self):
+        cmds = {a: P.custom_command(a) for a in P.ORCA_AGENTS}
+        cases = [({"agentDefaultSurface": "chat"}, {"claude": False, "opencode2": False}),
+                 ({"agentDefaultSurface": "terminal", "nativeChatProviders": {"opencode2": True}},
+                  {"claude": True, "opencode2": False}),
+                 ({"agentDefaultSurface": "chat", "nativeChatProviders": {"claude": False}},
+                  {"claude": True, "opencode2": False}),
+                 ({}, {"claude": True, "opencode2": True})]  # Orca's default: terminal
+        n = 0
+        for more, ok in cases:
+            orca_settings(self.ud, cmds, **more)
+            for agent, want in ok.items():
+                n += 1
+                self.put(self.coord, f"m{n}", "worker-start", {"spec": "s", "agent": agent, "worktree": "current"})
+                self.run_all()
+                res = self.result(self.coord, f"m{n}")
+                self.assertEqual(res["rc"], 0 if want else 2, (more, agent, res))
+                if not want:  # at fb50292: rc 0, a chat worker with no outbox
+                    self.assertIn("Orca starts it as a chat", res["stderr"])
+        self.assertEqual(len(self.orca.calls), 4)
+
+    def test_r2_M7_profiles_that_differ_on_chat_are_refused(self):
+        import sqlite3
+        orca_settings(self.ud, {a: P.custom_command(a) for a in P.ORCA_AGENTS})
+        db2 = self.ud / "profiles" / "p2" / "profile-state.db"
+        db2.parent.mkdir(parents=True)
+        con = sqlite3.connect(str(db2))
+        con.execute("CREATE TABLE profile_state_documents (domain TEXT, payload TEXT)")
+        con.execute("INSERT INTO profile_state_documents VALUES ('settings', ?)", (json.dumps(
+            {"agentCmdOverrides": {a: P.custom_command(a) for a in P.ORCA_AGENTS}, "agentDefaultSurface": "chat"}),))
+        con.commit()
+        con.close()
+        self.assertEqual(P.orca_surfaces(str(self.ud))["claude"], P.DIFFER)
+        self.put(self.coord, "a", "worker-start", {"spec": "s", "agent": "claude", "worktree": "current"})
+        self.run_all()
+        self.assertIn("profiles differ on chat or terminal", self.result(self.coord, "a")["stderr"])
+        self.assertEqual(self.orca.calls, [])
+
+    # ---- m1 ----
+
+    def test_r2_m1_a_send_its_sender_removed_while_orca_ran_it_is_logged_with_orcas_rc(self):
+        self.put(self.lane, "gone", "send", {"subject": "sent-or-not", "type": "worker_done"})
+
+        def orca(argv, **kw):
+            (self.lane / "gone.msg.json").unlink()
+            return self.orca(argv, **kw)
+        self.R.sweep(orca)
+        self.assertEqual([c[2] for c in self.orca.calls], ["send"])
+        self.assertEqual(self.log()[-1]["rc"], 0)  # at fb50292: "withdrawn"
+        self.assertEqual(self.result(self.lane, "gone")["rc"], 0)
+
+    # ---- m2 ----
+
+    def test_r2_m2_only_what_this_relay_claimed_is_answered(self):
+        for i in range(200):
+            (self.lane / f"f{i}.taken.json").write_text("")
+        (self.lane / "dir.taken.json").mkdir()
+        (self.coord / "mine.taken.json").write_text("")
+        (self.R.claims_dir() / "term_coord").mkdir(parents=True)
+        (self.R.claims_dir() / "term_coord" / "mine").touch()
+        self.assertEqual(self.R.answer_taken(self.R.STOPPED), 1)
+        self.assertIn("may have run", self.result(self.coord, "mine")["stderr"])
+        self.assertEqual(self.R.answer_taken(self.R.STOPPED), 0)  # the next start: nothing left to answer
+        self.assertEqual(sorted(x.name for x in self.lane.iterdir()), ["dir.taken.json"])  # removed, never answered
+        self.assertEqual(sorted(x.name for x in self.coord.iterdir()), ["mine.result.json"])
+        self.assertEqual(len(self.log()), 1)  # at fb50292: 201 lines and 201 result files, at every start
+        self.assertEqual(list((self.R.claims_dir() / "term_coord").iterdir()), [])
+
+    def test_r2_m2_a_claim_is_recorded_outside_while_it_runs_and_dropped_after(self):
+        seen = []
+
+        def orca(argv, **kw):
+            seen.append(sorted(x.name for x in (self.R.claims_dir() / "term_coord").iterdir()))
+            return self.orca(argv, **kw)
+        self.put(self.coord, "c", "check", {})
+        self.R.sweep(orca)
+        self.assertEqual(seen, [["c"]])
+        self.assertEqual(list((self.R.claims_dir() / "term_coord").iterdir()), [])
+        self.assertEqual(self.result(self.coord, "c")["rc"], 0)
+
+    # ---- m3 ----
+
+    def test_r2_m3_a_refused_file_is_removed_not_kept_and_a_link_never_followed(self):
+        outside = self.home / "keep.txt"
+        outside.write_text("keep")
+        keep_dir = self.home / "keepdir"
+        keep_dir.mkdir()
+        (keep_dir / "k").write_text("k")
+        (self.lane / "big.msg.json").write_bytes(b"x" * (2 * 1024 * 1024))
+        tree = self.lane / "tree.msg.json"
+        (tree / "a" / "b").mkdir(parents=True)
+        (tree / "a" / "b" / "f").write_text("f")
+        (tree / "out").symlink_to(keep_dir)
+        (self.lane / "l1.msg.json").symlink_to(outside)
+        (self.lane / "l2.msg.json").symlink_to(keep_dir)
+        for _ in range(4):
+            self.run_all()
+        self.assertEqual(list((P.state_dir() / "rejected").iterdir()), [])  # at fb50292: 2 MiB and a tree kept
+        self.assertEqual(outside.read_text(), "keep")
+        self.assertEqual((keep_dir / "k").read_text(), "k")
+        sizes = {x["name"]: x["size"] for x in self.log() if x.get("aside")}
+        self.assertEqual(sizes, {"big.msg.json": f"{2 * 1024 * 1024} bytes", "tree.msg.json": "a folder",
+                                 "l1.msg.json": "not a plain file", "l2.msg.json": "not a plain file"})
+        # what could not be removed is counted by status
+        (P.state_dir() / "rejected" / "left").write_text("")
+        r = subprocess.run([sys.executable, str(SCRIPTS / "lane-relay"), "status"], env=self.env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertIn("refused files it could not remove: 1", r.stdout)
+
+    # ---- m4 ----
+
+    def test_r2_m4_stop_waits_as_long_as_one_message_can_take(self):
+        clock = [0.0]
+        ends_at = self.R.ASKS * self.R.ASK_TIMEOUT + self.R.PLAIN_TIMEOUT  # the slowest a message can be
+
+        def sleep(s):
+            clock[0] += s
+        with mock.patch.object(self.R, "running", lambda: {"pid": 1, "script": "x"}), \
+                mock.patch.object(self.R.os, "kill"), \
+                mock.patch.object(self.R, "held", lambda: clock[0] < ends_at):
+            rc = self.R.stop(clock=lambda: clock[0], sleep=sleep)  # at fb50292: gave up after 30 s
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(clock[0], ends_at)
+        # a relay that does not stop: ensure starts no second one that would exit at once on the held lock
+        with mock.patch.object(self.R, "running", lambda: {"pid": 1, "script": "another tree"}), \
+                mock.patch.object(self.R, "stop", lambda: 1), \
+                mock.patch.object(self.R.subprocess, "Popen") as popen:
+            self.assertEqual(self.R.ensure(), 0)
+        popen.assert_not_called()
+
+    # ---- m6 ----
+
+    def test_r2_m6_with_no_orca_recorded_the_check_and_the_cli_never_part(self):
+        rec = P.state_dir() / "terminals" / "term_coord.json"
+        t = json.loads(rec.read_text())
+        del t["ORCA_USER_DATA_PATH"]
+        rec.write_text(json.dumps(t))
+        # the relay's own environment names an Orca whose commands are lane-srt's; the CLI would reach the default one
+        with mock.patch.dict(os.environ, {"ORCA_USER_DATA_PATH": str(self.ud)}):
+            self.put(self.coord, "a", "worker-start", {"spec": "s", "agent": "claude", "worktree": "current"})
+            self.run_all()
+        self.assertIn("cannot tell which Orca", self.result(self.coord, "a")["stderr"])  # at fb50292: rc 0
+        self.assertEqual(self.orca.calls, [])
+
+    # ---- n1 ----
+
+    def test_r2_n1_a_last_newline_is_no_part_of_an_id(self):
+        (self.lane / "nl\n.msg.json").write_text(json.dumps({"verb": "send", "args": {"subject": "S"}}))
+        self.put(self.coord, "t", "send", {"subject": "S", "to": "run:run_mine\n"})
+        self.run_all()
+        self.run_all()
+        self.assertEqual(self.orca.calls, [])
+        self.assertIn("not a plain id", self.result(self.coord, "t")["stderr"])
+        self.assertEqual([x["name"] for x in self.log() if x.get("aside")], ["nl\n.msg.json"])
+        self.assertIsNone(self.R.HANDLE.match("term_x\n"))
+        self.assertIsNone(self.R.MID.match("a\n"))
 
 
 class OrcaStepTests(HomeCase):
@@ -2920,7 +3183,8 @@ class GhStepTests(HomeCase):
     def test_the_owners_one_step_until_the_dedicated_dir_holds_a_login(self):
         state, todo = P.gh_step()
         self.assertTrue(state.startswith("not set up (~/.config/lane-control/gh"), state)
-        self.assertIn("GH_CONFIG_DIR=~/.config/lane-control/gh gh auth login --with-token < <token file>", todo)
+        self.assertIn("DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null GH_CONFIG_DIR=~/.config/lane-control/gh gh auth "
+                      "login --insecure-storage --with-token < <token file>", todo)
         self.assertIn("never ~/.config/gh", todo)
         d = self.home / ".config" / "lane-control" / "gh"
         d.mkdir(parents=True)
@@ -2934,6 +3198,8 @@ class GhStepTests(HomeCase):
             state, todo = P.gh_step(run=fake)
             self.assertEqual(state, "not logged in (~/.config/lane-control/gh)")
             self.assertTrue(todo)
+            (d / "hosts.yml").write_text("github.com:\n    users:\n        x:\n            oauth_token: fake\n"
+                                         "    oauth_token: fake\n    user: x\n")
             state, todo = P.gh_step(run=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "acct tok", ""))
             self.assertEqual((state, todo), ("logged in (~/.config/lane-control/gh)", ""))
         self.assertEqual(seen[0], ([str(bin_ / "gh"), "auth", "status", "--hostname", "github.com"], str(d)))
@@ -2952,8 +3218,33 @@ class GhStepTests(HomeCase):
             with mock.patch.dict(os.environ, {"PATH": str(bin_), name: "fake", "GH_HOST": "github.com"}):
                 state, todo = P.gh_step(run=gh)
             self.assertEqual(state, "not logged in (~/.config/lane-control/gh)", name)
-            self.assertIn("gh auth login --with-token", todo)
+            self.assertIn("gh auth login --insecure-storage --with-token", todo)
         self.assertNotIn("GH_TOKEN", P.agent_env({"GH_TOKEN": "fake", "PATH": "/bin"}, "claude"))
+
+    def test_r2_m5_a_token_in_the_credential_store_is_not_logged_in_inside(self):
+        # probed with gh 2.102, a scratch GH_CONFIG_DIR and the session bus pointed nowhere (as inside): a hosts.yml
+        # holding oauth_token gives `gh auth token` rc 0; the credential-store form (the user, no token) "no oauth
+        # token found for github.com". `gh auth status` outside reaches the store and says logged in for both.
+        d = self.home / ".config" / "lane-control" / "gh"
+        d.mkdir(parents=True)
+        bin_ = self.tmp / "bin"
+        write_exec(bin_ / "gh", "#!/bin/sh\nexit 1\n")
+        ok = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", "")  # noqa: E731
+        with mock.patch.dict(os.environ, {"PATH": str(bin_)}):
+            (d / "hosts.yml").write_text("github.com:\n    users:\n        x:\n    git_protocol: https\n    user: x\n")
+            state, todo = P.gh_step(run=ok)  # at fb50292: logged in
+            self.assertTrue(state.startswith("not logged in inside"), state)
+            self.assertIn("system credential store", state)
+            self.assertIn("--insecure-storage", todo)
+            (d / "hosts.yml").write_text("other.example:\n    oauth_token: t\ngithub.com:\n    user: x\n")
+            self.assertTrue(P.gh_step(run=ok)[0].startswith("not logged in inside"))
+            (d / "hosts.yml").unlink()
+            (d / "hosts.yml").symlink_to(self.tmp / "elsewhere.yml")  # never read through a link
+            (self.tmp / "elsewhere.yml").write_text("github.com:\n    oauth_token: t\n")
+            self.assertTrue(P.gh_step(run=ok)[0].startswith("not logged in inside"))
+            (d / "hosts.yml").unlink()
+            (d / "hosts.yml").write_text("github.com:\n    oauth_token: 't'\n")
+            self.assertEqual(P.gh_step(run=ok)[0], "logged in (~/.config/lane-control/gh)")
 
     def test_sandbox_check_prints_it(self):
         import contextlib

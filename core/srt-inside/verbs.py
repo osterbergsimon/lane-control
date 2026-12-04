@@ -16,11 +16,11 @@ Roles:
 import re
 
 FIELD_MAX = 120 * 1024  # one argument to the Orca CLI holds at most 128 KiB (Linux's MAX_ARG_STRLEN, r1 m3)
-ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}$")
-TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.,:/@+=\[\]-]{0,199}$")
-NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
-REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,199}$")
-NUM = re.compile(r"^[0-9]{1,9}$")
+ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,199}\Z")
+TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.,:/@+=\[\]-]{0,199}\Z")
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
+REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,199}\Z")
+NUM = re.compile(r"^[0-9]{1,9}\Z")  # \Z, never $: $ also matches before a last newline (r2 n1)
 TYPES = ("status", "dispatch", "worker_done", "merge_ready", "escalation", "handoff", "decision_gate", "question")
 
 # kinds of a field: "text" (any text but NUL, at most FIELD_MAX), "id", "token", "name", "ref", "num", "bool"
@@ -73,7 +73,7 @@ VERBS = {
 IGNORED = ("--from",)
 # Mailboxes a `send --to` may name: a coordinator mails its own workers (dispatch:<id>, checked) or a Run (run:<id>:
 # another session's address, as the personas do); never a group, a bot, a terminal or a remote agent.
-TO = re.compile(r"^(dispatch:ctx_[A-Za-z0-9_-]{1,80}|run:run_[A-Za-z0-9_-]{1,80})$")
+TO = re.compile(r"^(dispatch:ctx_[A-Za-z0-9_-]{1,80}|run:run_[A-Za-z0-9_-]{1,80})\Z")
 
 
 def flag_of(verb: str, field: str) -> str:
