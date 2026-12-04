@@ -4,11 +4,15 @@
   sandbox-probe check [--json] [--log FILE] [--install]
         (lane-control sandbox check) readiness: srt's tools on PATH (bwrap, socat, rg), user namespaces, the pinned
         srt (lane-control's data dir, else installed for this run into a temp prefix with npm; --install, machine
-        setup's run, lays it in the data dir, where lane-srt uses it), a real srt launch, and the srt probe suite
-        (groups c and d). Then whether agents run under srt (SRT-3): the policy file, Orca's custom command per
-        agent (read only: setting it is the owner's step, printed as a todo line) and the relay. Prints each step
-        and exactly what to do for each one that is not ready. Exit 0 ready (srt works here), 1 not ready. It
-        never edits Orca's settings and, without --install, writes nothing outside its temp dir.
+        setup's run, lays it in the data dir, where lane-srt uses it), a real srt launch, the srt probe suite
+        (groups c and d) and the escape probes (SRT-4, core/srtescape.py: a stand-in agent under the real lane-srt
+        in a scratch HOME tries every escape the reviews found; one line each, and any that escapes makes the check
+        `not ready` with its name). Then whether agents run under srt (SRT-3): the policy file, Orca's custom command
+        per agent (read only: setting it is the owner's step, printed as a todo line) and the relay. Prints each
+        step and exactly what to do for each one that is not ready, and the log. Exit 0 ready (srt works here), 1
+        not ready. It never edits Orca's settings and, without --install, writes nothing outside its temp dir.
+  sandbox-probe escapes [--bwrap PATH] [--srt PATH] [--log FILE] [--json FILE] [--keep]
+        the escape probes alone: one line per probe, pass or fail, and the log. Exit 0 when every probe holds.
   sandbox-probe run [--claude] [--only a,b,c,d,e] [--bwrap PATH] [--srt PATH] [--log FILE] [--json FILE] [--keep]
         the probe suite, one row per claim: pass, fail or unknown. --bwrap runs srt with that bwrap first on PATH (a
         machine where it is not on PATH yet, such as NixOS without the package); --claude adds groups a, b, e and
@@ -29,6 +33,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "core"))
 import srt as S  # noqa: E402
+import srtescape as E  # noqa: E402
 
 
 class Log:
@@ -69,8 +74,37 @@ def world(work: Path, srt: str, log, path: str):
     return p, S.Runner(srt, work / "runs", env, log)
 
 
-def readiness(work: Path, log, probes=None, keep: bool = False) -> dict:
-    """Each step: {'step', 'state' (ok|missing|fail|warn|skipped), 'detail', 'fix'}; 'ready' is all ok or warn."""
+def run_escapes(work: Path, srt: str, log, bwrap: "str | None" = None) -> list:
+    """The escape probes (core/srtescape.py) against this srt's package, in a scratch root under work, removed after."""
+    root = Path(work) / "escapes"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    try:
+        return E.run(root, str(Path(srt).resolve().parent.parent), log, bwrap=bwrap)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def escapes_step(rows: list, logpath) -> dict:
+    """The readiness step for the escape probes: fail with each escaping probe's name, unmeasured where none ran."""
+    bad = [r for r in rows if r["result"] == "fail"]
+    unrun = [r for r in rows if r["result"] not in ("pass", "fail")]
+    if not rows or len(unrun) == len(rows):
+        why = unrun[0]["evidence"] if unrun else "no probe ran"
+        return {"step": "escapes", "state": "unmeasured", "detail": f"{why}: {', '.join(r['id'] for r in unrun)}",
+                "fix": ""}
+    held = len(rows) - len(bad) - len(unrun)
+    return {"step": "escapes", "state": "fail" if bad or unrun else "ok",
+            "detail": f"{held} of {len(rows)} escape probes held" + (
+                f"; escaped: {', '.join(r['id'] for r in bad)}" if bad else "") + (
+                f"; not run: {', '.join(r['id'] for r in unrun)}" if unrun else ""),
+            "fix": (f"an escape probe that fails means the sandbox does not hold that here: do not rely on it for "
+                    f"agents on this machine; report it with the log {logpath}") if bad or unrun else ""}
+
+
+def readiness(work: Path, log, probes=None, keep: bool = False, escapes=None) -> dict:
+    """Each step: {'step', 'state' (ok|missing|fail|warn|skipped), 'detail', 'fix'}; 'ready' is all ok or warn.
+    probes and escapes stand in for the srt probes and the escape probes (tests)."""
     steps = []
 
     def step(name, state, detail, fix=""):
@@ -81,7 +115,9 @@ def readiness(work: Path, log, probes=None, keep: bool = False) -> dict:
         step("platform", "unmeasured", "macOS: srt uses sandbox-exec there, and lane-control's probes are Linux only "
                                        "so far, so nothing here is measured",
              "nothing to do yet: the macOS probes come later (docs/sandbox.md)")
-        return {"ready": False, "steps": steps}
+        rows = E.not_run("not run on macOS yet (Linux only so far)")
+        steps.append(escapes_step(rows, getattr(log, "path", "the probe log")))
+        return {"ready": False, "steps": steps, "escapes": rows}
     if sysname != "Linux":
         step("platform", "fail", f"{sysname}: srt runs on Linux and macOS (Windows is alpha)",
              "run lanes on a Linux machine")
@@ -136,7 +172,10 @@ def readiness(work: Path, log, probes=None, keep: bool = False) -> dict:
          "".join(f"; {r['id']} {r['result']} (not measured here): {r['claim']} ({r['evidence']})" for r in unmeasured),
          f"a probe that fails means srt does not hold what lane-control relies on here: do not turn the sandbox on; "
          f"report it with the log {logpath}" if bad else "")
-    return {"ready": not bad and all(s["state"] in ("ok", "warn") for s in steps), "steps": steps, "probes": rows}
+    esc = escapes(srt) if escapes else run_escapes(work, srt, log)
+    steps.append(escapes_step(esc, logpath))
+    return {"ready": not bad and all(s["state"] in ("ok", "warn") for s in steps), "steps": steps, "probes": rows,
+            "escapes": esc}
 
 
 def agents_part() -> dict:
@@ -181,9 +220,11 @@ def cmd_check(a) -> int:
     except Exception as e:  # the check reports; it never leaves a traceback for the owner to read
         r = {"ready": False, "steps": [{"step": "check", "state": "fail", "detail": f"{type(e).__name__}: {e}",
                                         "fix": f"report it with the log {log.path}"}]}
-    if not r["ready"] or a.log:
+    ran = any(e["result"] in ("pass", "fail") for e in r.get("escapes") or [])
+    if not r["ready"] or a.log or ran:
         r["log"] = str(log.path)
-    keep = not r["ready"] and not a.log  # with --log nothing in the temp dir is needed: no dir is left behind
+    # with --log nothing in the temp dir is needed: no dir is left behind; else the log stays when it says something
+    keep = (not r["ready"] or ran) and not a.log
     try:
         part = agents_part()
     except Exception as e:  # never a traceback: the srt part above is the verdict
@@ -194,21 +235,60 @@ def cmd_check(a) -> int:
     else:
         for s in r["steps"]:
             print(f"sandbox {s['step']}: {s['state']} ({s['detail']})")
+        print_escapes(r.get("escapes") or [])
         todo = [s["fix"] for s in r["steps"] if s["fix"] and s["state"] != "ok"]
         for t in dict.fromkeys(todo):
             print(f"todo: {t}")
-        print("sandbox: ready (srt works here)" if r["ready"] else "sandbox: not ready (nothing was changed)")
+        escaped = [e["id"] for e in r.get("escapes") or [] if e["result"] == "fail"]
+        print("sandbox: ready (srt works here)" if r["ready"] else
+              f"sandbox: not ready (escape probe failed: {', '.join(escaped)}; nothing was changed)" if escaped else
+              "sandbox: not ready (nothing was changed)")
         if part:
             print_agents(part)
         else:
             print(f"agents under srt: cannot tell ({why})")
-    for d in ("srt-prefix", "world", "no-bwrap"):
+    for d in ("srt-prefix", "world", "no-bwrap", "runs", "escapes"):
         shutil.rmtree(work / d, ignore_errors=True)
     if not keep:
         shutil.rmtree(work, ignore_errors=True)
-    elif not a.log and not a.json:
+    if not a.json and (keep or (a.log and ran)):
         print(f"log: {log.path}")
     return 0 if r["ready"] else 1
+
+
+def print_escapes(rows: list) -> None:
+    """One line per escape probe that ran: pass, or FAIL with what escaped (the step line names the ones not run)."""
+    for e in rows:
+        if e["result"] == "pass":
+            print(f"escape {e['id']}: pass")
+        elif e["result"] == "fail":
+            print(f"escape {e['id']}: FAIL ({e['evidence']})")
+
+
+def cmd_escapes(a) -> int:
+    work = Path(tempfile.mkdtemp(prefix="lc-srt-escapes-"))
+    log = Log(a.log or work / "probe.log", fresh=bool(a.log))
+    bwrap = a.bwrap or S.which("bwrap")
+    if S.system() in E.PLATFORMS and not bwrap:
+        print("escape probes: not run: bwrap is not on PATH (give one with --bwrap, such as the nix store's)")
+        shutil.rmtree(work, ignore_errors=True)
+        return 1
+    try:
+        srt = get_srt(work, a.srt, log)[0]
+        rows = run_escapes(work, srt, log, bwrap=a.bwrap)
+    except (S.SrtError, OSError) as e:
+        print(f"escape probes: not run: {e}")
+        rows = []
+    if a.json:
+        Path(a.json).write_text(json.dumps(rows, indent=1) + "\n")
+    print_escapes(rows)
+    step = escapes_step(rows, log.path)
+    print(f"escape probes: {step['state']} ({step['detail']})")
+    print(f"log: {log.path}")
+    if not a.keep:
+        for d in ("srt-prefix", "escapes"):
+            shutil.rmtree(work / d, ignore_errors=True)
+    return 0 if step["state"] == "ok" else 1
 
 
 def cmd_run(a) -> int:
@@ -269,6 +349,12 @@ def main(argv=None) -> int:
     p.add_argument("--install", action="store_true",
                    help="install the pinned srt into lane-control's data dir when it is missing (machine setup)")
     p.add_argument("--log")
+    p = sub.add_parser("escapes", help="the escape probes alone")
+    p.add_argument("--bwrap", help="a bwrap for this run, when none is on PATH")
+    p.add_argument("--srt", help="an srt binary (default: the pinned install, else a temp install)")
+    p.add_argument("--log")
+    p.add_argument("--json")
+    p.add_argument("--keep", action="store_true")
     p = sub.add_parser("run", help="the probe suite")
     p.add_argument("--claude", action="store_true", help="also the Claude groups (a, b, e): model calls")
     p.add_argument("--only", help="groups, comma separated (a,b,c,d,e)")
@@ -282,7 +368,7 @@ def main(argv=None) -> int:
     if os.geteuid() == 0:
         print("sandbox-probe: refusing to run as root", file=sys.stderr)
         return 2
-    return {"check": cmd_check, "run": cmd_run}[a.cmd](a)
+    return {"check": cmd_check, "run": cmd_run, "escapes": cmd_escapes}[a.cmd](a)
 
 
 if __name__ == "__main__":

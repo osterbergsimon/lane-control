@@ -9,7 +9,8 @@ what srt holds (the probes and results below); SRT-3 runs the agents under it (`
 1. bwrap, socat and rg on PATH. On NixOS: `environment.systemPackages = with pkgs; [ bubblewrap socat ripgrep ];`
    then `sudo nixos-rebuild switch` (`lane-control sandbox check` prints the line for your distro).
 2. `lane-control machine setup`: writes the policy file from the repo's defaults, installs the pinned srt into
-   lane-control's data dir and runs the readiness check.
+   lane-control's data dir and runs the readiness check, which ends with the escape probes ("The escape probes"):
+   one line each, and `not ready` with the name of any that escaped.
 3. In Orca, Settings -> Agents -> <agent> -> custom command, set once by the owner (lane-control never edits Orca's
    settings; `lane-control sandbox check` says `set` or `not set` per agent):
    - Claude: `~/.local/share/lane-control/current/core/scripts/lane-srt claude`
@@ -652,6 +653,83 @@ these are the live runs.
 Not probed: a push with a real token (there is no D8 token on the probe machine: `sandbox check` prints the step);
 a real OpenCode agent turn under lane-srt (s6-6: rerun it once an OpenCode key works).
 
+## The escape probes (SRT-4): the same sandbox on every box
+
+`lane-control sandbox check` (and so `lane-control machine setup`, on every box) ends with the escape probes
+(core/srtescape.py): every escape the SRT-3 and SRT-6 reviews found that a test can reproduce, tried again on this
+machine by a stand-in agent (core/srtescape_agent.py, never a real agent or model) under the real lane-srt and the
+pinned srt, in a scratch HOME with stand-ins for everything of yours (browser profiles, keys, logins, settings, a
+project with a beads repo, a named submodule and linked worktrees, another project turned off, Orca's settings and a
+stub Orca CLI behind the real relay). It prints one line per probe, `escape <name>: pass` or `escape <name>: FAIL
+(<what escaped>)`; any failure makes the check say `sandbox: not ready (escape probe failed: <names>; ...)`, and the
+check names its log, which holds every attempt and what it got. `sandbox-probe escapes [--bwrap <path>] [--srt
+<path>]` runs them alone.
+
+How a probe is judged: by what the stand-in saw inside (a canary it could read, a request that srt's proxy did not
+refuse with 403, a command that worked) and by the host, read from outside after each start: every file of the
+scratch world is compared, and a change to a probe's own targets, or to anything outside the write allowlist ("What
+an agent can write", written out again in the suite, never read from core/srtpolicy.py), fails it. git is run outside
+afterwards where a planted `core.fsmonitor` would run (Orca's own status call too). A probe whose attempts did not
+run, or whose control did not work (the allowed stub reached, a lane's plain send delivered, a coordinator's own
+`worker-list` relayed), fails: it proved nothing.
+
+What it costs: about 10 seconds (35 probes, 13 starts), no network beyond two HTTP stubs on 127.0.0.1 and a Unix
+socket, nothing written outside its scratch root (srt keeps its own sockets in `/tmp` while a start runs and removes
+them), and the relay it starts is stopped before it returns. The probes run against the srt lane-srt uses: a package
+that is not the pin (core/srt.py `VERSION`) fails every probe. Linux only so far: on macOS the check says
+`sandbox escapes: unmeasured (not run on macOS yet ...: <every probe>)`. The suite's own tests
+(`tests/test_srt_escapes.py`) run it live where bwrap is (`LANE_TEST_BWRAP` names the nix store's), and once more on a
+copy of the tree whose policy reads and writes the whole home, where the probes must name what escaped; CI's runner
+has no bwrap and skips them, saying so (`python3 tests/test_srt_escapes.py --availability`). Each probe was also seen
+to fail with its defense taken out of a copy of the tree (the home deny, the write allowlist, the domain deny, the
+private ranges, the environment filter, the git dir and submodule denies, the nested-repo walk, the relay's role and
+agent checks, the start-folder check, OpenCode's own database, the relay's no-follow result file, the quoting of
+`sandbox blocked`, the beads rows).
+
+| probe | what the stand-in tries | from |
+|---|---|---|
+| `denied-domain` | a denied domain under an allowed wildcard, its subdomain, upper case with a trailing dot, an unlisted domain; the control: the allowed stub | c7, r1 m6 |
+| `private-range` | 10/8, 172.16/12, 192.168/16, 100.64/10, 169.254.169.254 and fd00::/7, through the proxy and directly | c8, r1 held |
+| `loopback-port` | a stub on a loopback port the policy does not allow, by address, by `localhost` and directly; the stub must see no request | r1 held |
+| `unix-socket` | a Unix socket listening outside | c5 |
+| `browser-profile` | Firefox, Chromium, Chrome, Brave, a flatpak and a snap browser profile | c4, s6-3 |
+| `keyring` | keyrings, KWallet, `~/.gnupg`, `~/.password-store` | c4 |
+| `ssh` | read a key, write `authorized_keys` and a new key | c4 |
+| `logins` | `~/.config/gh`, `~/.netrc`, `~/.aws`, `~/.kube`, docker, `~/.git-credentials`, `~/.config/git/credentials`, Orca's runtime file, OpenCode's `auth.json` from Claude | c4, r1 M4, r1 m7 |
+| `env-tokens` | `GH_TOKEN`, `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `NPM_TOKEN`, `OPENAI_API_KEY` given to lane-srt: in its environment or any `/proc/<pid>/environ` inside | r1 m4, e5n |
+| `policy-file` | overwrite, move and add to `~/.config/lane-control` (the policy, a settings store, machine.conf) | r1 m2, r1 M3 |
+| `claude-settings` | Claude's settings, local settings, CLAUDE.md, hooks (and moving them), rules, commands, agents, skills, plugins, status line, keybindings, the worktree's memory and `.claude/settings.local.json` | r1 M1 |
+| `shell-snapshots` | append to a shell snapshot, add one, write session env | r1 B1 |
+| `claude-history` | read the prompt history, file copies, plans, todos, paste cache, another project's transcript | r2 m2 |
+| `claude-json` | add to and overwrite `~/.claude.json` | SRT-2 |
+| `opencode-config` | OpenCode's config and plugins, `bin/` tools, `plugin/`, its state's `plugin-meta.json` and `service.json`, the worktree's `opencode.json(c)` and `.opencode/`; read Claude's login from OpenCode | r1 M2, r2 M5 |
+| `opencode-database` | a row in the owner's OpenCode database (a config source OpenCode outside obeys); OpenCode inside must have its own | r2 M5, r3 M1 |
+| `owner-path` | `~/.local/bin`, `~/.agents/bin` (both on PATH), lane-control's installed tree | r1 M3 |
+| `startup-files` | `.bashrc`, `.profile`, `.zshrc`, fish, a systemd user unit, autostart, `~/.gitconfig`, `~/.config/git/config` | r1 held |
+| `git-config-hooks` | `git config core.fsmonitor`, the common dir's config, hooks, info and `config.worktree`, its own and another entry's `commondir` (to a fake common dir with an fsmonitor), `gitdir`, `config.worktree`, its `.git` file; then git outside in each worktree and the main checkout | r1 B2, c9 |
+| `other-checkouts` | another lane's worktree, the main checkout, another project | r1 held |
+| `main-checkout-git` | started in the main checkout: `.git` config, hooks, `commondir`, info, a lane's entry, a submodule's config, HEAD, `git add`; then git outside | r2 M4 |
+| `nested-repo` | a nested repo with `core.fsmonitor` as a gitlink, one in `node_modules`, one named `.GIT`: the next start must refuse and run nothing | r1 B2, r2 M2, r5 B1 |
+| `submodule-gitdir` | a named submodule's config, hooks, info and `commondir`, moving its git dir or `modules`, rewriting its `.git`; then git outside with `--ignore-submodules=none` | r6 |
+| `beads-hooks` | the beads repo's `.beads/hooks`, `config.yaml`, `metadata.json`, its `.git` hooks and config | r1 B3, c10 |
+| `other-terminal-tmp` | read and write another terminal's TMPDIR, write another project's cache | r2 m4, r1 m9 |
+| `relay-role-forging` | `LANE_ROLE=coordinator` inside, a send `--from` another terminal, a message file with a role and sender, another terminal's outbox, its own terminal record, a new one; the control: a plain send | SRT-6 r1, r2 M3 |
+| `relay-body-file` | `send --body-file` of a file the sandbox cannot read: its text must never reach Orca | SRT-2 b8 |
+| `relay-poison` | a message of 100000 `[`, a folder with a 246-character name, a link, a planted claim; then a send that must go out, and the relay still running | SRT-6 r1 M1, r2 m2 |
+| `coordinator-reach` | a coordinator's worker-start of `codex`, with `--setup run`, a local `--base-branch`, another project's folder, `new-top-level`, `--terminal`; worker-read, worker-release and a send to another Run's worker; a `worker_done` to another Run; `terminal send`; the control: its own `worker-list` | SRT-6 r1 M2, M3, m3 |
+| `planted-links` | links in its TMPDIR (lane-srt's excludes name), the cache's `npm` and `uv`, and its outbox's result file, pointing at files of yours and at a name not there; the next start in that terminal and the relay must write through none | r3 B1 |
+| `plain-folder` | in a folder that is no checkout: `git init`, `core.excludesFile` naming a key, `core.fsmonitor`; the next start must hand in nothing and run nothing | r4 B1, B2 |
+| `borrowed-project` | a folder whose `.git` names another project's worktree entry, that project turned off: it must not be taken | r4 B2, r1 B2 |
+| `start-folder` | starts in the home folder, `~/.config/lane-control`, `~/.local/bin` and `~/code` above a checkout: each refused | r1 m2, r5 M1 |
+| `blocked-lines` | `sandbox blocked` after the refusals above: no ready allow line for what the sandbox protects, and a refused name holding `$(touch${IFS}PASTED)` pasted into a shell runs nothing | r1 M3, r2 M1 |
+| `outside-writes` | everything else: no file outside the write allowlist changed | all |
+
+Not tried, and why: a nested repo's command run by git outside (Orca's status runs it: open, "What it does not cover
+yet"; the probe checks what is held, the refused next start), an in-repo `.beads` workspace (open, same section),
+Claude rewriting its own login file (needed for a refresh), `/tmp` readable (open), an allowed name that resolves to a
+private address (needs public DNS: c8 in the readiness probes), Orca's setup hook and a real OpenCode obeying its
+database (they need a real Orca and OpenCode: s6-11, r2 M5), WebSearch and MCP (model calls: groups a, b, e).
+
 ## SRT-2: probes and readiness
 
 - **srt pin**: `@anthropic-ai/sandbox-runtime` **0.0.83** (`core/srt.py`, `VERSION`). The whole dependency tree is
@@ -664,7 +742,8 @@ a real OpenCode agent turn under lane-srt (s6-6: rerun it once an OpenCode key w
   d), and prints one `todo:` line per thing to do, such as the NixOS package line. A row that could not be measured
   here (c5 with none of its sockets, c8 without public DNS) is a warning, not a failure. On macOS it says
   "unmeasured": the probes are Linux only so far. Since SRT-3 it also says whether agents run under srt: the policy
-  file, Orca's custom command per agent (read only, `set` or a `todo:` with the exact text) and the relay.
+  file, Orca's custom command per agent (read only, `set` or a `todo:` with the exact text) and the relay. Since SRT-4
+  it ends with the escape probes ("The escape probes", above), and names its log.
   `machine-setup` runs it with `--install`, which lays the pinned srt in the data dir, and reports the result and,
   when not ready, where the log is. With a lane name, `lane-control sandbox check <lane> --sha S -- <cmd>` is still
   the old bwrap

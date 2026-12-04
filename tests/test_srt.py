@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "core"))
 import srt as S  # noqa: E402
 import frontdoor as F  # noqa: E402
 import srtclaude as C  # noqa: E402
+import srtescape as E  # noqa: E402
 import re  # noqa: E402
 
 
@@ -37,6 +38,11 @@ def load_probe():
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
+
+
+def held(srt) -> list:
+    """The escape probes (SRT-4, tests/test_srt_escapes.py) all holding: these tests are about the srt probes."""
+    return [{"id": n, "claim": c, "result": "pass", "evidence": "held"} for n, c in E.PROBES]
 
 
 def write_exec(path: Path, text: str):
@@ -198,14 +204,14 @@ class ReadinessTests(ReadinessCase):
         mod = load_probe()
         rows = [S.row("c1", "c", "writes outside are refused", "pass", "ok")]
         with mock.patch.dict(os.environ, {**self.env, "LANE_SRT": str(self.tmp / "srt")}):
-            got = mod.readiness(self.tmp / "work", lambda t: None, probes=lambda runner, p: rows)
+            got = mod.readiness(self.tmp / "work", lambda t: None, probes=lambda runner, p: rows, escapes=held)
             self.assertTrue(got["ready"], got)
-            self.assertEqual([s["state"] for s in got["steps"]][-3:], ["ok", "ok", "ok"])  # srt, launch, probes
+            self.assertEqual([s["state"] for s in got["steps"]][-4:], ["ok"] * 4)  # srt, launch, probes, escapes
             rows.append(S.row("c9", "c", "hooks are write-denied", "fail", "HOOK writable"))
             got = mod.readiness(self.tmp / "work2", mod.Log(self.tmp / "work2" / "probe.log"),
-                                probes=lambda runner, p: rows)
+                                probes=lambda runner, p: rows, escapes=held)
         self.assertFalse(got["ready"])
-        probes = got["steps"][-1]
+        probes = got["steps"][-2]
         self.assertEqual(probes["state"], "fail")
         self.assertIn("1 of 2 pass; c9 fail: hooks are write-denied (HOOK writable)", probes["detail"])
         self.assertIn("do not turn the sandbox on", probes["fix"])
@@ -236,9 +242,9 @@ class ReadinessTests(ReadinessCase):
         rows = [S.row("c1", "c", "writes outside are refused", "pass", "ok"),
                 S.row("c8", "c", "private ranges", "unknown", "no public DNS")]
         with mock.patch.dict(os.environ, {**self.env, "LANE_SRT": str(self.tmp / "srt")}):
-            got = mod.readiness(self.tmp / "work", lambda t: None, probes=lambda runner, p: rows)
+            got = mod.readiness(self.tmp / "work", lambda t: None, probes=lambda runner, p: rows, escapes=held)
         self.assertTrue(got["ready"], got)
-        probes = got["steps"][-1]
+        probes = got["steps"][-2]
         self.assertEqual(probes["state"], "warn")
         self.assertIn("c8 unknown (not measured here): private ranges (no public DNS)", probes["detail"])
 

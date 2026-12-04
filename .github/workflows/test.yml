@@ -38,3 +38,7 @@ jobs:
       # store to bind; this runner has neither, so the suite skips above. This line says so plainly.
       - name: Sandbox selftest availability
         run: python3 tests/test_sandbox_escapes.py --availability
+      # The srt escape probes (tests/test_srt_escapes.py, SRT-4) run live where bwrap is (LANE_TEST_BWRAP names a nix
+      # store copy); this runner has none, so their live tests skip above. This line says so plainly.
+      - name: srt escape probes availability
+        run: python3 tests/test_srt_escapes.py --availability

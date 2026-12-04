@@ -379,6 +379,10 @@ def sandbox_step():
         "(srt works here)" if res.get("ready") else
         "(" + "; ".join(f"{s['step']} {s['state']}" for s in bad) + ": agents cannot run under srt until this "
         "is ready; nothing was changed)")
+    esc = next((s for s in steps if s.get("step") == "escapes"), None)
+    if esc:  # SRT-4: the escape probes, with the name of each that escaped
+        say("sandbox (srt) escape probes", {"ok": "ok", "fail": "failed"}.get(esc.get("state"), "skipped"),
+            f"({esc.get('detail')})")
     for fix in dict.fromkeys(s["fix"] for s in steps if s.get("fix") and s.get("state") != "ok"):
         say("sandbox (srt)", "todo", fix)
     agents = res.get("agents") if isinstance(res.get("agents"), dict) else {}
