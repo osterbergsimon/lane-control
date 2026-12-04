@@ -1,78 +1,98 @@
 #!/usr/bin/env python3
-"""`orca` and `orca-ide` inside lane-srt's sandbox (SRT-3, lc-a0jb.11): `orca orchestration send` only.
+"""`orca` and `orca-ide` inside lane-srt's sandbox (SRT-3 lc-a0jb.11, SRT-6 lc-a0jb.14): the Orca verbs the relay
+takes, nothing else.
 
-The sandbox cannot reach Orca (no Unix sockets, Orca's token unreadable). This shim writes the send into this
-terminal's outbox ($LANE_OUTBOX) and waits for the relay (core/scripts/lane-relay, outside) to send it with
-`orca orchestration send` and the sender fixed by that outbox; it prints what Orca answered and exits with its
-status. --from is ignored (the relay fixes it). A body file is read here, inside, so only what the sandbox can read
-can be sent. Every other command, and --to, --file, --payload and the remote flags, are refused: they are not
-relayed."""
+The sandbox cannot reach Orca (no Unix sockets, Orca's token unreadable). This shim writes the command into this
+terminal's outbox ($LANE_OUTBOX) and waits for the relay (core/scripts/lane-relay, outside) to run it with the Orca
+CLI; it prints what Orca answered and exits with its status. The verbs and their flags are core/srt-inside/verbs.py:
+`orchestration send` for every agent; a coordinator's verbs (check, reply, deny, worker-start, worker-release,
+worker-list, worker-read, worker-show, run-current) only where the relay finds this terminal is a coordinator's (from
+the settings store, never from anything said here). --from is ignored (the relay fixes it to this terminal). A body or
+spec file is read here, inside, so only what the sandbox can read can be sent. Every other command and flag is refused
+here; the relay checks it all again."""
 import json
 import os
 import sys
 import time
 import uuid
 
-FLAGS = {"--type": "type", "--subject": "subject", "--body": "body", "--task-id": "task_id",
-         "--dispatch-id": "dispatch_id", "--outcome": "outcome", "--files-modified": "files_modified",
-         "--report-path": "report_path", "--phase": "phase", "--priority": "priority", "--thread-id": "thread_id"}
-IGNORED = ("--from", "--json", "--full")
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import verbs as V  # noqa: E402
+
 WAIT = float(os.environ.get("LANE_RELAY_WAIT", "120"))
+LONG = {"worker-start": 900.0}  # Orca waits for the worker's agent to be ready
+READ_MAX = 256 * 1024
 
 
 def out(msg: str) -> None:
     print(f"orca (sandboxed, via the relay): {msg}", file=sys.stderr, flush=True)
 
 
-def parse(argv: list) -> dict:
-    msg, i = {}, 0
+def read_file(val: str) -> str:
+    if val == "-":
+        return sys.stdin.read(READ_MAX + 1)
+    with open(val, encoding="utf-8", errors="replace") as f:
+        return f.read(READ_MAX + 1)
+
+
+def parse(verb: str, argv: list) -> dict:
+    spec = V.VERBS[verb]
+    flags, args, i = spec["flags"], {}, 0
     while i < len(argv):
         a = argv[i]
         name, eq, val = a.partition("=")
-        has = bool(eq)
-        if name in FLAGS or name in ("--body-file",) or name in IGNORED:
-            if name in ("--json", "--full"):
-                i += 1
-                continue
-            if not has:
-                if i + 1 >= len(argv):
-                    raise ValueError(f"{name} needs a value")
-                val, i = argv[i + 1], i + 1
-            if name == "--body-file":
-                with (sys.stdin if val == "-" else open(val, encoding="utf-8", errors="replace")) as f:
-                    msg["body"] = f.read()
-            elif name in FLAGS:
-                msg[FLAGS[name]] = val
+        if name in V.IGNORED:
+            i += 1 if eq or i + 1 >= len(argv) else 2
+            continue
+        if name not in flags:
+            raise ValueError(f"{name} is not relayed from the sandbox for `{verb}` (only "
+                             f"{', '.join(f for f in flags)})")
+        field, kind = flags[name]
+        if kind == "bool":
+            if eq:
+                raise ValueError(f"{name} takes no value")
+            args[field] = True
             i += 1
             continue
-        raise ValueError(f"{name} is not relayed from the sandbox (only the send flags: "
-                         f"{', '.join([*FLAGS, '--body-file'])})")
-    if "subject" not in msg:
-        raise ValueError("--subject is required")
-    return msg
+        if not eq:
+            if i + 1 >= len(argv):
+                raise ValueError(f"{name} needs a value")
+            val, i = argv[i + 1], i + 1
+        if isinstance(kind, tuple) and kind[0] == "file":
+            val = read_file(val)
+        V.check_value(field, kind, val)
+        args[field] = val
+        i += 1
+    missing = [f for f in spec["needs"] if f not in args]
+    if missing:
+        raise ValueError(f"{', '.join('--' + m.replace('_', '-') for m in missing)} required")
+    return args
 
 
 def main(argv: list) -> int:
     box = os.environ.get("LANE_OUTBOX")
-    if argv[:2] != ["orchestration", "send"]:
-        out(f"`{' '.join(argv[:2]) or 'orca'}` does not work inside the sandbox; only `orca orchestration send` is "
-            "relayed. Say what you needed in your report.")
+    verb = argv[1] if len(argv) > 1 and argv[0] == "orchestration" else None
+    if verb not in V.VERBS:
+        out(f"`{' '.join(argv[:2]) or 'orca'}` does not work inside the sandbox. Relayed: `orca orchestration send` "
+            f"for every agent; a coordinator's also {', '.join(v for v in V.VERBS if v != 'send')}. Say what you "
+            "needed in your report.")
         return 2
     if not box or not os.path.isdir(box):
         out("no outbox ($LANE_OUTBOX): this terminal was started without an Orca terminal handle")
         return 2
     try:
-        msg = parse(argv[2:])
+        args = parse(verb, argv[2:])
     except (ValueError, OSError) as e:
         out(f"refused: {e}")
         return 2
     mid = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:12]}"
     tmp, final = os.path.join(box, f".{mid}.tmp"), os.path.join(box, f"{mid}.msg.json")
     with open(tmp, "w") as f:
-        json.dump({"id": mid, "send": msg}, f)
+        json.dump({"id": mid, "verb": verb, "args": args}, f)
     os.rename(tmp, final)
     res = os.path.join(box, f"{mid}.result.json")
-    end = time.time() + WAIT
+    wait = max(WAIT, LONG.get(verb, 0.0))
+    end = time.time() + wait
     while time.time() < end:
         if os.path.exists(res):
             try:
@@ -91,8 +111,8 @@ def main(argv: list) -> int:
                 sys.stderr.write(r["stderr"])
             return int(r.get("rc", 1))
         time.sleep(0.25)
-    out(f"queued, not sent yet: the relay has not answered in {int(WAIT)}s (is it running? the owner runs "
-        "`lane-control sandbox relay`). It sends the message when it runs: do not send it again.")
+    out(f"queued, not answered yet: the relay has not answered in {int(wait)}s (is it running? the owner runs "
+        "`lane-control sandbox relay`). It runs the command when it runs: do not send it again.")
     return 3
 
 

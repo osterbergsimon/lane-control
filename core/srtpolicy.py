@@ -720,6 +720,7 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
         env["BEADS_DIR"] = expand(beads) + "/.beads"
     if gh_ok:
         env["GH_CONFIG_DIR"] = expand(gh)
+        env["GH_NO_UPDATE_NOTIFIER"] = "1"  # its state file would be written into the gh dir, read only inside
     notes = [mask_note] if mask_note else []
     if dropped:
         notes.append(f"not writable, though the policy allows it (the sandbox's own files, an agent's config or every "
@@ -900,3 +901,41 @@ def orca_steps() -> list:
                  "set" if have == want else "not set" if not have else "set to something else")
         out.append((agent, label, want, state))
     return out
+
+
+# ---- the gh token inside (D8): the owner's one step, said by `sandbox check` ----
+
+def gh_step(policy: "dict | None" = None, run=None) -> "tuple[str, str]":
+    """(state, todo) for gh and git push inside: `logged in` when the policy's dedicated gh dir (D8) holds a login gh
+    accepts for github.com (`gh auth status`, its output never shown: it names the account and the token's scopes),
+    else the owner's one step. Read only."""
+    import shutil
+    import subprocess
+    try:
+        policy = load() if policy is None else policy
+    except PolicyError:
+        policy = defaults()
+    gh = policy.get("gh_dir") if isinstance(policy.get("gh_dir"), str) else None
+    if not gh:
+        return "off", ""
+    d = expand(gh)
+    step = (f"for gh and git push inside, log a fine-grained GitHub token (the selected repos; contents and pull "
+            f"requests read and write; no admin, no workflows) into the dedicated gh dir, never ~/.config/gh: "
+            f"GH_CONFIG_DIR={tilde(d)} gh auth login --with-token < <token file> (the owner types it; delete the "
+            f"token file after)")
+    if not os.path.isdir(d):
+        return f"not set up ({tilde(d)} is not there)", step
+    exe = shutil.which("gh")
+    if not exe:
+        return "cannot tell (gh is not on PATH)", ""
+    run = run or subprocess.run
+    try:
+        r = run([exe, "auth", "status", "--hostname", "github.com"], capture_output=True, text=True, timeout=30,
+                stdin=subprocess.DEVNULL, env={**os.environ, "GH_CONFIG_DIR": d, "GH_NO_UPDATE_NOTIFIER": "1"},
+                cwd=d)
+    except (OSError, subprocess.TimeoutExpired):
+        return "cannot tell (gh auth status did not answer)", ""
+    if r.returncode == 0:
+        return f"logged in ({tilde(d)})", ""
+    return f"not logged in ({tilde(d)})", step
+

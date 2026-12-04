@@ -32,8 +32,10 @@ what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come aft
   git dir no sandbox writes, or the start is refused (r6).
 - Orca's status hook (curl --noproxy to 127.0.0.1:<port>) reaches Orca through srt's proxy: the port is allowed and
   a forwarder inside listens on it (core/srt-inside/start).
-- Reporting: inside, `orca` and `orca-ide` are a shim that writes `orchestration send` into this terminal's outbox;
-  the relay (core/scripts/lane-relay, one per machine, started here when it is not running) sends it.
+- Reporting: inside, `orca` and `orca-ide` are a shim that writes `orchestration send` (a coordinator's verbs too,
+  SRT-6) into this terminal's outbox; the relay (core/scripts/lane-relay, one per machine, started here when it is
+  not running) runs it. lane-srt records the terminal's start folder and launch outside, where the relay takes its
+  role from.
 - Fails closed: a missing bwrap, socat, rg, node or pinned srt, a policy file that cannot be read, or a run from the
   home folder refuses with the exact step, and the agent does not start. The owner's opt-out
   (`lane-control sandbox off [--project p]`) runs the agent plainly, said on one line.
@@ -449,10 +451,14 @@ def local_settings_off(args: list) -> list:
     return out if given else ["--setting-sources", "user,project", *out]
 
 
-def record_terminal(handle: str) -> None:
+def record_terminal(handle: str, folder: Path, agent: str) -> None:
     """For the relay, outside every sandbox: this terminal's Orca (its user data path and CLI), so each send goes to
-    the Orca the terminal belongs to, never the first lane's (r2 M3)."""
-    rec = {"ORCA_USER_DATA_PATH": os.environ.get("ORCA_USER_DATA_PATH") or ""}
+    the Orca the terminal belongs to, never the first lane's (r2 M3); and what its role is taken from (SRT-6): the start
+    folder and whether a coordinator's launcher started it (LANE_ROLE coordinator or machine-coordinator in this
+    environment, set outside: no sandbox starts a process out here). A later start in the terminal replaces it."""
+    role = os.environ.get("LANE_ROLE") or ""
+    rec = {"ORCA_USER_DATA_PATH": os.environ.get("ORCA_USER_DATA_PATH") or "", "folder": str(folder), "agent": agent,
+           "launch_role": role if role in ("coordinator", "machine-coordinator") else ""}
     cli = os.environ.get("ORCA_CLI_COMMAND") or ""
     if os.path.isabs(cli) and os.access(cli, os.X_OK) and not is_me(Path(cli)):
         rec["orca_cli"] = cli
@@ -577,7 +583,7 @@ def main(argv: list) -> int:
         outbox = P.outbox_root() / P.safe(handle)
         outbox.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(P.outbox_root(), 0o700)
-        record_terminal(handle)
+        record_terminal(handle, wt, agent)
     ctx = {"project": loc["project"], "worktree": str(wt), "tmpdir": tmpdir, "hook_port": port, "cache": cache,
            "common": str(loc["common"]) if loc["common"] else None,
            "gitdir": str(loc["gitdir"]) if loc["gitdir"] else None,

@@ -152,7 +152,7 @@ def agents_part() -> dict:
     return {"policy": str(pol), "policy_exists": pol.exists(), "sandbox": st, "off_by": who,
             "orca": [{"agent": ag, "label": label, "custom_command": want, "state": state}
                      for ag, label, want, state in P.orca_steps()],
-            "relay": (relay.stdout or relay.stderr).strip()}
+            "relay": (relay.stdout or relay.stderr).strip(), "gh": P.gh_step()}
 
 
 def print_agents(part: dict) -> None:
@@ -167,6 +167,10 @@ def print_agents(part: dict) -> None:
             print(f"todo: in Orca, set Settings -> Agents -> {o['label']} -> custom command to exactly: "
                   f"{o['custom_command']} (the owner's step; lane-control never edits Orca's settings)")
     print(f"sandbox {part['relay']}")
+    gh, todo = part.get("gh") or ("cannot tell", "")
+    print(f"gh inside (D8): {gh}")
+    if todo:
+        print(f"todo: {todo}")
 
 
 def cmd_check(a) -> int:

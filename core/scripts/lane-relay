@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""lane-relay: the send-only relay for agents under lane-srt (SRT-3, lc-a0jb.11; docs/sandbox.md).
+"""lane-relay: the relay for agents under lane-srt (SRT-3 lc-a0jb.11, SRT-6 lc-a0jb.14; docs/sandbox.md).
 
 usage:
   lane-relay [serve]     run it (one per machine: a second one exits at once); `lane-control sandbox relay`
@@ -8,19 +8,31 @@ usage:
   lane-relay stop        stop the running relay (`lane-control sandbox relay stop`)
   lane-relay status      running or not, its code, and the messages waiting
 
-A sandboxed agent cannot reach Orca. Its `orca orchestration send` (core/srt-inside/orca) writes a message file into
+A sandboxed agent cannot reach Orca. Its `orca orchestration <verb>` (core/srt-inside/orca) writes a message file into
 its own outbox, `~/.local/state/lane-control/srt/outbox/<terminal handle>/`, the only part of that tree its sandbox
-can write. The relay, outside and never as root, sends each message with `orca orchestration send` and only that
-verb, with --from fixed to the outbox's terminal handle; it takes only the send flags (type, subject, body, task and
-dispatch ids, outcome, files modified, report path, phase, priority, thread id) as text, never a path to read, and
-writes Orca's answer back as `<id>.result.json`. A message file that is not a plain regular file (a link, say) is
-refused. It runs from its state folder with a small fixed environment, never the first lane's folder or
-environment (r2 M3): each send gets the environment of its own terminal's Orca (ORCA_USER_DATA_PATH and the Orca CLI
-lane-srt recorded outside the sandbox, `<state>/terminals/<handle>.json`). A send the Orca CLI fails is tried again
-on later sweeps (TRIES times, RETRY_AFTER seconds apart); its result then says it was not sent. Every message it
-handles is logged in `~/.local/state/lane-control/srt/relay.jsonl` (subject and type, not
-the body)."""
+can write. The relay, outside and never as root, runs it with the Orca CLI, with the sender fixed to the outbox's
+terminal, and writes Orca's answer back as `<id>.result.json`. The verbs, their flags and each field's form are
+core/srt-inside/verbs.py; values go out as text (`--flag=value`), never a path to read. A message file that is not a
+plain regular file (a link, say) is refused.
+
+Which verbs a terminal has is its role (SRT-6, lc-a0jb.14), taken from what no sandbox writes, never from the message:
+a coordinator's terminal is one lane-srt started in a coordinator folder (a folder with a settings store,
+`~/.config/lane-control/projects/<key>/settings.json`) with a coordinator's launch (LANE_ROLE set outside by its
+launcher), both recorded by lane-srt outside at that start (`<state>/terminals/<handle>.json`). A lane (any other
+agent, the owner's own sessions too) has `send` only, to its own coordinator. A coordinator has its verbs (check,
+reply, deny, worker-start, worker-release, worker-list, worker-read, worker-show, run-current, send) on its own Run
+and its own workers only: before running one the relay asks Orca (run-current, worker-show, inbox) and refuses a
+dispatch, a message or a --to of another Run, and a worker-start in a worktree that is not its project's.
+
+It runs from its state folder with a small fixed environment, never the first lane's folder or environment (r2 M3):
+each command gets the environment of its own terminal's Orca (ORCA_USER_DATA_PATH and the Orca CLI lane-srt recorded
+outside the sandbox). A send the Orca CLI fails is tried again on later sweeps (TRIES times, RETRY_AFTER seconds
+apart); its result then says it was not sent. No other verb is tried again (it may have taken effect), and a
+worker-start runs beside the sweep (Orca waits for the worker's agent), one at a time per outbox. Every message it
+handles is logged in `~/.local/state/lane-control/srt/relay.jsonl` (verb, role, type, subject and ids; never a body,
+a spec or a reason)."""
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -28,39 +40,46 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import gitrecords as G  # noqa: E402
 import srtpolicy as P  # noqa: E402
 
-FLAGS = {"type": "--type", "subject": "--subject", "body": "--body", "task_id": "--task-id",
-         "dispatch_id": "--dispatch-id", "outcome": "--outcome", "files_modified": "--files-modified",
-         "report_path": "--report-path", "phase": "--phase", "priority": "--priority", "thread_id": "--thread-id"}
-TYPES = ("status", "dispatch", "worker_done", "merge_ready", "escalation", "handoff", "decision_gate", "question")
+sys.path.insert(0, str(HERE.parent / "srt-inside"))
+import verbs as V  # noqa: E402
+
 HANDLE = re.compile(r"^[A-Za-z0-9_.-]{1,120}$")
 MAX = 256 * 1024
-# One argument to the Orca CLI holds at most 128 KiB (Linux's MAX_ARG_STRLEN): a longer field is refused with its own
-# reason, never sent half (r1 m3).
-FIELD_MAX = 120 * 1024
-# At most RATE messages an outbox a minute; the rest wait in the outbox for a later sweep (r1 m3).
+FIELD_MAX = V.FIELD_MAX
+TYPES = V.TYPES
+# At most RATE messages a lane's outbox a minute, COORD_RATE a coordinator's (its checks and reads); the rest wait in
+# the outbox for a later sweep (r1 m3).
 RATE = int(os.environ.get("LANE_RELAY_RATE", "20"))
+COORD_RATE = int(os.environ.get("LANE_RELAY_COORD_RATE", "120"))
 SENT: dict = {}  # outbox name -> monotonic times of its sends in the last minute
 POLL = float(os.environ.get("LANE_RELAY_POLL", "1"))
 TRIES = 3
 RETRY_AFTER = float(os.environ.get("LANE_RELAY_RETRY_AFTER", "20"))
 FAILED: dict = {}  # message path -> (tries, monotonic time of the last)
+INFLIGHT: dict = {}  # outbox name -> the thread running its worker-start (one at a time; the others go on meanwhile)
+TIMEOUT = {"worker-start": 900}  # seconds the Orca CLI may take: worker-start waits for the worker's agent
 # What the relay and each Orca CLI it runs get from the environment it was started with (r2 M3): enough to find the
 # home, the tools and the user's session; never a terminal's identity (ORCA_TERMINAL_HANDLE, ORCA_PANE_KEY,
 # ORCA_WORKTREE_ID, ORCA_AGENT_SESSION_ID, which Orca's CLI would take as the sender) or anyone's tokens.
 RELAY_ENV = ("HOME", "PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TZDIR", "LOCALE_ARCHIVE",
              "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
              "DBUS_SESSION_BUS_ADDRESS", "SSL_CERT_FILE", "NIX_SSL_CERT_FILE", "ORCA_CLI", "LANE_RELAY_ORCA",
-             "LANE_RELAY_RATE", "LANE_RELAY_POLL", "LANE_RELAY_RETRY_AFTER")
+             "LANE_RELAY_RATE", "LANE_RELAY_COORD_RATE", "LANE_RELAY_POLL", "LANE_RELAY_RETRY_AFTER")
 # Per terminal, from what lane-srt recorded outside (never from the outbox, which the sandbox writes).
 TERMINAL_ENV = ("ORCA_USER_DATA_PATH",)
 ME = str(Path(__file__).resolve())
+# The launches lane-srt records as a coordinator's (LANE_ROLE in its environment, set outside by the coordinator's
+# launcher: `lane-control coordinator start`); with a coordinator folder, the terminal is a coordinator's.
+COORD_LAUNCH = ("coordinator", "machine-coordinator")
 
 
 def relay_env(environ=None) -> dict:
@@ -73,7 +92,8 @@ def terminal_file(handle: str) -> Path:
 
 
 def terminal(handle: str) -> dict:
-    """What lane-srt recorded for this terminal: its Orca's user data path and Orca CLI; {} when nothing is."""
+    """What lane-srt recorded for this terminal at its launch, outside every sandbox: its Orca's user data path and
+    CLI, its start folder and whether a coordinator's launcher started it; {} when nothing is."""
     try:
         t = json.loads(terminal_file(handle).read_text())
     except (OSError, ValueError):
@@ -112,8 +132,10 @@ def held() -> bool:
     return False
 
 
-def read_message(path: Path) -> dict:
-    """The message, opened without following a link: a plain file, one link, at most MAX bytes."""
+def read_message(path: Path) -> "tuple[str, dict]":
+    """(verb, args) of a message, opened without following a link: a plain file, one link, at most MAX bytes. An
+    older shim writes {"send": {...}}; this one {"verb": ..., "args": {...}}. Every other key is ignored: nothing in
+    the message names the sender or its role."""
     fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         st = os.fstat(fd)
@@ -123,29 +145,202 @@ def read_message(path: Path) -> dict:
     finally:
         os.close(fd)
     m = json.loads(data.decode("utf-8", errors="replace"))
-    if not isinstance(m, dict) or not isinstance(m.get("send"), dict):
+    if not isinstance(m, dict):
+        raise ValueError("not a message")
+    if "verb" in m:
+        if not isinstance(m["verb"], str) or m["verb"] not in V.VERBS or not isinstance(m.get("args"), dict):
+            raise ValueError(f"`{str(m.get('verb'))[:40]}` is not a verb the relay runs")
+        return m["verb"], m["args"]
+    if not isinstance(m.get("send"), dict):
         raise ValueError("no send in it")
-    return m
+    return "send", m["send"]
+
+
+# ---- the role: from what no sandbox writes, never from the message ----
+
+def store_settings(folder: str) -> "dict | None":
+    """The settings store of a folder some setup ran for (project-setup for a project's main checkout, machine-setup
+    for the machine coordinator's folder): `<config>/lane-control/projects/<folder name>-<10 hex of sha256 of its
+    real path>/settings.json`, keyed as project-setup keys it. No sandbox writes it. None when there is none, it is not
+    a plain small JSON object, or its `root` names another folder."""
+    real = os.path.realpath(folder)
+    key = f"{os.path.basename(real)}-{hashlib.sha256(real.encode()).hexdigest()[:10]}"
+    f = P.config_dir() / "projects" / key / "settings.json"
+    try:
+        fd = os.open(str(f), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+            return None
+        data = json.loads(os.read(fd, st.st_size + 1).decode("utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    if not isinstance(data, dict):
+        return None
+    root = data.get("root")
+    if root is not None and (not isinstance(root, str) or os.path.realpath(root) != real):
+        return None
+    return data
+
+
+def role_of(term: dict) -> "tuple[str, str]":
+    """(role, why). A coordinator's terminal: lane-srt started it in a coordinator folder (one with a settings store,
+    which no sandbox writes) with a coordinator's launch (LANE_ROLE set outside by the coordinator's launcher), both
+    as lane-srt recorded them outside at that start. Anything else is a lane's: a lane, a reviewer, the owner's own
+    session (docs/sandbox.md)."""
+    folder, launch = term.get("folder"), term.get("launch_role")
+    if not isinstance(folder, str) or not folder:
+        return "lane", "lane-srt recorded no start folder for this terminal"
+    if launch not in COORD_LAUNCH:
+        return "lane", "it was not started as a coordinator (no coordinator's LANE_ROLE at its start)"
+    if store_settings(folder) is None:
+        return "lane", f"{P.tilde(folder)} is no coordinator folder (no settings store of a setup for it)"
+    return "coordinator", ""
+
+
+# ---- what Orca says: the coordinator's Run and its workers ----
+
+class Ask:
+    """Questions to Orca the relay asks before it runs a coordinator's verb, with the terminal's own Orca."""
+
+    def __init__(self, handle: str, term: dict, run=subprocess.run):
+        self.handle, self.term, self.run = handle, term, run
+        self._run_id = False
+
+    def json(self, *args: str) -> dict:
+        argv = [orca_cli(self.term), "orchestration", *args, "--json"]
+        try:
+            r = self.run(argv, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                         cwd=str(P.state_dir()), env=send_env(self.term))
+            d = json.loads(r.stdout or "")
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            d = None
+        if not isinstance(d, dict) or d.get("ok") is not True or not isinstance(d.get("result"), dict):
+            raise ValueError(f"Orca could not answer `{args[0]}` for the check, so it was not run")
+        return d["result"]
+
+    def own_run(self) -> "str | None":
+        """The Run bound to this terminal, as Orca keeps it (run-current --from it)."""
+        if self._run_id is False:
+            rid = self.json("run-current", f"--from={self.handle}").get("runId")
+            self._run_id = rid if isinstance(rid, str) and rid else None
+        return self._run_id
+
+    def worker(self, dispatch: str) -> dict:
+        """The worker, when it is of this coordinator's Run; ValueError otherwise."""
+        mine = self.own_run()
+        if not mine:
+            raise ValueError("this coordinator has no Run yet, so it has no workers")
+        w = self.json("worker-show", f"--dispatch={dispatch}")
+        if w.get("runId") != mine:
+            raise ValueError(f"dispatch {dispatch} is not a worker of this coordinator's Run")
+        return w
+
+    def own_message(self, mid: str) -> None:
+        """ValueError unless the message came to this coordinator: its Run's mailbox or its terminal's."""
+        boxes = [f"run:{self.own_run()}"] if self.own_run() else []
+        for box in [*boxes, self.handle]:
+            rows = self.json("inbox", f"--terminal={box}", "--limit=500").get("messages") or []
+            if any(isinstance(m, dict) and m.get("id") == mid for m in rows):
+                return
+        raise ValueError(f"message {mid} is not one to this coordinator (its Run's mail or its terminal's, the last "
+                         "500)")
+
+
+def own_worktrees(term: dict) -> set:
+    """The worktrees a coordinator may start a worker in by path: its folder's project, when that folder is a known
+    project's main checkout: the checkout and its linked worktrees (as the main checkout's own entries name them, each
+    agreeing with its `.git`). The machine coordinator's folder is no project: none (current and new-child only)."""
+    folder = Path(os.path.realpath(term.get("folder") or "/nonexistent"))
+    if not any(main == folder for main, _ in G.known_checkouts(P.config_dir())):
+        return set()
+    common = folder / ".git"
+    if not common.is_dir() or common.is_symlink():
+        return set()
+    return {str(folder), *(str(wt) for wt, _, why in G.linked_worktrees(common) if not why)}
 
 
 def argv_for(handle: str, send: dict, term: "dict | None" = None) -> list:
-    bad = [k for k in send if k not in FLAGS]
+    """A lane's send (SRT-3's call, kept for the older message form)."""
+    return build(handle, "send", send, "lane", term or {}, None)
+
+
+def build(handle: str, verb: str, args: dict, role: str, term: dict, ask: "Ask | None") -> list:
+    """The Orca CLI's argv for this verb, checked field by field against core/srt-inside/verbs.py and, for a
+    coordinator, against what Orca says of its Run; ValueError when anything is not so."""
+    spec = V.VERBS.get(verb)
+    if spec is None:
+        raise ValueError(f"`{verb}` is not relayed")
+    if role not in spec["roles"]:
+        raise ValueError(f"`orchestration {verb}` is a coordinator's, and this terminal is not one: "
+                         f"{role_of(term)[1] or 'its role is ' + role}")
+    fields = {f: k for f, k in spec["flags"].values()}
+    bad = sorted(k for k in args if k not in fields)
     if bad:
-        raise ValueError(f"not relayed: {', '.join(sorted(bad))}")
-    if not isinstance(send.get("subject"), str) or not send["subject"].strip():
-        raise ValueError("a subject is required")
-    if "type" in send and send["type"] not in TYPES:
-        raise ValueError(f"type {send['type']!r} is not one Orca takes")
-    argv = [orca_cli(term), "orchestration", "send", f"--from={handle}"]
-    for k, flag in FLAGS.items():
-        if k in send:
-            v = send[k]
-            if not isinstance(v, str) or "\0" in v:
-                raise ValueError(f"{k}: text only")
-            if len(v.encode()) > FIELD_MAX:
-                raise ValueError(f"{k} is {len(v.encode()) // 1024} KiB: the Orca CLI takes at most "
-                                 f"{FIELD_MAX // 1024} KiB in one field; shorten it")
-            argv.append(f"{flag}={v}")
+        raise ValueError(f"not relayed: {', '.join(bad)}")
+    for k, v in args.items():
+        V.check_value(k, fields[k], v)
+    for k in spec["needs"]:
+        if k not in args:
+            raise ValueError(f"--{k.replace('_', '-')} is required")
+    fixed = []
+    if verb == "send":
+        if not args["subject"].strip():
+            raise ValueError("a subject is required")
+        if "to" in args:
+            if role != "coordinator":
+                raise ValueError("--to is a coordinator's: a lane's send goes to its own coordinator")
+            if not V.TO.match(args["to"]):
+                raise ValueError("--to names dispatch:<id> (one of your workers) or run:<id> only")
+            if args["to"].startswith("dispatch:"):
+                ask.worker(args["to"][len("dispatch:"):])
+        fixed = [f"--from={handle}"]
+    elif verb == "check":
+        fixed = [f"--terminal={handle}"]
+    elif verb in ("reply", "run-current"):
+        if verb == "reply":
+            ask.own_message(args["id"])
+        fixed = [f"--from={handle}"]
+    elif verb == "deny":
+        ask.worker(args["dispatch"])
+        fixed = [f"--from={handle}"]
+    elif verb in ("worker-release", "worker-show", "worker-read"):
+        ask.worker(args["dispatch"])
+    elif verb == "worker-list":
+        mine = ask.own_run()
+        if not mine:
+            raise ValueError("this coordinator has no Run yet, so it has no workers")
+        fixed = [f"--run={mine}"]
+    elif verb == "worker-start":
+        if ("task" in args) != ("retry_of" in args):
+            raise ValueError("--task only with --retry-of (a retry of one of your workers), and the other way round")
+        if "task" in args:
+            w = ask.worker(args["retry_of"])
+            if w.get("taskId") != args["task"]:
+                raise ValueError(f"--task {args['task']} is not the task of dispatch {args['retry_of']}")
+            if "spec" in args:
+                raise ValueError("--spec or --task, not both")
+        elif "spec" not in args:
+            raise ValueError("--spec (or --spec-file) is required")
+        wt = args.get("worktree")
+        if wt is not None and wt not in ("current", "new-child"):
+            if not wt.startswith("path:") or not os.path.isabs(wt[5:]):
+                raise ValueError("--worktree takes current, new-child or path:<a worktree of your project> here")
+            if os.path.realpath(wt[5:]) not in own_worktrees(term):
+                raise ValueError(f"{wt[5:]} is not your project's main checkout or one of its worktrees")
+            args = {**args, "worktree": "path:" + os.path.realpath(wt[5:])}
+        fixed = [f"--from={handle}"]
+    argv = [orca_cli(term), "orchestration", verb, *fixed]
+    seen = set()
+    for flag, (field, kind) in spec["flags"].items():
+        if field not in args or field in seen or (isinstance(kind, tuple) and kind[0] == "file"):
+            continue
+        seen.add(field)
+        argv.append(flag if kind == "bool" else f"{flag}={args[field]}")
     return argv
 
 
@@ -173,25 +368,43 @@ def send_env(term: dict) -> dict:
     return env
 
 
+def run_cli(argv: list, term: dict, verb: str, run=subprocess.run) -> dict:
+    try:
+        # a fixed folder and environment: never a lane's (r2 M3; a removed worktree made Orca's CLI die)
+        r = run(argv, capture_output=True, text=True, timeout=TIMEOUT.get(verb, 120), stdin=subprocess.DEVNULL,
+                cwd=str(P.state_dir()), env=send_env(term))
+        return {"rc": r.returncode, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]}
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"rc": 1, "stdout": "", "stderr": f"the relay could not run the Orca CLI: {type(e).__name__}\n"}
+
+
 def handle_one(box: Path, path: Path, run=subprocess.run, now=time.monotonic) -> "dict | None":
-    """Send one message; None when it failed and waits for another try (its file stays)."""
+    """Run one message; None when it failed and waits for another try (its file stays), or runs in the background
+    (a worker-start: its result is written when Orca answers)."""
     handle = box.name
     mid = path.name[:-len(".msg.json")]
     entry = {"time": time.strftime("%Y-%m-%dT%H:%M:%S"), "from": handle, "id": mid}
-    failed = False
+    failed, verb, term = False, "send", {}
     try:
-        m = read_message(path)
+        verb, args = read_message(path)
+        entry["verb"] = verb
         term = terminal(handle)
-        argv = argv_for(handle, m["send"], term)
-        entry.update(type=m["send"].get("type"), subject=m["send"].get("subject", "")[:200])
-        try:
-            # a fixed folder and environment: never a lane's (r2 M3; a removed worktree made Orca's CLI die)
-            r = run(argv, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
-                    cwd=str(P.state_dir()), env=send_env(term))
-            res = {"rc": r.returncode, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]}
-        except (OSError, subprocess.TimeoutExpired) as e:
-            res = {"rc": 1, "stdout": "", "stderr": f"the relay could not run the Orca CLI: {type(e).__name__}\n"}
-        failed = res["rc"] != 0
+        role = role_of(term)[0]
+        entry["role"] = role
+        if verb == "send":
+            entry.update(type=args.get("type"), subject=str(args.get("subject", ""))[:200])
+        else:  # ids only: never a spec, a body or a reason
+            entry.update({k: args[k] for k in ("dispatch", "id", "retry_of", "worktree", "agent") if k in args})
+        argv = build(handle, verb, args, role, term, Ask(handle, term, run))
+        if verb in TIMEOUT:  # Orca waits for the worker: the relay goes on with every other outbox meanwhile
+            path.unlink()
+            t = threading.Thread(target=finish_later, args=(box, mid, argv, term, verb, run, entry), daemon=True)
+            INFLIGHT[box.name] = t
+            t.start()
+            return None
+        res = run_cli(argv, term, verb, run)
+        # only a send is tried again: a check, a reply, a deny or a release that failed may have taken effect
+        failed = res["rc"] != 0 and verb == "send"
     except (OSError, ValueError) as e:
         res = {"rc": 2, "stdout": "", "stderr": f"the relay refused it: {e}\n"}
     entry["rc"] = res["rc"]
@@ -213,20 +426,41 @@ def handle_one(box: Path, path: Path, run=subprocess.run, now=time.monotonic) ->
     return res
 
 
+def finish_later(box: Path, mid: str, argv: list, term: dict, verb: str, run, entry: dict) -> None:
+    """A worker-start, run once (never again: a second run could start a second worker), its answer written back."""
+    res = run_cli(argv, term, verb, run)
+    entry["rc"] = res["rc"]
+    write_result(box, mid, res)
+    log(entry)
+
+
+def wait_inflight(timeout: float = 1000) -> None:
+    end = time.monotonic() + timeout
+    for t in list(INFLIGHT.values()):
+        t.join(max(0.0, end - time.monotonic()))
+
+
 def sweep(run=subprocess.run, now=time.monotonic) -> int:
-    """Send what the outboxes hold, one message an outbox in turn (a lane with many messages never holds up another's
-    worker_done), at most RATE an outbox a minute. Returns how many were handled."""
+    """Run what the outboxes hold, one message an outbox in turn (a lane with many messages never holds up another's
+    worker_done), at most RATE an outbox a minute (COORD_RATE a coordinator's); an outbox whose worker-start Orca is
+    still answering waits. Returns how many were handled."""
     root = P.outbox_root()
     if not root.is_dir():
         return 0
     boxes = [b for b in sorted(root.iterdir()) if HANDLE.match(b.name) and not b.is_symlink() and b.is_dir()]
     queues = {b: sorted(b.glob("*.msg.json")) for b in boxes}
+    rates = {}
     n = 0
     while any(queues.values()):
         for box in boxes:
             q = queues[box]
             if not q:
                 continue
+            t = INFLIGHT.get(box.name)
+            if t is not None and t.is_alive():
+                queues[box] = []
+                continue
+            INFLIGHT.pop(box.name, None)
             path = q.pop(0)
             last = FAILED.get(str(path))
             if last and now() - last[1] < RETRY_AFTER:  # it failed: a later sweep tries again
@@ -237,8 +471,10 @@ def sweep(run=subprocess.run, now=time.monotonic) -> int:
                                  {"rc": 2, "stdout": "", "stderr": "the relay refused it: not a plain file\n"})
                 continue
             t = now()
+            if box.name not in rates:
+                rates[box.name] = COORD_RATE if role_of(terminal(box.name))[0] == "coordinator" else RATE
             recent = [x for x in SENT.get(box.name, []) if t - x < 60]
-            if len(recent) >= RATE:
+            if len(recent) >= rates[box.name]:
                 SENT[box.name] = recent
                 queues[box] = []  # this outbox waits for a later sweep
                 continue
@@ -310,6 +546,7 @@ def serve(once: bool = False) -> int:
     while True:
         sweep()
         if once:
+            wait_inflight()
             return 0
         time.sleep(POLL)
 
