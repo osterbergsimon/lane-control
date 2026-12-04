@@ -30,7 +30,8 @@ is told to read the persona; the rest of that file is kept, and it is never comm
 one is moved or named, never deleted silently; --design-lead is refused and --no-design-lead does nothing. Claude and
 OpenCode (v2, opencode2) both take every role; nothing is ever typed into a terminal. Native Orca is the one
 orchestrator: Orca + Cotal is gone (2026-12-03), so --orchestrator orca-cotal is refused with one line and --port (its
-broker's) is ignored with one; a project once set up on it is set up on native Orca.
+broker's) is ignored with one; a project once set up on it is set up on native Orca, except that one whose choices are
+still only in .cotal/ (set up before the settings store) stops with one line saying what to carry over.
 
 With a host (`<host>` after the repo, or --host; the repo is then a URL or a path on the host), native Orca runs it
 there and drives it from here (orchestrators/native-orca/remote.md): Orca's server on the host, paired here
@@ -2548,6 +2549,28 @@ def validate_settings(repo: Path, st: dict) -> None:
         raise Fail(f"{f}: models must map each role to a harness/model string")
 
 
+def cotal_leftovers(repo: Path, a) -> "str | None":
+    """Why a run must stop on a project whose choices are still in Orca + Cotal's .cotal/, or None. Nothing reads that
+    folder now (Orca + Cotal is gone, 2026-12-03), so a project not set up since the settings store came (2026-11-08)
+    would lose its --private globs and its mode with no word, and one whose personas had different modes (so the store
+    kept none) would widen to auto: say so in one line instead (EASE-3b review m3)."""
+    cotal = repo / ".cotal"
+    old = [n for n in ("lane-control.json", "lanes.tsv", "agents") if (cotal / n).exists()]
+    if not old:
+        return None
+    st = settings(repo)
+    if not (store_dir(repo) / "settings.json").is_file():
+        return (f"{cotal} holds this project's Orca + Cotal settings from before the settings store "
+                f"({', '.join(old)}), and nothing reads them now: carry over what you want with --name, --private, "
+                f"--permission-mode and --tiers (a copy of {cotal / 'lanes.tsv'}), move .cotal/ away and run again. "
+                "Nothing was changed")
+    if "agents" in old and "permission_mode" not in st and a.permission_mode is None:
+        return (f"the settings store has no permission mode (the Orca + Cotal personas in {cotal / 'agents'} had "
+                "different ones), and the default auto may be wider than one of them: run again with "
+                "--permission-mode. Nothing was changed")
+    return None
+
+
 def resolve_settings(repo: Path, a) -> dict:
     """What this run uses, flag over the store over the default, and the store updated with it: models per role, whether
     the permission mode and the --private globs (which add to the stored ones, so no run
@@ -3703,6 +3726,9 @@ def native_main(a, tiers: Path) -> int:
             print(f"project-setup: warning: {why}", file=sys.stderr)
         elif why:
             raise Fail(f"{why}. Nothing was changed")
+        why = cotal_leftovers(repo, a)  # before anything is written
+        if why:
+            raise Fail(why)
         named = a.name or settings(repo).get("name") or repo.name  # the remote and beads repo follow it
         if not a.skip_adapt:  # a run that commits: the remote first, since the beads repo is named after it
             offer_remote(repo, named)

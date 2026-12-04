@@ -71,7 +71,7 @@ did; `~/.agents/bin/lane-control` runs the installed tree's. The old names (`pro
 `machine-setup`, `machine-check`, `lane-improve`) still work and say their new form when you type them.
 
 If not: `lane-room: command not found` means the PATH line did not take effect in this shell. `lane-room` exiting
-non-zero says why: memory or load is too high, or the lane count is reached. That is a real answer, not a fault.
+non-zero says why: memory or load is too high. That is a real answer, not a fault.
 
 Optional: if the machine needs its own limits (builds at once, memory kept for the desktop), copy the example and
 keep only the lines you change:

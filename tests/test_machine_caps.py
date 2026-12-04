@@ -571,6 +571,15 @@ class RoomTests(Machine):
         self.assertIn("0.0 runnable", r.stdout)
         self.assertIn("limits  day (day): lane-heavy 1 x 3G; CI 2 in ci.slice", r.stdout)
 
+    def test_no_page_says_lane_room_holds_a_lane_on_the_agent_count(self):
+        # EASE-3b review m1: lane-room counts no lane agents until lc-sq0, so LANE_ROOM_MAX_AGENTS holds nothing
+        for rel in ("core/machine.md", "docs/getting-started.md", "docs/how-it-fits.md"):
+            text = " ".join((ROOT / rel).read_text().split())
+            for claim in ("number of lane agents", "lane count is reached"):
+                self.assertNotIn(claim, text, rel)
+        line = next(l for l in (ROOT / "core" / "limits.example.sh").read_text().splitlines()
+                    if "LANE_ROOM_MAX_AGENTS=" in l)
+        self.assertIn("not read", line)
     def test_too_little_memory(self):
         self.set_proc(avail_gb=3)
         r = self.room()

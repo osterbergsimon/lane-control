@@ -50,7 +50,7 @@ class AttachedRepoContentTests(unittest.TestCase):
         self.assertIn("**A lane in an attached repo.**", skill)
         section = skill.split("**A lane in an attached repo.**", 1)[1].split("Then mirror it", 1)[0]
         for needle in ("--worktree new-top-level --repo path:<repo>", "not `new-child`", "own default branch",
-                       "--base-branch origin/<its default>", "git -C <repo> fetch origin", "git -C <repo> status -sb",
+                       "--repo path:<repo> --no-parent --base-branch origin/<its default>", "git -C <repo> fetch origin", "git -C <repo> status -sb",
                        "git -C <repo> rev-list --count HEAD..origin/<default>", "hold the lane and tell the owner",
                        "brief it with that repo's AGENTS.md and AGENTS.lane-control.md", "own beads workspace",
                        "Never move an issue between repos"):

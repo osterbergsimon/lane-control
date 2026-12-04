@@ -145,12 +145,53 @@ class OrchestratorChoiceTests(Case):
         (agents / "coordinator.md").write_text("---\nagent: claude\nmodel: opus\n---\n")
         store = self.e.store(self.repo)
         store.mkdir(parents=True)
-        (store / "settings.json").write_text(json.dumps({"root": str(self.repo), "orchestrator": "orca-cotal"}))
+        (store / "settings.json").write_text(json.dumps({"root": str(self.repo), "orchestrator": "orca-cotal",
+                                                         "permission_mode": "default", "private": ["secrets/**"]}))
         r = self.e.run(str(self.repo), "--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertFalse([c for c in self.e.calls() if c.startswith("cotal")], self.e.calls())
-        self.assertEqual(self.e.settings(self.repo)["orchestrator"], "native-orca")
+        st = self.e.settings(self.repo)
+        self.assertEqual((st["orchestrator"], st["permission_mode"], st["private"]),
+                         ("native-orca", "default", ["secrets/**"]))
         self.assertTrue((self.repo / ".lane-control" / "coordinator.md").is_file())
+
+    def test_a_cotal_project_from_before_the_store_stops_with_one_line_and_nothing_is_written(self):
+        # review m3: its --private globs and mode are only in .cotal/, which nothing reads now
+        cotal = self.repo / ".cotal"
+        (cotal / "agents").mkdir(parents=True)
+        (cotal / "lane-control.json").write_text(json.dumps({"private": ["secrets/**"]}))
+        (cotal / "lanes.tsv").write_text("tier\tharness\tmodel\tpermission\n")
+        for args in ((), ("--permission-mode", "default", "--private", "secrets/**")):
+            r = self.e.run(str(self.repo), "--no-start", *args)
+            self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+            lines = [l for l in r.stderr.splitlines() if l and not l.startswith("project-setup: note:")]
+            self.assertEqual(len(lines), 1, r.stderr)
+            for needle in (str(cotal), "lane-control.json, lanes.tsv, agents", "--private", "--permission-mode",
+                           "--tiers", "move .cotal/ away", "Nothing was changed"):
+                self.assertIn(needle, lines[0])
+            self.assertFalse((self.e.store(self.repo) / "settings.json").exists())
+            self.assertEqual([c for c in self.e.calls() if c.startswith("orca ") and c != "orca status --json"], [])
+        (cotal).rename(self.repo.parent / "cotal-old")  # moved away: the run goes on with what the flags say
+        r = self.e.run(str(self.repo), "--no-start", "--permission-mode", "default", "--private", "secrets/**")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.e.settings(self.repo)["private"], ["secrets/**"])
+
+    def test_a_store_without_a_mode_beside_cotal_personas_is_not_widened_to_auto(self):
+        # review m3: the personas' modes differed, so the store kept none; the default auto may be wider
+        (self.repo / ".cotal" / "agents").mkdir(parents=True)
+        store = self.e.store(self.repo)
+        store.mkdir(parents=True)
+        (store / "settings.json").write_text(json.dumps({"root": str(self.repo), "private": ["secrets/**"]}))
+        r = self.e.run(str(self.repo), "--no-start")
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        lines = [l for l in r.stderr.splitlines() if l and not l.startswith("project-setup: note:")]
+        self.assertEqual(len(lines), 1, r.stderr)
+        self.assertIn("run again with --permission-mode", lines[0])
+        self.assertNotIn("permission_mode", self.e.settings(self.repo))
+        r = self.e.run(str(self.repo), "--no-start", "--permission-mode", "default")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.e.settings(self.repo)["permission_mode"], "default")
+        self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)  # stored now: no flag needed
 
     def test_orchestrator_orca_cotal_is_refused_in_one_line_and_nothing_is_written(self):
         r = self.e.run(str(self.repo), "--no-start", "--orchestrator", "orca-cotal")
