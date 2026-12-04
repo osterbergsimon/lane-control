@@ -115,9 +115,9 @@ More: [the model environment](../orchestrators/native-orca/setup.md#the-model-en
 
 ## The lane tools
 
-- **`lane-room`**: "is there room for another lane?" It looks at free memory, CPU contention and a count of running
-  lane agents. A coordinator runs it before every lane; if it says no, the lane waits and you are told. The agent count
-  only sees Orca + Cotal agents today, so on native Orca memory and CPU are what hold a lane (pending: lc-sq0).
+- **`lane-room`**: "is there room for another lane?" It looks at free memory and CPU contention. A coordinator runs it
+  before every lane; if it says no, the lane waits and you are told. It counts no lane agents: only Orca + Cotal marked
+  them, and a count from Orca's own worker list is pending (lc-sq0).
 - **`lane-heavy <command>`**: every build and full test suite goes through it. Only a few run at once on the whole
   machine; the rest wait. CI jobs have their own slots.
 - **`lane-tier <table> <tier>`**: looks a tier up in a project's tier table and prints the engine and model.

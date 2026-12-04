@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Stand-in for the `orca` and `cotal` CLIs in project-setup tests.
+"""Stand-in for the `orca` CLI in project-setup tests.
 
-Invoked through symlinks named orca/cotal. Appends `<tool> <args>` to $STUB_LOG (and the argv as JSON to
+Invoked through symlinks named orca (orca-ide, orca-via-env). Appends `<tool> <args>` to $STUB_LOG (and the argv as JSON to
 $STUB_LOG.argv) and answers from the JSON state in
 $STUB_STATE (created with defaults on first use). Only the calls project-setup makes are modelled.
 """
@@ -40,9 +40,6 @@ if tool == "orca" and "--environment" in args:
 state.setdefault("orca_up", True)
 state.setdefault("repos", [])
 state.setdefault("worktrees", [])
-state.setdefault("services", {})
-state.setdefault("broker", False)
-state.setdefault("agents", [])
 state.setdefault("terminals", [])
 with open(os.environ["STUB_LOG"], "a") as log:
     log.write(tool + " " + " ".join(args) + "\n")
@@ -276,63 +273,4 @@ def orca():
     out({"ok": False, "error": {"message": f"stub: unhandled orca {args}"}}, 9)
 
 
-def cotal():
-    if args[:1] == ["--version"]:
-        print("cotal-ai 0.145.1")
-        sys.exit(0)
-    if args[:2] == ["ext", "list"]:
-        print("@cotal-ai/orca  0.145.1  added  runtime:orca" if state.get("orca_ext", True) else "@cotal-ai/web")
-        sys.exit(0)
-    if args[:1] == ["telemetry"]:
-        sys.exit(0)
-    if args[:2] == ["space", "create"]:
-        # Like cotal 0.145: registers name -> root; .cotal/space.<hex> appears only once the stack starts.
-        state.setdefault("spaces", {})[args[2]] = opt("--root")
-        Path(opt("--root"), ".cotal").mkdir(parents=True, exist_ok=True)
-        out({"outcome": "ok"})
-    if args[:2] == ["space", "show"]:
-        root = state.get("spaces", {}).get(args[2])
-        if root is None:
-            out({"outcome": "refused", "result": None, "error": {"code": "TARGET_UNAVAILABLE"}}, 1)
-        out({"outcome": "ok", "result": {"name": args[2], "root": root}})
-    if args[:1] == ["setup"]:
-        if state.get("setup_fails"):
-            state["setup_fails"] -= 1
-            out({"outcome": "refused", "error": "stub: setup failed"}, 1)
-        out({"outcome": "ok"})
-    if args[:1] == ["up"]:
-        state["broker"] = True
-        state["services"].setdefault("stack-broker", "running")
-        out({"outcome": "ok"})
-    if args[:1] == ["svc"] or args[:1] == ["service"]:
-        sub = args[1] if len(args) > 1 and not args[1].startswith("-") else None
-        if sub is None:
-            svcs = [{"name": n, "state": s} for n, s in state["services"].items()]
-            out({"outcome": "ok", "result": {"kind": "service-inventory", "services": svcs}})
-        if sub == "add":
-            state["services"][args[2]] = "stopped"
-            out({"outcome": "ok"})
-        if sub == "start":
-            state["services"][args[2]] = "running"
-            state[f"{args[2]}_path"] = os.environ["PATH"]  # what a real service would resolve from its envRefs
-            out({"outcome": "ok"})
-    if args[:1] == ["ps"]:
-        items = [{"name": a["name"], "status": "running", "cwd": a["cwd"], "mesh": "idle", "role": a.get("role")} for a in state["agents"]]
-        out({"outcome": "ok", "result": {"kind": "seats", "items": items}})
-    if args[:1] == ["stop"]:
-        state["agents"] = [a for a in state["agents"] if a["name"] != args[1]]
-        state["terminals"] = [t for t in state["terminals"] if t["handle"] != f"agent_{args[1]}"]
-        out({"outcome": "ok"})
-    if args[:1] == ["spawn"]:
-        name = args[1]
-        state["agents"].append({"name": name, "cwd": opt("--cwd"), "role": opt("--role")})
-        # The agent's own tab, as the worst case: nothing marks it as an agent yet (identity lags, no cotal- title).
-        state.setdefault("terminals", []).append({"handle": f"agent_{name}", "title": f"{name}",
-                                                   "worktreePath": opt("--cwd"), "preview": "starting"})
-        print("Agent joined")
-        state_path.write_text(json.dumps(state))
-        sys.exit(0)
-    out({"outcome": "refused", "error": f"stub: unhandled cotal {args}"}, 9)
-
-
-orca() if tool == "orca" else cotal()
+orca()

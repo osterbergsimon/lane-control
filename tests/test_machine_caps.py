@@ -1008,21 +1008,24 @@ class RoomTests(Machine):
     def room(self):
         return subprocess.run([str(ROOM)], env=self.env, capture_output=True, text=True, timeout=TIMEOUT)
 
-    def agent(self, pid, role="lane", uid="u1"):
-        d = self.proc / str(pid)
-        d.mkdir()
-        (d / "environ").write_bytes(
-            f"HOME=/h\0COTAL_ROLE={role}\0COTAL_LIFECYCLE_UID={uid}\0COTAL_ACCEPTED_TOKEN=do-not-print\0".encode())
-
     def test_room_when_idle(self):
         r = self.room()
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("40.0G available of 64G", r.stdout)
         self.assertIn("on 12 cores", r.stdout)
-        self.assertIn("0 lane agents", r.stdout)
+        self.assertNotIn("lane agents", r.stdout)  # only Orca + Cotal marked them; it is gone
         self.assertIn("0.0 runnable", r.stdout)
         self.assertIn("limits  day (day): lane-heavy 1 x 3G; CI 2 in ci.slice", r.stdout)
 
+    def test_no_page_says_lane_room_holds_a_lane_on_the_agent_count(self):
+        # EASE-3b review m1: lane-room counts no lane agents until lc-sq0, so LANE_ROOM_MAX_AGENTS holds nothing
+        for rel in ("core/machine.md", "docs/getting-started.md", "docs/how-it-fits.md"):
+            text = " ".join((ROOT / rel).read_text().split())
+            for claim in ("number of lane agents", "lane count is reached"):
+                self.assertNotIn(claim, text, rel)
+        line = next(l for l in (ROOT / "core" / "limits.example.sh").read_text().splitlines()
+                    if "LANE_ROOM_MAX_AGENTS=" in l)
+        self.assertIn("not read", line)
     def test_too_little_memory(self):
         self.set_proc(avail_gb=3)
         r = self.room()
@@ -1109,24 +1112,6 @@ class RoomTests(Machine):
         self.assertIn("1.3 runnable", r.stdout)                  # 2, 1, 1
         self.assertIn("3 samples 0.5 s apart", r.stdout)
         self.assertEqual((self.stubs / "sleep.log").read_text().split(), ["0.5", "0.5"])
-
-    def test_agents_are_counted_once_and_only_lane_work(self):
-        for pid, uid in ((1, "a"), (2, "a"), (3, "b")):
-            self.agent(pid, uid=uid)
-        self.agent(4, role="reviewer", uid="c")
-        self.agent(5, role="coordinator", uid="d")
-        (self.proc / "6").mkdir()   # a process that died, or belongs to someone else
-        r = self.room()
-        self.assertIn("3 lane agents", r.stdout)
-        self.assertNotIn("do-not-print", r.stdout + r.stderr)
-
-    def test_too_many_agents(self):
-        self.write_limits(LANE_ROOM_MAX_AGENTS=2)
-        self.agent(1, uid="a")
-        self.agent(2, uid="b")
-        r = self.room()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("2 lane agents", r.stdout.splitlines()[-1])
 
     def test_unreadable_machine_state_holds_the_lane(self):
         (self.proc / "meminfo").unlink()
@@ -1295,7 +1280,7 @@ class ContentTests(unittest.TestCase):
             self.assertIn(f"# {name}=", example)
 
     def test_the_contract_is_in_the_header(self):
-        for tool, needles in ((HEAVY, ("Exit:", "slot", "OUT OF MEMORY", "stderr")), (ROOM, ("Exit:", "lane agents"))):
+        for tool, needles in ((HEAVY, ("Exit:", "slot", "OUT OF MEMORY", "stderr")), (ROOM, ("Exit:", "not counted"))):
             header = tool.read_text().split("\nset -u")[0]
             for needle in needles:
                 self.assertIn(needle, header)
@@ -1308,7 +1293,8 @@ class ContentTests(unittest.TestCase):
         self.assertIn("~/.agents/bin/lane-room", text)
 
     def test_the_brief_sends_heavy_work_through_the_gate(self):
-        self.assertIn("lane-heavy COMMAND", (ROOT / "orchestrators" / "orca-cotal" / "templates" / "lane-brief.md").read_text())
+        brief = " ".join((ROOT / "orchestrators" / "native-orca" / "templates" / "lane-brief.md").read_text().split())
+        self.assertIn("Heavy builds and full test suites run only through `~/.agents/bin/lane-heavy", brief)
 
     def test_probes_under_the_gate_run_under_timeout(self):
         # lc-651b: a probe with no timeout hung for 4h45m in 1 of 2 slots

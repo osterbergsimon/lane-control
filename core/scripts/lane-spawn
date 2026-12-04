@@ -128,9 +128,6 @@ def native(target: str):
     repo = pp.find_repo(target)
     if ps.attached_to(repo) is not None:
         raise ps.Fail(f"{repo} is attached to the project at {ps.attached_to(repo)}: use that project")
-    if ps.which_orchestrator(None, repo) != "native-orca":
-        raise ps.Fail(f"{repo} runs on Orca + Cotal: use lane-control project start|stop|status there")
-    ps.ORCHESTRATOR = "native-orca"
     ps.add_orca_cli_to_path()
     ps.ORCA = ps.orca_cli()
     p = ps.native_project(repo)

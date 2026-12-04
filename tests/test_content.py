@@ -12,10 +12,10 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PERSONAS = ROOT / "orchestrators" / "orca-cotal" / "personas"
-SKILL = ROOT / "orchestrators" / "orca-cotal" / "skills" / "orca-cotal-lanes" / "SKILL.md"
-TIERS = ROOT / "orchestrators" / "orca-cotal" / "templates" / "lanes.tsv"
-BRIEF = ROOT / "orchestrators" / "orca-cotal" / "templates" / "lane-brief.md"
+PERSONAS = ROOT / "orchestrators" / "native-orca" / "personas"
+SKILL = ROOT / "orchestrators" / "native-orca" / "skills" / "native-orca-lanes" / "SKILL.md"
+TIERS = ROOT / "orchestrators" / "native-orca" / "templates" / "lanes.tsv"
+BRIEF = ROOT / "orchestrators" / "native-orca" / "templates" / "lane-brief.md"
 FORBIDDEN = ["rove api", "terminal send", "orchestration dispatch", "task-create", "--inject"]
 
 
@@ -32,26 +32,6 @@ def frontmatter(path):
 
 
 class PersonaTests(unittest.TestCase):
-    def test_coordinator_frontmatter(self):
-        keys, body = frontmatter(PERSONAS / "coordinator.md")
-        for k in ("name", "role", "description", "agent", "model", "capabilities"):
-            self.assertIn(k, keys)
-        self.assertEqual(keys["name"], "coordinator")
-        self.assertEqual(keys["role"], "coordinator")
-        self.assertIn("spawn", keys["capabilities"])
-        self.assertIn("role:lane", keys["capabilities"])
-        self.assertIn("orca-cotal-lanes", body)
-
-    def test_reviewer_frontmatter_and_rules(self):
-        keys, body = frontmatter(PERSONAS / "reviewer.md")
-        self.assertEqual(keys["name"], "reviewer")
-        self.assertEqual(keys["role"], "reviewer")
-        self.assertNotIn("spawn", keys.get("capabilities", ""))  # a reviewer starts no agents
-        for needle in ("read-only", "blocker", "major", "minor", "cotal_dm", "never edit", "exercised"):
-            self.assertIn(needle, body.lower())
-        for ph in ("{{HARNESS}}", "{{MODEL}}", "{{LAUNCH}}", "{{PROJECT}}"):
-            self.assertIn(ph, (PERSONAS / "reviewer.md").read_text())
-
     def test_the_coordinator_points_at_the_reviewer(self):
         self.assertIn("{{REVIEWER}}", (PERSONAS / "coordinator.md").read_text())
 
@@ -60,41 +40,6 @@ class PersonaTests(unittest.TestCase):
         self.assertIn("~/.agents/bin/lane-room", text)
         self.assertIn("hold the lane and tell the owner", " ".join(text.split()))
 
-    def test_coordinator_keeps_its_checkout_on_the_default_branch(self):
-        text = " ".join((PERSONAS / "coordinator.md").read_text().split())
-        self.assertIn("checkout stays on the default branch", text)
-        self.assertIn("git status -sb", text)
-        self.assertIn("git fetch origin", text)
-        self.assertIn("git rev-list --count HEAD..origin/<default>", text)
-        self.assertIn("detached, on another branch or behind origin", text)
-        skill = " ".join(SKILL.read_text().split())
-        self.assertIn("git status -sb", skill)
-        self.assertIn("git fetch origin", skill)
-        self.assertIn("holds the lane and tells the owner", skill)
-        self.assertNotIn("design lead", skill.lower())  # retired (review m1, JAI-1): no lane branches from its branch
-
-    def test_personas_carry_placeholders(self):
-        text = (PERSONAS / "coordinator.md").read_text()
-        for ph in ("{{HARNESS}}", "{{MODEL}}", "{{LAUNCH}}", "{{PROJECT}}", "{{MODE}}", "{{TIERS}}"):
-            self.assertIn(ph, text, f"coordinator.md lacks {ph}")
-
-
-class SkillTests(unittest.TestCase):
-    def test_a_lane_opens_only_after_the_room_check(self):
-        text = " ".join(SKILL.read_text().split())
-        self.assertIn("`~/.agents/bin/lane-room`", text)
-        self.assertIn("hold the lane and tell the owner", text)
-        self.assertLess(text.index("lane-room"), text.index("worktree create --name"))
-
-    def test_skill_frontmatter_and_mechanics(self):
-        keys, body = frontmatter(SKILL)
-        self.assertEqual(keys["name"], "orca-cotal-lanes")
-        self.assertIn("description", keys)
-        for needle in ("--parent-worktree active", "cotal_spawn", "lanes.tsv", "cotal_dm", "persona", "role:lane",
-                       "--workspace-status"):
-            self.assertIn(needle, body)
-
-
 class AttachedRepoContentTests(unittest.TestCase):
     def test_the_coordinator_persona_carries_the_attached_repos_line(self):
         text = (PERSONAS / "coordinator.md").read_text()
@@ -102,22 +47,17 @@ class AttachedRepoContentTests(unittest.TestCase):
 
     def test_the_skill_says_how_a_lane_opens_in_an_attached_repo(self):
         skill = " ".join(SKILL.read_text().split())
-        self.assertIn("### A lane in an attached repo", skill)
-        section = skill.split("### A lane in an attached repo", 1)[1].split("## 3.", 1)[0]
-        for needle in ("--repo path:<repo> --no-parent", "not `--parent-worktree active`", "own default branch",
-                       "never pass `--base-branch`", "git -C <repo> fetch origin", "git -C <repo> status -sb",
+        self.assertIn("**A lane in an attached repo.**", skill)
+        section = skill.split("**A lane in an attached repo.**", 1)[1].split("Then mirror it", 1)[0]
+        for needle in ("--worktree new-top-level --repo path:<repo>", "not `new-child`", "own default branch",
+                       "--repo path:<repo> --no-parent --base-branch origin/<its default>", "git -C <repo> fetch origin", "git -C <repo> status -sb",
                        "git -C <repo> rev-list --count HEAD..origin/<default>", "hold the lane and tell the owner",
-                       "`cwd` that worktree", "own beads workspace", "Never move an issue between repos"):
+                       "brief it with that repo's AGENTS.md and AGENTS.lane-control.md", "own beads workspace",
+                       "Never move an issue between repos"):
             self.assertIn(needle, section)
-
-
-class SettingsStoreContentTests(unittest.TestCase):
-    def test_lanes_are_pointed_at_the_store_not_at_cotal(self):
-        for f in (SKILL, PERSONAS / "coordinator.md"):
-            text = f.read_text()
-            self.assertNotIn(".cotal/lanes.tsv", text, f.name)
-        self.assertIn("~/.config/lane-control/projects/<project>/", SKILL.read_text())
-        self.assertIn("{{TIERS}}", (PERSONAS / "coordinator.md").read_text())
+        # the rendered coordinator's attached-repos line names this section
+        self.assertIn('the native-orca-lanes skill, \\"A lane in an attached repo\\"',
+                      (ROOT / "core" / "scripts" / "project-setup").read_text())
 
 
 class TierTableTests(unittest.TestCase):
@@ -174,13 +114,7 @@ class NoTypingIntoAgentsTests(unittest.TestCase):
 
 
 
-class BypassOptionTests(unittest.TestCase):
-    def test_lane_skill_offers_bypass_in_the_mode_cycle(self):
-        text = (ROOT / "orchestrators" / "orca-cotal" / "skills" / "orca-cotal-lanes" / "SKILL.md").read_text()
-        self.assertEqual(text.count('"allow-dangerously-skip-permissions": ""'), 2)
-
-
-ADAPT = ROOT / "orchestrators" / "orca-cotal" / "templates" / "adapt"
+ADAPT = ROOT / "orchestrators" / "native-orca" / "templates" / "adapt"
 TEMPLATE_FILES = ("project.md", "routing.md", "coordinator.md", "reviewer.md")
 MACHINE_VALUES = ("{{PROJECT}}", "{{TEMPLATES}}", "{{REVIEW_FINDINGS}}", "{{VISIBILITY}}")
 
@@ -376,13 +310,6 @@ class AdaptTemplateTests(unittest.TestCase):
 
 
 class OnboardedProjectPersonaTests(unittest.TestCase):
-    def test_coordinator_routes_by_the_project_path_map_and_says_what_to_do_without_one(self):
-        text = (PERSONAS / "coordinator.md").read_text()
-        for needle in (".lane-control/routing.md", "model-routing.md", "no path map", "one tier up",
-                       ".lane-control/project.md"):
-            self.assertIn(needle, text)
-        self.assertNotIn("lane-control model-routing", text)
-
     def test_path_map_lives_in_routing_md(self):
         self.assertIn(".lane-control/routing.md", (ROOT / "core" / "model-routing.md").read_text().splitlines()[2])
         self.assertIn(".lane-control/routing.md", (ROOT / "README.md").read_text())
@@ -395,91 +322,11 @@ class ReportShapeTests(unittest.TestCase):
             return [l.strip().split(":")[0].split(" ")[0] for l in lines
                     if re.match(r"\s*(branch <b>|gates:|deviations:|filed:|agents-md:)", l)]
         want = ["branch", "gates", "deviations", "filed", "agents-md"]
-        self.assertEqual(shape(ROOT / "orchestrators" / "orca-cotal" / "templates" / "lane-brief.md"), want)
+        self.assertEqual(shape(BRIEF), want)
         self.assertEqual(shape(ROOT / "core" / "model-routing.md"), want)
 
     def test_no_five_line_report_left(self):
         self.assertNotIn("5-line", (ROOT / "core" / "model-routing.md").read_text())
-
-
-class LaneSkillCliTests(unittest.TestCase):
-    def setUp(self):
-        self.text = SKILL.read_text()
-        self.flat = " ".join(self.text.split())  # line wraps do not matter
-
-    def test_names_the_task_after_creating_it(self):
-        self.assertIn('worktree set --worktree path:<worktree> --display-name "<KEY> <short title>" --json', self.text)
-
-    def test_uses_the_real_orca_cli_in_project_setup_order(self):
-        t = self.text
-        line = next(l for l in t.splitlines() if l.startswith("for c in "))
-        order = [line.index(x) for x in ('"$ORCA_CLI"', ".orca/cli/bin/orca", "orca-ide", "linux-orca-cli-shim",
-                                          "command -v orca)")]
-        self.assertEqual(order, sorted(order))
-        self.assertIn("in double quotes", t)
-        for l in t.splitlines():
-            if l.lstrip().startswith("orca "):
-                self.fail(f"bare orca command: {l}")
-            for m in re.finditer(r"`orca ([a-z]+ [a-z]+)", l):
-                self.assertEqual(m.group(1), "terminal send", f"bare orca in backticks: {l}")
-
-    def test_finds_the_setup_tab_without_trusting_the_title(self):
-        t = self.flat
-        for needle in ('`paneTitle` is "Setup"', "setup-runner.sh", "`agentIdentity`", "exactly one line", "If unsure, leave a tab open"):
-            self.assertIn(needle, t)
-
-    def test_resolver_does_not_rely_on_a_shell_variable(self):
-        self.assertIn("new shell", self.text)
-        self.assertNotIn("ORCA=${", self.text)
-
-    def test_closes_shell_and_setup_tab_only_after_the_agent_started(self):
-        t = self.flat
-        i_wait, i_spawn, i_close, i_owner = (t.index(x) for x in (
-            "1. Never wait for the repo's setup script yourself", "start the agent with the `cotal_spawn`", "3. Only then close the plain shell", "4. Give the owner a shell"))
-        self.assertTrue(i_wait < i_spawn < i_close < i_owner)
-        for needle in ("an empty worktree may refuse the spawn and strand the agent's name", "Close the Setup tab only if the marker",
-                       "If the marker never appeared, keep the Setup tab open", "With no marker in `orca.yaml`"):
-            self.assertIn(needle, t)
-
-    def test_closes_only_handles_noted_before_the_spawn(self):
-        t = self.flat
-        self.assertLess(t.index("note the handle of every terminal"), t.index("start the agent with the `cotal_spawn`"))
-        self.assertIn("only among the handles you noted in step 2", t)
-
-    def test_stops_when_no_real_orca_cli_is_found(self):
-        self.assertIn("If it prints nothing, or only plain `orca` was found", self.flat)
-        self.assertIn("stop and tell the owner", self.flat)
-
-    def test_points_to_the_tier_table_instead_of_copying_it(self):
-        self.assertIn("tier table file your persona names", self.text)
-        self.assertNotIn("opencode/deepseek", self.text)
-        for word in ("`none`", "`inherit`"):
-            self.assertIn(word, self.text)
-
-    def test_the_skill_has_no_sandbox_left(self):
-        for word in ("sandbox", "launch wrapper"):
-            self.assertNotIn(word, self.text)
-
-    def test_the_skill_starts_an_opencode_tier_like_any_other(self):
-        self.assertNotIn("Exit 4", self.flat)
-        self.assertNotIn("refused tier", self.flat)
-        self.assertIn("A tier whose harness is `opencode` is started like any other", self.flat)
-        self.assertIn("`agent: opencode`", self.flat)
-
-    def test_every_tier_goes_through_lane_tier_before_a_spawn(self):
-        self.assertIn("~/.agents/bin/lane-tier", self.text)
-        self.assertLess(self.text.index("lane-tier"), self.text.index("## 2. Open the lane"))
-        self.assertIn("Any other non-zero exit: hold the lane", self.flat)
-        review = self.text[self.text.index("## 5. Review a lane"):]
-        self.assertIn("lane-tier", review)
-
-
-class PersonaTierLookupTests(unittest.TestCase):
-    def test_the_coordinator_looks_a_tier_up_and_skips_only_none(self):
-        text = " ".join((ROOT / "orchestrators" / "orca-cotal" / "personas" / "coordinator.md").read_text().split())
-        self.assertIn("~/.agents/bin/lane-tier", text)
-        self.assertNotIn("refused tier", text)
-        self.assertIn("harness `none`", text)
 
 
 class GatewaySetupDocTests(unittest.TestCase):
@@ -551,7 +398,7 @@ class BeadsSteeringTests(unittest.TestCase):
             self.check(path, path.read_text())
 
     def test_lane_key_is_a_label_everywhere(self):
-        for name in ("core/issues.md", "core/model-routing.md", "orchestrators/orca-cotal/personas/coordinator.md"):
+        for name in ("core/issues.md", "core/model-routing.md", "orchestrators/native-orca/personas/coordinator.md"):
             text = (ROOT / name).read_text()
             self.assertIn("lane:<KEY", text, name)
             self.assertNotIn("external-ref", text, name)
@@ -599,33 +446,6 @@ class CleanupSteeringTests(unittest.TestCase):
     def flat(self, path):
         return " ".join(path.read_text().lower().split())
 
-    def test_personas_close_merged_clean_lanes_and_keep_the_rest_with_the_owner(self):
-        t = self.flat(PERSONAS / "coordinator.md")
-        for needle in ("clean, pushed and an ancestor of the branch its pr merged into", "never use `--force`",
-                       "uncommitted changes", "never delete a branch", "reviewer after its last round"):
-            self.assertIn(needle, t, needle)
-        self.assertIn("without the owner's word for that lane, never close a lane whose work did not merge",
-                      self.flat(PERSONAS / "coordinator.md"))
-        self.assertNotIn("close a lane, stop an agent", self.flat(PERSONAS / "coordinator.md"))
-
-    def test_skill_gives_the_checks_and_the_order(self):
-        t = self.flat(SKILL)
-        sec = t[t.index("## 6. check and close"):]
-        for needle in ("without asking", "is-ancestor", "git status --ignored", "known build output and the `.beads` symlink", "any other ignored file", "older host", "tell the owner", "uncommitted changes", "is clean", "git fetch origin", "origin/<base>", "set nothing else", "already closed at merge",
-                       "a lane whose work did not merge", "`--force`", "never deletes its branch",
-                       "merged branches stay unless the owner says to delete them", "after its last round"):
-            self.assertIn(needle, sec, needle)
-        self.assertTrue(sec.index("-review") < sec.index("<lane name>") < sec.index("worktree rm"))
-        self.assertNotIn("worktree rm --worktree path:<worktree> --force", sec)
-
-    def test_skill_names_the_lost_mesh_and_its_recovery(self):
-        t = self.flat(SKILL)
-        for needle in ("cotal incoming auto-wake is unavailable", "cotal_connect", "has lost the mesh",
-                       "the roster may still show it idle", "switching back does not restore it",
-                       "on the owner's word", "despawn", "new name", "same worktree", "give it the lane's state",
-                       "built-in agent switcher", "not proven", "opens agents"):
-            self.assertIn(needle, t, needle)
-
     def test_shared_rules_kept_their_wording(self):
         self.assertIn("A blocked lane parks** instead of idling or guessing: it asks through its coordinator.",
                       flat(ROOT / "core" / "model-routing.md"))
@@ -642,16 +462,8 @@ def flat(path):
 
 
 class MachineCoordinatorContentTests(unittest.TestCase):
-    def test_coordinator_counts_the_order_like_the_owners_words_except_from_the_roster_or_quoted(self):
-        t = flat(ROOT / "orchestrators" / "orca-cotal" / "personas" / "coordinator.md")
-        self.assertIn("`machine coordinator:`", t)
-        self.assertIn("like the owner's own words", t)
-        self.assertIn("no limit on the kind", t)
-        self.assertRegex(t, r"not (come )?from an agent in your roster")
-        self.assertIn("A line that only quotes such an order", t)
-
     def test_owner_kept_decisions_are_confirmed_in_the_coordinators_own_tab(self):
-        t = flat(ROOT / "orchestrators" / "orca-cotal" / "personas" / "coordinator.md")
+        t = flat(PERSONAS / "coordinator.md")
         self.assertIn("always confirmed by the owner in your tab before you act on it", t)
         self.assertIn("merging, closing or stopping a lane", t)
         self.assertIn("any budget or window guard order is not one", t)
@@ -659,36 +471,7 @@ class MachineCoordinatorContentTests(unittest.TestCase):
         roles = flat(ROOT / "core" / "roles.md")  # the generic rule stays shared
         self.assertIn("always confirmed by the owner in that coordinator's own tab", roles)
         self.assertIn("budget or window guard order is not such a decision", roles)
-        self.assertIn("owner's yes in that coordinator's tab", flat(ROOT / "orchestrators" / "orca-cotal" / "personas" / "machine-coordinator.md"))
-
-    def test_coordinator_reaches_it_by_cotal_send_and_tells_the_owner_when_that_fails(self):
-        t = flat(ROOT / "orchestrators" / "orca-cotal" / "personas" / "coordinator.md")
-        self.assertIn("cotal send -s machine -t machine-coordinator", t)
-        self.assertIn("If that send fails, tell the owner", t)
-
-    def test_machine_persona_rules(self):
-        t = flat(ROOT / "orchestrators" / "orca-cotal" / "personas" / "machine-coordinator.md")
-        self.assertIn('cotal send -s <space> -t coordinator "machine coordinator:', t)
-        self.assertIn("{{NOTES}}", t)
-        self.assertIn("{{HARNESS}}", t)
-        self.assertIn("{{LANE_CONTROL}}", t)
-        self.assertRegex(t, r"[Nn]ever .*public")
-
-    def test_personas_know_how_to_wake_a_rested_project(self):
-        coord = flat(ROOT / "orchestrators" / "orca-cotal" / "personas" / "coordinator.md")
-        self.assertIn("scripts/lane-control project wake", coord)
-        self.assertRegex(coord, r"Before you open a lane.*lane-control project wake")
-        self.assertIn("wake it first", flat(ROOT / "orchestrators" / "orca-cotal" / "skills" / "orca-cotal-lanes" / "SKILL.md"))
-        self.assertIn("{{LANE_CONTROL}}", coord)
-        machine = flat(ROOT / "orchestrators" / "orca-cotal" / "personas" / "machine-coordinator.md")
-        self.assertIn("lane-control project wake <project>", machine)
-        self.assertRegex(machine, r"rested project .* expected, not a fault")
-        self.assertIn("lane-control project start", machine)
-
-    def test_the_skill_names_the_machine_coordinator_path(self):
-        skill = flat(ROOT / "orchestrators" / "orca-cotal" / "skills" / "orca-cotal-lanes" / "SKILL.md")
-        self.assertIn("## The machine coordinator", skill)
-        self.assertIn("machine coordinator:", skill)
+        self.assertIn("owner's yes in that coordinator's tab", flat(PERSONAS / "machine-coordinator.md"))
 
     def test_config_example_lists_the_spaces(self):
         self.assertIn("COORD_SPACE", (ROOT / "core" / "config.example.sh").read_text())
@@ -737,13 +520,6 @@ class OrchestratorRecordTests(unittest.TestCase):
 
 # --- EASE-3 (lc-a0jb.2): one orchestrator, native Orca; the parked ones deleted --------------------------------------
 class OneOrchestratorTests(unittest.TestCase):
-    # What is left of orchestrators/orca-cotal: only what core/scripts/project-setup (and machine-coordinator-setup,
-    # built on it) still reads, and the links at the paths it still names. lc-a0jb.8 removes both.
-    LEFT = {"README.md", "personas/coordinator.md", "personas/machine-coordinator.md", "personas/reviewer.md",
-            "skills/orca-cotal-lanes/SKILL.md", "templates/lane-brief.md", "scripts/machine-coordinator-setup",
-            "scripts/project-pause", "scripts/project-setup", "scripts/orca-host-install", "templates/lanes.tsv",
-            "templates/adapt"}
-    MOVED = ("scripts/orca-host-install", "templates/lanes.tsv", "templates/adapt")
     # an offer: a command, a path to open, or a status-table row
     OFFERS = tuple(re.compile(p, re.M) for p in (
         r"scripts/orch(?![\w-])", r"\borch\.py\b", r"`orch (?:status|setup|strip|switch)\b",
@@ -754,28 +530,12 @@ class OneOrchestratorTests(unittest.TestCase):
     HISTORY = ("docs/superpowers/", "docs/research/")
 
     def test_the_parked_orchestrators_and_the_orch_command_are_gone(self):
-        self.assertEqual(sorted(d.name for d in ORCH.iterdir() if d.is_dir()), ["native-orca", "orca-cotal"])
+        self.assertEqual(sorted(d.name for d in ORCH.iterdir() if d.is_dir()), ["native-orca"])
         for gone in ("core/orch.py", "scripts/orch", "orchestrators/switching.md", "scripts/cotal-agent",
                      "scripts/orca-cotal-task", "scripts/wsp-owner-code.mjs", "scripts/docs-review-launch.sh",
-                     "scripts/machine-night-watch.sh"):
+                     "scripts/machine-night-watch.sh", "orchestrators/orca-cotal", "scripts/machine-coordinator-setup",
+                     "orchestrators/native-orca/render.py"):
             self.assertFalse((ROOT / gone).is_symlink() or (ROOT / gone).exists(), gone)
-
-    def test_only_what_is_still_read_is_left_of_orca_cotal(self):
-        top = ORCH / "orca-cotal"
-        left = set()
-        for folder, dirs, files in os.walk(top):  # does not follow the templates/adapt link
-            linked = [d for d in dirs if Path(folder, d).is_symlink()]
-            left.update(Path(folder, n).relative_to(top).as_posix() for n in (*files, *linked)
-                        if "__pycache__" not in folder)
-        self.assertEqual(left, self.LEFT)
-
-    def test_what_native_orca_uses_lives_there_with_a_link_at_the_old_path(self):
-        for rel in self.MOVED:
-            old, new = ORCH / "orca-cotal" / rel, ORCH / "native-orca" / rel
-            self.assertTrue(old.is_symlink(), rel)
-            self.assertFalse(new.is_symlink(), rel)
-            self.assertTrue(new.exists(), rel)
-            self.assertEqual(old.resolve(), new.resolve(), rel)
 
     def test_no_doc_offers_a_deleted_orchestrator_or_the_orch_command(self):
         docs = [p for p in ROOT.rglob("*.md") if ".git" not in p.parts
@@ -1056,11 +816,8 @@ class NativePersonaTests(unittest.TestCase):
         self.assertEqual(self.harness_only_names("use the Agent tool, then /compact"), ["Agent tool", "/compact"])
 
     def render(self, role, harness="claude", model="opus", attached=()):
-        # the native values first (orchestrators/native-orca/render.py), then project-setup's render_persona
-        native = load_script("native_orca_render", ROOT / "orchestrators" / "native-orca" / "render.py")
         ps = load_script("project_setup_native", ROOT / "scripts" / "project-setup")
-        text = native.prepare((NATIVE / f"{role}.md").read_text(), attached=attached)
-        out = ps.render_persona(text, harness, model, "auto", "Shop", tiers="/store/lanes.tsv",
+        out = ps.render_persona((NATIVE / f"{role}.md").read_text(), harness, model, "auto", "Shop", tiers="/store/lanes.tsv",
                                 reviewer="/repo/.lane-control/reviewer.md", attached=attached)
         return out.replace("{{NOTES}}", "/mc/notes.md") if role == "machine-coordinator" else out
 
@@ -1252,7 +1009,7 @@ class CoordinatorHandsTests(unittest.TestCase):
     def test_every_orchestrator_with_personas_has_a_coordinator_persona(self):
         with_personas = sorted(d.name for d in (ROOT / "orchestrators").iterdir() if (d / "personas").is_dir())
         self.assertEqual(sorted(p.parent.parent.name for p in coordinator_personas()), with_personas)
-        self.assertGreaterEqual(len(with_personas), 2)
+        self.assertEqual(with_personas, ["native-orca"])
 
     def test_roles_coordinator_personas_and_templates_carry_the_doctrine(self):
         for path in (ROOT / "core" / "roles.md", *coordinator_personas(), *HANDS_TEMPLATES):
@@ -1409,7 +1166,7 @@ def coordinator_facing():
 class NoCoordinatorWaitLoopTests(unittest.TestCase):
     def test_no_coordinator_facing_file_has_a_wait_loop(self):
         files = coordinator_facing()
-        self.assertGreaterEqual(len(files), 8)
+        self.assertGreaterEqual(len(files), 5)
         for f in files:
             lines = f.read_text().splitlines()
             for n in range(len(lines)):
@@ -1449,13 +1206,9 @@ class NoCoordinatorWaitLoopTests(unittest.TestCase):
             self.assertIsNone(wait_outside_prohibition([line], 0), line)
 
     def test_the_lane_waits_for_its_setup_script_not_the_coordinator(self):
-        for brief in (BRIEF, NATIVE_BRIEF):
-            t = flat(brief)
-            self.assertIn("orca-setup-done", t, brief)
-            self.assertIn("before any check", t, brief)
-        skill = flat(SKILL)
-        self.assertIn("the lane waits for it", skill)
-        self.assertIn("Never wait for the repo's setup script yourself", skill)
+        t = flat(NATIVE_BRIEF)
+        self.assertIn("orca-setup-done", t)
+        self.assertIn("before any check", t)
 
 
 GENERATED_NAME = "AGENTS.lane-control.md"
@@ -2194,18 +1947,6 @@ class DesignLeadRetiredTests(unittest.TestCase):
             t = flat(path).lower()
             for needle in ("design lead", "design-lead", "{{design_route}}", "{{design_review}}"):
                 self.assertNotIn(needle, t, (path.name, needle))
-
-    def test_no_cotal_prompt_names_a_design_lead(self):
-        # owner decision 1: also from the parked Orca + Cotal path (review m1); its history and records keep the name
-        cotal = ROOT / "orchestrators" / "orca-cotal"
-        for path in (*sorted((cotal / "personas").glob("*.md")), *sorted((cotal / "skills").glob("**/*.md")),
-                     *sorted(p for p in (cotal / "templates").glob("**/*") if p.is_file())):
-            t = flat(path).lower()
-            for needle in ("design lead", "design-lead", "{{design_route}}", "{{design_review}}"):
-                self.assertNotIn(needle, t, (str(path.relative_to(ROOT)), needle))
-        self.assertIn("You route UI work yourself, as ordinary lanes, and it gets the code reviewer only",
-                      flat(cotal / "personas" / "coordinator.md"))
-        self.assertNotIn("NO_DESIGN_ROUTE", (ROOT / "core" / "scripts" / "project-setup").read_text())
 
     def test_the_coordinator_routes_frontend_lanes_through_the_kit(self):
         t = flat(NATIVE / "coordinator.md")
@@ -3213,8 +2954,7 @@ class DocsIndexTests(unittest.TestCase):
 SCRIPT_DIRS = ("core/scripts", "scripts", "orchestrators/*/scripts")
 SKILL_DIRS = ("orchestrators/*/skills/*", "core/skills/*")
 # Repo path -> why it needs no mention. Keep it short; nothing needs it today.
-UNDOCUMENTED = {"orchestrators/orca-cotal/skills/orca-cotal-lanes":
-                "left of the deleted Orca + Cotal setup, read by project-setup until lc-a0jb.8 removes both"}
+UNDOCUMENTED: dict = {}  # path: why it is not in how-it-fits (none now)
 RUNNERS = {"owner", "coordinator", "lane", "automation", "setup", "library"}
 
 
@@ -3574,7 +3314,6 @@ class LessonsStoreContentTests(unittest.TestCase):
     searches it inside the brief step and records inside the close step; lanes never write; without a store a lesson
     goes to the machine coordinator."""
     NATIVE_DIR = ROOT / "orchestrators" / "native-orca"
-    COTAL = ROOT / "orchestrators" / "orca-cotal"
     PIN = "basic-memory@1.0.0"
 
     @staticmethod
@@ -3610,9 +3349,7 @@ class LessonsStoreContentTests(unittest.TestCase):
     def test_the_skills_put_the_search_in_the_brief_step_and_the_record_in_the_close_step(self):
         for path, brief, after_brief, close, after_close in (
                 (self.NATIVE_DIR / "skills" / "native-orca-lanes" / "SKILL.md", "## 2. Brief and open the lane",
-                 "\nStart the lane:", "## 7. Close", "### Parking a lane"),
-                (self.COTAL / "skills" / "orca-cotal-lanes" / "SKILL.md", "## 2. Open the lane", "## 3. ",
-                 "## 6. Check and close", "## The machine coordinator")):
+                 "\nStart the lane:", "## 7. Close", "### Parking a lane"),):
             with self.subTest(path=path.relative_to(ROOT)):
                 opening = self.part(path, brief, after_brief)
                 for needle in ("search the lessons store", "lessons search <words>", "lessons read <path>",
@@ -3646,8 +3383,7 @@ class LessonsStoreContentTests(unittest.TestCase):
                  "machine.conf": (ROOT / "core" / "templates" / "machine.conf.example").read_text().split(
                      "# The private lessons store")[1].split("LESSONS_STORE=\"\"")[0]}
         for path in (ROOT / "core" / "scripts" / "lane-lessons", *coordinator_personas(), *HANDS_TEMPLATES,
-                     self.NATIVE_DIR / "skills" / "native-orca-lanes" / "SKILL.md",
-                     self.COTAL / "skills" / "orca-cotal-lanes" / "SKILL.md"):
+                     self.NATIVE_DIR / "skills" / "native-orca-lanes" / "SKILL.md"):
             whole = " ".join(path.read_text().split())
             texts[str(path.relative_to(ROOT))] = "\n".join(  # the words around each mention, wrapped lines joined
                 whole[max(m.start() - 160, 0):m.end() + 160] for m in re.finditer("lessons search", whole))
@@ -3832,10 +3568,7 @@ class FrontDoorDocsTests(unittest.TestCase):
     DOCS = [ROOT / "docs" / "getting-started.md", ROOT / "docs" / "how-it-fits.md", ROOT / "docs" / "away-improve.md",
             NATIVE_DIR / "setup.md", NATIVE_DIR / "remote.md", NATIVE_DIR / "night-manager.md",
             *sorted((NATIVE_DIR / "personas").glob("*.md")), *sorted((NATIVE_DIR / "skills").glob("*/SKILL.md")),
-            ROOT / "docs" / "README.md",
-            # what project-setup still reads of the deleted Orca + Cotal setup (review n3)
-            *sorted((ROOT / "orchestrators" / "orca-cotal" / "personas").glob("*.md")),
-            *sorted((ROOT / "orchestrators" / "orca-cotal" / "skills").glob("*/SKILL.md"))]
+            ROOT / "docs" / "README.md"]
     # a command span or code line that runs an old name: `project-setup <args>`, `<path>/scripts/lane-improve on`
     # (a bare `machine-check` names the script, as the automation table does)
     OLD_RUN = re.compile(r"^(?:\S*/)?(project-setup|project-pause|machine-setup|machine-check|lane-improve"

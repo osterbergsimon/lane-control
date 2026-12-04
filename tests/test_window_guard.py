@@ -1,12 +1,9 @@
 """window-guard.sh and its install step against stub cotal, rove and systemctl in a temp dir."""
 import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
-import importlib.machinery
-import importlib.util
 import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +11,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 GUARD = ROOT / "scripts" / "window-guard.sh"
 INSTALL = ROOT / "scripts" / "window-guard-install"
-SETUP = ROOT / "scripts" / "machine-coordinator-setup"
 STUB = ROOT / "tests" / "stubs" / "fake.py"
 PREFIX = "machine coordinator: "
 
@@ -373,74 +369,6 @@ class InstallTests(unittest.TestCase):
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("restart lane-control-window-guard.service", self.calls.read_text())
-
-
-class MachineCoordinatorSetupTests(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.home = Path(tmp.name)
-        self.bin = self.home / "bin"
-        self.bin.mkdir()
-        for name in ("orca", "orca-ide", "cotal"):
-            (self.bin / name).symlink_to(STUB)
-        (self.bin / "claude").write_text("#!/bin/sh\nexit 0\n")
-        (self.bin / "claude").chmod(0o755)
-        self.log = self.home / "stub.log"
-        tools = {str(Path(shutil.which(t)).parent) for t in ("git", "python3", "env", "sh")}
-        (self.home / ".gitconfig").write_text("[user]\n\tname = t\n\temail = t@t\n")
-        self.folder = self.home / "code" / "machine-coordinator"
-        self.env = {**os.environ, **testhome.env_for(self.home), "PATH": ":".join([str(self.bin), *sorted(tools)]),
-                    "STUB_LOG": str(self.log), "STUB_STATE": str(self.home / "stub.json"),
-                    "GIT_CONFIG_GLOBAL": str(self.home / ".gitconfig")}
-        self.env.update(LANE_CONTROL_SWITCH="1")  # INST-1 M1
-
-    def run_setup(self, *args):
-        return subprocess.run([sys.executable, str(SETUP), "--folder", str(self.folder), *args], env=self.env,
-                              capture_output=True, text=True, timeout=120)
-
-    def calls(self):
-        return self.log.read_text().splitlines() if self.log.exists() else []
-
-    def persona(self):
-        return (self.folder / ".cotal" / "agents" / "machine-coordinator.md").read_text()
-
-    def test_no_start_makes_folder_space_and_persona_and_starts_nothing(self):
-        r = self.run_setup("--no-start")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertTrue((self.folder / ".git").exists())
-        self.assertTrue((self.folder / "notes.md").exists())
-        self.assertIn(".cotal/", (self.folder / ".gitignore").read_text())
-        self.assertNotIn("{{", self.persona())
-        self.assertIn("name: machine-coordinator", self.persona())
-        joined = "\n".join(self.calls())
-        self.assertIn("space create machine", joined)
-        self.assertNotIn("cotal spawn", joined)
-        self.assertNotIn("cotal up", joined)
-
-    def test_start_spawns_the_agent_in_its_own_folder_and_space(self):
-        r = self.run_setup("--trust-folder")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        spawn = [c for c in self.calls() if c.startswith("cotal spawn machine-coordinator")]
-        self.assertEqual(len(spawn), 1, self.calls())
-        self.assertIn(f"--cwd {self.folder}", spawn[0])
-        self.assertIn("--space machine", spawn[0])
-        self.assertIn("claude", spawn[0])
-
-    def test_a_rerun_keeps_the_notes_and_spawns_nothing_new(self):
-        self.assertEqual(self.run_setup("--trust-folder").returncode, 0)
-        (self.folder / "notes.md").write_text("private decision\n")
-        r = self.run_setup("--trust-folder")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual((self.folder / "notes.md").read_text(), "private decision\n")
-        self.assertEqual(len([c for c in self.calls() if c.startswith("cotal spawn machine-coordinator")]), 1)
-
-    def test_import_has_no_side_effects(self):
-        loader = importlib.machinery.SourceFileLoader("mc_setup", str(SETUP))
-        spec = importlib.util.spec_from_loader("mc_setup", loader)
-        mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
-        self.assertEqual(mod.SPACE, "machine")
 
 
 class RetiredWatchTests(unittest.TestCase):

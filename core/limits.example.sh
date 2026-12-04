@@ -67,5 +67,5 @@
 #                            # this was the 5-minute load.
 # LANE_ROOM_SAMPLES=5        # runnable tasks are counted this many times and averaged.
 # LANE_ROOM_SAMPLE_SECS=1    # seconds between the counts (decimals allowed; 0 for none).
-# LANE_ROOM_MAX_AGENTS=12    # hold a new lane at this many lane agents. Default: cores, or memory GB/2 if that is
-#                            # lower; at least 2.
+# LANE_ROOM_MAX_AGENTS=12    # not read: lane-room counts no lane agents until a count from Orca's worker list
+#                            # (lc-sq0). Default: cores, or memory GB/2 if that is lower; at least 2.
