@@ -450,8 +450,7 @@ class DirectionOneTests(Case):
         r = self.e.setup(str(self.repo), "box", "--no-start", "--no-desktop-lanes", "--name", "Shop")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         ssh = self.e.jlines(".ssh")
-        reexec = [c for c in ssh if "scripts/project-setup" in c[-1] and "--which-orchestrator" not in c[-1]
-                  and "--box-pairing" not in c[-1]]
+        reexec = [c for c in ssh if "scripts/project-setup" in c[-1] and "--box-pairing" not in c[-1]]
         self.assertEqual(len(reexec), 1, ssh)
         cmd = reexec[0][-1]
         self.assertIn("--via-host", cmd)
@@ -887,7 +886,8 @@ class ReviewRound1Tests(Case):
         r = subprocess.run([sys.executable, "-c", "import os, runpy, sys; sys.argv = sys.argv[1:]; "
                             "m = runpy.run_path(sys.argv[0], run_name='probe'); m['main'](sys.argv[1:]); "
                             f"open({str(probe)!r}, 'w').write(os.environ['PATH'])",
-                            str(SETUP), str(self.repo), "--via-host", "--which-orchestrator"],
+                            # --remove-host with a repo is refused right after the PATH step: nothing else runs
+                            str(SETUP), str(self.repo), "--via-host", "--remove-host", "box"],
                            env={**self.e.env, **testhome.env_for(self.e.box)}, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         parts = probe.read_text().split(":")

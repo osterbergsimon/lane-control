@@ -2056,7 +2056,7 @@ class OnboardDefaultsTests(Case):
 
     RARE = ("--host", "--remove-host", "--no-desktop-lanes", "--pair-by-hand", "--no-machine-setup", "--orca-from",
             "--orca-bundle", "--orca-version", "--tunnel-auth-sock", "--tunnel-ssh", "--tunnel-no-enable",
-            "--tunnel-remote-port", "--orca-port", "--orchestrator", "--port", "--suggest-tiers", "--gateway",
+            "--tunnel-remote-port", "--orca-port", "--suggest-tiers", "--gateway",
             "--gateway-key-env", "--adapter", "--adapt-reviewer", "--readapt", "--design-lead", "--no-design-lead",
             "--no-model-check", "--dest", "--reviewer", "--permission-mode", "--tiers", "--beads-repo", "--with",
             "--skip-adapt", "--write-orca-yaml")
@@ -2080,6 +2080,8 @@ class OnboardDefaultsTests(Case):
         full = self.help("--advanced")
         for flag in (*self.COMMON, *self.RARE):
             self.assertRegex(full, rf"(?m)^  {re.escape(flag)}\b", flag)
+        for flag in ("--orchestrator", "--port", "--which-orchestrator"):  # Orca + Cotal's: not offered at all
+            self.assertNotRegex(full, rf"(?m)^  {re.escape(flag)}\b|\[{re.escape(flag)}\b", flag)
 
     def test_a_rare_option_still_works_without_advanced(self):
         r = self.e.run(str(self.repo), "--orchestrator", "native-orca", "--no-model-check", "--dest",
