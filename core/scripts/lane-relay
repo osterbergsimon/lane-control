@@ -373,9 +373,10 @@ def run_cli(argv: list, term: dict, verb: str, run=subprocess.run) -> dict:
         # a fixed folder and environment: never a lane's (r2 M3; a removed worktree made Orca's CLI die)
         r = run(argv, capture_output=True, text=True, timeout=TIMEOUT.get(verb, 120), stdin=subprocess.DEVNULL,
                 cwd=str(P.state_dir()), env=send_env(term))
-        return {"rc": r.returncode, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]}
     except (OSError, subprocess.TimeoutExpired) as e:
         return {"rc": 1, "stdout": "", "stderr": f"the relay could not run the Orca CLI: {type(e).__name__}\n"}
+    res = {"rc": r.returncode, "stdout": r.stdout[-20000:], "stderr": r.stderr[-20000:]}  # Orca's answer, unchanged
+    return res
 
 
 def handle_one(box: Path, path: Path, run=subprocess.run, now=time.monotonic) -> "dict | None":

@@ -5,6 +5,12 @@ docs/sandbox.md).
   lane-srt claude [args]                  Orca's custom command for Claude (Settings -> Agents -> Claude)
   lane-srt opencode2 --standalone [args]  ... for OpenCode 2
   lane-srt opencode [args]                ... for OpenCode
+  lane-srt trial <agent> --spec-file <f> [--worktree <sel>] [--task-title <t>] [--wait-ms <n>] [-- <agent args>]
+      the trial path (SRT-6): one Orca worker under lane-srt, Orca's custom command left as it is. The owner runs it
+      from a plain terminal (Orca refuses `worker-start --terminal` from a worker): it opens an Orca terminal in the
+      worktree (default this folder) running `lane-srt <agent> <agent args>`, waits until the agent's screen settles,
+      and starts the worker in it (`orca orchestration worker-start --terminal`). It prints the terminal and the
+      dispatch; Orca leaves an external terminal open after `worker-release`: close it with `orca terminal close`.
 
 It reads the policy (~/.config/lane-control/sandbox-policy.json, core/srtpolicy.py), writes srt's settings for this
 launch where no sandbox can write, and execs the agent under the pinned srt through core/srt-run.mjs, which also logs
@@ -44,6 +50,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -478,10 +485,94 @@ def ensure_relay() -> None:
         say("the relay could not be started: run `lane-control sandbox relay` (reports wait in the outbox)")
 
 
+# A word of the trial's command line: Orca types it into the login shell (fish or sh), so only words no shell reads.
+TRIAL_WORD = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
+
+
+def orca_json(cmd: list, timeout: float) -> "tuple[dict | None, str]":
+    """Run an Orca CLI command with --json: its result, or None and why. Orca may print an `error:` line after the
+    JSON, so only the first line is read."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
+    first = (r.stdout.strip().splitlines() or [""])[0]
+    try:
+        d = json.loads(first)
+    except ValueError:
+        return None, (r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}")[:400]
+    if not isinstance(d, dict) or not d.get("ok"):
+        err = d.get("error") if isinstance(d, dict) else None
+        return None, (err.get("message") if isinstance(err, dict) else None) or first[:400]
+    return (d.get("result") if isinstance(d.get("result"), dict) else {}), ""
+
+
+def trial_fail(msg: str) -> int:
+    say(f"trial: {msg}")
+    return 2
+
+
+def trial(argv: list) -> int:
+    """`lane-srt trial`: see the module's docstring."""
+    usage = ("usage: lane-srt trial <claude|opencode2|opencode> --spec-file <file> [--worktree <selector>] "
+             "[--task-title <text>] [--wait-ms <n>] [-- <agent args>]")
+    if not argv or argv[0] in ("-h", "--help"):
+        print(usage)
+        return 0 if argv else 2
+    agent, rest = argv[0], argv[1:]
+    if agent not in P.AGENTS:
+        return trial_fail(f"unknown agent {agent!r}: claude, opencode or opencode2\n{usage}")
+    extra = []
+    if "--" in rest:
+        rest, extra = rest[:rest.index("--")], rest[rest.index("--") + 1:]
+    opts = {"--spec-file": None, "--worktree": f"path:{Path.cwd().resolve()}",
+            "--task-title": f"lane-srt trial: {agent}", "--wait-ms": "120000"}
+    while rest:
+        if rest[0] not in opts or len(rest) < 2:
+            return trial_fail(f"{rest[0]!r}: {usage}")
+        opts[rest[0]], rest = rest[1], rest[2:]
+    spec = opts["--spec-file"]
+    if not spec or not Path(spec).is_file():
+        return trial_fail(f"--spec-file {spec!r} is not a file: the worker's task goes in a file\n{usage}")
+    if not opts["--wait-ms"].isdigit():
+        return trial_fail("--wait-ms takes milliseconds")
+    if os.geteuid() == 0:
+        return trial_fail("agents never run as root")
+    words = [str(HERE / "lane-srt"), agent, *extra]
+    bad = [w for w in words if not TRIAL_WORD.match(w)]
+    if bad:
+        return trial_fail(f"{bad[0]!r} would need quoting in the shell Orca types the command into: give the agent "
+                      "plain words (put the rest in the spec)")
+    orca = os.environ.get("LANE_SRT_TRIAL_ORCA") or os.environ.get("ORCA_CLI_COMMAND") or "orca-ide"
+    made, why = orca_json([orca, "terminal", "create", "--worktree", opts["--worktree"], "--title",
+                           f"lane-srt trial: {agent}", "--command", " ".join(words), "--json"], 60)
+    handle = ((made or {}).get("terminal") or {}).get("handle") if made is not None else None
+    if not handle:
+        return trial_fail(f"Orca made no terminal: {why or 'no handle in its answer'}")
+    say(f"trial: {agent} under lane-srt in Orca terminal {handle}; waiting for it to settle")
+    wait_ms = int(opts["--wait-ms"])
+    _, why = orca_json([orca, "terminal", "wait", "--terminal", handle, "--for", "tui-idle", "--timeout-ms",
+                        str(wait_ms), "--json"], wait_ms / 1000 + 30)
+    if why:
+        return trial_fail(f"{agent} in {handle} did not settle ({why}): read it with `{orca} terminal read --terminal "
+                      f"{handle}`, and close it with `{orca} terminal close --terminal {handle}`")
+    ws, why = orca_json([orca, "orchestration", "worker-start", "--terminal", handle, "--spec-file",
+                         str(Path(spec).resolve()), "--task-title", opts["--task-title"], "--json"], 960)
+    if ws is None or not ws.get("dispatchId"):
+        return trial_fail(f"Orca started no worker in {handle}: {why or 'no dispatch in its answer'} (close the "
+                      f"terminal with `{orca} terminal close --terminal {handle}`)")
+    say(f"trial: worker {ws['dispatchId']} (task {ws.get('taskId')}, run {ws.get('runId')}) in {handle}. Watch: "
+        f"`{orca} orchestration worker-show --dispatch {ws['dispatchId']}`; done: `{orca} orchestration "
+        f"worker-release --dispatch {ws['dispatchId']}`, then `{orca} terminal close --terminal {handle}`")
+    return 0
+
+
 def main(argv: list) -> int:
     if not argv or argv[0] in ("-h", "--help"):
         print(__doc__)
         return 0 if argv else 2
+    if argv[0] == "trial":
+        return trial(argv[1:])
     agent, args = argv[0], argv[1:]
     if agent not in P.AGENTS:
         return refuse(f"unknown agent {agent!r}: claude, opencode or opencode2")

@@ -2508,6 +2508,86 @@ def live_bwrap():
     return os.environ.get("LANE_TEST_BWRAP") or shutil.which("bwrap")
 
 
+class TrialPathTests(LaneSrtCase):
+    """SRT-6: `lane-srt trial` starts ONE Orca worker under lane-srt without Orca's custom command: an Orca terminal
+    running lane-srt, then worker-start --terminal into it (a stub Orca records the calls)."""
+
+    def orca_stub(self, wait_ok=True, start_ok=True):
+        log = self.tmp / "orca-calls.jsonl"
+        write_exec(self.tmp / "orca-trial", f"""#!{sys.executable}
+import json, sys
+a = sys.argv[1:]
+open({str(log)!r}, "a").write(json.dumps(a) + "\\n")
+if a[:2] == ["terminal", "create"]:
+    print(json.dumps({{"ok": True, "result": {{"terminal": {{"handle": "term_trial-1"}}}}}}))
+elif a[:2] == ["terminal", "wait"]:
+    print(json.dumps({{"ok": {wait_ok!r}, "result": {{}}, "error": {{"message": "timed out"}}}}))
+elif a[:2] == ["orchestration", "worker-start"]:
+    if {start_ok!r}:
+        print(json.dumps({{"ok": True, "result": {{"dispatchId": "ctx_t1", "taskId": "task_t1", "runId": "run_t1"}}}}))
+    else:
+        print(json.dumps({{"ok": False, "error": {{"message": "A worker starts helpers in a new agent"}}}}))
+        print("error: invalid_argument: A worker starts helpers in a new agent")
+        sys.exit(1)
+""")
+        self.env["LANE_SRT_TRIAL_ORCA"] = str(self.tmp / "orca-trial")
+        return log
+
+    def calls(self, log):
+        return [json.loads(x) for x in log.read_text().splitlines()]
+
+    def test_a_trial_opens_a_terminal_under_lane_srt_and_starts_one_worker_in_it(self):
+        log = self.orca_stub()
+        spec = self.tmp / "spec.md"
+        spec.write_text("probe\n")
+        r = self.lane_srt("trial", "claude", "--spec-file", str(spec), "--", "--model", "haiku")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        create, wait, start = self.calls(log)
+        self.assertEqual(create[:2], ["terminal", "create"])
+        self.assertEqual(create[create.index("--worktree") + 1], f"path:{self.wt.resolve()}")
+        self.assertEqual(create[create.index("--command") + 1], f"{SCRIPTS.resolve() / 'lane-srt'} claude --model haiku")
+        self.assertEqual(wait[:2] + wait[wait.index("--for"):wait.index("--for") + 2],
+                         ["terminal", "wait", "--for", "tui-idle"])
+        self.assertEqual(start[:2], ["orchestration", "worker-start"])
+        self.assertEqual(start[start.index("--terminal") + 1], "term_trial-1")
+        self.assertEqual(start[start.index("--spec-file") + 1], str(spec.resolve()))
+        self.assertIn("ctx_t1", r.stderr)
+        self.assertIn("terminal close --terminal term_trial-1", r.stderr)
+        self.assertFalse(self.out.exists())  # no agent ran here: Orca's terminal runs it
+
+    def test_a_trial_refuses_a_word_the_shell_would_read_and_runs_nothing(self):
+        log = self.orca_stub()
+        spec = self.tmp / "spec.md"
+        spec.write_text("probe\n")
+        for extra in (["$(touch x)"], ["a b"], ["; rm"], ["`id`"], ["'q'"]):
+            r = self.lane_srt("trial", "claude", "--spec-file", str(spec), "--", *extra)
+            self.assertEqual(r.returncode, 2, extra)
+            self.assertIn("quoting", r.stderr)
+        r = self.lane_srt("trial", "bash", "--spec-file", str(spec))
+        self.assertEqual(r.returncode, 2)
+        r = self.lane_srt("trial", "claude", "--spec-file", str(self.tmp / "none.md"))
+        self.assertEqual(r.returncode, 2)
+        r = self.lane_srt("trial", "claude", "--spec-file", str(spec), "--on", "box")
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse(log.exists())
+
+    def test_a_trial_says_what_to_close_when_the_agent_never_settles_or_orca_refuses(self):
+        spec = self.tmp / "spec.md"
+        spec.write_text("probe\n")
+        log = self.orca_stub(wait_ok=False)
+        r = self.lane_srt("trial", "opencode2", "--spec-file", str(spec))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("did not settle", r.stderr)
+        self.assertIn("terminal close --terminal term_trial-1", r.stderr)
+        self.assertEqual([c[:2] for c in self.calls(log)], [["terminal", "create"], ["terminal", "wait"]])
+        log.unlink()
+        log = self.orca_stub(start_ok=False)
+        r = self.lane_srt("trial", "opencode2", "--spec-file", str(spec))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("A worker starts helpers in a new agent", r.stderr)
+        self.assertIn("terminal close --terminal term_trial-1", r.stderr)
+
+
 class GhStepTests(HomeCase):
     """SRT-6 part 2: `sandbox check` says whether gh inside is logged in (the dedicated gh dir, D8), and when not, the
     owner's one step; it never shows what gh says (the account, the token's scopes)."""

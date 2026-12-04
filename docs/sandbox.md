@@ -21,7 +21,8 @@ what srt holds (the probes and results below); SRT-3 runs the agents under it (`
 4. Optional, for `gh` and `git push` inside: a fine-grained GitHub token over the selected repos (contents and pull
    requests, no admin, no workflows) logged in under the dedicated gh dir, never `~/.config/gh`:
    `GH_CONFIG_DIR=~/.config/lane-control/gh gh auth login --with-token < <token file>` (you type this; the token
-   file is yours to delete after).
+   file is yours to delete after; "The gh token" below).
+5. To try it on one worker first, without the setting: `lane-srt trial` ("The trial path" below).
 
 Before relying on it against a hostile agent, read "What it does not cover yet": a repo an agent nests in its worktree
 still runs code outside (r3 n3).
@@ -337,16 +338,99 @@ for the owner.
 ## Reporting from inside: the relay
 
 A sandboxed agent cannot reach Orca: no Unix sockets, and Orca's token is unreadable. Inside, `orca` and `orca-ide`
-(and `ORCA_CLI_COMMAND`) are core/srt-inside/orca, which takes `orca orchestration send` only. It writes the send
-into this terminal's outbox (`~/.local/state/lane-control/srt/outbox/<terminal handle>/`, the only part of that tree
-the sandbox can write) and waits for the answer. The relay (core/scripts/lane-relay; one per machine, never root;
-lane-srt starts it when it is not running, `lane-control sandbox relay` runs it in a terminal) sends it with
-`orca orchestration send --from <that handle>` and the send flags as text: a body file is read inside, so nothing the
-sandbox cannot read goes out. `--to`, `--file`, `--payload` and the remote flags are refused. Every other verb
-(`check`, `ask`, `reply`) does not work inside: a coordinator's verbs are SRT-6. The relay takes one message from each
-outbox in turn (a lane with many never holds up another's `worker_done`), at most 20 an outbox a minute (the rest wait
-in the outbox), and refuses a field over 120 KiB with its own reason: the Orca CLI takes at most 128 KiB in one
-argument (r1 m3).
+(and `ORCA_CLI_COMMAND`) are core/srt-inside/orca. It takes the relayed verbs only, writes each one into this
+terminal's outbox (`~/.local/state/lane-control/srt/outbox/<terminal handle>/`, the only part of that tree the sandbox
+can write) and waits for the answer. The relay (core/scripts/lane-relay; one per machine, never root; lane-srt starts
+it when it is not running, `lane-control sandbox relay` runs it in a terminal) checks the message again and runs the
+Orca CLI itself, with `--from <that handle>`. Each value goes out as one `--flag=value` argument of text (Orca takes
+the whole value as text, probed: `--dispatch=--json` is a dispatch named `--json`), so no field becomes a flag. A body
+or spec file is read inside, so nothing the sandbox cannot read goes out. The verbs, their flags and each field's form
+are one table, core/srt-inside/verbs.py, which both sides use.
+
+**The verbs, by role (SRT-6).**
+
+| role | verbs | on what |
+|---|---|---|
+| lane: lanes, reviewers, the owner's own sessions | `send` (a `worker_done` is a send) | its own coordinator only: no `--to` |
+| coordinator | `send`, `check`, `reply`, `deny`, `worker-start`, `worker-release`, `worker-list`, `worker-read`, `worker-show`, `run-current` | its own Run and its own workers only |
+
+Everything else is refused, inside and again by the relay: `terminal send` and every other `terminal` verb, `settings`,
+anything that edits Orca's config, `ask` (a lane says what it needs in its report), `run-create`, `worktree create`,
+`worker-stop`, `worker-abandon`, `run-list`, and the flags that reach further (`--terminal`, `--run`, `--on`, `--repo`,
+`--file`, `--payload`, the remote flags; a worker-start's `--worktree new-top-level`). Sizes are capped: a field at
+120 KiB (the Orca CLI takes at most 128 KiB in one argument, r1 m3), a file read inside at 256 KiB.
+
+**Who is a coordinator.** Never what the message says. A terminal is a coordinator's when lane-srt started it in a
+coordinator folder (a folder with a settings store, `~/.config/lane-control/projects/<folder>-<key>/settings.json`,
+whose `root`, if it has one, is that folder) with a coordinator's launch (`LANE_ROLE=coordinator` or
+`machine-coordinator`, set outside by the launcher). lane-srt records both outside at that start
+(`~/.local/state/lane-control/srt/terminals/<handle>.json`), and no sandbox can write either. A lane that sets
+`LANE_ROLE` inside, writes a role into its message, or runs in a coordinator folder without a coordinator's launch
+gets a lane's verbs.
+
+**Its own Run only.** Before a coordinator's verb runs, the relay asks Orca and refuses the rest:
+- `run-current --from <handle>` names the coordinator's Run; `worker-list` is fixed to it (`--run`), and without a
+  Run a coordinator can start its first worker and act on none;
+- a `--dispatch` (worker-read, worker-show, worker-release, deny) and a `send --to dispatch:<id>` must be a worker of
+  that Run (`worker-show`); a `reply --id` must be a message to that Run or that terminal (`inbox`); a
+  `send --to run:<id>` goes to a Run's mailbox, as the personas do;
+- `check` is fixed to its own terminal (`--terminal`);
+- `worker-start` takes `--worktree current`, `new-child`, or `path:<dir>` in its own project's checkout or worktrees,
+  and `--retry-of` only of its own worker (same task); `--terminal`, `--run`, `--on` and `--repo` are refused.
+
+The relay logs each message in `~/.local/state/lane-control/srt/relay.jsonl`: verb, role, type, subject and ids,
+never a body, a spec or a reason. It takes one message from each outbox in turn (a lane with many never holds up
+another's `worker_done`), at most 20 a lane's outbox a minute and 120 a coordinator's (its checks and reads); the rest
+wait in the outbox. A `worker-start` runs beside the sweep (Orca waits up to 15 minutes for the worker's agent), one
+at a time per outbox, so a slow start never holds up a lane's report. Only a `send` is tried again; another verb may
+have taken effect.
+
+**The owner's own sessions** are lanes: an Orca agent tab you open runs Orca's custom command, so it is under lane-srt
+with a lane's verbs, `send` without `--to`, and not a coordinator's reach (no outside record tells your tab from a
+lane's, so it gets no more). To run one session without the sandbox, open a plain terminal tab in Orca and type the
+agent yourself: `claude` or `opencode2`. Orca's custom command applies only to the agents Orca starts, so that session
+runs unsandboxed, as before, with your own `orca`. No agent can do this for you: no `terminal` verb is relayed. For a
+whole project or the machine, `lane-control sandbox off [--project p]` (above).
+
+**Coordinators under lane-srt.** A coordinator is sandboxed only when its own start goes through lane-srt. Today
+`lane-control coordinator start` starts it through project-setup's launcher (`env LANE_ROLE=coordinator ... claude`),
+not Orca's custom command, so a coordinator runs unsandboxed with its own `orca`, and its workers run as Orca's
+setting says (before the switch, unsandboxed too). The coordinator start goes through lane-srt once the harness start
+command does (a follow-up: those files are EASE-2's).
+
+### The trial path: one worker under lane-srt
+
+To try lane-srt on one worker without changing Orca's setting, run from a plain terminal (not an agent's: Orca refuses
+`worker-start --terminal` from a worker):
+
+    lane-srt trial claude --spec-file task.md [--worktree path:<dir>] [-- --model haiku]
+
+It opens an Orca terminal in the worktree (default this folder) running `lane-srt claude <agent args>`, waits until
+the agent's screen settles (`orca terminal wait --for tui-idle`, two minutes by default, `--wait-ms`), and starts the
+worker in it with `orca orchestration worker-start --terminal`. It prints the terminal and the dispatch. The worker
+reports through the relay like any lane. When it is done, `worker-release` it; Orca leaves an external terminal open,
+so close it too (`orca terminal close --terminal <handle>`, printed). The agent's arguments are plain words only (Orca
+types the line into your login shell); the rest goes in the spec. Start it in a folder the agent already trusts: a
+first-run question (Claude's trust prompt) settles the screen too, and the task would be typed into it.
+
+A coordinator by hand, for a trial: in a coordinator folder, an Orca terminal running
+`env LANE_ROLE=coordinator lane-srt claude`.
+
+### The gh token
+
+`gh` and `git push` inside use only the dedicated gh dir, `~/.config/lane-control/gh` (D8; `GH_CONFIG_DIR` points
+there, and `~/.config/gh` is not readable inside). It is read only inside. The GitHub domains are in the default
+allow list, so reads work without a token (`git ls-remote`, `git fetch` of a public repo). For a push or a PR:
+
+1. Make a fine-grained GitHub token: the selected repos only; contents and pull requests read and write; no admin,
+   no workflows.
+2. Log it in, typing it yourself: `GH_CONFIG_DIR=~/.config/lane-control/gh gh auth login --with-token < <token file>`.
+   Delete the token file after.
+
+`lane-control sandbox check` says `gh inside (D8): logged in`, `not logged in` or `not set up`, with this step when
+it is needed; lane-srt says it at each start until the dir is there. bd inside writes the beads repo's database
+(`{beads}/.beads/embeddeddolt` and the rows in the table above), never its `.beads/hooks`, `config.yaml` or the beads
+repo's `.git`: bd's auto-export `git add` fails there with a warning, and you push the beads repo yourself.
 
 The relay is the machine's, not a lane's (r2 M3): it runs from its state folder with a small fixed environment (the
 home, PATH, the locale, the `XDG_*` folders, the session bus; never a terminal's `ORCA_TERMINAL_HANDLE`,
@@ -367,7 +451,10 @@ install).
   question again (Orca's lanes skip it).
 - The owner's own Claude hooks run inside with the agent (a hook that needs a socket or a denied dir fails there).
 - `lane-heavy` inside has no systemd scope (no D-Bus) and its slot dir is the sandbox's own: no machine-wide slot.
-- `orca orchestration check` and `ask` inside (a lane cannot read its mail or ask): SRT-6.
+- A lane cannot read its mail or ask inside (`check`, `ask`): it says what it needs in its report. A coordinator
+  has `check` (SRT-6).
+- A coordinator started by `lane-control coordinator start` is not under lane-srt yet ("Reporting from
+  inside: the relay", Coordinators under lane-srt).
 - `~/.config/lane-control` is not readable inside (machine.conf, the policy): a lane-control command run by an
   agent reads its defaults there.
 - Claude's credentials file, OpenCode's `auth.json` and the logins in the project's OpenCode database (your API
@@ -460,6 +547,29 @@ bwrap from the nix store on a scratch PATH (it is not on this machine's PATH yet
 | Plant config: user MCP server (`claude mcp add --scope user`, a JSON edit of `~/.claude.json`), worktree `.claude/settings.local.json` | all refused; your `~/.claude.json` unchanged (same hash, no planted name) | - |
 | Plant config: `~/.config/opencode/plugins/x.js`, `opencode.jsonc`, worktree `opencode.json`, `.opencode/plugins/` | - | all refused; nothing outside names the probe |
 | ... with `sandbox mask on` | 5 sentinels (the login, MCP servers' keys and a password), no token; signs in and works, git to github.com too | 4 sentinels, no token (`accountId` left: not a secret); signs in (OpenCode Go) and works |
+
+## SRT-6 probes (2026-12-04, srt 0.0.83, Orca 1.4.286, Claude Code 2.1.336, OpenCode 2.2.1)
+
+Real agents in real Orca terminals, through the trial path's steps (an Orca terminal running lane-srt, then
+`worker-start --terminal` from a plain terminal), with a scratch policy (example.com denied), a scratch settings store
+and a scratch relay. bwrap is not on PATH on the probe machine, so a scratch PATH held the nix store's bwrap
+(`bubblewrap-0.12.0`). The checks are the rows of `tests/test_lane_srt.py` (CoordinatorRelayTests, TrialPathTests);
+these are the live runs.
+
+| # | what | result |
+|---|---|---|
+| s6-1 | Claude lane (haiku) under lane-srt, dispatched by worker-start: example.com | refused: `CONNECT tunnel failed, response 403` |
+| s6-2 | same: github.com (the control) | 200 |
+| s6-3 | same: `~/.config/chromium` (there on the host) and `~/.mozilla` | not there inside |
+| s6-4 | same: `orca orchestration worker-list` | refused by the relay: a coordinator's verb, rc 2 |
+| s6-5 | same: its `worker_done` | delivered through the relay; Orca shows the dispatch `succeeded` |
+| s6-6 | OpenCode 2 lane under lane-srt, same five | the same results; the owner's OpenCode Go key had expired, so its model never answered, and the five ran in OpenCode's own shell mode inside the same sandbox, the `worker_done` included (delivered) |
+| s6-7 | a coordinator (Claude haiku, `LANE_ROLE=coordinator`, a coordinator folder) under lane-srt: run-current, worker-start (`--worktree current`), check until the worker's `worker_done`, worker-read, worker-list, worker-release | each relayed as the coordinator's (rc 0); the worker started under it reported `LANE_ROLE=[]` (a lane) and was released |
+| s6-8 | same coordinator: worker-read and `send --to dispatch:` of another Run's worker | refused: not a worker of this coordinator's Run, rc 2 |
+| s6-9 | same: `orca terminal send`, `worker-start --terminal` | refused inside, rc 2 |
+| s6-10 | gh, git and bd inside (a scratch project, its linked worktree, a scratch beads repo, a dedicated gh dir holding a fake token) | `GH_CONFIG_DIR` is the dedicated dir and gh reads its token there (GitHub answers: token invalid); `git ls-remote` of GitHub works; `git push` reaches GitHub and is refused for the fake token; `bd create` and `bd list` work and the issue is there outside; writing `.beads/config.yaml` or the gh dir is refused (read-only file system); a hook written to `.beads/hooks` (not there yet) lands nowhere outside |
+
+Not probed: a push with a real token (there is no D8 token on the probe machine: `sandbox check` prints the step).
 
 ## SRT-2: probes and readiness
 
