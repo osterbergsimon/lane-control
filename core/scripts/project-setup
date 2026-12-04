@@ -3729,6 +3729,12 @@ def native_main(a, tiers: Path) -> int:
         why = cotal_leftovers(repo, a)  # before anything is written
         if why:
             raise Fail(why)
+        root = attached_to(repo)  # these refusals too, so "Nothing was changed" holds for the settings store
+        if root is not None:
+            raise Fail(f"{repo} is attached to the project at {root}, so it is not a project of its own: it gets its "
+                       "lanes from that project's coordinator. Nothing was changed")
+        stored_attached = attached_of(settings(repo))
+        attached = prepare_attached(repo, stored_attached, a.with_repos, Path(a.dest).expanduser(), a.skip_adapt)
         named = a.name or settings(repo).get("name") or repo.name  # the remote and beads repo follow it
         if not a.skip_adapt:  # a run that commits: the remote first, since the beads repo is named after it
             offer_remote(repo, named)
@@ -3746,12 +3752,6 @@ def native_main(a, tiers: Path) -> int:
         except Refused as e:
             print(f"project-setup: {e}", file=sys.stderr)
             return 2
-        root = attached_to(repo)
-        if root is not None:
-            raise Fail(f"{repo} is attached to the project at {root}, so it is not a project of its own: it gets its "
-                       "lanes from that project's coordinator. Nothing was changed")
-        stored_attached = attached_of(settings(repo))
-        attached = prepare_attached(repo, stored_attached, a.with_repos, Path(a.dest).expanduser(), a.skip_adapt)
         if attached:
             settings(repo, attached=list(dict.fromkeys([*stored_attached, *(str(d) for d in attached)])))
         pins = cfg["pins"]
