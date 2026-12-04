@@ -139,6 +139,14 @@ class RenderTests(HomeCase):
         self.assertEqual(sorted(re.findall(f["extract"], sample)), ["A1", "A2", "K1", "K2", "K3", "P1", "R1", "R2", "S1"])
         excl = r["srt"]["network"]["tlsTerminate"]["excludeDomains"]
         self.assertIn("github.com", excl)  # only the API hosts are terminated: everything else stays a plain tunnel
+        # srt refuses the whole config for an IP or a port there (probed: Orca's hook, 127.0.0.1:<port>)
+        P.change(pol, "allow", "198.51.100.7:8443")
+        P.change(pol, "allow", "pkg.example.org:8443")
+        excl = P.render(pol, "claude", self.ctx(hook_port="4711"))["srt"]["network"]["tlsTerminate"]["excludeDomains"]
+        self.assertFalse([d for d in excl if ":" in d or d[:1].isdigit()], excl)
+        self.assertIn("pkg.example.org", excl)
+        pol = P.defaults()
+        pol["mask_logins"] = True
         self.assertNotIn("api.anthropic.com", excl)
         self.assertTrue(any("masked" in n for n in r["notes"]))
         P.change(pol, "deny", "api.openai.com", None, False)

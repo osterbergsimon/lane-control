@@ -567,7 +567,14 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
         if files:
             srt["credentials"] = {"files": files}
             # TLS is terminated for the inject hosts alone: every other allowed host stays a plain tunnel
-            srt["network"]["tlsTerminate"] = {"excludeDomains": [d for d in allowed if d not in inject]}
+            # srt takes host names only there: an IP or a port (Orca's hook, 127.0.0.1:<port>) makes it refuse the
+            # whole config (probed); those are plain HTTP or not terminated hosts anyway
+            plain = []
+            for d in allowed:
+                host = d.rsplit(":", 1)[0] if re.search(r":\d+$", d) else d
+                if host not in inject and not host.replace(".", "").isdigit() and DOMAIN_RE.match(host):
+                    plain.append(host)
+            srt["network"]["tlsTerminate"] = {"excludeDomains": list(dict.fromkeys(plain))}
             mask_note = (f"logins masked: the agent sees sentinels; the real token goes to {', '.join(inject)} only (a "
                          "token that expires is not refreshed inside)")
     if ctx.get("bwrap"):
