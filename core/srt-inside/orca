@@ -1,78 +1,158 @@
 #!/usr/bin/env python3
-"""`orca` and `orca-ide` inside lane-srt's sandbox (SRT-3, lc-a0jb.11): `orca orchestration send` only.
+"""`orca` and `orca-ide` inside lane-srt's sandbox (SRT-3 lc-a0jb.11, SRT-6 lc-a0jb.14): the Orca verbs the relay
+takes, nothing else.
 
-The sandbox cannot reach Orca (no Unix sockets, Orca's token unreadable). This shim writes the send into this
-terminal's outbox ($LANE_OUTBOX) and waits for the relay (core/scripts/lane-relay, outside) to send it with
-`orca orchestration send` and the sender fixed by that outbox; it prints what Orca answered and exits with its
-status. --from is ignored (the relay fixes it). A body file is read here, inside, so only what the sandbox can read
-can be sent. Every other command, and --to, --file, --payload and the remote flags, are refused: they are not
-relayed."""
+The sandbox cannot reach Orca (no Unix sockets, Orca's token unreadable). This shim writes the command into this
+terminal's outbox ($LANE_OUTBOX) and waits for the relay (core/scripts/lane-relay, outside) to run it with the Orca
+CLI; it prints what Orca answered and exits with its status. The verbs and their flags are core/srt-inside/verbs.py:
+`orchestration send` for every agent; a coordinator's verbs (check, reply, deny, worker-start, worker-release,
+worker-list, worker-read, worker-show, run-current) only where the relay finds this terminal is a coordinator's (from
+the settings store, never from anything said here). --from is ignored (the relay fixes it to this terminal). A body or
+spec file is read here, inside, so only what the sandbox can read can be sent. Every other command and flag is refused
+here; the relay checks it all again.
+
+A send the relay has not answered in time stays queued (it is sent when the relay runs). Any other verb is withdrawn
+then: its message file removed, so it never runs later with nobody reading its answer; when the relay has already
+taken it, this waits for its answer instead (r1 M4). Its message carries a deadline (the end of this wait) and this
+holds the file's lock while it waits; the relay runs it only before the deadline and while the lock is held, so a shim
+ended any way at all (its tool's timeout, an interrupt, a kill) leaves nothing that runs later; on TERM, INT or HUP it
+also withdraws it (r2 M6). The default wait, 100 s, ends before the two minutes Claude Code and OpenCode give a shell
+command, so its own "not run" line is seen."""
+import fcntl
 import json
 import os
+import signal
 import sys
 import time
 import uuid
 
-FLAGS = {"--type": "type", "--subject": "subject", "--body": "body", "--task-id": "task_id",
-         "--dispatch-id": "dispatch_id", "--outcome": "outcome", "--files-modified": "files_modified",
-         "--report-path": "report_path", "--phase": "phase", "--priority": "priority", "--thread-id": "thread_id"}
-IGNORED = ("--from", "--json", "--full")
-WAIT = float(os.environ.get("LANE_RELAY_WAIT", "120"))
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import verbs as V  # noqa: E402
+
+WAIT = float(os.environ.get("LANE_RELAY_WAIT", "100"))  # under a tool's 120 s timeout (r2 M6)
+LONG = {"worker-start": 900.0}  # Orca waits for the worker's agent to be ready
+READ_MAX = 256 * 1024
 
 
 def out(msg: str) -> None:
     print(f"orca (sandboxed, via the relay): {msg}", file=sys.stderr, flush=True)
 
 
-def parse(argv: list) -> dict:
-    msg, i = {}, 0
+def read_file(val: str) -> str:
+    if val == "-":
+        return sys.stdin.read(READ_MAX + 1)
+    with open(val, encoding="utf-8", errors="replace") as f:
+        return f.read(READ_MAX + 1)
+
+
+def parse(verb: str, argv: list) -> dict:
+    spec = V.VERBS[verb]
+    flags, args, i = spec["flags"], {}, 0
     while i < len(argv):
         a = argv[i]
         name, eq, val = a.partition("=")
-        has = bool(eq)
-        if name in FLAGS or name in ("--body-file",) or name in IGNORED:
-            if name in ("--json", "--full"):
-                i += 1
-                continue
-            if not has:
-                if i + 1 >= len(argv):
-                    raise ValueError(f"{name} needs a value")
-                val, i = argv[i + 1], i + 1
-            if name == "--body-file":
-                with (sys.stdin if val == "-" else open(val, encoding="utf-8", errors="replace")) as f:
-                    msg["body"] = f.read()
-            elif name in FLAGS:
-                msg[FLAGS[name]] = val
+        if name in V.IGNORED:
+            i += 1 if eq or i + 1 >= len(argv) else 2
+            continue
+        if name not in flags:
+            raise ValueError(f"{name} is not relayed from the sandbox for `{verb}` (only "
+                             f"{', '.join(f for f in flags)})")
+        field, kind = flags[name]
+        if kind == "bool":
+            if eq:
+                raise ValueError(f"{name} takes no value")
+            args[field] = True
             i += 1
             continue
-        raise ValueError(f"{name} is not relayed from the sandbox (only the send flags: "
-                         f"{', '.join([*FLAGS, '--body-file'])})")
-    if "subject" not in msg:
-        raise ValueError("--subject is required")
-    return msg
+        if not eq:
+            if i + 1 >= len(argv):
+                raise ValueError(f"{name} needs a value")
+            val, i = argv[i + 1], i + 1
+        if isinstance(kind, tuple) and kind[0] == "file":
+            val = read_file(val)
+        V.check_value(field, kind, val)
+        args[field] = val
+        i += 1
+    missing = [f for f in spec["needs"] if f not in args]
+    if missing:
+        raise ValueError(f"{', '.join('--' + m.replace('_', '-') for m in missing)} required")
+    return args
 
 
 def main(argv: list) -> int:
     box = os.environ.get("LANE_OUTBOX")
-    if argv[:2] != ["orchestration", "send"]:
-        out(f"`{' '.join(argv[:2]) or 'orca'}` does not work inside the sandbox; only `orca orchestration send` is "
-            "relayed. Say what you needed in your report.")
+    verb = argv[1] if len(argv) > 1 and argv[0] == "orchestration" else None
+    if verb not in V.VERBS:
+        out(f"`{' '.join(argv[:2]) or 'orca'}` does not work inside the sandbox. Relayed: `orca orchestration send` "
+            f"for every agent; a coordinator's also {', '.join(v for v in V.VERBS if v != 'send')}. Say what you "
+            "needed in your report.")
         return 2
     if not box or not os.path.isdir(box):
         out("no outbox ($LANE_OUTBOX): this terminal was started without an Orca terminal handle")
         return 2
     try:
-        msg = parse(argv[2:])
+        args = parse(verb, argv[2:])
     except (ValueError, OSError) as e:
         out(f"refused: {e}")
         return 2
     mid = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:12]}"
     tmp, final = os.path.join(box, f".{mid}.tmp"), os.path.join(box, f"{mid}.msg.json")
-    with open(tmp, "w") as f:
-        json.dump({"id": mid, "send": msg}, f)
+    wait = max(WAIT, LONG.get(verb, 0.0))
+    # the lock first, then the file appears: the relay runs a verb only while a shim holds it (r2 M6); kept open, so
+    # it is let go only when this process ends, however it ends
+    lock = open(tmp, "w")
+    fcntl.flock(lock, fcntl.LOCK_SH)
+    json.dump({"id": mid, "verb": verb, "args": args, "deadline": time.time() + wait}, lock)
+    lock.flush()
+    if verb != "send":
+        withdraw_on_signal(final)
     os.rename(tmp, final)
     res = os.path.join(box, f"{mid}.result.json")
-    end = time.time() + WAIT
+    r = wait_result(res, wait)
+    if r is None and verb != "send":
+        # r1 M4: a verb the shim gives up on is withdrawn, never run later with nobody reading its answer (a check
+        # marks the mail it returns as handled); when the relay has already taken it, its answer is owed: wait for it
+        try:
+            os.unlink(final)
+        except FileNotFoundError:
+            r = wait_result(res, LONG.get(verb, 120.0) + 30)
+            if r is None:
+                out("the relay took it and has not answered: it may have run. Look before you run it again "
+                    "(`orca orchestration worker-list`; after a check, `orca orchestration check --all` shows mail "
+                    "already marked handled).")
+                return 3
+        else:
+            out(f"not run: the relay did not take it in {int(wait)}s (is it running? the owner runs "
+                "`lane-control sandbox relay`). It is withdrawn: run it again when the relay runs.")
+            return 3
+    if r is None:
+        out(f"queued, not answered yet: the relay has not answered in {int(wait)}s (is it running? the owner runs "
+            "`lane-control sandbox relay`). It sends it when it runs: do not send it again.")
+        return 3
+    if r.get("stdout"):
+        sys.stdout.write(r["stdout"])
+    if r.get("stderr"):
+        sys.stderr.write(r["stderr"])
+    return int(r.get("rc", 1))
+
+
+def withdraw_on_signal(final: str) -> None:
+    """On TERM, INT or HUP (a tool's timeout, an interrupted turn), remove the message if the relay has not taken it,
+    then end as the signal would (r2 M6)."""
+    def on(sig, _frame):
+        try:
+            os.unlink(final)
+        except OSError:
+            pass
+        signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on)
+
+
+def wait_result(res: str, seconds: float) -> "dict | None":
+    """The relay's answer, read and removed, or None after seconds."""
+    end = time.time() + seconds
     while time.time() < end:
         if os.path.exists(res):
             try:
@@ -85,16 +165,9 @@ def main(argv: list) -> int:
                 os.unlink(res)
             except OSError:
                 pass
-            if r.get("stdout"):
-                sys.stdout.write(r["stdout"])
-            if r.get("stderr"):
-                sys.stderr.write(r["stderr"])
-            return int(r.get("rc", 1))
+            return r if isinstance(r, dict) else {"rc": 1, "stderr": "the relay's answer was not readable\n"}
         time.sleep(0.25)
-    out(f"queued, not sent yet: the relay has not answered in {int(WAIT)}s (is it running? the owner runs "
-        "`lane-control sandbox relay`). It sends the message when it runs: do not send it again.")
-    return 3
-
+    return None
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
