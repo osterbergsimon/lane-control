@@ -352,6 +352,53 @@ class Dispatch(unittest.TestCase):
         self.assertIn("usage: lane-control prune", self.run_([self.cli, "help", "prune"]).stdout)
 
 
+class Onboard(unittest.TestCase):
+    """OB-1 (lc-y098): `lane-control onboard` prints the one prompt that onboards a project, and its file: one source
+    for the owner and for Orca's start-a-coordinator plugin (OB-2). Dispatch's scratch tree, not its tests."""
+    setUp, tearDown, run_ = Dispatch.setUp, Dispatch.tearDown, Dispatch.run_
+
+    def test_it_prints_the_prompt_and_the_path_of_this_tree(self):
+        (self.tree / "ONBOARDING.md").write_text("# Onboarding\n")
+        r = self.run_([self.cli, "onboard"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        path = self.tree / "ONBOARDING.md"
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[0], f"Read {path} and follow it.")  # the line to paste comes first
+        self.assertIn(f"path: {path}", lines)
+        self.assertIn("Claude Code or OpenCode", r.stdout)
+
+    def test_the_installed_tree_wins_by_its_stable_path(self):
+        (self.tree / "ONBOARDING.md").write_text("# Onboarding\n")
+        sha = self.tmp / "data" / "lane-control" / ("a" * 40)
+        sha.mkdir(parents=True)
+        (sha / "ONBOARDING.md").write_text("# Onboarding\n")
+        (sha.parent / "current").symlink_to(sha.name)
+        r = self.run_([self.cli, "onboard", "--json"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout)
+        path = self.tmp / "data" / "lane-control" / "current" / "ONBOARDING.md"  # current, never one sha's tree
+        self.assertEqual(got, {"prompt": f"Read {path} and follow it.", "path": str(path)})
+
+    def test_no_onboarding_file_is_an_error_that_says_what_to_do(self):
+        r = self.run_([self.cli, "onboard"])
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout, "")
+        self.assertIn("lane-control install", r.stderr)
+
+    def test_the_help_screen_names_it(self):
+        t = self.run_([self.cli, "help"]).stdout
+        self.assertRegex(t, r"\n  lane-control onboard\b")
+        self.assertLessEqual(len(t.splitlines()), 62)
+        self.assertEqual(self.run_([self.cli, "onboard", "--help"]).returncode, 0)
+
+    def test_the_real_tree_has_its_onboarding_file(self):
+        env = {**self.env, "XDG_DATA_HOME": str(self.tmp / "nothing")}
+        r = subprocess.run([str(SCRIPTS / "lane-control"), "onboard"], capture_output=True, text=True, env=env,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[0], f"Read {ROOT / 'ONBOARDING.md'} and follow it.")
+
+
 class OldNames(unittest.TestCase):
     """The real scripts, in a scratch HOME: a person in a terminal is told the new form on stderr; stdout never
     changes; every verb's --help answers through the front door."""

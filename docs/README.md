@@ -6,6 +6,7 @@ with the first one.
 ## Start here
 
 - [Getting started](getting-started.md): from an empty machine to a first merged lane, step by step. Read it first, and again when you set up a new machine.
+- [ONBOARDING.md](../ONBOARDING.md): the prompt a plain Claude Code or OpenCode session follows to set a project up and start its coordinator (`lane-control onboard` prints the line to give it).
 - [How the parts fit](how-it-fits.md): one page on every moving part: who does what, a box and its two tunnels, the automations and budgets. Read it when you are unsure which piece does what.
 - [The README](../README.md): what lane-control is, the layers, the doctrines and the map of files. Read it for the picture.
 
