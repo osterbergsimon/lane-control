@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""The first thing lane-srt runs inside srt (SRT-3, lc-a0jb.11): it starts a helper, then becomes the agent.
+
+  start [--hook-port P] -- <agent> [args]
+
+The helper (a grandchild, so the agent never has to reap it) does two things for the agent's life:
+- With --hook-port: Orca's status hook runs `curl --noproxy 127.0.0.1 http://127.0.0.1:P/...`, which inside srt
+  reaches the sandbox's own empty loopback. The helper listens on 127.0.0.1:P here and carries each connection to
+  Orca through srt's proxy (HTTP CONNECT with the proxy's credentials from HTTP_PROXY), where lane-srt allowed
+  exactly 127.0.0.1:P.
+- srt starts bwrap with --new-session, so a resized pane sends the agent no SIGWINCH: the helper polls the terminal's
+  size and sends the agent SIGWINCH when it changes.
+
+Before that, for OpenCode with logins unmasked (lane-srt passes LANE_SRT_OPENCODE_KEYS): the project's own database
+(OPENCODE_DB) is made on its first start (`<opencode> [--standalone] models`, which imports auth.json) and the owner's
+API-key logins lane-srt read outside are written into it. Here, inside, never outside (r3 M1): every OpenCode sandbox of
+the project writes that database, and an OpenCode outside obeys its rows. Then the start runs itself again with an
+environment without them (r4 n2): the helper is forked from it, and a process's first environment stays readable in
+/proc for its life.
+
+In a known project's checkout (lane-srt passes LANE_SRT_GIT_PLACEHOLDERS, r2 m3, r4): git's excludes for the agent, the
+ones in force here plus srt's placeholders in the worktree (untracked device files `git add -A` refuses), written to
+TMPDIR and given as core.excludesFile through GIT_CONFIG_*. Read here, under the sandbox's rules: a core.excludesFile
+naming a file the sandbox denies reads nothing (r4 B1: outside, the copy handed in any file of the owner's)."""
+import base64
+import fcntl
+import json
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+from urllib.parse import unquote, urlsplit
+
+
+def pipe(a: socket.socket, b: socket.socket) -> None:
+    try:
+        while True:
+            data = a.recv(65536)
+            if not data:
+                break
+            b.sendall(data)
+    except OSError:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def tunnel(client: socket.socket, port: int, proxy) -> None:
+    host, pport, auth = proxy
+    try:
+        up = socket.create_connection((host, pport), timeout=5)
+        hdr = f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+        if auth:
+            hdr += f"Proxy-Authorization: Basic {auth}\r\n"
+        up.sendall((hdr + "\r\n").encode())
+        resp = b""
+        while b"\r\n\r\n" not in resp and len(resp) < 8192:
+            chunk = up.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+        if b" 200" not in resp.split(b"\r\n", 1)[0]:
+            client.close()
+            up.close()
+            return
+        up.settimeout(None)
+        rest = resp.split(b"\r\n\r\n", 1)[1]
+        if rest:
+            client.sendall(rest)
+        threading.Thread(target=pipe, args=(up, client), daemon=True).start()
+        pipe(client, up)
+    except OSError:
+        client.close()
+
+
+def proxy_of(env) -> "tuple[str, int, str] | None":
+    url = env.get("HTTP_PROXY") or env.get("http_proxy")
+    if not url:
+        return None
+    u = urlsplit(url)
+    auth = ""
+    if u.username is not None:
+        auth = base64.b64encode(f"{unquote(u.username)}:{unquote(u.password or '')}".encode()).decode()
+    return u.hostname or "localhost", u.port or 80, auth
+
+
+def forwarder(port: int) -> None:
+    proxy = proxy_of(os.environ)
+    if not proxy:
+        return
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind(("127.0.0.1", port))
+        srv.listen(16)
+    except OSError:
+        return
+    while True:
+        try:
+            c, _ = srv.accept()
+        except OSError:
+            return
+        threading.Thread(target=tunnel, args=(c, port, proxy), daemon=True).start()
+
+
+def size() -> "bytes | None":
+    for fd in (1, 0, 2):
+        try:
+            if os.isatty(fd):
+                return fcntl.ioctl(fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
+        except OSError:
+            continue
+    return None
+
+
+def helper(agent: int, port: "int | None") -> None:
+    if port:
+        threading.Thread(target=forwarder, args=(port,), daemon=True).start()
+    last = size()
+    while True:
+        time.sleep(0.5)
+        try:
+            os.kill(agent, 0)
+        except OSError:
+            os._exit(0)
+        now = size()
+        if now is not None and now != last:
+            last = now
+            try:
+                os.kill(agent, signal.SIGWINCH)
+            except OSError:
+                pass
+
+
+def opencode_db(cmd: list, keys: str, tmp: str) -> None:
+    """The project's OpenCode database: made by OpenCode itself when it is not there yet, then the owner's API-key
+    rows written in (insert or replace, the same columns only). A trigger an agent left in it fires here, inside, and
+    is cut off after a few seconds' work."""
+    import sqlite3
+    db = os.environ.get("OPENCODE_DB")
+    try:
+        k = json.loads(keys)
+        cols, rows = list(k["cols"]), [list(r) for r in k["rows"]]
+    except (ValueError, KeyError, TypeError):
+        return
+    if not db:
+        return
+    if not os.path.lexists(db):
+        try:
+            subprocess.run([cmd[0], *(["--standalone"] if "--standalone" in cmd[1:] else []), "models"],
+                           cwd=tmp or None, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=120)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not rows or not os.path.isfile(db):
+        return
+    end = time.monotonic() + 5
+    try:
+        b = sqlite3.connect(db, timeout=5)
+        try:
+            b.set_progress_handler(lambda: time.monotonic() > end, 10000)
+            b.execute("pragma trusted_schema=off")
+            if [r[1] for r in b.execute("pragma table_info(credential)")] != cols:
+                return
+            b.executemany(f"insert or replace into credential ({', '.join(cols)}) values "
+                          f"({', '.join('?' * len(cols))})", rows)
+            b.commit()
+        finally:
+            b.close()
+    except sqlite3.Error:
+        pass
+
+
+def git_excludes(names: str, tmp: str) -> None:
+    """core.excludesFile for git inside: the excludes in force here (core.excludesFile, else git's default file) and
+    the placeholders, in a file made new in TMPDIR (a link left at the name is removed, never written through)."""
+    try:
+        placeholders = [n for n in json.loads(names) if isinstance(n, str) and n and "\n" not in n]
+    except ValueError:
+        return
+    if not tmp or "GIT_CONFIG_COUNT" in os.environ:  # the owner's own GIT_CONFIG_* stay as given
+        return
+    given = ""
+    try:
+        r = subprocess.run(["git", "config", "--get", "--path", "core.excludesFile"], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=10)
+        given = r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    src = given or os.path.join(xdg, "git", "ignore")
+    try:
+        with open(src, errors="replace") as f:
+            text = f.read(1 << 20)
+    except OSError:
+        text = ""
+    out = os.path.join(tmp, ".lane-srt-git-excludes")
+    try:
+        if os.path.lexists(out):
+            os.unlink(out)
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(text + ("\n" if text and not text.endswith("\n") else "")
+                    + "# lane-srt: srt's placeholders in this worktree\n" + "".join(f"/{n}\n" for n in placeholders))
+    except OSError:
+        return
+    os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.excludesFile", GIT_CONFIG_VALUE_0=out)
+
+
+def main(argv: list) -> int:
+    port = None
+    if argv[:1] == ["--hook-port"]:
+        port, argv = int(argv[1]), argv[2:]
+    if argv[:1] != ["--"] or len(argv) < 2:
+        print("usage: start [--hook-port P] -- <agent> [args]", file=sys.stderr)
+        return 2
+    cmd = argv[1:]
+    keys = os.environ.pop("LANE_SRT_OPENCODE_KEYS", None)  # never in the agent's environment
+    if keys is not None:
+        opencode_db(cmd, keys, os.environ.get("LANE_SRT_TMPDIR", ""))
+        # r4 n2: this process's first environment held them, and /proc shows it for its life (and the helper's, a
+        # fork of it): run again, from an environment without them
+        os.execve(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]], dict(os.environ))
+    tmp = os.environ.pop("LANE_SRT_TMPDIR", "")
+    if tmp:
+        os.environ["TMPDIR"] = tmp  # srt sets its own TMPDIR inside; the agent's is in its cache root (lane-srt)
+    names = os.environ.pop("LANE_SRT_GIT_PLACEHOLDERS", None)
+    if names is not None:
+        git_excludes(names, tmp)
+    agent = os.getpid()
+    if os.fork() == 0:
+        os.setsid()
+        if os.fork() == 0:
+            devnull = os.open(os.devnull, os.O_RDWR)
+            os.dup2(devnull, 0)
+            os.dup2(devnull, 2)  # stdout stays: the size is read from it
+            helper(agent, port)
+        os._exit(0)
+    os.wait()
+    os.execvp(cmd[0], cmd)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
