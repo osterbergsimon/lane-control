@@ -201,6 +201,10 @@ standard. `agents-md` lines go to the owner as a list, never into AGENTS.md by y
 ## 6. Check and review
 Never trust a lane's numbers: look at its diff, rerun its fast checks in its worktree, look for files outside its
 scope. A slow check goes to the lane or its reviewer, through `~/.agents/bin/lane-heavy`, never a wait of yours.
+A probe or diagnostic under `lane-heavy` always runs under `timeout`, and a lane is told so:
+`~/.agents/bin/lane-heavy timeout -k 30 15m <probe>`. `~/.agents/bin/lane-heavy --status` names who holds the slots
+and marks a holder with no CPU seen in its tree. `--light` is for dependency installs and fetches only: a build never
+goes there.
 
 From review tier B up, and whenever the owner asks, a reviewer runs before you call the lane good:
 1. Start it as its own worker in the lane's worktree (`worker-start --worktree path:<lane worktree>`), on a

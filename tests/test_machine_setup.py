@@ -2,6 +2,7 @@
 budget-state, machine-check and machine-setup. Every outside tool is a stub on a temp PATH and HOME is a temp dir: no
 test reaches the live machine, Orca's automations or a real systemd."""
 import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
+import fcntl
 import json
 import os
 import sqlite3
@@ -1372,7 +1373,7 @@ class CiPresenceTests(MachineTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         slice_, cpu, mem = self.expected()
         self.assertEqual(slice_, "ci.slice")
-        self.assertEqual(mem, 10)  # 46G, day: the owner's numbers (HEAVY-1)
+        self.assertEqual(mem, 8)  # 46G, day: CI's 10G less the light slot (owner 2026-12-04)
         self.assertEqual(self.sets(), [["--user", "set-property", "--runtime", "ci.slice", f"CPUQuota={cpu}%",
                                         f"MemoryMax={mem}G"]])
         self.assertIn("day", r.stdout)
@@ -1381,17 +1382,17 @@ class CiPresenceTests(MachineTest):
         night = {"LANE_HOUR": "2"}
         self.run_script("ci-presence", env=night)
         _, cpu, mem = self.expected(night)
-        self.assertEqual(mem, 14)
-        self.assertEqual(self.sets()[-1][-2:], [f"CPUQuota={cpu}%", "MemoryMax=14G"])
+        self.assertEqual(mem, 12)
+        self.assertEqual(self.sets()[-1][-2:], [f"CPUQuota={cpu}%", "MemoryMax=12G"])
         self.assertGreater(cpu, self.expected()[1])
         (self.conf_dir / "away").touch()
         self.run_script("ci-presence")
-        self.assertEqual(self.sets()[-1][-1], "MemoryMax=14G")
+        self.assertEqual(self.sets()[-1][-1], "MemoryMax=12G")
 
     def test_budget_stopped_gives_away_limits(self):
         (self.conf_dir / "budget-stopped").touch()
         r = self.run_script("ci-presence")
-        self.assertEqual(self.sets()[-1][-1], "MemoryMax=14G")
+        self.assertEqual(self.sets()[-1][-1], "MemoryMax=12G")
         self.assertIn("budget stopped", r.stdout)
 
     def test_limits_file_override(self):
@@ -1680,6 +1681,35 @@ class MachineCheckTests(BudgetTest):
         self.assertEqual(self.check().returncode, 1)
         (self.proc / "meminfo").write_text(MEMINFO_46G)
         self.assertIn("CHANGED memory: ok again", self.check().stdout)
+
+    def stalled_holder(self):
+        """A live process in a heavy slot since an hour ago, with no cpu in the fake /proc, as lane-heavy records it."""
+        slots = self.tmp / "slots"
+        slots.mkdir(mode=0o700, exist_ok=True)
+        p = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        f = open(slots / "heavy.0", "w")
+        self.addCleanup(f.close)
+        fcntl.flock(f, fcntl.LOCK_EX)
+        started = Path(f"/proc/{p.pid}/stat").read_text().rpartition(") ")[2].split()[19]
+        (slots / "heavy.0.holder").write_text(
+            f"pid={p.pid}\nstart={started}\nsince={int(time.time()) - 3600}\nname=proj/probe\n")
+        return p, f
+
+    def test_a_slot_holder_with_no_cpu_wakes_once_and_is_not_killed(self):
+        self.check()
+        p, f = self.stalled_holder()
+        peek = self.check("--peek")
+        self.assertIn("CHANGED heavy:", peek.stdout, peek.stderr)
+        r = self.check()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"CHANGED heavy: heavy.0 proj/probe pid {p.pid} shows no CPU in its tree; look at "
+                      "`~/.agents/bin/lane-heavy --status` first; nothing is killed", r.stdout)
+        self.assertEqual(self.check().returncode, 1)   # said once while it stays so
+        self.assertIsNone(p.poll())
+        f.close()                                      # the slot is given back
+        self.assertEqual(self.check().returncode, 1)
 
     def test_runner_offline_wakes(self):
         self.machine_conf('COORDINATORS=""\nRUNNER_REPOS="o/r"\n')

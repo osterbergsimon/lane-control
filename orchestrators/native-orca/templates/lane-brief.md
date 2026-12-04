@@ -13,6 +13,9 @@ You work in this Orca worktree only (branch <BRANCH>, from <BASE>).
 2. Relevant: <files, docs, ids>. Heavy builds and full test suites run only through `~/.agents/bin/lane-heavy
    <command>`, waiting outside the slot (it may wait for a machine-wide slot, so run it in the background); never
    read whole logs. Run the suite the way the project's AGENTS.md says (its parallel runner, if it has one).
+   A probe or diagnostic under `lane-heavy` always runs under `timeout`
+   (`~/.agents/bin/lane-heavy timeout -k 30 15m <probe>`): a hung one holds its slot for hours. `--light` is for
+   dependency installs and fetches only, never a build or test (it is held to one cpu).
    Lessons that apply (<lesson notes for this area, or `none`>): follow them; you never write a lesson note
    yourself, <PARENT> records lessons from your report.
 3. Fetch and merge origin/<BASE> first. No `git stash`, no branch switching, no force-push. Commit by explicit

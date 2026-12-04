@@ -2,6 +2,11 @@
 # lane-heavy: run a build or full test suite under the machine-wide limit on heavy work.
 #
 #   lane-heavy <command> [args...]        A pipeline or redirect needs: lane-heavy sh -c '...'
+#   lane-heavy --light <command> [args...]  light work: worktree setup (uv sync, npm ci, cargo fetch), never a build
+#   lane-heavy --status                   who holds the slots, and which holder shows no cpu
+#
+# A probe or diagnostic always runs under timeout, inside the slot: lane-heavy timeout -k 30 15m <probe>. A hung one
+# holds its slot until somebody stops it.
 #
 # - Only LANE_HEAVY_SLOTS jobs run at once for this user, across every project and lane on the machine. The rest wait,
 #   and say so once on stderr. Waiters poll, so the order is not strictly first come, first served; each poll reads
@@ -12,7 +17,8 @@
 #   option refuses it; the scope is then used without the option only if a probe shows `$$` survives, and otherwise
 #   counts as no working scope.
 # - The exit code is the command's. A nested lane-heavy (a project's wrapper calling it again) runs inside the slot
-#   it already holds. Output from the gate goes to stderr only; stdin and stdout are the command's.
+#   it already holds (a build inside a light job excepted, below). Output from the gate goes to stderr only; stdin and
+#   stdout are the command's.
 # - CI has its own pool: a CI job (GITHUB_ACTIONS=true, or LANE_HEAVY_CI set and not 0) takes one of LANE_CI_SLOTS
 #   slots instead of a lane slot, so it never waits behind lanes, and its scope joins the CI slice (LANE_CI_SLICE),
 #   whose memory and CPU limits hold all CI together. A self-hosted runner's scope would otherwise escape that slice.
@@ -20,11 +26,35 @@
 #   MemoryMax holds all CI together, so CI never takes more than the slice and an overrun hits only CI, never the
 #   desktop. CI admission therefore counts slots only. When the slice has no MemoryMax, it says so.
 #   LANE_HEAVY_CI=0, false or no is not CI.
+# - Light work (--light) is for dependency installs and fetches (under one core and about 1G when measured), never for
+#   builds or tests. It has slots of its own: LANE_LIGHT_SLOTS jobs at once, each with a memory limit of
+#   LANE_LIGHT_MEM_GB and held to one cpu (CPUQuota=100%), so a worktree's setup never waits behind builds, a build
+#   never waits behind it, and a build put there only runs slowly. Where the host cannot hold a job to one cpu (no
+#   systemd user scope with the cpu controller), --light says so and takes a build slot. A build started inside a light
+#   job waits for and runs in a build slot of its own while the light slot stays taken, and the light job may then be
+#   listed as NO-CPU: run builds on their own, outside --light. In CI, --light changes nothing: it is a CI job.
+# - Holders: each job records its pid and when that process began, a name (project/lane from its git worktree, the
+#   folder's name outside git, `-` for none, repository:job in CI) and the time, beside its slot (heavy.N.holder; never
+#   the command line). --status prints one line for each busy slot and marks a holder NO-CPU when no process in its
+#   job's tree used more than 1 s of cpu a minute between them for LANE_HEAVY_STALL_MIN minutes: usually a hung job.
+#   Work done by a daemon outside the tree (nix-daemon, dockerd, a build server an earlier job started, a helper that
+#   left the session) is not seen, so look before telling anyone. It measures between looks (the mark in heavy.N.cpu;
+#   the first look measures from the start), so a job that worked and then hung is NO-CPU from a later look that far
+#   on; the machine check looks every 30 minutes. Nothing is ever killed: whoever runs that lane decides. A slot taken
+#   without a record (a sandboxed lane, an older lane-heavy), or whose record's process is gone, is listed as held.
+#   --status exits 0, 3 when a holder is NO-CPU, 1 when it cannot read the slots.
 # - Memory (lanes): a lane job also waits while the running lane jobs' memory limits and its own would be more than
 #   the lane pool (slots x limit). A running job keeps the limit it started with, so when night or a day begins, a
 #   mixed set of old and new sizes cannot go over the pool; the next job waits until enough of the old ones are done.
 #   Each lane job writes its limit beside its slot (heavy.N.gb); admissions take turns on heavy.admit. Both live in
-#   the slot directory and may be deleted when no job runs.
+#   the slot directory, as the holder files do, and may be deleted when no job runs. The light slots have no such sum:
+#   their memory comes out of CI's share when the default limits are worked out (lane-limits.sh).
+# - CPU pressure: no new build slot is granted while /proc/pressure/cpu `some avg60` is over
+#   LANE_HEAVY_MAX_CPU_PRESSURE (50; 0 turns this off) and a CI job runs: a CI slot is held, or a self-hosted GitHub
+#   runner on this machine runs a job (a Runner.Worker process). A saturated cpu fails CI's timing tests while memory
+#   looks fine. The waiter says so. A running job is never stopped, CI and light jobs are never held this way, and
+#   without pressure figures nothing is. A sandboxed lane's slot, which its broker takes, is not held either. The
+#   figure also counts tasks a cpu quota holds back, CI's own slice included, so it can be high with cores free.
 # - Out of memory: when the scope was OOM-killed it prints `OUT OF MEMORY` and keeps the exit code (often 137 or 143,
 #   which otherwise look like a hang or a crash; reliability.md section 17). When only the kernel's machine-wide OOM
 #   counter moved during a failed job, it prints `POSSIBLE OUT OF MEMORY`.
@@ -44,14 +74,132 @@ self=$(readlink -f "$0")
 
 say() { echo "lane-heavy: $*" >&2; }
 
+# A slot in a directory someone else controls is no slot (the /tmp fallback is shared with other users).
+state_dir_ours() { [ ! -L "$LANE_STATE_DIR" ] && [ -O "$LANE_STATE_DIR" ]; }
+
+# --- --status --------------------------------------------------------------------------------------------------------
+
+# job_ticks <pid>: the cpu ticks (own and reaped children's) of every process of the job under the lane-heavy <pid>:
+# its descendants, and whatever is in a session one of them leads (a step whose parent is gone). lane-heavy's own are
+# left out: its wait for a slot is not the job's work.
+job_ticks() {
+  cat "$LANE_PROC_DIR"/[0-9]*/stat 2>/dev/null | awk -v root="$1" '
+    { pid = $1; if (!sub(/^.*\) /, "")) next; parent[pid] = $2; session[pid] = $4; ticks[pid] = $12 + $13 + $14 + $15 }
+    END {
+      ours[root] = 1
+      do {
+        more = 0
+        for (p in parent) if (!(p in ours) && ((parent[p] in ours) || (session[p] in ours))) { ours[p] = 1; more = 1 }
+      } while (more)
+      for (p in ours) if (p != root) sum += ticks[p]
+      printf "%.0f\n", sum
+    }'
+}
+
+lasted() {
+  if [ "$1" -ge 3600 ]; then printf '%dh%02dm' $(($1 / 3600)) $(($1 % 3600 / 60)); else printf '%dm' $(($1 / 60)); fi
+}
+
+# proc_start <pid>: when that process began, in $started (field 22 of its stat, ticks since boot; empty when it is
+# gone). A pid is used again, the pair is not. The real /proc, whatever LANE_PROC_DIR says: a holder is a real process.
+proc_start() {
+  local line= fields
+  { read -r line <"/proc/$1/stat"; } 2>/dev/null
+  read -ra fields <<<"${line##*') '}"
+  started=${fields[19]:-}
+}
+
+# holder_line <slot file>: one line for a busy slot; 3 when its holder is NO-CPU. The mark (slot.cpu: pid, start,
+# time, ticks) is the last look at which the job had used at least 1 s of cpu, and 1 s a minute, since the mark before;
+# it starts as (start, 0). A sum that shrank (a process left the job) counts as work too.
+holder_line() {
+  local f=$1 slot=${1##*/} key value pid= start= since= name= started= now hz ticks mark_at mark_ticks=0
+  local m_pid m_since m_at m_ticks grown need idle line
+  if [ -r "$f.holder" ]; then
+    while IFS='=' read -r key value; do
+      case $key in pid) pid=$value ;; start) start=$value ;; since) since=$value ;; name) name=$value ;; esac
+    done <"$f.holder"
+  fi
+  case $pid in '' | *[!0-9]*) pid= ;; esac
+  case $since in '' | *[!0-9]*) pid= ;; esac
+  [ -z "$pid" ] || proc_start "$pid"
+  # a record a killed gate left behind never names whoever has its pid, or its slot, now
+  if [ -z "$started" ] || [ "$start" != "$started" ]; then
+    echo "$slot held (no record: a sandboxed lane or an older lane-heavy)"
+    return 0
+  fi
+  now=$(date +%s) hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+  ticks=$(job_ticks "$pid")
+  mark_at=$since
+  if { read -r m_pid m_since m_at m_ticks <"$f.cpu"; } 2>/dev/null && [ "$m_pid $m_since" = "$pid $since" ]; then
+    case $m_at$m_ticks in *[!0-9]*) ;; *) mark_at=$m_at mark_ticks=$m_ticks ;; esac
+  fi
+  grown=$((ticks - mark_ticks)) need=$(((now - mark_at) * hz / 60))
+  [ "$need" -ge "$hz" ] || need=$hz
+  if [ "$grown" -ge "$need" ] || [ "$grown" -lt 0 ]; then
+    mark_at=$now
+    { echo "$pid $since $now $ticks" >"$f.cpu"; } 2>/dev/null
+  fi
+  idle=$((now - mark_at))
+  line="$name pid $pid, running $(lasted $((now - since))), cpu $((ticks / hz))s"
+  if [ "$idle" -lt $((${LANE_HEAVY_STALL_MIN:-20} * 60)) ]; then
+    echo "$slot ok $line"
+    return 0
+  fi
+  echo "$slot NO-CPU $line: no CPU seen in its tree for $(lasted "$idle") (under 1 s a minute);" \
+    "a daemon outside it (nix-daemon, dockerd) is not seen, so look, then tell that lane or its coordinator; not killed"
+  return 3
+}
+
+# busy_slot <slot file>: another process holds its lock. Probing a free slot takes the lock for a moment, so look under
+# the pool's admission lock.
+busy_slot() {
+  local fd
+  { exec {fd}<"$1"; } 2>/dev/null || return 1
+  if flock -n "$fd"; then exec {fd}>&-; return 1; fi
+  exec {fd}>&-
+}
+
+# Each pool is looked at under its admission lock: probing a free slot takes its lock for a moment, and a job being
+# admitted at that moment would find it busy.
+status() {
+  local pool f lock busy=0 rc=0
+  if [ -e "$LANE_STATE_DIR" ]; then
+    state_dir_ours && command -v flock >/dev/null || { say "cannot read the slots in $LANE_STATE_DIR"; return 1; }
+  fi
+  for pool in heavy ci-heavy light; do
+    { exec {lock}<"$LANE_STATE_DIR/$pool.admit"; } 2>/dev/null || lock=
+    [ -z "$lock" ] || flock -w 10 "$lock"
+    for f in "$LANE_STATE_DIR/$pool".*; do
+      case ${f##*.} in '' | *[!0-9]*) continue ;; esac
+      busy_slot "$f" || continue   # free: whatever its files say is old
+      busy=1
+      holder_line "$f" || rc=$?
+    done
+    [ -z "$lock" ] || exec {lock}>&-
+  done
+  [ "$busy" -eq 1 ] || echo "lane-heavy: no slot is held"
+  return "$rc"
+}
+
+light=
 case ${1:-} in
   -h | --help) sed -n '2,/^set -u/{/^set -u/d;s/^# \{0,1\}//;p}' "$self"; exit 0 ;;
+  --status)
+    [ $# -eq 1 ] || { say "usage: lane-heavy --status"; exit 2; }
+    status; exit ;;
+  --light) light=1; shift; [ "${1:-}" != -- ] || shift ;;
   --) shift ;;
 esac
-[ $# -gt 0 ] || { say "usage: lane-heavy <command> [args...]"; exit 2; }
+[ $# -gt 0 ] || { say "usage: lane-heavy [--light] <command> [args...] | lane-heavy --status"; exit 2; }
 
-# Already inside a slot: taking a second one could wait for ever on the one this job holds.
-[ -z "${LANE_HEAVY_HOLDS_SLOT:-}" ] || exec "$@"
+# Already inside a slot: taking a second one could wait for ever on the one this job holds. A light job's slot is no
+# build slot, so a build inside it takes one (no cycle: whoever holds a build slot never waits for a light one).
+case ${LANE_HEAVY_HOLDS_SLOT:-} in
+  '') ;;
+  light) [ -z "$light" ] || exec "$@" ;;
+  *) exec "$@" ;;
+esac
 
 type -P -- "$1" >/dev/null || { say "$1: command not found or not executable"; exit 127; }
 
@@ -59,11 +207,14 @@ type -P -- "$1" >/dev/null || { say "$1: command not found or not executable"; e
 ci=
 [ "${GITHUB_ACTIONS:-}" = true ] && ci=1
 case ${LANE_HEAVY_CI:-} in '' | 0 | false | no) ;; *) ci=1 ;; esac
-slot_prefix=heavy mem_setting=LANE_HEAVY_MEM_GB
-[ -z "$ci" ] || slot_prefix=ci-heavy mem_setting=LANE_CI_MEM_GB
-# A CI job gets the whole CI budget; the CI slice bounds the sum. The fallbacks keep an older lane-limits.sh (a hand
-# copy of lane-heavy alone) from ending every CI job under set -u.
+[ -z "$ci" ] || light=
+# A light job takes the light pool's size and limit. A CI job gets the whole CI budget; the CI slice bounds the sum.
+# The fallbacks keep an older lane-limits.sh (a hand copy of lane-heavy alone) from ending such a job under set -u.
 pool_limits() {
+  if [ -n "$light" ]; then
+    LANE_HEAVY_SLOTS=${LANE_LIGHT_SLOTS:-1}
+    LANE_HEAVY_MEM_GB=${LANE_LIGHT_MEM_GB:-2}
+  fi
   [ -n "$ci" ] || return 0
   LANE_HEAVY_SLOTS=${LANE_CI_SLOTS:-2}
   LANE_HEAVY_MEM_GB=${LANE_CI_MEM_GB:-$LANE_HEAVY_MEM_GB}
@@ -89,14 +240,12 @@ take_slot() {
 # while it holds the admission lock. A busy slot with no readable size (a job with no limit, or one that could not
 # write the file) counts as the waiting job's own limit.
 held_gb() {
-  local f n gb fd sum=0
+  local f n gb sum=0
   for f in "$LANE_STATE_DIR/$slot_prefix".*; do
     n=${f##*.}
     case $n in '' | *[!0-9]*) continue ;; esac
     [ "$n" != "$slot_no" ] || continue
-    { exec {fd}<"$f"; } 2>/dev/null || continue
-    if flock -n "$fd"; then exec {fd}>&-; continue; fi   # free
-    exec {fd}>&-
+    busy_slot "$f" || continue
     gb=$(cat "$f.gb" 2>/dev/null)
     case $gb in '' | *[!0-9]* | ???????*) gb=$LANE_HEAVY_MEM_GB ;; esac   # digits, and a sane length
     sum=$((sum + 10#$gb))
@@ -104,51 +253,190 @@ held_gb() {
   echo "$sum"
 }
 
-# admit: a free slot and, for a lane job, room in the lane pool beside the running jobs' limits. A job that took its
-# slot under other limits (a day job of 12G when night brings 3 x 8G) keeps its limit, so at 23:00 or 07:00 the
-# counts alone could put more limits than the pool on the machine. CI counts slots only: its slice holds the sum.
-# One admission at a time per pool, under a lock of its own.
+# ci_job_runs: a CI job holds a CI slot, or a GitHub runner's worker (it lasts one job) runs: CI need not use the gate.
+ci_job_runs() {
+  local f comm lock rc=1
+  { exec {lock}<"$LANE_STATE_DIR/ci-heavy.admit"; } 2>/dev/null || lock=
+  [ -z "$lock" ] || flock -w 10 "$lock"
+  for f in "$LANE_STATE_DIR"/ci-heavy.*; do
+    case ${f##*.} in '' | *[!0-9]*) continue ;; esac
+    ! busy_slot "$f" || { rc=0; break; }
+  done
+  [ -z "$lock" ] || exec {lock}>&-
+  [ "$rc" -ne 0 ] || return 0
+  for f in "$LANE_PROC_DIR"/[0-9]*/comm; do
+    comm=
+    { read -r comm <"$f"; } 2>/dev/null
+    [ "$comm" != Runner.Worker ] || return 0
+  done
+  return 1
+}
+
+# cpu_pressed: no new build slot now: some task waited for a cpu for more than LANE_HEAVY_MAX_CPU_PRESSURE percent of
+# the last minute, and a CI job runs. Sets $pressure to that figure. Shell builtins only while the figure is low:
+# lane-wait tells a waiting gate from a working one by its child processes.
+cpu_pressed() {
+  local max=${LANE_HEAVY_MAX_CPU_PRESSURE:-50} kind= avg10 avg60= rest
+  [ "$max" -gt 0 ] || return 1
+  { read -r kind avg10 avg60 rest <"$LANE_PROC_DIR/pressure/cpu"; } 2>/dev/null
+  pressure=${avg60#avg60=}
+  [[ $kind = some && $pressure =~ ^([0-9]{1,3})\.([0-9][0-9])$ ]] || return 1
+  [ $((10#${BASH_REMATCH[1]}${BASH_REMATCH[2]})) -gt $((max * 100)) ] || return 1
+  ci_job_runs
+}
+
+# set_name: the name --status gives this job, in $name. Only plain characters: it is printed into other sessions'
+# terminals. One git call and no other process: every job pays for this before it asks for a slot.
+set_name() {
+  local both top= common= main
+  if [ -n "$ci" ] && [ -n "${GITHUB_REPOSITORY:-}" ]; then
+    name=$GITHUB_REPOSITORY:${GITHUB_JOB:-job}
+  else
+    both=$(git rev-parse --path-format=absolute --show-toplevel --git-common-dir 2>/dev/null) &&
+      top=${both%%$'\n'*} common=${both##*$'\n'}
+    case $top in
+      /*)
+        case $common in */.git) main=${common%/.git} ;; *) main=${common%.git} ;; esac
+        name=${main##*/}
+        [ "$top" = "$main" ] || name=$name/${top##*/} ;;
+      *) name=${PWD##*/} ;;
+    esac
+  fi
+  local LC_ALL=C
+  name=${name//[^A-Za-z0-9._\/:@+-]/_}
+  [ -n "$name" ] || name=-   # run from /: --status and its readers take the name as one word
+}
+
+# record_holder: who holds the slot just taken, for --status. It is removed when this gate ends; one a SIGKILLed gate
+# left behind names a process that is gone, or sits on a free slot, and is not believed.
+record_holder() {
+  local started
+  holder=$LANE_STATE_DIR/$slot_prefix.$slot_no
+  proc_start $$
+  # a mark a killed holder left is ignored by --status: it names another pid or time
+  { printf 'pid=%s\nstart=%s\nsince=%(%s)T\nname=%s\n' $$ "$started" -1 "$name" >"$holder.holder"; } 2>/dev/null
+  trap 'rm -f -- "${holder:?}.holder" "${holder:?}.cpu" 2>/dev/null' EXIT
+}
+
+# admit: a free slot and, for a lane job, no cpu pressure beside a CI job and room in the lane pool beside the running
+# jobs' limits. A job that took its slot under other limits (a day job of 12G when night brings 3 x 8G) keeps its limit,
+# so at 23:00 or 07:00 the counts alone could put more limits than the pool on the machine. CI counts slots only: its
+# slice holds the sum. One admission at a time per pool, under a lock of its own. Sets $why, and $pressed when the cpu
+# pressure is what holds the job.
 admit() {
   local lock held pool=$((LANE_HEAVY_SLOTS * LANE_HEAVY_MEM_GB)) ok=1
+  slot_no=
   local f="$LANE_STATE_DIR/$slot_prefix.admit"
   { [ -e "$f" ] || : >>"$f"; } 2>/dev/null
   { exec {lock}<"$f"; } 2>/dev/null || lock=   # without it, admission still works, only unserialized
   [ -z "$lock" ] || flock "$lock"
+  pressed=
   if ! take_slot; then
-    why="all $LANE_HEAVY_SLOTS ${ci:+CI }heavy-work slot(s) on this machine are busy"; ok=
-  elif [ -z "$ci" ] && [ "$LANE_HEAVY_MEM_GB" -gt 0 ]; then
+    why="all $LANE_HEAVY_SLOTS $kind slot(s) on this machine are busy"; ok=
+  elif [ "$slot_prefix" = heavy ] && cpu_pressed; then
+    why="CPU pressure is some avg60 $pressure, over $LANE_HEAVY_MAX_CPU_PRESSURE (LANE_HEAVY_MAX_CPU_PRESSURE), while a CI job runs: no new build slot until one of the two ends"
+    pressed=1 ok=
+  elif [ "$slot_prefix" = heavy ] && [ "$LANE_HEAVY_MEM_GB" -gt 0 ]; then
     held=$(held_gb)
     if [ $((held + LANE_HEAVY_MEM_GB)) -gt "$pool" ]; then
       why="running lane jobs hold ${held}G of the ${pool}G pool, no room for ${LANE_HEAVY_MEM_GB}G more"; ok=
-      exec {slot_fd}>&-; exec {slot_fd}</dev/null
     else
       # In a slot directory this job cannot write, its slot keeps the previous holder's size, or none (counted as
       # the waiting job's own); the pool is then a little off for this job's life only. The job still runs.
       { echo "$LANE_HEAVY_MEM_GB" >"$LANE_STATE_DIR/$slot_prefix.$slot_no.gb"; } 2>/dev/null
     fi
-  elif [ -z "$ci" ]; then
-    { rm -f -- "$LANE_STATE_DIR/$slot_prefix.$slot_no.gb"; } 2>/dev/null   # no limit: counts as a waiting job's own
+  elif [ "$slot_prefix" = heavy ]; then
+    { rm -f -- "${LANE_STATE_DIR:?}/${slot_prefix:?}.${slot_no:?}.gb"; } 2>/dev/null   # no limit: counts as a waiting job's own
+  fi
+  if [ -n "$ok" ]; then
+    record_holder
+  elif [ -n "$slot_no" ]; then
+    exec {slot_fd}>&-; exec {slot_fd}</dev/null; slot_no=   # a free slot this job may not have yet
   fi
   [ -z "$lock" ] || exec {lock}>&-
   [ -n "$ok" ]
 }
 
-# A slot in a directory someone else controls is no slot (the /tmp fallback is shared with other users).
 state_dir_usable() {
-  mkdir -p -- "$LANE_STATE_DIR" 2>/dev/null && [ ! -L "$LANE_STATE_DIR" ] && [ -O "$LANE_STATE_DIR" ] &&
-    chmod 700 -- "$LANE_STATE_DIR" 2>/dev/null
+  mkdir -p -- "$LANE_STATE_DIR" 2>/dev/null && state_dir_ours && chmod 700 -- "$LANE_STATE_DIR" 2>/dev/null
 }
 
-slot_no= why=
+# --- the job's systemd scope -----------------------------------------------------------------------------------------
+
+new_scope() {
+  unit=lane-heavy-$$-$RANDOM$RANDOM
+  scope_args=(--user --scope --quiet)
+  [ -z "$ci" ] || scope_args+=(--slice="$LANE_CI_SLICE")   # in the probe too: it must test where the job will run
+}
+
+# nice only ranks processes inside one cgroup, so the scope needs low weights of its own. A light job is also held to
+# one cpu: a build put under --light is then slow, not one more full build beside the build slots.
+set_props() {
+  scope_props=(-p CPUWeight=20 -p IOWeight=20)
+  [ "$LANE_HEAVY_MEM_GB" -eq 0 ] || scope_props=(-p "MemoryMax=${LANE_HEAVY_MEM_GB}G" -p MemorySwapMax=0 "${scope_props[@]}")
+  [ -z "$light" ] || scope_props+=(-p CPUQuota=100%)
+}
+
+# systemd-run accepts MemoryMax and CPUQuota and silently ignores one whose controller is not delegated to the user, so
+# ask the kernel what the scope really got: memory.max and the quota in cpu.max, "max" or nothing for none. The `$$`
+# argument must come back as it went in: expanded, the job would silently be a different command.
+is_number() { case $1 in '' | *[!0-9]*) return 1 ;; esac; }
+scope_probe() {
+  local out max= cpu= ok=
+  out=$(systemd-run "${scope_args[@]}" "$@" --unit="$unit-probe" "${scope_props[@]}" -- \
+    sh -c 'cd "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)" && echo "$0 $(cat memory.max) $(cut -d" " -f1 cpu.max)"' \
+    '$$' 2>/dev/null </dev/null {slot_fd}>&-)
+  case $out in
+    '$$ '*)
+      out=${out#'$$ '} ok=1
+      max=${out%% *}
+      case $out in *' '*) cpu=${out#* } ;; esac ;;
+  esac
+  [ "$LANE_HEAVY_MEM_GB" -eq 0 ] || is_number "$max" || ok=
+  [ -z "$light" ] || is_number "$cpu" || ok=
+  [ -n "$ok" ] || { systemctl --user reset-failed "$unit-probe.scope" >/dev/null 2>&1; return 1; }
+}
+
+scope_works() {
+  command -v systemd-run >/dev/null && command -v systemctl >/dev/null || return 1
+  [ -n "${XDG_RUNTIME_DIR:-}" ] || export XDG_RUNTIME_DIR=/run/user/$(id -u)
+  set_props
+  if scope_probe --expand-environment=no; then scope_args+=(--expand-environment=no); return 0; fi
+  scope_probe
+}
+
+# --- the pool --------------------------------------------------------------------------------------------------------
+
+# A light job runs as one only where it can be held to one cpu; elsewhere it is a build, and waits as one.
+capped=
+if [ -n "$light" ]; then
+  new_scope
+  if scope_works; then
+    capped=1
+  else
+    say "--light: this host cannot hold it to one cpu (no systemd user scope with a cpu limit): it takes a build slot"
+    light=
+    . "${self%/*}/lane-limits.sh" 2>/dev/null
+    pool_limits
+  fi
+fi
+slot_prefix=heavy mem_setting=LANE_HEAVY_MEM_GB kind=heavy-work holds=1
+[ -z "$ci" ] || slot_prefix=ci-heavy mem_setting=LANE_CI_MEM_GB kind="CI heavy-work"
+[ -z "$light" ] || slot_prefix=light mem_setting=LANE_LIGHT_MEM_GB kind=light holds=light
+
+slot_no= why= name= pressed= pressure=
+set_name
 if ! command -v flock >/dev/null; then
   say "no flock on this host: running without the machine-wide limit"
 elif ! state_dir_usable; then
   say "cannot use $LANE_STATE_DIR: running without the machine-wide limit"
 elif ! admit; then
-  say "$why: waiting for a turn"
+  say "$why: waiting for a turn (lane-heavy --status names the holders)"
+  told=$pressed
   # Limits are read again on each poll (quietly: the first read said what was wrong): a slot that opens at night,
   # when the owner leaves or when the budget stops is one this waiter can take.
   until admit; do
+    [ -z "$pressed" ] || [ -n "$told" ] || { say "$why: still waiting"; told=1; }
     sleep "$LANE_HEAVY_POLL_SECS"
     . "${self%/*}/lane-limits.sh" 2>/dev/null
     pool_limits
@@ -160,48 +448,26 @@ job=("$@")
 if command -v ionice >/dev/null; then job=(ionice -t -c 2 -n 7 "${job[@]}"); fi
 if command -v nice >/dev/null; then job=(nice -n 19 "${job[@]}"); fi
 
-unit=lane-heavy-$$-$RANDOM$RANDOM
-scope_args=(--user --scope --quiet)
-[ -z "$ci" ] || scope_args+=(--slice="$LANE_CI_SLICE")   # in the probe too: it must test where the job will run
-# nice only ranks processes inside one cgroup, so the scope needs low weights of its own.
-scope_props=(-p "MemoryMax=${LANE_HEAVY_MEM_GB}G" -p MemorySwapMax=0 -p CPUWeight=20 -p IOWeight=20)
-
-# systemd-run accepts MemoryMax and silently ignores it when the memory controller is not delegated to the user, so
-# ask the kernel what the scope really got. The `$$` argument must come back as it went in: expanded, the job would
-# silently be a different command.
-scope_probe() {
-  local out max=
-  out=$(systemd-run "${scope_args[@]}" "$@" --unit="$unit-probe" "${scope_props[@]}" -- \
-    sh -c 'echo "$0 $(cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max")"' '$$' \
-    2>/dev/null </dev/null {slot_fd}>&-)
-  case $out in '$$ '*) max=${out#'$$ '} ;; esac
-  case $max in
-    '' | *[!0-9]*)
-      systemctl --user reset-failed "$unit-probe.scope" >/dev/null 2>&1
-      return 1 ;;
-  esac
-}
-
-scope_works() {
-  command -v systemd-run >/dev/null && command -v systemctl >/dev/null || return 1
-  [ -n "${XDG_RUNTIME_DIR:-}" ] || export XDG_RUNTIME_DIR=/run/user/$(id -u)
-  if scope_probe --expand-environment=no; then scope_args+=(--expand-environment=no); return 0; fi
-  scope_probe
-}
-
 scoped=
+if [ -n "$capped" ]; then
+  set_props   # the scope was probed before the wait; the limits may have been read again since
+  scoped=1
+elif [ "$LANE_HEAVY_MEM_GB" -gt 0 ]; then
+  new_scope
+  ! scope_works || scoped=1
+fi
 if [ "$LANE_HEAVY_MEM_GB" -eq 0 ]; then
   say "no memory limit: $mem_setting is 0"
-elif scope_works; then
-  scoped=1
+elif [ -z "$scoped" ]; then
+  say "no memory limit: this host has no working systemd user scope; running without one"
+fi
+if [ -n "$scoped" ]; then
   job=(systemd-run "${scope_args[@]}" --unit="$unit" "${scope_props[@]}" -- "${job[@]}")
   if [ -n "$ci" ]; then
     case $(systemctl --user show -p MemoryMax --value "$LANE_CI_SLICE" 2>/dev/null) in
       '' | infinity) say "$LANE_CI_SLICE has no MemoryMax: each CI job is held to ${LANE_HEAVY_MEM_GB}G, but CI jobs together are not" ;;
     esac
   fi
-else
-  say "no memory limit: this host has no working systemd user scope; running without one"
 fi
 # setsid does not save a job from a SIGKILLed gate, so ask the kernel to end it. An older setpriv lacks the option.
 if command -v setpriv >/dev/null && setpriv --pdeathsig KILL true 2>/dev/null </dev/null; then
@@ -216,7 +482,7 @@ oom_before=$(oom_kills)
 # Background (not foreground) so a signal reaches the traps below at once. A background job would get /dev/null for
 # stdin and an ignored SIGINT from bash: the explicit <&0 keeps stdin, and every signal is forwarded as TERM.
 { : <&0; } 2>/dev/null || exec </dev/null
-LANE_HEAVY_HOLDS_SLOT=1 "${job[@]}" <&0 {slot_fd}>&- &
+LANE_HEAVY_HOLDS_SLOT=$holds "${job[@]}" <&0 {slot_fd}>&- &
 child=$!
 
 interrupted=
@@ -254,7 +520,7 @@ if [ -n "$scoped" ]; then
   [ -z "$result" ] || systemctl --user reset-failed "$unit.scope" >/dev/null 2>&1
 fi
 
-if [ "$result" = oom-kill ]; then
+if [ "$result" = oom-kill ] && [ "$LANE_HEAVY_MEM_GB" -gt 0 ]; then
   say "OUT OF MEMORY: the job hit its ${LANE_HEAVY_MEM_GB}G limit and was killed; exit $rc is that kill, not a test failure or a hang. Use fewer threads, or raise $mem_setting."
 elif [ "$rc" -ne 0 ]; then
   oom_after=$(oom_kills)
