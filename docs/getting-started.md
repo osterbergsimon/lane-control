@@ -538,6 +538,21 @@ Agents print them for you to paste; the onboarding session gives you its ones in
 running. After an extras `add` or `remove`, restart each coordinator that should have the change
 (`lane-control coordinator restart <project>`).
 
+## Start a coordinator from Orca (optional plugin)
+
+A small Orca plugin adds the palette command `lane-control: start a coordinator` and a sidebar panel with the
+project's coordinator, lanes and budget. On a project lane-control is set up for, the command starts its coordinator;
+on any other, it opens an agent there with the onboarding prompt. Install it yourself, in your own terminal:
+
+```bash
+orca-ide plugin install ~/.local/share/lane-control/current/orchestrators/native-orca/plugin
+```
+
+Orca lists what the plugin may do (its worker has your user account's access to this computer; it asks to read your
+workspaces and to start agents) and prints the command again with `--approve <fingerprint>`: run that one if you want
+it. It runs on this computer's projects only. Without lane-control installed yet, updating and removing it, and
+everything it runs: [the plugin's README](../orchestrators/native-orca/plugin/README.md).
+
 ## Adding extras
 
 Give your agents more: a skill, an MCP server, a lane persona of your own or a plugin. One project, or every project on
