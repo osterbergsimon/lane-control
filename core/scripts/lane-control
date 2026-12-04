@@ -506,8 +506,7 @@ def cmd_prune(a) -> int:
     return 0
 
 
-INSTALL_HELP = (("update [--version <sha>] [--from <checkout>] [--dry-run]", "install, refresh every project, tell"),
-                ("install [--version <sha>] [--from <checkout>]", "lay a commit's tree as current"),
+INSTALL_HELP = (("install|update [--version <sha>] [--dry-run]", "as current; update: refresh all too"),
                 ("status", "the current sha and the checkout's"),
                 ("doctor [--json] [--no-ssh]", "what to fix here and on each box"),
                 ("prune [--apply]", "remove unused trees (a dry run)"))
@@ -516,7 +515,7 @@ INSTALL_CMDS = ("install", "update", "status", "doctor", "prune", "onboard")
 
 def help_screen() -> str:
     """Everything on one screen, grouped, within 100 columns."""
-    out = ["lane-control: one front door for lane-control on this machine", "",
+    out = ["lane-control: one front door for lane-control on this machine",
            f"  {'lane-control onboard':<{F.WIDTH}} one prompt that sets a project up"]
     for g, what in F.GROUPS.items():
         out.append(what[0].upper() + what[1:])

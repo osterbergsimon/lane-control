@@ -2975,8 +2975,8 @@ def native_personas(repo: Path, project: str, pins: dict, mode: str, tier_text: 
     (ch, cm), (rh, rm) = pins["coordinator"], pins["reviewer"]
     say("settings", write_if_changed(repo / SETTINGS_MD, settings_text(repo, project, pins, mode, attached)),
         f"{repo / SETTINGS_MD} (coordinator {ch}/{cm}, reviewers {rh}/{rm})")
-    say("personas", "in place", f"{LC / PERSONAS_REL} ({', '.join(NATIVE_ROLES)}), read as they are: an update "
-                                "changes them for every project at once")
+    say("personas", "exists", f"(read in place: {LC / PERSONAS_REL}, {', '.join(NATIVE_ROLES)}; an update changes "
+                              "them for every project at once)")
     for role, f, what in old_renders(repo):
         if what == "moved":
             write_atomic(f, moved_text(repo, role).encode(), stat.S_IMODE(f.stat().st_mode))

@@ -527,7 +527,7 @@ def check(folder: Path) -> int:
     return 0 if ok else 1
 
 
-def refresh(folder: Path, flag: "str | None", dry_run: bool) -> int:
+def refresh(folder: Path, flag: "str | None", dry_run: bool, from_lane: bool = False) -> int:
     """--refresh: the persona files and the anchor of a machine coordinator set up before, in any folder; nothing
     else. Its model: what settings.md (or an older render) names, else --machine-coordinator."""
     pin = persona_pin(folder) or flag
@@ -540,6 +540,7 @@ def refresh(folder: Path, flag: "str | None", dry_run: bool) -> int:
         for step, state, detail in persona_plan(harness, model, folder):
             say(step, state if state in ("exists", "as it is") or state.startswith("would") else f"would {state}",
                 detail)
+        say("automations", "would be adopted", "(by name, repaired in place; none made)")
         say("dry-run", "done", "nothing was written")
         return 0
     folder.mkdir(parents=True, exist_ok=True)
@@ -547,8 +548,12 @@ def refresh(folder: Path, flag: "str | None", dry_run: bool) -> int:
     hide_settings(folder)
     anchor_step(folder)
     machineconf.note_folder(folder)
-    say("machine coordinator", "refreshed", f"{folder} ({harness}/{model}); automations, terminal and timer left as "
-                                            "they are")
+    try:
+        automations_step(folder, from_lane=from_lane, create=False)
+    except (Fail, AutomationFail) as e:
+        say("automations", "skipped", f"({e})")
+    say("machine coordinator", "refreshed", f"{folder} ({harness}/{model}); its automations adopted by name, none "
+                                            "made; terminal and timer left as they are")
     return 0
 
 
@@ -688,9 +693,10 @@ def hourly(rrule) -> bool:
 
 
 def automations_step(folder: Path, from_lane: bool = False, provider: str = "claude",
-                     models: "Models | None" = None) -> int:
+                     models: "Models | None" = None, create: bool = True) -> int:
     """How many automations it created. The first create that Orca refuses stops the step before a second one: Orca
-    checks the provider id before anything is sent, so a wrong id creates nothing (said as failed, the run goes on)."""
+    checks the provider id before anything is sent, so a wrong id creates nothing (said as failed, the run goes on).
+    create False (machine refresh): those already there are adopted by name and repaired in place, none is made."""
     created = 0
     models = models or Models()
     rows = [a for a in orca("automations", "list").get("automations", []) or [] if isinstance(a, dict)]
@@ -698,7 +704,7 @@ def automations_step(folder: Path, from_lane: bool = False, provider: str = "cla
     for a in rows:  # the first of a name wins; an earlier hand-made one (night-manager) is ours under its own name
         have.setdefault(same_name(a.get("name")), a)
     specs = automation_specs()
-    creating = provider == "claude" and any(same_name(name) not in have for name, *_ in specs)
+    creating = create and provider == "claude" and any(same_name(name) not in have for name, *_ in specs)
     ours = [have[same_name(name)] for name, *_ in specs if same_name(name) in have]
     model, no_model = automation_model(models, creating, ours) if creating or models.replace else ("", None)
     mine = {same_name(n) for n, *_ in specs}
@@ -736,6 +742,9 @@ def automations_step(folder: Path, from_lane: bool = False, provider: str = "cla
                  "--prompt", prompt)
             say(name, "repaired", f"(automation {a['id']}: precheck and prompt now point at {LC}; was "
                                   f"{pc.get('command') or 'no precheck'})")
+            continue
+        if not create:
+            say(name, "missing", "(lane-control machine setup makes it; a refresh makes none)")
             continue
         if provider == "claude" and no_model:
             continue  # said once, below; the others are still looked at
@@ -930,11 +939,13 @@ def main(argv) -> int:
     except (SystemExit2, ValueError) as e:
         print(f"machine-setup: {e}", file=sys.stderr)
         return 2
+    global LC
     if a.check:
         if a.host:
             print("machine-setup: --check reads this machine only; for a box's anchors run project-setup --check "
                   "<repo> <host>", file=sys.stderr)
             return 2
+        LC = install.data_root() / "current" if install.installed() else LC  # the path setup names, read only
         return check(machineconf.coordinator_folder(a.folder))
     if a.dry_run and not a.refresh:
         print("machine-setup: --dry-run goes with --refresh", file=sys.stderr)
@@ -942,7 +953,6 @@ def main(argv) -> int:
     if a.host:
         return on_host(a.host, argv)
     folder = machineconf.coordinator_folder(a.folder)
-    global LC
     if a.refresh and a.dry_run:  # nothing installed or switched: the stable path it would name
         LC = install.data_root() / "current" if install.installed() else ROOT
         return refresh(folder, a.machine_coordinator, True)
@@ -963,7 +973,8 @@ def main(argv) -> int:
         print(f"machine-setup: note: {n}", file=sys.stderr)
     if a.refresh:
         try:
-            return refresh(folder, a.machine_coordinator, False)
+            return refresh(folder, a.machine_coordinator, False,
+                           from_lane=bool(lane_worktree_warning(ROOT, installed=bool(u.sha))))
         except (Fail, ValueError, OSError, SystemExit2) as e:
             print(f"machine-setup: {e}", file=sys.stderr)
             return 1

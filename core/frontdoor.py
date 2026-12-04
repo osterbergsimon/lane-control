@@ -62,7 +62,7 @@ ROUTES = {
     ("lane", "approve-ci"): ("lane-sandbox", ["approve-ci"], "<lane> <sha>", "a person: let a CI change through"),
     ("machine", "setup"): ("machine-setup", [], "[--host <host>] [--check]", "set it up once; --check reads only"),
     ("machine", "refresh"): ("machine-setup", ["--refresh"], "[--folder <dir>] [--dry-run]",
-                             "its coordinator's persona files only"),
+                             "its coordinator's persona only"),
     ("machine", "report"): ("machine-check", ["--peek"], "[--last]", "budget, memory, runners; read only"),
     ("machine", "extras"): ("lane-extras", ["machine"], "add|list|remove ...", "extras for every project here"),
     ("sandbox", "selftest"): ("lane-sandbox", ["selftest"], "", "the adversarial suite; a skip fails"),

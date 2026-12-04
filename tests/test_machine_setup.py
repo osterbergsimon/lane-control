@@ -1946,12 +1946,15 @@ class MachineSetupTests(MachineSetupBase):
     def test_starts_claude_machine_coordinator(self):
         r = self.setup_machine()
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        persona = self.folder / ".lane-control" / "machine-coordinator.md"
-        text = persona.read_text()
-        self.assertNotIn("{{", text)
+        settings = self.folder / ".lane-control" / "settings.md"
+        text = settings.read_text()
         self.assertIn(str(self.folder / "notes.md"), text)
         self.assertIn(str(self.home / ".local" / "share" / "lane-control" / "current"), text)  # INST-1
         self.assertNotIn(str(ROOT), text)
+        cur = self.home / ".local" / "share" / "lane-control" / "current"
+        persona = ":".join([str(cur / "orchestrators" / "native-orca" / "personas" / "machine-coordinator.md"),
+                            str(self.folder.resolve() / ".lane-control" / "settings.md"),
+                            str(self.folder.resolve() / ".lane-control" / "additions" / "machine-coordinator.md")])
         self.assertTrue((self.folder / "notes.md").is_file())
         settings = json.loads((self.folder / ".claude" / "settings.local.json").read_text())
         self.assertIn("persona-hook.sh", json.dumps(settings["hooks"]["SessionStart"]))
@@ -1966,13 +1969,16 @@ class MachineSetupTests(MachineSetupBase):
         trust = json.loads((self.home / ".claude.json").read_text())
         self.assertTrue(trust["projects"][str(self.folder.resolve())]["hasTrustDialogAccepted"])
 
-    def test_additions_appended_to_persona(self):
+    def test_additions_are_read_after_the_persona_never_copied(self):
         add = self.folder / ".lane-control" / "additions" / "machine-coordinator.md"
         add.parent.mkdir(parents=True)
         add.write_text("## This machine\n- Runner box: trial-vps.\n")
         self.setup_machine("--no-start")
-        text = (self.folder / ".lane-control" / "machine-coordinator.md").read_text()
-        self.assertTrue(text.endswith("## This machine\n- Runner box: trial-vps.\n"))
+        text = (self.folder / ".lane-control" / "settings.md").read_text()
+        self.assertIn(f"`{self.folder.resolve() / '.lane-control' / 'additions' / 'machine-coordinator.md'}` when it exists",
+                      text)
+        self.assertNotIn("trial-vps", text)
+        self.assertFalse((self.folder / ".lane-control" / "machine-coordinator.md").exists())
 
     def test_opencode_machine_coordinator(self):
         r = self.setup_machine("--machine-coordinator", "opencode/anthropic/claude-sonnet-4-5")
@@ -2039,8 +2045,10 @@ class MachineSetupTests(MachineSetupBase):
         self.assertIn("persona anchor: created", r.stdout)
         self.assertFalse((self.folder / "CLAUDE.md").exists())
         text = " ".join((self.folder / "CLAUDE.local.md").read_text().split())
-        persona = self.folder.resolve() / ".lane-control" / "machine-coordinator.md"
-        for needed in (str(persona), "in full before anything else", "machine coordinator", "automation",
+        persona = self.home / ".local" / "share" / "lane-control" / "current" / "orchestrators" / "native-orca" / \
+            "personas" / "machine-coordinator.md"
+        settings = self.folder.resolve() / ".lane-control" / "settings.md"
+        for needed in (str(persona), str(settings), "in full and in that order before anything else", "machine coordinator", "automation",
                        "night manager", "lane sweep", "machine check", "Task", "ignore this note"):
             self.assertIn(needed, text)
         self.assertIn("persona anchor: exists", self.setup_machine("--no-start").stdout)
@@ -2084,7 +2092,7 @@ class MachineSetupTests(MachineSetupBase):
         (self.folder.parent / ".git" / "info" / "exclude").write_text("")
         (self.folder / ".gitignore").write_text("CLAUDE.local.md\n")
         self.assertEqual(self.setup_machine("--no-start").returncode, 0)
-        self.assertEqual((self.folder.parent / ".git" / "info" / "exclude").read_text(), "")
+        self.assertNotIn("CLAUDE", (self.folder.parent / ".git" / "info" / "exclude").read_text())
 
     def test_a_committed_or_unhideable_anchor_file_is_not_written(self):
         self.own_repo()
@@ -2253,7 +2261,7 @@ class MachineSetupTests(MachineSetupBase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(self.creates(["terminal", "create"]), [])
         self.assertIn("machine coordinator: skipped", r.stdout)
-        self.assertTrue((self.folder / ".lane-control" / "machine-coordinator.md").is_file())
+        self.assertTrue((self.folder / ".lane-control" / "settings.md").is_file())
 
     def test_warns_when_run_from_a_lane_worktree(self):
         import importlib.machinery
@@ -2382,16 +2390,77 @@ class MachineSetupTests(MachineSetupBase):
         self.assertIn("lane sweep: left as it is", r.stdout)
         self.assertIn("lane worktree", r.stdout)
 
-    def test_older_automations_are_reported_not_doubled(self):
-        self.orca({"automations": [{"id": "old-nm", "name": "night-manager", "prompt": "x", "precheck": None},
-                                   {"id": "old-ls", "name": "lane-sweep", "prompt": "x", "precheck": None}]})
-        r = self.setup_machine("--no-start")
+    def old_machine_coordinator(self, folder):
+        """An existing machine coordinator, in a folder of its own, set up by an older version or by hand."""
+        own = folder / ".lane-control"
+        (own / "additions").mkdir(parents=True)
+        (own / "machine-coordinator.md").write_text("---\nname: machine-coordinator\nrole: machine-coordinator\n"
+                                                    "agent: claude\nmodel: opus\n---\nold text\n")
+        (own / "additions" / "machine-coordinator.md").write_text("## This machine\n- Two lanes at most.\n")
+        (folder / "notes.md").write_text("owner: caps\n")
+        return own
+
+    def test_refresh_in_any_folder_moves_an_older_render_keeps_its_files_and_adopts_its_automations(self):
+        # EASE-2 (lc-kljk): a persona-only render for an existing machine coordinator, wherever it lives
+        folder = self.tmp / "elsewhere" / "mc"
+        own = self.old_machine_coordinator(folder)
+        where = {"workspace": {"path": str(folder)}}
+        self.orca({"automations": [{"id": "nm", "name": "Night-Manager", "prompt": "x", "precheck": None, **where},
+                                   {"id": "ou", "name": "orca-update", "prompt": "x", "precheck": None, **where}]})
+        copy = self.lane_control_copy(self.tmp / "lc")  # not a lane worktree, so records are repaired
+        r = subprocess.run([str(copy / "core" / "scripts" / "machine-setup"), "--refresh", "--folder", str(folder)],
+                           env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertEqual(set(self.automations()), {"machine check", "away watchdog"})
-        self.assertEqual(self.creates(["automations", "edit"]), [])
-        self.assertIn("orca-ide automations remove old-nm", r.stdout)
-        self.assertIn("orca-ide automations remove old-ls", r.stdout)
-        self.assertIn("night manager: found older", r.stdout)
+        self.assertIn("agent: claude\nmodel: opus\n", (own / "settings.md").read_text())  # its own pin, kept
+        moved = (own / "machine-coordinator.md").read_text()
+        self.assertTrue(moved.startswith("<!-- lane-control: moved -->\n"), moved)
+        self.assertIn(str(own / "settings.md"), moved)
+        self.assertEqual((own / "additions" / "machine-coordinator.md").read_text(), "## This machine\n- Two lanes at most.\n")
+        self.assertEqual((folder / "notes.md").read_text(), "owner: caps\n")
+        self.assertIn("<!-- lane-control:persona-anchor begin", (folder / "CLAUDE.local.md").read_text())
+        noted = json.loads((self.conf_dir / "machine.json").read_text())
+        self.assertEqual(noted["folder"], str(folder.resolve()))
+        self.assertEqual(self.creates(["automations", "create"]), [])  # none made, the night manager adopted
+        self.assertEqual([e[2] for e in self.creates(["automations", "edit"])], ["nm"])
+        self.assertIn("night manager: adopted (automation 'Night-Manager', nm", r.stdout)
+        self.assertIn("machine check: missing", r.stdout)
+        self.assertIn("left as they are (not lane-control's: orca-update)", r.stdout)
+        self.assertEqual(self.creates(["terminal", "create"]), [])
+
+    def test_refresh_dry_run_says_what_would_change_and_writes_nothing(self):
+        folder = self.tmp / "elsewhere" / "mc"
+        self.old_machine_coordinator(folder)
+        self.orca({})
+
+        def tree():
+            return {str(p): p.read_bytes() for p in [*self.tmp.rglob("*")] if p.is_file() and not p.is_symlink()}
+        before = tree()
+        r = self.run_script("machine-setup", "--refresh", "--dry-run", "--folder", folder)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        for needle in ("would create", "would be moved", "automations: would be adopted", "dry-run: done"):
+            self.assertIn(needle, r.stdout, needle)
+        self.assertEqual(tree(), before)
+        self.assertEqual(self.orca_calls(), [])
+        r = self.run_script("machine-setup", "--dry-run", "--folder", folder)
+        self.assertEqual(r.returncode, 2, r.stdout)
+
+    def test_automations_of_the_same_name_are_adopted_not_doubled(self):
+        # EASE-2 (lc-kljk): an existing machine coordinator's own automations are taken by name (case, '-' and '_'
+        # aside) and repaired in place; one that is not lane-control's is named and left as it is
+        where = {"workspace": {"path": str(self.folder)}}
+        self.orca({"automations": [{"id": "old-nm", "name": "night-manager", "prompt": "x", "precheck": None, **where},
+                                   {"id": "old-ls", "name": "Lane_Sweep", "prompt": "x", "precheck": None, **where},
+                                   {"id": "ou", "name": "orca-update", "prompt": "x", "precheck": None, **where}]})
+        r = self.setup_from(self.lane_control_copy(self.tmp / "lc"), "--no-start")  # not a lane: records repaired
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(set(self.automations()), {"machine check", "away watchdog"})  # the two made new
+        edited = {e[2] for e in self.creates(["automations", "edit"])}
+        self.assertTrue({"old-nm", "old-ls"} <= edited, r.stdout)
+        self.assertNotIn("ou", edited)
+        self.assertIn("night manager: adopted (automation 'night-manager', old-nm", r.stdout)
+        self.assertIn("lane sweep: adopted (automation 'Lane_Sweep', old-ls", r.stdout)
+        self.assertIn("automations: left as they are (not lane-control's: orca-update)", r.stdout)
+        self.assertNotIn("automations remove", r.stdout)
 
     def test_older_ci_timer_is_reported_not_fought(self):
         self.systemctl({"slices": {"ci-cpu.timer": {"LoadState": "loaded"}}})
@@ -2446,8 +2515,8 @@ class MachineSetupTests(MachineSetupBase):
 # --- E1: no model is hardcoded, and a record's model is never overwritten unless asked (lc-l78.18) ----------------
 
 class MachineModelTests(MachineSetupBase):
-    def persona(self) -> str:
-        return (self.folder / ".lane-control" / "machine-coordinator.md").read_text()
+    def persona(self) -> str:  # the pins: settings.md's front matter (EASE-2: the persona itself is read in place)
+        return (self.folder / ".lane-control" / "settings.md").read_text()
 
     def records(self) -> dict:
         state = json.loads((self.tmp / "orca.json").read_text())

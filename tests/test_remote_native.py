@@ -458,7 +458,7 @@ class DirectionOneTests(Case):
         self.assertNotIn(" box", cmd)
         self.assertNotIn("--no-desktop-lanes", cmd)  # only this machine's side reads it
         # what phase 3 does, done on the box, in the box's files, against the box's Orca runtime
-        self.assertTrue((self.repo / ".lane-control" / "coordinator.md").is_file())
+        self.assertTrue((self.repo / ".lane-control" / "settings.md").is_file())
         box_store = next((self.e.box / ".config" / "lane-control" / "projects").iterdir())
         st = json.loads((box_store / "settings.json").read_text())
         self.assertEqual(st["orchestrator"], "native-orca")
@@ -503,7 +503,7 @@ class DirectionOneTests(Case):
         for f in ("component-gallery/SKILL.md", "component-gallery/DESIGN.md", "native-orca-lanes/frontend-brief.md",
                   "modern-web-guidance/SKILL.md"):
             self.assertTrue((box / ".agents" / "skills" / f).is_file(), f)
-        self.assertTrue((self.repo / ".lane-control" / "design-reviewer.md").is_file())
+        self.assertIn("design-reviewer", (self.repo / ".lane-control" / "settings.md").read_text())
         self.assertIn("modern-web-guidance created", r.stdout)
         for here in ("bin/design-shots", "skills/component-gallery", "skill-sources"):  # nothing set up on this side
             self.assertFalse((self.e.home / ".agents" / here).exists(), here)
@@ -552,7 +552,7 @@ class NoAgentYetTests(Case):
         (self.e.bin / "claude").unlink()
         r = self.e.setup(str(self.repo), "box", "--no-start", "--no-desktop-lanes")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertTrue((self.repo / ".lane-control" / "coordinator.md").is_file())
+        self.assertTrue((self.repo / ".lane-control" / "settings.md").is_file())
         r = self.e.setup(str(self.repo), "box", "--no-desktop-lanes")
         self.assertEqual(r.returncode, 1)
         self.assertIn("claude not on PATH", r.stderr)
@@ -641,7 +641,7 @@ class DirectionTwoTests(Case):
         self.assertEqual(rc, 0, out)
         self.assertIn("desktop lanes: skipped", out)
         self.assertEqual(self.e.box_state().get("environments", []), [])
-        self.assertTrue((self.repo / ".lane-control" / "coordinator.md").is_file())  # the rest still ran
+        self.assertTrue((self.repo / ".lane-control" / "settings.md").is_file())  # the rest still ran
 
     def test_without_a_terminal_nothing_is_asked(self):
         r = self.e.setup(str(self.repo), "box", "--no-start")
@@ -1054,7 +1054,7 @@ class CheckTests(Case):
         r = self.check(target=str(repo))
         self.assertIn("check project anchor on box: to do", r.stdout)
         self.assertIn("check machine anchor on box: to do", r.stdout)
-        for folder, persona, anchor in ((repo, "coordinator.md", "CLAUDE.local.md"),
+        for folder, persona, anchor in ((repo, "settings.md", "CLAUDE.local.md"),  # EASE-2; an older render counts too
                                         (machine, "machine-coordinator.md", "CLAUDE.local.md")):
             (folder / ".lane-control").mkdir(parents=True)
             (folder / ".lane-control" / persona).write_text("persona\n")
@@ -2291,7 +2291,7 @@ class InstallOnBoxTests(Case):
         laid = {str(p.relative_to(broot / sha)) for p in (broot / sha).rglob("*")
                 if (p.is_file() or p.is_symlink()) and "__pycache__" not in p.parts}
         self.assertEqual(laid, listed | {".lane-control-sha"})
-        text = (self.repo / ".lane-control" / "coordinator.md").read_text()
+        text = (self.repo / ".lane-control" / "settings.md").read_text()
         self.assertIn(str(broot / "current"), text)
         self.assertNotIn(str(ROOT), text)
         r = self.e.setup(str(self.repo), "box", "--no-start", "--no-desktop-lanes", "--no-machine-setup")
