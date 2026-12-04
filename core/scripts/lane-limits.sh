@@ -80,7 +80,7 @@ fi
 # Only the file sets these; a value from the environment would differ between a lane's shells.
 unset LANE_RESERVE_GB LANE_HEAVY_SLOTS LANE_HEAVY_MEM_GB LANE_HEAVY_POLL_SECS LANE_CI_SLOTS LANE_CI_MEM_GB \
   LANE_CI_CPU_PCT LANE_CI_SLICE LANE_ROOM_MIN_MEM_GB LANE_ROOM_MAX_LOAD LANE_ROOM_MAX_AGENTS LANE_ROOM_SAMPLES \
-  LANE_ROOM_SAMPLE_SECS
+  LANE_ROOM_SAMPLE_SECS LANE_LIGHT_SLOTS LANE_LIGHT_MEM_GB LANE_HEAVY_STALL_MIN LANE_HEAVY_MAX_CPU_PRESSURE
 
 # The tools run with set -u; an unset variable in the file would end them, so it counts as an empty (bad) value.
 set +u
@@ -109,9 +109,11 @@ lane_seconds() {   # lane_seconds <name> <default>: decimals allowed
   esac
 }
 
-# Memory: a reserve for the desktop and the agent sessions, two thirds of the rest for lane slots and one third for
-# the CI slice. At night or away the desktop is idle, so CI takes a fifth of the reserve on top; by day it gives that
-# fifth back. On 46G: day 2 x 12G + CI 10G, night or away 3 x 8G + CI 14G (owner 2026-11-19).
+# Memory: a reserve for the desktop and the agent sessions, two thirds of the rest for lanes' builds and one third for
+# the CI slice (owner 2026-11-19). The light slot (lane-heavy --light: dependency installs in a new worktree) comes out
+# of CI's share, so builds keep theirs and the desktop its headroom (owner 2026-12-04). At night or away the desktop is
+# idle, so CI takes a fifth of the reserve on top; by day it gives that fifth back. On 46G: day 2 x 12G + light 2G +
+# CI 8G, night or away 3 x 8G + light 2G + CI 12G.
 lane_reserve=$(lane_at_most 10 $((LANE_MEM_GB / 4)))
 lane_setting LANE_RESERVE_GB "$lane_reserve"
 if [ "$LANE_RESERVE_GB" -ge "$LANE_MEM_GB" ] && [ "$LANE_RESERVE_GB" -gt "$lane_reserve" ]; then
@@ -123,12 +125,33 @@ lane_lanes_gb=$((lane_rest * 2 / 3))
 lane_ci_gb=$((lane_rest - lane_lanes_gb - LANE_RESERVE_GB / 5))
 [ "$LANE_PRESENCE" = day ] || lane_ci_gb=$((lane_rest - lane_lanes_gb + LANE_RESERVE_GB / 5))
 
+# Light work: an install measured about 1G, so 2G is a ceiling for one that runs away; 1G on a small machine. Its
+# memory comes out of CI's share down to CI's last 1G, and only what is left over out of the builds'. A
+# LANE_LIGHT_MEM_GB of 0 is no limit, so there is nothing to count.
+lane_light_mem=1
+[ "$lane_lanes_gb" -lt 8 ] || lane_light_mem=2
+lane_setting LANE_LIGHT_SLOTS 1 1
+lane_setting LANE_LIGHT_MEM_GB "$lane_light_mem"
+lane_ci_spare=$(lane_at_least $((lane_ci_gb - 1)) 0)
+lane_light_gb=$((LANE_LIGHT_SLOTS * LANE_LIGHT_MEM_GB))
+if [ $((lane_light_gb - lane_ci_spare)) -ge "$lane_lanes_gb" ] && [ "$lane_light_gb" -gt "$lane_light_mem" ]; then
+  echo "lane-limits: ignoring LANE_LIGHT_SLOTS x LANE_LIGHT_MEM_GB = ${lane_light_gb}G in $LANE_LIMITS_FILE (CI's share cannot hold it and nothing would be left for builds), using 1 x ${lane_light_mem}G" >&2
+  LANE_LIGHT_SLOTS=1 LANE_LIGHT_MEM_GB=$lane_light_mem
+  lane_light_gb=$lane_light_mem
+fi
+lane_build_gb=$(lane_at_least $((lane_lanes_gb - $(lane_at_least $((lane_light_gb - lane_ci_spare)) 0))) 1)
+lane_ci_gb=$((lane_ci_gb - lane_light_gb))
+
 # A heavy job takes every core it can get (load 23 on 12 cores was four lanes building at once). One more at night.
+# Never more slots than there is memory for at 1G each.
 lane_default_slots=$(lane_at_least "$(lane_at_most $((LANE_CORES / 6)) $((LANE_MEM_GB / 16)))" 1)
 [ "$LANE_PRESENCE" = day ] || lane_default_slots=$((lane_default_slots + 1))
+lane_default_slots=$(lane_at_most "$lane_default_slots" "$lane_build_gb")
 lane_setting LANE_HEAVY_SLOTS "$lane_default_slots" 1
-lane_setting LANE_HEAVY_MEM_GB "$(lane_at_least $((lane_lanes_gb / LANE_HEAVY_SLOTS)) 1)"
+lane_setting LANE_HEAVY_MEM_GB "$(lane_at_least $((lane_build_gb / LANE_HEAVY_SLOTS)) 1)"
 lane_seconds LANE_HEAVY_POLL_SECS 2
+lane_setting LANE_HEAVY_STALL_MIN 20 1
+lane_setting LANE_HEAVY_MAX_CPU_PRESSURE 50
 lane_setting LANE_CI_SLOTS 2 1
 lane_setting LANE_CI_MEM_GB "$(lane_at_least "$lane_ci_gb" 1)"
 # A third of the cores by day, two thirds at night or away; for whatever sets the CI slice's CPUQuota.
