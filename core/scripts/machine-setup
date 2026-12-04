@@ -443,7 +443,8 @@ def persona_plan(harness: str, model: str, folder: Path) -> list:
         state = anchor.check(folder / anchor.FILE, anchor_block(folder))
     except anchor.AnchorError as e:
         state = f"stale ({e})"
-    out.append(("persona anchor", {"ok": "exists", "missing": "create"}.get(state, "update"), str(folder / anchor.FILE)))
+    f = folder / anchor.FILE  # "missing" is also a file of the owner's with no anchor yet: it is updated, not made
+    out.append(("persona anchor", "exists" if state == "ok" else "create" if not f.exists() else "update", str(f)))
     return out
 
 

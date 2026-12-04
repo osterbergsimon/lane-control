@@ -358,7 +358,8 @@ In order, roughly:
 4. It may ask to commit a drafted `orca.yaml` and to push the default branch. Say yes to the push: Orca cuts lane
    worktrees from `origin/<branch>`.
 5. `orca-repo: created ...`, `lane-tools: created ...` and the skills (`native-orca-lanes`, `component-gallery`,
-   `away-improve`), the rendered personas, `tiers: created ...`.
+   `away-improve`, each a link into the installed tree), `settings: created ...` (the project's values; the personas
+   are read in place), `tiers: created ...`.
 6. A report on Orca's cleanup rules, and GitHub's "Automatically delete head branches" (`[Y/n]`: Enter turns it on).
 7. The coordinator starts in an Orca terminal titled `<project> coordinator`, and the last line is
    `summary: <project> · native Orca · orca repo <id> · sessions <project> coordinator`.
@@ -703,7 +704,7 @@ lane-control project stop ~/code/<project>
 lane-control project start ~/code/<project>
 ```
 
-- The second command stores the new engines, renders the personas, and installs the current lane tools and skills (so
+- The second command stores the new engines, writes settings.md, and links the current lane tools and skills (so
   it also does what `--refresh` does). It needs no Claude when the project is onboarded. It leaves the running
   Claude coordinator alone (`session coordinator: exists`), which is why the stop and start follow.
 - `start` runs the coordinator on OpenCode. A recorded Claude session is not used: it starts fresh and reads

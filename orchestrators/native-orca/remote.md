@@ -76,7 +76,7 @@ step 2), so it is ready when the prompt comes.
    already on the box. The options matter only while the box has no answering server yet; on one that answers,
    project-setup says it did not use them. To change a running box, run `orca-host-install` itself.
 3. The box's copy of `project-setup` runs there (`--via-host`, over `ssh -t` when there is a terminal). It does the
-   native setup of phase 3 there: rendered personas, the persona hook, the AGENTS.md sections, the settings store and
+   native setup of phase 3 there: settings.md (the personas are read in place from the box's tree), the persona hook, the AGENTS.md sections, the settings store and
    the coordinator in an Orca terminal of the box's own server, which shows in this machine's window through the paired
    environment. With `--no-start` no agent needs to be on the box yet; the run there adds `~/bin` and `~/.local/bin` to
    the end of its PATH, where agents are often installed. The design kit goes on the box the same way (design-kit spec,

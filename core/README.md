@@ -105,7 +105,7 @@ uses it has been updated.
 | `scripts/lib.sh` | `core/scripts/lib.sh` | sourced by every watch script, wherever it is started from |
 | `scripts/stale-claims.sh`, `park-check.sh` | `core/scripts/` | a daily routine (`bash <repo>/scripts/...`) |
 | `scripts/window-guard-install` | `core/scripts/window-guard-install` | the install steps in the docs |
-| `scripts/project-setup`, `project-pause` | `core/scripts/` | rendered personas, `project-setup --host` and the docs; `project-setup` also reports the integration branch's protection (read only, `protection.py`) |
+| `scripts/project-setup`, `project-pause` | `core/scripts/` | settings.md (personas read in place), `project-setup --host` and the docs; `project-setup` also reports the integration branch's protection (read only, `protection.py`) |
 | `scripts/orca-host-install` | `orchestrators/native-orca/scripts/` | `project-setup <repo> <host>`, the repair lines `doctor` prints and the docs |
 | `roles.md`, `model-routing.md` | `core/` | a machine coordinator whose persona was rendered before the move reads them there |
 | `model-routing.md`, `reliability.md`, `lane-ledger.tsv` | `core/` | an old quickstart linked them into `~/.config/rove/` |
