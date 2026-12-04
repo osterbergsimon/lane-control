@@ -8,8 +8,7 @@ history keeps them (last in main at fefffa6). What does not depend on the orches
 | `native-orca` | Orca worktrees and Orca's own orchestration (run, task, worker) | in use |
 
 `native-orca/` holds its `record.md` (status, owner decisions, history, trial results), `setup.md`, `remote.md` (a
-box), the night manager, personas, skills, templates, scripts, and the two modules project-setup loads (`adapter.py`,
-`render.py`). `orca-cotal/` holds only what code that is not removed yet still reads (its `README.md`).
+box), the night manager, personas, skills, templates, scripts, and the module project-setup loads (`adapter.py`).
 
 ## What lane-control writes into a project
 Generated coordination goes to its own file, never into the text the project's people write (coordinator's call

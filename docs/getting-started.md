@@ -247,7 +247,7 @@ beads, what to build first.
 
 The rest of this step is the manual way, and the reference for what the onboarding runs. `lane-control project setup`
 with no repo sets up the git repo of the folder you are in: native Orca, Claude, the default tiers. Its rare options (a
-box, a gateway, Orca + Cotal, the adapting agents) are listed by `lane-control project setup --help --advanced`.
+box, a gateway, the adapting agents) are listed by `lane-control project setup --help --advanced`.
 
 `lane-control project setup` onboards one repo in one run. A repo with no remote is offered a private GitHub repo as
 origin. A project with no beads is offered new ones in a private `<project>-beads` repo. Never run `bd init` in the project

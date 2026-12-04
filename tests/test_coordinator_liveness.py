@@ -9,7 +9,7 @@ import shutil
 import unittest
 from unittest import mock
 
-from test_project_setup import git
+from setup_fixture import git
 from test_project_setup_native import Case, load, opt, session_record
 
 SHELL_TERMINAL = {"handle": "term_1", "title": "✳ app coordinator", "agentIdentity": "claude"}

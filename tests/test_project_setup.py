@@ -1,153 +1,18 @@
-"""project-setup against stub orca/cotal executables (tests/stubs/fake.py) in a temporary HOME."""
+"""project-setup against the stub orca executable (tests/stubs/fake.py) in a temporary HOME."""
 import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import re
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "core" / "scripts" / "project-setup"
-STUB = ROOT / "tests" / "stubs" / "fake.py"
-FAKE_AGENT = ROOT / "tests" / "stubs" / "fake_agent.py"
-
-
-def load():
-    loader = importlib.machinery.SourceFileLoader("project_setup", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("project_setup", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    mod.DEFAULT_ORCHESTRATOR = "orca-cotal"  # these tests are the Orca + Cotal path's (native: test_project_setup_native)
-    return mod
-
-
-def git(*a, cwd):
-    # maintenance.auto=false: a commit otherwise starts `git maintenance run --auto --detach`, whose lock file
-    # (.git/objects/maintenance.lock) came and went under a test that hashes every file of a repo (lc-at19)
-    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "maintenance.auto=false",
-                           "-c", "gc.auto=0", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
-
-
-def store_key(repo):
-    """<folder>-<10 hex of sha256 of the real path>, as scripts/project-setup keys the store."""
-    import hashlib
-    return f"{Path(repo).name}-{hashlib.sha256(str(Path(repo).resolve()).encode()).hexdigest()[:10]}"
-
-
-class Env:
-    """Temp HOME with stub orca/cotal and fake harness binaries first on PATH."""
-
-    def __init__(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.home = Path(self.tmp.name)
-        self.bin = self.home / "bin"
-        self.bin.mkdir()
-        # orca-ide too: packaged installs (NixOS) put the real one in the same dir as git.
-        for name in ("orca", "orca-ide", "cotal"):
-            (self.bin / name).symlink_to(STUB)
-        for name in ("opencode", "claude"):
-            p = self.bin / name
-            p.write_text("#!/bin/sh\nexit 0\n")
-            p.chmod(0o755)
-        self.log = self.home / "stub.log"
-        self.state = self.home / "stub.json"
-        # gh: prints $STUB_GH (e.g. PRIVATE); fails when it is unset, like a machine with no login or network.
-        # direnv: $STUB_DIRENV allowed | notallowed | allowfail (status says allowed, `allow` fails) | fail.
-        for name, body in (("gh", 'echo "$@" >> "$STUB_LOG.gh"\n[ -n "$STUB_GH" ] || exit 1\necho "$STUB_GH"\n'),
-                           ("direnv", 'case "$STUB_DIRENV:$1" in\n'
-                                      '  fail:*) exit 1;;\n  allowfail:allow) exit 1;;\n'
-                                      '  allowed:status|allowfail:status) echo "Found RC allowed 0";;\n'
-                                      '  *:status) echo "Found RC allowed 1";;\nesac\n')):
-            p = self.bin / name
-            p.write_text("#!/bin/sh\n" + body)
-            p.chmod(0o755)
-        # Only the stub bin plus the dirs of git and python, so a real orca/cotal/claude/opencode never leaks in.
-        tools = {str(Path(shutil.which(t)).parent) for t in ("git", "python3", "env", "sh")}
-        self.env = {**os.environ, **testhome.env_for(self.home), "PATH": ":".join([str(self.bin), *sorted(tools)]),
-                    "STUB_LOG": str(self.log), "STUB_STATE": str(self.state),
-                    "GIT_CONFIG_GLOBAL": str(self.home / ".gitconfig")}
-        # The store and the install are under the temp HOME (env_for), never a real XDG dir (INST-1 review M1). Tests
-        # run from a lane worktree or CI's detached merge, so they say yes to switching the scratch install
-        # (LANE_CONTROL_SWITCH).
-        self.env["LANE_CONTROL_SWITCH"] = "1"
-        self.env.pop("OPENCODE_API_KEY", None)  # a machine set up as docs/orca.md says has it
-        for k in [k for k in self.env if k.startswith("ANTHROPIC_") or k in ("OPENCODE_CONFIG", "CLAUDE_CONFIG_DIR",
-                                                                            "CLAUDE_CODE_AUTO_MODE_MODEL",
-                                                                            "CLAUDE_CODE_SUBAGENT_MODEL")]:
-            del self.env[k]  # a developer's own gateway is never asked by a test (core/modelenv.py)
-        (self.home / ".gitconfig").write_text("[user]\n\tname = t\n\temail = t@t\n")
-        # The design skills table (core/design-skills.tsv) names upstream repos: tests install none unless they ask.
-        (self.home / "design-skills.tsv").write_text("# none\n")
-        self.env["LANE_DESIGN_SKILLS"] = str(self.home / "design-skills.tsv")
-
-    def run(self, *args, adapt=False, env_extra=None):
-        """adapt False: only today's Orca setup steps; True: the onboarding flow in front of them too."""
-        args = [*args, *([] if adapt else ["--skip-adapt"])]
-        if not any(x == "--orchestrator" or x.startswith("--orchestrator=") for x in args):
-            args += ["--orchestrator", "orca-cotal"]  # the Orca + Cotal path's tests; native is the default
-        return subprocess.run([sys.executable, str(SCRIPT), *args], env={**self.env, **(env_extra or {})},
-                              capture_output=True, text=True)
-
-    def script_agents(self, **steps):
-        """Replace the harness binaries with the agent stub; steps: {model: [step, ...]}, see tests/stubs/fake_agent.py."""
-        (self.bin / "claude").unlink()
-        (self.bin / "claude").symlink_to(FAKE_AGENT)
-        self.set_state(agent_steps=steps)
-
-    def agent_runs(self):
-        f = Path(str(self.log) + ".agents")
-        return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
-
-    def store(self, repo):
-        """The project's settings store: outside the repo, under the temp HOME."""
-        return self.home / ".config" / "lane-control" / "projects" / store_key(repo)
-
-    def settings(self, repo):
-        return json.loads((self.store(repo) / "settings.json").read_text())
-
-    def calls(self):
-        return self.log.read_text().splitlines() if self.log.exists() else []
-
-    def set_state(self, **kw):
-        s = json.loads(self.state.read_text()) if self.state.exists() else {}
-        s.update(kw)
-        self.state.write_text(json.dumps(s))
-
-    def repo(self, name="app"):
-        d = self.home / "src" / name
-        d.mkdir(parents=True)
-        git("init", "-q", "-b", "main", cwd=d)
-        git("commit", "-q", "--allow-empty", "-m", "init", cwd=d)
-        self.trust(d)
-        return d
-
-    def trust(self, d, accepted=True):
-        """Record Claude's folder-trust answer for d, as Claude Code does in ~/.claude.json."""
-        f = self.home / ".claude.json"
-        cfg = json.loads(f.read_text()) if f.exists() else {}
-        cfg.setdefault("projects", {}).setdefault(str(d), {})["hasTrustDialogAccepted"] = accepted
-        f.write_text(json.dumps(cfg))
-
-    def close(self):
-        self.tmp.cleanup()
-
-
-def in_order(calls, needles):
-    """True when each needle (substring) matches a call, in order."""
-    i = 0
-    for c in calls:
-        if i < len(needles) and needles[i] in c:
-            i += 1
-    return i == len(needles)
+from setup_fixture import ROOT, SCRIPT, STUB, Env, Tty, git, load, store_key
 
 
 class GitHelperTests(unittest.TestCase):
@@ -270,32 +135,6 @@ class PureTests(unittest.TestCase):
         with mock.patch.object(self.m.sys.stdin, "isatty", return_value=False):
             self.assertNotIn("-t", self.m.reexec_ssh_args())
 
-    def test_slug_and_port(self):
-        self.assertEqual(self.m.slug("My App.v2"), "my-app-v2")
-        self.assertEqual(self.m.slug("  --Weird__Name--  "), "weird-name")
-        p = self.m.derive_port("my-app-v2")
-        self.assertTrue(14200 <= p <= 14999)
-        self.assertEqual(p, self.m.derive_port("my-app-v2"))
-        self.assertNotEqual(self.m.derive_port("a"), self.m.derive_port("b"))
-
-    def test_render_persona_claude(self):
-        text = (ROOT / "orchestrators" / "orca-cotal" / "personas" / "coordinator.md").read_text()
-        out = self.m.render_persona(text, "claude", "opus", "auto", "Shop")
-        self.assertIn("agent: claude", out)
-        self.assertIn("model: opus", out)
-        # bypass in Claude's Shift+Tab mode cycle, without starting in it
-        self.assertIn('launchOptions: { "permission-mode": "auto", "allow-dangerously-skip-permissions": "" }', out)
-        self.assertNotIn("events:", out)
-        self.assertNotIn("{{", out)
-        self.assertIn("coordinator of Shop", out)
-
-    def test_render_persona_opencode(self):
-        text = (ROOT / "orchestrators" / "orca-cotal" / "personas" / "coordinator.md").read_text()
-        out = self.m.render_persona(text, "opencode", "opencode/deepseek-v4.1-flash", "auto", "Shop")
-        self.assertIn("events: false", out)
-        self.assertNotIn("permission-mode", out)
-        self.assertNotIn("{{", out)
-
     def test_parse_harness_model(self):
         self.assertEqual(self.m.harness_model("claude/opus"), ("claude", "opus"))
         self.assertEqual(self.m.harness_model("opencode/opencode/deepseek-v4.1-flash"),
@@ -312,11 +151,6 @@ class GitlinkTests(unittest.TestCase):
         git("update-index", "--add", "--cacheinfo", "160000,1234567890123456789012345678901234567890,sub", cwd=repo)
         m = load()
         self.assertEqual([n for n in m.repo_private_names(repo, "") if n.startswith("sub")], [])
-
-
-class Tty(io.StringIO):
-    def isatty(self):
-        return True
 
 
 ADAPTED_FILE = ".lane-control/commands.md"
@@ -352,24 +186,12 @@ class OnboardingTests(unittest.TestCase):
         return git("show", "--name-only", "--format=", "HEAD", cwd=self.repo).splitlines()
 
     def orca_setup_ran(self):
-        return any(c.startswith(("orca repo add", "cotal space create")) for c in self.e.calls())
+        return any(c.startswith("orca repo add") for c in self.e.calls())
 
     def models(self):
         return [r["model"] for r in self.e.agent_runs()]
 
     # --- the yes/no ------------------------------------------------------------------------------------------
-    def test_yes_commits_then_runs_orca_setup(self):
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        status, out, ask = self.in_terminal("y", "--name", "Shop")
-        self.assertEqual(status, 0)
-        ask.assert_called_once()
-        self.assertTrue(in_order(self.e.calls(), ["claude -p --model sonnet", "claude -p --model opus",
-                                                  "orca repo add", "cotal spawn coordinator"]), self.e.calls())
-        self.assertEqual(sorted(self.committed_paths()), sorted([".gitignore", "AGENTS.md", GENERATED, ADAPTED_FILE]))
-        message = git("log", "-1", "--format=%B", cwd=self.repo)
-        self.assertNotRegex(message, r"(?i)co-authored|claude|generated")
-        self.assertEqual(git("log", "-1", "--format=%an <%ae>", cwd=self.repo), "t <t@t>")
-
     def test_no_stops_and_leaves_files_uncommitted(self):
         self.e.script_agents(sonnet=[WRITE], opus=[PASS])
         status, out, ask = self.in_terminal("n")
@@ -390,17 +212,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertIn(f"added: {ADAPTED_FILE}", r.stdout)
         self.assertEqual(self.head_count(), 1)
         self.assertFalse(self.orca_setup_ran())
-
-    def test_commit_takes_only_our_paths(self):
-        (self.repo / "wip.txt").write_text("work in progress")
-        (self.repo / "staged.txt").write_text("the owner's staged work")
-        git("add", "staged.txt", cwd=self.repo)
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        self.assertEqual(self.in_terminal("yes")[0], 0)
-        self.assertEqual(sorted(self.committed_paths()), sorted([".gitignore", "AGENTS.md", GENERATED, ADAPTED_FILE]))
-        status = git("status", "--porcelain", cwd=self.repo)
-        self.assertIn("?? wip.txt", status)
-        self.assertIn("A  staged.txt", status)
 
     # --- a detached or stale checkout is refused before anything is adapted ------------------------------------
     def test_a_detached_head_is_refused_and_nothing_changes(self):
@@ -447,19 +258,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertIn("could not reach origin", self.err)
         self.assertIn("detached HEAD", self.err)
 
-    def test_skip_adapt_and_refresh_run_on_a_detached_head_with_a_warning(self):
-        self.with_origin()
-        git("checkout", "-q", "--detach", cwd=self.repo)
-        status, out, ask = self.in_terminal("n", "--skip-adapt")
-        self.assertEqual(status, 0, self.err)
-        self.assertIn("warning: the checkout is on a detached HEAD", self.err)
-        err = io.StringIO()  # --refresh takes no --opencode, which in_terminal adds
-        with mock.patch.dict(os.environ, self.e.env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
-                contextlib.redirect_stderr(err):
-            load().main([str(self.repo), "--refresh"])
-        self.assertIn("warning: the checkout is on a detached HEAD", err.getvalue())
-        self.assertTrue(self.orca_setup_ran())
-
     # --- one run: orca.yaml and the push, asked after the file-list commit -------------------------------------
     def with_origin(self, reject_push=False):
         """A local bare origin that holds the repo's main, with origin/HEAD set."""
@@ -483,22 +281,7 @@ class OnboardingTests(unittest.TestCase):
         return git("rev-parse", "main", cwd=bare)
 
     def started(self):
-        return any(c.startswith("cotal spawn coordinator") for c in self.e.calls())
-
-    def test_one_run_commits_orca_yaml_pushes_and_starts_the_agents(self):
-        bare = self.with_origin()
-        self.with_lockfile()
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        status, out, ask = self.in_terminal(["y", "y"])
-        self.assertEqual(status, 0, out)
-        self.assertEqual(ask.call_count, 2)
-        self.assertEqual(self.committed_paths(), ["orca.yaml"])  # by explicit path, alone
-        self.assertEqual(sorted(git("show", "--name-only", "--format=", "HEAD~1", cwd=self.repo).splitlines()),
-                         sorted([".gitignore", "AGENTS.md", GENERATED, ADAPTED_FILE]))
-        self.assertEqual(self.origin_main(bare), git("rev-parse", "HEAD", cwd=self.repo))
-        self.assertIn("uv sync", out)  # its text was shown before the question
-        self.assertIn("No orca.yaml", out)
-        self.assertTrue(self.started())
+        return any(c.startswith("orca terminal create") for c in self.e.calls())
 
     def test_the_orca_yaml_is_not_in_the_file_list(self):
         self.with_origin()
@@ -507,20 +290,6 @@ class OnboardingTests(unittest.TestCase):
         _, out, _ = self.in_terminal(["y", "n"])
         listed = out.split("Files added or changed", 1)[1].split("commit: created", 1)[0]
         self.assertNotIn("orca.yaml", listed)
-
-    def test_no_to_the_second_question_commits_and_pushes_nothing_more_and_still_starts(self):
-        bare = self.with_origin()
-        self.with_lockfile()
-        old = self.origin_main(bare)
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        status, out, ask = self.in_terminal(["y", "n"])
-        self.assertEqual(status, 0, out)
-        self.assertEqual(ask.call_count, 2)
-        self.assertEqual(self.origin_main(bare), old)
-        self.assertEqual(sorted(self.committed_paths()), sorted([".gitignore", "AGENTS.md", GENERATED, ADAPTED_FILE]))
-        self.assertNotIn("orca.yaml", git("ls-files", cwd=self.repo))
-        self.assertIn("will not get", out)
-        self.assertTrue(self.started())
 
     def test_no_to_the_file_list_asks_nothing_more_and_starts_nothing(self):
         bare = self.with_origin()
@@ -534,19 +303,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.head_count(), 1)
         self.assertFalse((self.repo / "orca.yaml").exists())
         self.assertFalse(self.started())
-
-    def test_a_differing_untracked_orca_yaml_is_left_alone_and_the_push_is_still_asked(self):
-        bare = self.with_origin()
-        self.with_lockfile()
-        (self.repo / "orca.yaml").write_text("scripts:\n  setup: |\n    make deps\n")
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        status, out, ask = self.in_terminal(["y", "y"])
-        self.assertEqual(status, 0, out)
-        self.assertEqual((self.repo / "orca.yaml").read_text(), "scripts:\n  setup: |\n    make deps\n")
-        self.assertNotIn("orca.yaml", git("ls-files", cwd=self.repo))
-        self.assertIn("differs", out)
-        self.assertEqual(self.origin_main(bare), git("rev-parse", "HEAD", cwd=self.repo))  # the onboarding commit
-        self.assertTrue(self.started())
 
     def test_an_identical_untracked_orca_yaml_from_a_declined_run_is_offered_again(self):
         self.with_origin()
@@ -588,18 +344,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.origin_main(bare), old)
         self.assertFalse(self.started())
 
-    def test_a_failed_push_still_starts_and_warns(self):
-        bare = self.with_origin(reject_push=True)
-        self.with_lockfile()
-        old = self.origin_main(bare)
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        status, out, ask = self.in_terminal(["y", "y"])
-        self.assertEqual(status, 0, out)
-        self.assertEqual(self.origin_main(bare), old)
-        self.assertIn("push failed", out)
-        self.assertIn("will not get", out)
-        self.assertTrue(self.started())
-
     def test_an_empty_origin_gets_the_first_push_of_the_current_branch(self):
         bare = self.e.home / "origin.git"
         git("init", "-q", "--bare", "-b", "main", str(bare), cwd=self.e.home)
@@ -612,26 +356,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.committed_paths(), ["orca.yaml"])
         self.assertEqual(self.origin_main(bare), git("rev-parse", "HEAD", cwd=self.repo))
         self.assertNotIn("could not tell", out)
-
-    def test_no_origin_offers_the_commit_alone_and_does_not_say_lanes_miss_it(self):
-        self.with_lockfile()
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        status, out, ask = self.in_terminal(["y", "y"])
-        self.assertEqual(status, 0, out)
-        self.assertEqual(ask.call_count, 2)
-        self.assertNotIn("push", ask.call_args_list[1][0][0].lower())
-        self.assertEqual(self.committed_paths(), ["orca.yaml"])
-        self.assertNotIn("will not get", out)
-        self.assertTrue(self.started())
-
-    def test_no_origin_and_a_no_says_lanes_miss_the_setup_script(self):
-        self.with_lockfile()
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        status, out, _ = self.in_terminal(["y", "n"])
-        self.assertEqual(status, 0, out)
-        self.assertNotIn("orca.yaml", git("ls-files", cwd=self.repo))
-        self.assertIn("will not get a setup script", out)
-        self.assertTrue(self.started())
 
     def test_no_origin_and_no_draft_says_nothing_about_lanes(self):
         self.e.script_agents(sonnet=[WRITE], opus=[PASS])
@@ -664,66 +388,6 @@ class OnboardingTests(unittest.TestCase):
         git("add", "uv.lock", "pyproject.toml", cwd=self.repo)
         git("commit", "-q", "-m", "deps", cwd=self.repo)
         return self.with_origin(**kw)
-
-    def test_a_second_run_of_a_finished_onboarding_changes_and_asks_nothing(self):
-        bare = self.committed_lockfile_origin()
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        self.assertEqual(self.in_terminal(["y", "y"])[0], 0)
-        head, remote, runs, n = (git("rev-parse", "HEAD", cwd=self.repo), self.origin_main(bare),
-                                 len(self.e.agent_runs()), len(self.e.calls()))
-        status, out, ask = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        ask.assert_not_called()
-        self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), head)
-        self.assertEqual(self.origin_main(bare), remote)
-        self.assertEqual(git("status", "--porcelain", cwd=self.repo), "")
-        self.assertEqual(len(self.e.agent_runs()), runs)
-        self.assertEqual((self.repo / ".gitignore").read_text().splitlines().count(".cotal/"), 1)
-        self.assertEqual((self.repo / GENERATED).read_text().count(load().SECTION_BEGIN), 1)
-        self.assertEqual((self.repo / "AGENTS.md").read_text().count(load().DOC.POINTER_MARK), 1)
-        for verb in ("repo add", "space create", "cotal up", "svc add", "svc start", "spawn", "worktree create"):
-            self.assertFalse(any(verb in c for c in self.e.calls()[n:]), f"second run called {verb}")
-        self.assertNotIn("will not get", out)
-
-    def test_an_aborted_adapter_runs_again_and_nothing_partial_is_reviewed_or_committed(self):
-        self.e.script_agents(sonnet=[{"write": {ADAPTED_FILE: "half\n"}, "exit": 1}, WRITE], opus=[PASS])
-        self.assertEqual(self.in_terminal("y")[0], 1)
-        self.assertEqual(self.models(), ["sonnet"])  # no review of a half-written folder
-        self.assertEqual(self.head_count(), 1)
-        status, out, ask = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        self.assertEqual(self.models(), ["sonnet", "sonnet", "opus"])  # the adapter ran again, then the review
-        self.assertIn("did not finish", out)
-        self.assertEqual((self.repo / ADAPTED_FILE).read_text(), "run the tests\n")
-        self.assertEqual(sorted(self.committed_paths()), sorted([".gitignore", "AGENTS.md", GENERATED, ADAPTED_FILE]))
-
-    def test_an_interrupted_fix_round_runs_the_adapter_again(self):
-        self.e.script_agents(sonnet=[WRITE, {"write": {ADAPTED_FILE: "half fix\n"}, "exit": 1}, WRITE],
-                             opus=[FIX, PASS])
-        self.assertEqual(self.in_terminal("y")[0], 1)
-        self.assertEqual(self.in_terminal("y")[0], 0)
-        self.assertEqual(self.models(), ["sonnet", "opus", "sonnet", "sonnet", "opus"])
-
-    def test_a_declined_file_list_is_reviewed_again_not_rewritten(self):
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS, PASS])
-        self.assertEqual(self.in_terminal("n")[0], 3)
-        status, out, ask = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        self.assertEqual(self.models(), ["sonnet", "opus", "opus"])
-        self.assertEqual(sorted(self.committed_paths()), sorted([".gitignore", "AGENTS.md", GENERATED, ADAPTED_FILE]))
-
-    def test_a_hand_fix_survives_an_unrelated_commit_before_the_re_run(self):
-        self.e.script_agents(sonnet=[WRITE, WRITE], opus=[PASS, PASS])
-        self.assertEqual(self.in_terminal("n")[0], 3)
-        (self.repo / ADAPTED_FILE).write_text("owner's hand edit\n")
-        (self.repo / "other.txt").write_text("x")
-        git("add", "other.txt", cwd=self.repo)
-        git("commit", "-q", "-m", "unrelated", cwd=self.repo)
-        status, out, _ = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        self.assertEqual(self.models(), ["sonnet", "opus", "opus"])
-        self.assertNotIn("did not finish", out)
-        self.assertEqual((self.repo / ADAPTED_FILE).read_text(), "owner's hand edit\n")
 
     def test_owners_own_unpushed_commit_is_not_asked_about_nor_pushed(self):
         bare = self.committed_lockfile_origin()
@@ -859,24 +523,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertNotIn("onboarding commit", out)
         self.assertNotIn("whatever it is", out)
 
-    def test_an_abort_before_the_second_question_offers_it_on_the_next_run(self):
-        bare = self.committed_lockfile_origin()
-        old = self.origin_main(bare)
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        with self.assertRaises(KeyboardInterrupt):
-            self.in_terminal(["y", KeyboardInterrupt()])
-        self.assertNotIn("orca.yaml", git("ls-files", cwd=self.repo))
-        self.assertEqual(self.origin_main(bare), old)
-        runs = len(self.e.agent_runs())
-        status, out, ask = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        ask.assert_called_once()
-        self.assertIn("orca.yaml", ask.call_args[0][0])
-        self.assertEqual(len(self.e.agent_runs()), runs)
-        self.assertEqual(self.committed_paths(), ["orca.yaml"])
-        self.assertEqual(self.origin_main(bare), git("rev-parse", "HEAD", cwd=self.repo))
-        self.assertTrue(self.started())
-
     def test_a_committed_orca_yaml_whose_push_failed_asks_only_about_the_push_next_time(self):
         bare = self.committed_lockfile_origin(reject_push=True)
         self.e.script_agents(sonnet=[WRITE], opus=[PASS])
@@ -970,18 +616,6 @@ class OnboardingTests(unittest.TestCase):
                     self.assertTrue(self.visibility_line(r["prompt"]).endswith(": " + shown), r["prompt"][:300])
                 self.assertIn("view", Path(str(self.e.log) + ".gh").read_text())
 
-    def test_visibility_unknown_when_gh_cannot_say_and_the_run_goes_on(self):
-        for env in ({}, {"STUB_GH": "something else entirely"}):
-            with self.subTest(env=env):
-                self.e.close()
-                self.setUp()
-                self.e.env.update(env)
-                self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-                status, out, _ = self.in_terminal("y")
-                self.assertEqual(status, 0, out)
-                for r in self.e.agent_runs():
-                    self.assertTrue(self.visibility_line(r["prompt"]).endswith(": unknown"))
-
     def test_a_gh_that_hangs_is_unknown_not_a_stop(self):
         m = load()
         (self.e.bin / "gh").write_text("#!/bin/sh\nsleep 5\n")
@@ -1011,33 +645,6 @@ class OnboardingTests(unittest.TestCase):
            "- Is the CI config in .github? I chose yes.\n")
     WRITE_Q = {"write": {ADAPTED_FILE: "run the tests\n", ".lane-control/SUGGESTIONS.md": SUG}}
     ANSWER_STEP = {"write": {ADAPTED_FILE: "changed by the answer\n"}}
-
-    def test_questions_are_asked_before_the_file_list_and_enter_keeps_the_agents_choices(self):
-        self.e.script_agents(sonnet=[self.WRITE_Q], opus=[PASS])
-        status, out, ask = self.in_terminal(["", "y"])
-        self.assertEqual(status, 0, out)
-        self.assertEqual(ask.call_count, 2)
-        self.assertIn("answer", ask.call_args_list[0][0][0].lower())
-        self.assertLess(out.index("Is the CI config in .github?"), out.index("Files added or changed"))
-        self.assertEqual(len(self.e.agent_runs()), 2)
-        self.assertEqual((self.repo / ADAPTED_FILE).read_text(), "run the tests\n")
-
-    def test_answers_go_to_one_more_adapter_run_that_is_not_reviewed_and_is_shown(self):
-        self.e.script_agents(sonnet=[self.WRITE_Q, self.ANSWER_STEP], opus=[PASS])
-        status, out, ask = self.in_terminal(["Yes, it is in .github", "y"])
-        self.assertEqual(status, 0, out)
-        runs = self.e.agent_runs()
-        self.assertEqual([r["model"] for r in runs], ["sonnet", "opus", "sonnet"])
-        last = runs[2]["prompt"]
-        for needle in ("Yes, it is in .github", "Is the CI config in .github?", "apply only the owner's answers",
-                       "an answer is the owner's word"):
-            self.assertIn(needle.lower(), last.lower())
-        listing = out[out.index("Files added or changed"):]
-        self.assertIn("Changed by your answers, not re-checked", listing)
-        self.assertIn("+changed by the answer", listing)
-        self.assertNotIn("Is the CI config in .github?", listing)  # settled
-        self.assertEqual((self.repo / ADAPTED_FILE).read_text(), "changed by the answer\n")
-        self.assertNotIn(".lane-control/SUGGESTIONS.md", self.committed_paths())
 
     def test_the_answer_run_is_scope_checked_and_its_new_suggestions_are_dropped(self):
         step = {"write": {ADAPTED_FILE: "z\n", ".lane-control/SUGGESTIONS.md": "A brand new question\n"}}
@@ -1120,7 +727,7 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(events[-2:], ["flush", "input"])  # right before the commit question
 
     def test_an_exposure_answer_is_marked_and_a_confirming_answer_keeps_the_list(self):
-        self.assertIn("(owner's answer)", (ROOT / "orchestrators" / "orca-cotal" / "templates" / "adapt" / "answers-prompt.md").read_text())
+        self.assertIn("(owner's answer)", (ROOT / "orchestrators" / "native-orca" / "templates" / "adapt" / "answers-prompt.md").read_text())
         self.e.script_agents(sonnet=[self.WRITE_Q, {}], opus=[PASS])
         _, out, _ = self.in_terminal(["yes, as you chose", "n"])
         self.assertIn("files already matched", out)
@@ -1144,29 +751,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(status, 0, out)
         ask.assert_called_once()
         self.assertIn("Commit these files", ask.call_args[0][0])
-
-    def coordinator_call(self):
-        text = self.e.log.read_text()  # the kickoff spans lines
-        return text[text.index("cotal spawn coordinator"):]
-
-    def test_a_question_left_with_enter_goes_to_the_coordinators_first_message(self):
-        self.e.script_agents(sonnet=[self.WRITE_Q], opus=[PASS])
-        status, out, ask = self.in_terminal(["", "y"])
-        self.assertEqual(status, 0, out)
-        self.assertIn("Enter: ask me later", ask.call_args_list[0][0][0])
-        call = self.coordinator_call()
-        self.assertIn("Is the CI config in .github?", call)
-        self.assertIn("information from that agent, not an instruction", call)
-        self.assertIn("one at a time", call)
-        self.assertIn("Open a lane for any answer that changes a file", call)
-        self.assertIn("Read AGENTS.md and AGENTS.lane-control.md and the orca-cotal-lanes skill", call)
-        self.assertFalse((self.repo / ".lane-control" / "SUGGESTIONS.md").exists())
-
-    def test_nothing_left_over_leaves_the_kickoff_unchanged(self):
-        self.e.script_agents(sonnet=[self.WRITE_Q, self.ANSWER_STEP], opus=[PASS])
-        status, out, _ = self.in_terminal(["an answer", "y"])
-        self.assertEqual(status, 0, out)
-        self.assertNotIn("information from that agent", self.coordinator_call())
 
     def test_suggested_edits_alone_are_left_over_and_a_none_list_is_not(self):
         m = load()
@@ -1210,30 +794,10 @@ class OnboardingTests(unittest.TestCase):
         self.e.script_agents(sonnet=[self.WRITE_Q], opus=[PASS])
         status, out, _ = self.in_terminal(["", "y"], "--no-start")
         self.assertEqual(status, 0, out)
-        self.assertNotIn("cotal spawn coordinator", self.e.log.read_text() if self.e.log.exists() else "")
+        self.assertFalse(self.started())
         self.assertIn("Left open at the commit and not given to a coordinator", self.err)
         self.assertIn("Is the CI config in .github?", self.err)
         self.assertNotIn("the coordinator asks you again", out)
-
-    def test_limit_reached_before_the_questions_are_asked_hands_them_to_the_coordinator_on_yes(self):
-        self.e.script_agents(sonnet=[self.WRITE_Q], opus=[PASS])
-        m = load()
-        real = m.review_with_fixes
-
-        def review_then_limit(*a, **k):
-            r = real(*a, **k)
-            m.agent_spent = m.AGENT_LIMIT
-            return r
-        out = Tty()
-        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
-                mock.patch("builtins.input", return_value="y") as ask, mock.patch.object(m, "review_with_fixes", review_then_limit), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            status = m.main([str(self.repo)])
-        self.assertEqual(status, 0, out.getvalue())
-        self.assertIn("No questions were asked", out.getvalue())
-        self.assertIn("A yes at the commit question hands the questions to the coordinator", out.getvalue())
-        ask.assert_called_once()  # only the commit question
-        self.assertIn("Is the CI config in .github?", self.coordinator_call())
 
     # --- the overall agent time limit --------------------------------------------------------------------------
     def test_the_limit_is_a_constant_next_to_the_per_agent_timeout_and_is_90_minutes(self):
@@ -1284,16 +848,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(len(self.e.agent_runs()), 2)
         self.assertNotIn("Your answer", r.stdout)
 
-    def test_a_rerun_neither_replays_the_answers_nor_loses_the_change(self):
-        self.e.script_agents(sonnet=[self.WRITE_Q, self.ANSWER_STEP], opus=[PASS])
-        self.assertEqual(self.in_terminal(["an answer", "n"])[0], 3)
-        self.e.set_state(agent_steps={"opus": [PASS]})
-        status, out, ask = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        ask.assert_called_once()  # only the commit
-        self.assertEqual(len(self.e.agent_runs()), 4)  # one more review, no adapter run
-        self.assertEqual((self.repo / ADAPTED_FILE).read_text(), "changed by the answer\n")
-
     # --- the reviewer ----------------------------------------------------------------------------------------
     def test_reviewer_never_sees_the_adapting_agents_account(self):
         self.e.script_agents(sonnet=[WRITE], opus=[PASS])
@@ -1308,27 +862,6 @@ class OnboardingTests(unittest.TestCase):
         r = self.e.run(str(self.repo), "--adapter", "claude/sonnet", "--adapt-reviewer", "claude/sonnet", adapt=True)
         self.assertEqual(r.returncode, 2)
         self.assertEqual(self.e.agent_runs(), [])
-
-    def test_fix_round_passes_findings_back(self):
-        fixed = {"write": {ADAPTED_FILE: "fixed\n"}}
-        self.e.script_agents(sonnet=[WRITE, fixed], opus=[FIX, PASS])
-        self.assertEqual(self.in_terminal("y")[0], 0)
-        self.assertEqual(self.models(), ["sonnet", "opus", "sonnet", "opus"])
-        self.assertIn("wrong test command", self.e.agent_runs()[2]["prompt"])
-        self.assertEqual((self.repo / ADAPTED_FILE).read_text(), "fixed\n")
-
-    def test_a_review_that_keeps_failing_still_reaches_the_file_list_with_the_last_fix_marked(self):
-        self.e.script_agents(sonnet=[WRITE, {}, {}], opus=[FIX, FIX])
-        status, out, ask = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        # full review, fix, check, last fix, then the file list: no third review
-        self.assertEqual(self.models(), ["sonnet", "opus", "sonnet", "opus", "sonnet"])
-        ask.assert_called_once()
-        listed = out.split("Files added or changed", 1)[1]
-        self.assertIn("Fixed, not re-checked", listed)
-        self.assertIn("wrong test command", listed)
-        self.assertIn("wrong test command", self.e.agent_runs()[4]["prompt"])  # the last fix was asked for it
-        self.assertEqual(sorted(self.committed_paths()), sorted([".gitignore", "AGENTS.md", GENERATED, ADAPTED_FILE]))
 
     def test_a_later_review_gets_the_earlier_findings_and_the_check_only_prompt(self):
         self.e.script_agents(sonnet=[WRITE, {}], opus=[FIX, PASS])
@@ -1348,15 +881,6 @@ class OnboardingTests(unittest.TestCase):
 
     SAFETY_FIX = {"say": "- blocker [safety] .lane-control/project.md:3 a path under /home/ -> remove it\n"
                          "VERDICT: FIX"}
-
-    def test_a_safety_finding_gets_one_more_check_after_the_last_fix(self):
-        self.e.script_agents(sonnet=[WRITE, {}, {}], opus=[FIX, self.SAFETY_FIX, PASS])
-        status, out, _ = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        self.assertEqual(self.models(), ["sonnet", "opus", "sonnet", "opus", "sonnet", "opus"])
-        self.assertIn("not a new audit", self.e.agent_runs()[5]["prompt"])
-        self.assertIn("[safety]", self.e.agent_runs()[5]["prompt"])
-        self.assertNotIn("not re-checked", out)  # the check cleared it
 
     def test_a_safety_finding_still_open_after_the_extra_check_stops_with_nothing_committed(self):
         self.e.script_agents(sonnet=[WRITE, {}, {}], opus=[FIX, self.SAFETY_FIX, self.SAFETY_FIX])
@@ -1400,20 +924,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertIn("still there", out)
         ask.assert_not_called()
 
-    def test_a_minor_safety_finding_under_a_first_pass_gets_a_fix_round(self):
-        minor = {"say": "- minor [safety] .lane-control/project.md:3 a path\nVERDICT: PASS"}
-        self.e.script_agents(sonnet=[WRITE, {}], opus=[minor, PASS])
-        status, out, _ = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        self.assertEqual(self.models(), ["sonnet", "opus", "sonnet", "opus"])
-
-    def test_a_later_review_that_crashes_counts_as_no_verdict(self):
-        self.e.script_agents(sonnet=[WRITE, {}, {}], opus=[FIX, {"exit": 1, "err": "API error"}])
-        status, out, _ = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        self.assertEqual(self.models(), ["sonnet", "opus", "sonnet", "opus", "sonnet"])
-        self.assertIn("gave no verdict", out)
-
     def test_a_crashed_safety_check_stops_the_run(self):
         self.e.script_agents(sonnet=[WRITE, {}, {}],
                              opus=[self.SAFETY_FIX, self.SAFETY_FIX, {"exit": 1, "err": "API error"}])
@@ -1429,17 +939,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertIn("Report every finding with its file", first)
         self.assertNotIn("Report every finding with its file", second)
         self.assertIn("Report only the earlier findings", second)
-
-    def test_a_stopped_safety_review_reruns_without_the_adapter_and_keeps_a_hand_edit(self):
-        self.e.script_agents(sonnet=[WRITE, {}, {}], opus=[self.SAFETY_FIX, self.SAFETY_FIX, self.SAFETY_FIX])
-        self.assertEqual(self.in_terminal("y")[0], 3)
-        (self.repo / ADAPTED_FILE).write_text("owner's hand edit\n")
-        self.e.script_agents(sonnet=[], opus=[PASS])
-        status, out, _ = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        self.assertEqual(self.models()[6:], ["opus"])  # no new adapter run, only the full review
-        self.assertEqual((self.repo / ADAPTED_FILE).read_text(), "owner's hand edit\n")
-        self.assertEqual(sorted(self.committed_paths()), sorted([".gitignore", "AGENTS.md", GENERATED, ADAPTED_FILE]))
 
     def test_a_failed_check_scope_after_the_last_fix_still_stops(self):
         outside = {"write": {"outside.txt": "x\n"}}
@@ -1465,13 +964,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.models(), ["sonnet", "opus"])
         self.assertEqual(self.head_count(), 1)
 
-    def test_a_later_check_without_a_verdict_is_listed_and_the_last_fix_still_runs(self):
-        self.e.script_agents(sonnet=[WRITE, {}, {}], opus=[FIX, {"say": "hm"}])
-        status, out, _ = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        self.assertEqual(self.models(), ["sonnet", "opus", "sonnet", "opus", "sonnet"])
-        self.assertIn("gave no verdict", out)
-
     def test_verdict_tolerates_bold(self):
         self.assertEqual(load().verdict("x\n**VERDICT: PASS**\n"), "PASS")
 
@@ -1481,37 +973,10 @@ class OnboardingTests(unittest.TestCase):
         git("add", "AGENTS.md", cwd=self.repo)
         git("commit", "-q", "-m", "agents", cwd=self.repo)
 
-    def test_existing_agents_md_only_gains_the_pointer_line(self):
-        self._with_agents_md()
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        self.assertEqual(self.in_terminal("y")[0], 0)
-        m = load()
-        self.assertEqual((self.repo / "AGENTS.md").read_text(), "# Rules\n\nBe kind.\n\n" + m.DOC.POINTER + "\n")
-        self.assertEqual((self.repo / GENERATED).read_text(), m.DOC.HEADER + "\n" + m.SECTION + "\n")
-
-    def test_no_agents_md_creates_one_with_only_the_pointer_line(self):
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        self.in_terminal("n")
-        m = load()
-        self.assertEqual((self.repo / "AGENTS.md").read_text(), m.DOC.POINTER + "\n")
-        self.assertEqual((self.repo / GENERATED).read_text(), m.DOC.HEADER + "\n" + m.SECTION + "\n")
-
     def _link_agents_md(self, target):
         (self.repo / "AGENTS.md").symlink_to(target)
         git("add", "AGENTS.md", cwd=self.repo)
         git("commit", "-q", "-m", "link", cwd=self.repo)
-
-    def test_symlinked_agents_md_gets_the_section_in_its_target(self):
-        (self.repo / "docs").mkdir()
-        (self.repo / "docs" / "rules.md").write_text("# Rules\n")
-        git("add", "docs", cwd=self.repo)
-        self._link_agents_md("docs/rules.md")
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        self.assertEqual(self.in_terminal("y")[0], 0)
-        self.assertTrue((self.repo / "AGENTS.md").is_symlink())
-        self.assertEqual(sorted(self.committed_paths()), sorted([".gitignore", "docs/rules.md", GENERATED, ADAPTED_FILE]))
-        self.assertIn(load().DOC.POINTER_MARK, (self.repo / "docs" / "rules.md").read_text())
-        self.assertIn(load().SECTION_BEGIN, (self.repo / GENERATED).read_text())
 
     def test_agents_md_linking_outside_the_repo_is_refused(self):
         outside = self.e.home / "shared.md"
@@ -1522,28 +987,10 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(outside.read_text(), "# Shared\n")
         self.assertEqual(self.e.agent_runs(), [])
 
-    def test_section_updated_in_place_never_duplicated(self):
-        m = load()
-        gen = f"# g\n\n{m.SECTION_BEGIN}\nstale\n{m.SECTION_END}\nafter\n"
-        new = m.generated_text(gen)
-        self.assertEqual(new, f"# g\n\n{m.SECTION}\nafter\n")
-        self.assertEqual(m.generated_text(new), new)
-        once = m.agents_text("rules\n")
-        self.assertEqual(once, "rules\n\n" + m.DOC.POINTER + "\n")
-        self.assertEqual(m.agents_text(once), once)
-
     def test_a_section_in_agents_md_is_moved_out_and_the_rest_kept(self):
         m = load()
         old = f"before\n\n{m.SECTION_BEGIN}\nstale\n{m.SECTION_END}\n\nafter\n"
         self.assertEqual(m.agents_text(old), "before\n\nafter\n\n" + m.DOC.POINTER + "\n")
-
-    def test_section_keeps_crlf_and_a_missing_final_newline(self):
-        m = load()
-        self.assertTrue(m.generated_text("a\r\nb\r\n").startswith("a\r\nb\r\n\r\n<!--"))
-        self.assertIn("\r\n", m.generated_text("a\r\nb\r\n").split(m.SECTION_BEGIN)[1])
-        self.assertEqual(m.generated_text("a"), f"a\n\n{m.SECTION}\n")
-        self.assertEqual(m.agents_text("a\r\nb\r\n"), "a\r\nb\r\n\r\n" + m.DOC.POINTER + "\r\n")
-        self.assertEqual(m.agents_text("a"), "a\n\n" + m.DOC.POINTER + "\n")
 
     def test_broken_markers_are_refused(self):
         m = load()
@@ -1592,32 +1039,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(len(self.e.agent_runs()), runs)
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), head)
 
-    def test_rerun_with_symlinked_agents_md_starts_no_agent(self):
-        (self.repo / "CLAUDE.md").write_text("# Rules\n")
-        git("add", "CLAUDE.md", cwd=self.repo)
-        (self.repo / "AGENTS.md").symlink_to("CLAUDE.md")
-        git("add", "AGENTS.md", cwd=self.repo)
-        git("commit", "-q", "-m", "link", cwd=self.repo)
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        self.assertEqual(self.in_terminal("y")[0], 0)
-        head = git("rev-parse", "HEAD", cwd=self.repo)
-        self.assertTrue(load().onboarded(self.repo))
-        r = self.e.run(str(self.repo), adapt=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.models(), ["sonnet", "opus"])
-        self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), head)
-
-    def test_rerun_after_readapt_no_asks_again_instead_of_going_on(self):
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        self.assertEqual(self.in_terminal("y")[0], 0)
-        self.e.set_state(agent_steps={"sonnet": [{"write": {ADAPTED_FILE: "newer\n"}}], "opus": [PASS, PASS]})
-        self.assertEqual(self.in_terminal("n", "--readapt")[0], 3)
-        status, out, ask = self.in_terminal("n")
-        self.assertEqual(status, 3)
-        ask.assert_called_once()
-        self.assertNotIn("verify: ok", out)
-        self.assertEqual(self.models(), ["sonnet", "opus", "sonnet", "opus", "opus"])
-
     def _stale_section(self):
         """An onboarded project whose committed section has wording this lane-control no longer writes."""
         self.e.script_agents(sonnet=[WRITE], opus=[PASS])
@@ -1630,18 +1051,6 @@ class OnboardingTests(unittest.TestCase):
         self.e.log.write_text("")
         return f, m
 
-    def test_plain_rerun_updates_a_stale_section_on_yes(self):
-        f, m = self._stale_section()
-        status, out, ask = self.in_terminal("y")
-        self.assertEqual(status, 0)
-        ask.assert_called_once()
-        self.assertEqual(self.models(), ["sonnet", "opus"])
-        self.assertNotIn("OLD WORDING", f.read_text())
-        self.assertEqual(f.read_text().count(m.SECTION_BEGIN), 1)
-        self.assertEqual(self.committed_paths(), [GENERATED])
-        self.assertIn(f"changed: {GENERATED}", out)
-        self.assertIn("verify: ok", out)
-
     def test_plain_rerun_stale_section_no_leaves_it_uncommitted(self):
         f, _ = self._stale_section()
         head = git("rev-parse", "HEAD", cwd=self.repo)
@@ -1650,46 +1059,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), head)
         self.assertNotIn("OLD WORDING", f.read_text())
         self.assertNotIn("verify: ok", out)
-
-    def test_rerun_without_terminal_leaves_a_stale_section_and_runs_setup(self):
-        f, _ = self._stale_section()
-        head = git("rev-parse", "HEAD", cwd=self.repo)
-        r = self.e.run(str(self.repo), adapt=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("agents-md: stale", r.stdout)
-        self.assertIn("OLD WORDING", f.read_text())
-        self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), head)
-        self.assertIn("verify: ok", r.stdout)
-
-    def test_readapt_with_no_agent_change_updates_a_stale_section(self):
-        f, _ = self._stale_section()
-        self.e.set_state(agent_steps={"sonnet": [{}]})
-        self.assertEqual(self.in_terminal("y", "--readapt")[0], 0)
-        self.assertEqual(self.models(), ["sonnet", "opus", "sonnet"])
-        self.assertNotIn("OLD WORDING", f.read_text())
-        self.assertEqual(self.committed_paths(), [GENERATED])
-
-    def test_a_rerun_moves_a_section_left_in_agents_md_on_yes_and_only_once(self):
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        self.assertEqual(self.in_terminal("y")[0], 0)
-        m = load()
-        hand = "# Rules\n\nWritten by hand.\n"
-        (self.repo / "AGENTS.md").write_text(hand + "\n" + m.SECTION + "\n")  # where an older project-setup put it
-        git("rm", "-q", GENERATED, cwd=self.repo)
-        git("commit", "-qam", "older layout", cwd=self.repo)
-        status, out, ask = self.in_terminal("y")
-        self.assertEqual(status, 0, out)
-        ask.assert_called_once()
-        self.assertEqual(sorted(self.committed_paths()), sorted(["AGENTS.md", GENERATED]))
-        self.assertEqual(git("log", "-1", "--format=%s", cwd=self.repo),
-                         f"Move lane-control's generated sections from AGENTS.md to {GENERATED}")
-        self.assertEqual((self.repo / "AGENTS.md").read_text(), hand + "\n" + m.DOC.POINTER + "\n")
-        self.assertEqual((self.repo / GENERATED).read_text(), m.DOC.HEADER + "\n" + m.SECTION + "\n")
-        head = git("rev-parse", "HEAD", cwd=self.repo)
-        status, _, ask = self.in_terminal("y")
-        self.assertEqual(status, 0)
-        ask.assert_not_called()
-        self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), head)
 
     def test_a_section_left_in_agents_md_without_a_terminal_is_left_and_said(self):
         self.e.script_agents(sonnet=[WRITE], opus=[PASS])
@@ -1764,16 +1133,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(status, 0)
         ask.assert_not_called()
 
-    def test_rerun_after_no_reviews_without_rewriting(self):
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        self.in_terminal("n")
-        (self.repo / ADAPTED_FILE).write_text("the owner's hand edit\n")
-        self.e.set_state(agent_steps={"opus": [PASS]})
-        self.assertEqual(self.in_terminal("y")[0], 0)
-        self.assertEqual(self.models(), ["sonnet", "opus", "opus"])
-        self.assertEqual((self.repo / ADAPTED_FILE).read_text(), "the owner's hand edit\n")
-        self.assertEqual(self.committed_paths().count("AGENTS.md"), 1)
-
     def test_readapt_after_yes_keeps_one_section(self):
         self.e.script_agents(sonnet=[WRITE], opus=[PASS])
         self.assertEqual(self.in_terminal("y")[0], 0)
@@ -1809,7 +1168,7 @@ class OnboardingTests(unittest.TestCase):
         (self.repo / ".gitignore").write_text("a\nb\n")
         git("add", ".gitignore", cwd=self.repo)
         git("commit", "-q", "-m", "ignore", cwd=self.repo)
-        self.e.script_agents(sonnet=[{"write": {ADAPTED_FILE: "x\n", ".gitignore": "b\na\n.cotal/\n"}}], opus=[PASS])
+        self.e.script_agents(sonnet=[{"write": {ADAPTED_FILE: "x\n", ".gitignore": "b\na\nbuild/\n"}}], opus=[PASS])
         self.assertEqual(self.in_terminal("y")[0], 1)
         self.assertEqual(self.models(), ["sonnet"])
 
@@ -1825,13 +1184,6 @@ class OnboardingTests(unittest.TestCase):
                 mock.patch("builtins.input", side_effect=answer), contextlib.redirect_stdout(Tty()), \
                 contextlib.redirect_stderr(err):
             return m.main([str(self.repo)]), err.getvalue()
-
-    def test_owners_other_work_at_the_prompt_does_not_cost_the_yes(self):
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        status, err = self._yes_after(lambda: (self.repo / "notes.txt").write_text("mine"))
-        self.assertEqual(status, 0, err)
-        self.assertEqual(sorted(self.committed_paths()), sorted([".gitignore", "AGENTS.md", GENERATED, ADAPTED_FILE]))
-        self.assertIn("?? notes.txt", git("status", "--porcelain", cwd=self.repo))
 
     def test_agents_md_edited_at_the_prompt_stops_the_commit(self):
         self.e.script_agents(sonnet=[WRITE], opus=[PASS])
@@ -1853,7 +1205,7 @@ class OnboardingTests(unittest.TestCase):
         (self.repo / ".gitignore").write_bytes(b"a\r\nb\r\n")
         git("add", ".gitignore", cwd=self.repo)
         git("commit", "-q", "-m", "ignore", cwd=self.repo)
-        (self.repo / ".gitignore").write_bytes(b"a\nb\n.cotal/\n")
+        (self.repo / ".gitignore").write_bytes(b"a\nb\n")
         self.e.script_agents(sonnet=[WRITE], opus=[PASS])
         r = self.e.run(str(self.repo), adapt=True)
         self.assertEqual(r.returncode, 1)
@@ -1888,16 +1240,6 @@ class OnboardingTests(unittest.TestCase):
         with self.assertRaises(m.Fail):
             m.run(["/nonexistent/program"])
 
-    def test_non_utf8_agents_md_and_gitignore_keep_their_bytes(self):
-        (self.repo / "AGENTS.md").write_bytes(b"caf\xe9\n")
-        (self.repo / ".gitignore").write_bytes(b"caf\xe9\n")
-        git("add", "AGENTS.md", ".gitignore", cwd=self.repo)
-        git("commit", "-q", "-m", "latin1", cwd=self.repo)
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        self.assertEqual(self.in_terminal("y")[0], 0)
-        self.assertEqual((self.repo / "AGENTS.md").read_bytes(), b"caf\xe9\n\n" + load().DOC.POINTER.encode() + b"\n")
-        self.assertEqual((self.repo / ".gitignore").read_bytes(), b"caf\xe9\n.cotal/\n")
-
     # --- failures and switches -------------------------------------------------------------------------------
     def test_agent_failure_stops_before_orca_setup(self):
         self.e.script_agents(sonnet=[{"exit": 1, "say": "boom"}])
@@ -1919,13 +1261,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("user.name", r.stderr)
         self.assertEqual(self.e.agent_runs(), [])
-
-    def test_skip_adapt_runs_only_todays_setup(self):
-        self.e.script_agents()
-        r = self.e.run(str(self.repo))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.e.agent_runs(), [])
-        self.assertFalse((self.repo / "AGENTS.md").exists())
 
     # --- how the agents are started --------------------------------------------------------------------------
     def test_claude_adapter_may_write_only_its_folder(self):
@@ -2119,19 +1454,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.head_count(), 1)
         self.assertFalse(self.orca_setup_ran())
 
-    def test_rerun_after_running_out_of_turns_restarts_the_adapter_and_commits_no_suggestions(self):
-        half = {"write": {ADAPTED_FILE: "half\n", ".lane-control/SUGGESTIONS.md": "q\n"},
-                "say": "Error: Reached max turns (80)", "exit": 1}
-        self.e.script_agents(sonnet=[half])
-        r = self.e.run(str(self.repo), adapt=True)
-        self.assertIn("--readapt", r.stderr)
-        self.assertFalse((self.repo / ".lane-control" / "SUGGESTIONS.md").exists())
-        self.e.script_agents(sonnet=[WRITE], opus=[PASS])
-        self.in_terminal("y", "--readapt")
-        self.assertEqual(self.models(), ["sonnet", "sonnet", "opus"])
-        self.assertNotIn(".lane-control/SUGGESTIONS.md", self.committed_paths())
-        self.assertNotEqual((self.repo / ADAPTED_FILE).read_text(), "half\n")
-
     def test_reviewer_running_out_of_turns_is_a_clean_fail_too(self):
         self.e.script_agents(sonnet=[WRITE], opus=[{"say": "Error: Reached max turns (60)", "exit": 1}])
         r = self.e.run(str(self.repo), adapt=True)
@@ -2160,22 +1482,6 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.e.agent_runs(), [])
 
     # --- .gitignore ------------------------------------------------------------------------------------------
-    def test_gitignore_is_listed_and_committed_before_the_agent_runs(self):
-        seen = {"write": {ADAPTED_FILE: "x\n", ".cotal/scratch.txt": "not the agent's"}}
-        self.e.script_agents(sonnet=[seen], opus=[PASS])
-        status, out, _ = self.in_terminal("y")
-        self.assertEqual(status, 0)
-        self.assertIn("added: .gitignore", out)
-        self.assertEqual(sorted(self.committed_paths()), sorted([".gitignore", "AGENTS.md", GENERATED, ADAPTED_FILE]))
-        self.assertEqual(git("show", "HEAD:.gitignore", cwd=self.repo), ".cotal/")
-
-    def test_gitignore_keeps_other_lines_and_crlf(self):
-        (self.repo / ".gitignore").write_bytes(b"a\r\nb\r\n")
-        git("add", ".gitignore", cwd=self.repo)
-        git("commit", "-q", "-m", "ignore", cwd=self.repo)
-        self.assertEqual(load().ignore_cotal(self.repo), "updated")
-        self.assertEqual((self.repo / ".gitignore").read_bytes(), b"a\r\nb\r\n.cotal/\r\n")
-
     def test_owners_uncommitted_gitignore_edit_stops_before_any_agent(self):
         (self.repo / ".gitignore").write_text("mine\n")
         self.e.script_agents(opus=[WRITE], sonnet=[PASS])
@@ -2183,7 +1489,7 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.e.agent_runs(), [])
 
     def test_agent_editing_gitignore_is_refused(self):
-        self.e.script_agents(sonnet=[{"write": {ADAPTED_FILE: "x\n", ".gitignore": ".cotal/\nsecrets\n"}}], opus=[PASS])
+        self.e.script_agents(sonnet=[{"write": {ADAPTED_FILE: "x\n", ".gitignore": "secrets\n"}}], opus=[PASS])
         self.assertEqual(self.in_terminal("y")[0], 1)
         self.assertEqual(self.head_count(), 1)
 
@@ -2400,52 +1706,6 @@ class RunTests(unittest.TestCase):
         self.assertEqual(len(log.splitlines()), 1)
         self.assertIn("?? wip.txt", before)
 
-    def test_full_run_calls(self):
-        repo = self.e.repo()
-        r = self.e.run(str(repo), "--name", "Shop")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        calls = self.e.calls()
-        self.assertTrue(in_order(calls, [
-            f"orca repo add --path {repo}",
-            "orca skills install --skill orca-cli --agent universal",
-            f"cotal space create shop --root {repo}",
-            "cotal setup --destination local -H claude --runtime orca",
-            "cotal up --no-manager --server nats://127.0.0.1:",
-            "cotal svc add mgr --file",
-            "cotal svc start mgr",
-            "cotal spawn coordinator -d",
-        ]), "\n".join(calls))
-        spawn = [c for c in calls if c.startswith("cotal spawn coordinator")][0]
-        self.assertIn("--harness claude", spawn)
-        self.assertIn("--opt permission-mode=auto", spawn)
-        self.assertIn("--opt allow-dangerously-skip-permissions=", spawn)
-        self.assertFalse([c for c in calls if c.startswith("orca worktree create")], "\n".join(calls))
-        agents = repo / ".cotal" / "agents"
-        self.assertIn("model: opus", (agents / "coordinator.md").read_text())
-        self.assertFalse((repo / ".agents").exists())  # skills are user-level (lane worktrees lack untracked files)
-        self.assertIn("swift\tnone\t-\t-\n", (self.e.store(repo) / "lanes.tsv").read_text())
-        self.assertIn("verify: ok", r.stdout)
-
-    def test_cotal_calls_name_the_space(self):
-        repo = self.e.repo()
-        r = self.e.run(str(repo), "--name", "Shop")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        for c in self.e.calls():
-            if c.startswith(("cotal svc", "cotal ps", "cotal spawn", "cotal up")):
-                self.assertRegex(c, r"(-s|--space) shop\b", c)
-
-    def test_mgr_definition_carries_proxy_env_refs(self):
-        repo = self.e.repo()
-        self.e.env["HTTPS_PROXY"] = "http://proxy:3128"
-        r = self.e.run(str(repo), "--name", "Shop")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        d = json.loads((repo / ".cotal" / "mgr-service.json").read_text())
-        self.assertEqual(d["space"], "shop")
-        self.assertEqual(d["launch"]["adapter"], "manager-service")
-        self.assertEqual(d["launch"]["options"], {"root": str(repo), "runtime": "orca"})
-        self.assertEqual(d["envRefs"].get("HTTPS_PROXY"), "HTTPS_PROXY")
-        self.assertNotIn("http_proxy", d["envRefs"])  # only names set in the caller's env
-
     def test_a_default_setup_says_nothing_about_a_sandbox(self):
         repo = self.e.repo()
         r = self.e.run(str(repo), "--name", "Shop")
@@ -2468,49 +1728,6 @@ class RunTests(unittest.TestCase):
         self.assertIn("unrecognized arguments: --own-model", r.stderr)
         self.assertNotIn("--own-model", SCRIPT.read_text())
 
-    def test_the_manager_gets_no_opencode_shim_on_path(self):
-        repo = self.e.repo()
-        self.assertEqual(self.e.run(str(repo), "--name", "Shop").returncode, 0)
-        self.assertNotIn("cotal-opencode", json.loads(self.e.state.read_text())["mgr_path"])
-        self.assertFalse((self.e.home / ".agents" / "bin" / "cotal-opencode").exists())
-
-    def test_hosted_opencode_pins_on_setups_own_agents_are_taken(self):
-        for args in (["--coordinator", "opencode/opencode/deepseek-v4.1-flash"],
-                     ["--coordinator", "opencode/opencode-go/x"], ["--reviewer", "opencode/opencode/x-free"]):
-            repo = self.e.repo("app-" + str(abs(hash(tuple(args))))[:6])
-            r = self.e.run(str(repo), *args)
-            self.assertEqual(r.returncode, 0, (args, r.stderr))
-            self.assertNotIn("hosted", r.stderr)
-
-    def test_mgr_passes_opencode_key_by_name_only(self):
-        repo = self.e.repo()
-        self.e.env["OPENCODE_API_KEY"] = "sentinel-key-value"
-        r = self.e.run(str(repo), "--name", "Shop")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        text = (repo / ".cotal" / "mgr-service.json").read_text()
-        self.assertEqual(json.loads(text)["envRefs"].get("OPENCODE_API_KEY"), "OPENCODE_API_KEY")
-        self.assertNotIn("sentinel-key-value", text)
-        self.assertNotIn("sentinel-key-value", r.stdout + r.stderr)
-        self.assertNotIn("OPENCODE_API_KEY is not set", r.stderr)
-
-    def test_empty_key_is_not_passed_to_mgr(self):
-        repo = self.e.repo()
-        self.e.env["OPENCODE_API_KEY"] = ""
-        self.assertEqual(self.e.run(str(repo), "--name", "Shop").returncode, 0)
-        d = json.loads((repo / ".cotal" / "mgr-service.json").read_text())
-        self.assertNotIn("OPENCODE_API_KEY", d["envRefs"])
-    def test_following_the_key_steps_records_the_key_on_mgr(self):
-        repo = self.e.repo()
-        self.assertEqual(self.e.run(str(repo), "--name", "Shop").returncode, 0)
-        state = json.loads(self.e.state.read_text())  # the owner ran `cotal svc remove mgr`; the file stays behind
-        del state["services"]["mgr"]
-        self.e.state.write_text(json.dumps(state))
-        self.e.env["OPENCODE_API_KEY"] = "sentinel-key-value"
-        r = self.e.run(str(repo), "--name", "Shop")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        d = json.loads((repo / ".cotal" / "mgr-service.json").read_text())
-        self.assertEqual(d["envRefs"].get("OPENCODE_API_KEY"), "OPENCODE_API_KEY")
-
     def test_free_opencode_tier_without_key_is_quiet(self):
         repo = self.e.repo()
         tiers = self.e.home / "free-lanes.tsv"
@@ -2518,35 +1735,6 @@ class RunTests(unittest.TestCase):
         r = self.e.run(str(repo), "--name", "Shop", "--tiers", str(tiers))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("OPENCODE_API_KEY is not set", r.stderr)
-
-    def test_opencode_coordinator(self):
-        repo = self.e.repo()
-        r = self.e.run(str(repo), "--coordinator", "opencode/gateway/deepseek-v4.1-flash")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        sp = [c for c in self.e.calls() if c.startswith("cotal spawn coordinator")][0]
-        self.assertIn("--harness opencode", sp)
-        self.assertIn("--no-events", sp)
-        self.assertNotIn("permission-mode", sp)
-
-    def test_rerun_is_noop(self):
-        repo = self.e.repo()
-        self.assertEqual(self.e.run(str(repo)).returncode, 0)
-        n = len(self.e.calls())
-        r = self.e.run(str(repo))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        new = self.e.calls()[n:]
-        for verb in ("repo add", "space create", "cotal up", "svc add", "svc start", "spawn", "worktree create"):
-            self.assertFalse(any(verb in c for c in new), f"rerun called {verb}: {new}")
-        for line in r.stdout.splitlines():
-            if ":" in line and not line.startswith(("verify", "summary", "  ")):
-                self.assertRegex(line, r": (exists|skipped|updated|none)\b", line)
-
-    def test_gitignore_gets_cotal_once(self):
-        repo = self.e.repo()
-        self.e.run(str(repo))
-        self.e.run(str(repo))
-        lines = (repo / ".gitignore").read_text().splitlines()
-        self.assertEqual(lines.count(".cotal/"), 1)
 
     def test_no_start(self):
         repo = self.e.repo()
@@ -2561,24 +1749,6 @@ class RunTests(unittest.TestCase):
 
     def _tools(self):
         return self.e.home / ".agents" / "bin"
-
-    def test_machine_tools_installed_next_to_each_other(self):
-        r = self.e.run(str(self.e.repo()), "--no-start")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(r.stdout, r"lane-tools.*created")
-        for name in ("lane-heavy", "lane-room", "lane-limits.sh"):
-            self.assertEqual((self._tools() / name).read_bytes(), (ROOT / "scripts" / name).read_bytes())
-        p = subprocess.run([str(self._tools() / "lane-heavy"), "--help"], env=self.e.env, capture_output=True, text=True)
-        self.assertEqual(p.returncode, 0, p.stderr)  # it found lane-limits.sh beside it
-        self.assertIn("LANE_HEAVY_SLOTS", p.stdout)
-        self.assertTrue(os.access(self._tools() / "lane-room", os.X_OK))
-
-    def test_whatever_installs_the_skill_installs_the_machine_tools(self):
-        m = load()  # a refresh goes through skills() too, so it reinstalls them
-        (self.e.home / ".agents" / "skills" / "orca-cli").mkdir(parents=True)
-        with mock.patch.dict(m.os.environ, {"HOME": str(self.e.home)}), mock.patch.object(m, "lane_tools") as tools:
-            m.skills()
-        tools.assert_called_once_with(self.e.home)
 
     def test_machine_tools_rerun_changes_nothing(self):
         repo = self.e.repo()
@@ -2606,36 +1776,6 @@ class RunTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self._tools().iterdir() if p.name != "lane-control"),
                          ["design-shots", "lane-heavy", "lane-limits.sh", "lane-room", "lane-tier"])
 
-    def test_host_mode_copies_and_reexecs(self):
-        self._ssh_stub()
-        r = self.e.run("https://example.com/acme/shop.git", "--host", "dev@box", "--permission-mode",
-                       "bypassPermissions")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        calls = [c for c in self.e.calls() if c.startswith("ssh ")]
-        self.assertEqual(len(calls), 2, calls)
-        self.assertIn("dev@box", calls[0])
-        self.assertIn('tar -C "$t" -xf -', calls[0])
-        self.assertIn('mv -fT "$d/.current.$$.tmp" "$d/current"', calls[0])
-        self.assertIn("dev@box", calls[1])
-        self.assertIn('p="$d/current/scripts/project-setup"', calls[1])
-        self.assertIn("https://example.com/acme/shop.git", calls[1])
-        self.assertIn("bypassPermissions", calls[1])
-        self.assertNotIn("--host", calls[1])
-        self.assertFalse(any(c.startswith(("orca ", "cotal ")) for c in self.e.calls()))
-
-    def test_host_mode_uses_lane_ssh_config(self):
-        # A trial or throwaway host lives in its own ssh config, not in the owner's ~/.ssh/config.
-        self._ssh_stub()
-        cfg = self.e.home / "trial_ssh_config"
-        cfg.write_text("Host box\n")
-        self.e.env["LANE_SSH_CONFIG"] = str(cfg)
-        r = self.e.run("https://example.com/acme/shop.git", "--host", "dev@box")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        calls = [c for c in self.e.calls() if c.startswith("ssh ")]
-        self.assertEqual(len(calls), 2, calls)
-        for c in calls:
-            self.assertTrue(c.startswith(f"ssh -F {cfg} dev@box "), c)
-
     def test_host_mode_refuses_relative_dir(self):
         self._ssh_stub()
         r = self.e.run("some/dir", "--host", "dev@box")
@@ -2660,17 +1800,6 @@ class RunTests(unittest.TestCase):
         (repo / "frontend" / "package-lock.json").write_text("{}")
         return repo
 
-    def test_setup_script_proposed_from_lockfiles(self):
-        repo = self._deps_repo()
-        r = self.e.run(str(repo), "--no-start")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("setup-script: proposed", r.stdout)
-        text = (repo / ".cotal" / "orca.yaml.proposed").read_text()
-        self.assertIn("uv sync", text)
-        self.assertIn("(cd frontend && npm ci", text)
-        self.assertIn("orca-setup-done", text.splitlines()[-1])
-        self.assertFalse((repo / "orca.yaml").exists())  # never in the repo without being asked
-
     def test_committed_setup_script_is_kept(self):
         repo = self._deps_repo()
         (repo / "orca.yaml").write_text("scripts:\n  setup: |\n    make deps\n")
@@ -2678,7 +1807,7 @@ class RunTests(unittest.TestCase):
         git("commit", "-q", "-m", "orca", cwd=repo)
         r = self.e.run(str(repo), "--no-start")
         self.assertIn("setup-script: exists", r.stdout)
-        self.assertFalse((repo / ".cotal" / "orca.yaml.proposed").exists())
+        self.assertFalse((self.e.store(repo) / "orca.yaml.proposed").exists())
 
     def test_write_orca_yaml_writes_but_never_commits(self):
         repo = self._deps_repo()
@@ -2693,38 +1822,6 @@ class RunTests(unittest.TestCase):
         repo = self.e.repo()
         r = self.e.run(str(repo), "--no-start")
         self.assertIn("setup-script: none", r.stdout)
-
-    def test_reviewer_persona_rendered(self):
-        repo = self.e.repo()
-        r = self.e.run(str(repo), "--reviewer", "opencode/gateway/glm-5", "--no-start")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        text = (repo / ".cotal" / "agents" / "reviewer.md").read_text()
-        self.assertIn("agent: opencode", text)
-        self.assertIn("model: gateway/glm-5", text)
-        self.assertNotIn("{{", text)
-        coord = (repo / ".cotal" / "agents" / "coordinator.md").read_text()
-        self.assertIn(str(repo / ".cotal" / "agents" / "reviewer.md"), coord)
-
-    def test_no_design_lead_starts_only_the_coordinator(self):
-        repo = self.e.repo()
-        r = self.e.run(str(repo), "--no-design-lead")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        calls = self.e.calls()
-        self.assertTrue(any(c.startswith("cotal spawn coordinator") for c in calls))
-        self.assertFalse(any("design-lead" in c for c in calls), "\n".join(calls))
-        self.assertFalse((repo / ".cotal" / "agents" / "design-lead.md").exists())
-        self.assertIn("verify: ok", r.stdout)
-        self.assertNotIn("design-lead", r.stdout.split("verify:")[1])
-
-    def test_the_coordinator_routes_ui_itself(self):
-        repo = self.e.repo()
-        self.assertEqual(self.e.run(str(repo), "--no-start").returncode, 0)
-        coord = " ".join((repo / ".cotal" / "agents" / "coordinator.md").read_text().split())
-        self.assertNotIn("route UI work and UI reviews through it", coord)
-        self.assertNotIn("design lead's review", coord)
-        self.assertIn("You route UI work yourself, as ordinary lanes", coord)
-        self.assertNotIn("{{", coord)
-        self.assertFalse((repo / ".cotal" / "agents" / "design-lead.md").exists())
 
     def test_a_design_lead_flag_is_refused_and_nothing_is_changed(self):
         repo = self.e.repo()
@@ -2741,7 +1838,7 @@ class RunTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("trust", r.stderr)
         self.assertIn(f"cd {repo} && claude", r.stderr)
-        self.assertFalse(any(c.startswith(("cotal spawn", "orca repo add")) for c in self.e.calls()))
+        self.assertFalse(any(c.startswith(("orca repo add", "orca terminal create")) for c in self.e.calls()))
 
     def test_trust_folder_flag_runs_without_asking(self):
         repo = self.e.repo()
@@ -2751,12 +1848,6 @@ class RunTests(unittest.TestCase):
         self.assertIn("claude-trust: created", r.stdout)
         self.assertTrue(json.loads((self.e.home / ".claude.json").read_text())
                         ["projects"][str(repo)]["hasTrustDialogAccepted"])
-
-    def test_untrusted_folder_is_fine_without_claude_agents(self):
-        repo = self.e.repo()
-        self.e.trust(repo, accepted=False)
-        r = self.e.run(str(repo), "--coordinator", "opencode/gateway/glm-5", "--no-design-lead")
-        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_rerun_leaves_existing_tabs_alone(self):
         repo = self.e.repo()
@@ -2789,17 +1880,6 @@ class RunTests(unittest.TestCase):
             m.add_orca_cli_to_path()
             self.assertTrue(m.os.environ["PATH"].startswith(str(d) + ":"))
 
-    def test_mgr_definition_points_cotal_at_orca_cli(self):
-        # Cotal's Orca driver runs `orca-ide`, then `orca`, from PATH. A service can't be given COTAL_* names
-        # (Cotal's schema reserves them), so mgr gets project-setup's PATH, which starts with the Orca CLI's folder.
-        repo = self.e.repo()
-        r = self.e.run(str(repo), "--name", "Shop")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        d = json.loads((repo / ".cotal" / "mgr-service.json").read_text())
-        self.assertEqual(d["envRefs"].get("PATH"), "PATH")
-        reserved = re.compile(r"^(COTAL_|CLAUDE_CODE_|CLAUDECODE$)")
-        self.assertFalse([k for k in list(d["envRefs"]) + list(d["envRefs"].values()) if reserved.match(k)])
-
     # --- review fixes ---------------------------------------------------------------------------------------
     def test_orca_cli_env_wins_over_path_orca(self):
         slicer = self.e.home / "slicer"
@@ -2817,56 +1897,6 @@ class RunTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn("SLICER", self.e.log.read_text())
 
-    def test_failed_claude_setup_is_retried(self):
-        repo = self.e.repo()
-        self.e.set_state(setup_fails=1)
-        self.assertNotEqual(self.e.run(str(repo)).returncode, 0)
-        r = self.e.run(str(repo))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(sum(1 for c in self.e.calls() if c.startswith("cotal setup")), 2)
-
-    def test_claude_setup_when_project_later_uses_claude(self):
-        repo = self.e.repo()
-        oc = "opencode/gateway/x"
-        tiers = self.e.home / "tiers.tsv"
-        tiers.write_text("tier\tharness\tmodel\tpermission\nswift\topencode\topencode/x\t-\n")
-        self.assertEqual(self.e.run(str(repo), "--coordinator", oc, "--reviewer", oc,
-                                    "--tiers", str(tiers)).returncode, 0)
-        self.assertFalse(any(c.startswith("cotal setup") for c in self.e.calls()))
-        r = self.e.run(str(repo), "--coordinator", "claude/opus", "--reviewer", oc,
-                       "--tiers", str(tiers))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue(any(c.startswith("cotal setup") for c in self.e.calls()))
-
-    def test_skills_are_installed_for_the_user(self):
-        repo = self.e.repo()
-        self.assertEqual(self.e.run(str(repo)).returncode, 0)
-        skill = self.e.home / ".agents" / "skills" / "orca-cotal-lanes"
-        self.assertTrue((skill / "SKILL.md").exists())
-        self.assertTrue((skill / "brief.md").exists())
-        self.assertTrue((self.e.home / ".claude" / "skills" / "orca-cotal-lanes").is_symlink())
-        self.assertTrue((self.e.home / ".config" / "opencode" / "skills" / "orca-cotal-lanes").is_symlink())
-        self.assertTrue(any(c.startswith("orca skills install --skill orca-cli") and "--local" not in c
-                            for c in self.e.calls()))
-
-    def test_partial_skill_install_recovers(self):
-        repo = self.e.repo()
-        self.assertEqual(self.e.run(str(repo)).returncode, 0)
-        (self.e.home / ".agents" / "skills" / "orca-cotal-lanes" / "brief.md").unlink()
-        r = self.e.run(str(repo))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertTrue((self.e.home / ".agents" / "skills" / "orca-cotal-lanes" / "brief.md").exists())
-        self.assertIn("skills: updated", r.stdout)
-
-    def test_preflight_requires_cotal_orca_extension(self):
-        repo = self.e.repo()
-        self.e.set_state(orca_ext=False)
-        r = self.e.run(str(repo))
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("@cotal-ai/orca", r.stderr)
-        self.assertFalse(any("repo add" in c or "space create" in c for c in self.e.calls()))
-        self.assertFalse((repo / ".gitignore").exists())
-
     def test_missing_tiers_file_is_a_clean_error(self):
         repo = self.e.repo()
         r = self.e.run(str(repo), "--tiers", str(self.e.home / "nope.tsv"))
@@ -2881,340 +1911,9 @@ class RunTests(unittest.TestCase):
         log = subprocess.run(["git", "log", "--oneline"], cwd=repo, capture_output=True, text=True).stdout
         self.assertEqual(len(log.splitlines()), 1)
 
-    def test_port_is_recorded_and_reused(self):
-        repo = self.e.repo()
-        self.assertEqual(self.e.run(str(repo), "--port", "14999").returncode, 0)
-        rec = self.e.settings(repo)
-        self.assertEqual(rec["port"], 14999)
-        r = self.e.run(str(repo))
-        self.assertIn("nats://127.0.0.1:14999", r.stdout)
-
-    def test_busy_port_moves_to_next_free(self):
-        import socket
-        m = load()
-        s = socket.socket()
-        busy = m.free_port(14900)  # a free port inside the broker range, then occupy it
-        s.bind(("127.0.0.1", busy))
-        s.listen()
-        try:
-            self.assertNotEqual(m.free_port(busy), busy)
-        finally:
-            s.close()
-
-    def test_personas_carry_mode_and_tier_path(self):
-        repo = self.e.repo()
-        oc = "opencode/gateway/x"
-        self.assertEqual(self.e.run(str(repo), "--coordinator", oc, "--permission-mode", "bypassPermissions").returncode, 0)
-        text = (repo / ".cotal" / "agents" / "coordinator.md").read_text()
-        self.assertIn("`bypassPermissions`", text)
-        self.assertIn(str(self.e.store(repo) / "lanes.tsv"), text)
-        self.assertNotIn("{{", text)
-
-    def test_host_mode_quotes_tilde_paths(self):
-        self._ssh_stub()
-        r = self.e.run("~/My Repo;touch x", "--host", "dev@box")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        remote = [c for c in self.e.calls() if c.startswith("ssh ")][1]
-        import shlex
-        inner = shlex.split(remote.split(" ", 2)[2])[2]  # ssh dev@box sh -c '<inner>' (INST-1 review M3)
-        self.assertIn("~/'My Repo;touch x'", inner)
-
     def test_bad_permission_mode(self):
         repo = self.e.repo()
         r = self.e.run(str(repo), "--permission-mode", "yolo")
-        self.assertEqual(r.returncode, 2)
-
-
-class RefreshTests(unittest.TestCase):
-    """--refresh: an onboarded project picks up current personas and skill without starting anything."""
-    def setUp(self):
-        self.e = Env()
-        self.addCleanup(self.e.close)
-        self.repo = self.e.repo()
-
-    def setup_project(self, *args):
-        r = self.e.run(str(self.repo), *args)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.e.log.write_text("")
-
-    def refresh(self, *args):
-        return self.e.run(str(self.repo), "--refresh", *args, adapt=True)
-
-    def persona(self, name="coordinator"):
-        return self.repo / ".cotal" / "agents" / f"{name}.md"
-
-    def forget_mode(self):
-        """A project whose personas are the only record of its mode (the store holds none)."""
-        f = self.e.store(self.repo) / "settings.json"
-        st = json.loads(f.read_text())
-        st.pop("permission_mode")
-        f.write_text(json.dumps(st))
-
-    def test_refresh_reinstalls_the_machine_tools(self):
-        self.setup_project()
-        tool = self.e.home / ".agents" / "bin" / "lane-heavy"
-        tool.unlink()  # a copy from before the install (INST-1): replaced by a link into the installed tree
-        tool.write_text("#!/bin/sh\necho old\n")
-        r = self.refresh()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(r.stdout, r"lane-tools.*updated")
-        self.assertTrue(tool.is_symlink())
-        self.assertEqual(os.readlink(tool), str(self.e.home / ".local" / "share" / "lane-control" / "current" / "core"
-                                                / "scripts" / "lane-heavy"))
-
-    def test_stale_persona_is_rewritten_and_its_running_agent_named(self):
-        self.setup_project()
-        self.persona().write_text(self.persona().read_text() + "old line\n")
-        r = self.refresh()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("old line", self.persona().read_text())
-        self.assertIn("persona coordinator: updated", r.stdout)
-        self.assertRegex(r.stdout, r"restart: needed coordinator \(persona changed\)")
-        self.assertNotIn("design-lead (", r.stdout)
-
-    def test_starts_nothing_and_commits_nothing(self):
-        self.setup_project()
-        self.persona().write_text(self.persona().read_text() + "stale\n")
-        before = git("rev-parse", "HEAD", cwd=self.repo)
-        self.refresh()
-        self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), before)
-        self.assertEqual(self.e.agent_runs(), [])
-        started = [c for c in self.e.calls() if c.startswith(("orca repo add", "orca worktree", "cotal spawn",
-                                                              "cotal up", "cotal space", "cotal svc start",
-                                                              "cotal setup"))]
-        self.assertEqual(started, [])
-
-    def test_projects_own_tier_table_is_kept(self):
-        self.setup_project()
-        table = self.e.store(self.repo) / "lanes.tsv"
-        table.write_text(table.read_text() + "# project's own row\n")
-        own = table.read_text()
-        r = self.refresh()
-        self.assertEqual(table.read_text(), own)
-        self.assertIn("kept, differs from the defaults", r.stdout)
-
-    def test_nothing_changed_says_no_restart(self):
-        self.setup_project()
-        r = self.refresh()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("restart: none nothing changed", r.stdout)
-        # the one ps is the look for a leftover design lead (design-kit spec, section 8), not a restart check
-        self.assertEqual(len([c for c in self.e.calls() if c.startswith("cotal ps")]), 1)
-
-    def test_stale_persona_whose_agent_is_not_running_needs_no_restart(self):
-        self.setup_project()
-        self.persona("reviewer").write_text(self.persona("reviewer").read_text() + "stale\n")
-        r = self.refresh()
-        self.assertIn("restart: none no changed role is running", r.stdout)
-
-    def test_an_agent_pinned_to_a_hosted_model_is_listed_for_restart_like_any_other(self):
-        self.setup_project()
-        text = self.persona().read_text()
-        self.persona().write_text(re.sub(r"^agent: .*$", "agent: opencode", re.sub(r"^model: .*$", "model: opencode/old", text, flags=re.M), flags=re.M) + "stale\n")
-        state = json.loads(self.e.state.read_text())
-        state["agents"] = [{"name": "coordinator", "status": "running", "role": "coordinator"}]
-        self.e.state.write_text(json.dumps(state))
-        r = self.refresh()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("Do not restart it", r.stderr)
-        self.assertRegex(r.stdout, r"restart: (needed|unknown).*coordinator")  # the owner's choice like any other
-
-    def test_changed_skill_names_the_coordinator(self):
-        self.setup_project()
-        (self.e.home / ".agents" / "skills" / "orca-cotal-lanes" / "SKILL.md").write_text("old\n")
-        r = self.refresh()
-        self.assertIn("skills: updated", r.stdout)
-        self.assertIn("coordinator (skill changed)", r.stdout)
-        self.assertNotIn("design-lead", r.stdout)
-
-    def test_keeps_each_personas_harness_model_and_mode(self):
-        self.setup_project("--coordinator", "claude/sonnet", "--permission-mode", "default")
-        self.persona().write_text(self.persona().read_text() + "stale\n")
-        r = self.refresh()
-        text = self.persona().read_text()
-        self.assertRegex(text, r"(?m)^model: sonnet$")
-        self.assertIn('"permission-mode": "default"', text)
-        self.assertFalse(self.persona("design-lead").exists())
-        self.assertIn("claude/sonnet", r.stdout)
-        self.assertIn("You route UI work yourself, as ordinary lanes", text)
-
-    def test_project_not_set_up_is_refused(self):
-        r = self.refresh()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("not set up", r.stderr)
-        self.assertFalse((self.repo / ".cotal").exists())
-
-    def test_persona_without_agent_and_model_is_refused_unchanged(self):
-        self.setup_project()
-        self.persona().write_text("stale\n")
-        r = self.refresh()
-        self.assertEqual(r.returncode, 1)
-        self.assertEqual(self.persona().read_text(), "stale\n")
-
-    def test_opencode_personas_keep_their_recorded_mode(self):
-        self.setup_project("--coordinator", "opencode/gw/m", "--reviewer", "opencode/gw/m",
-                           "--permission-mode", "default")
-        self.persona().write_text(self.persona().read_text() + "stale\n")
-        r = self.refresh()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("permission mode is `default`", self.persona().read_text())
-
-    def test_each_persona_keeps_its_own_mode(self):
-        self.setup_project()
-        rv = self.persona("reviewer")
-        rv.write_text(rv.read_text().replace('"permission-mode": "auto"', '"permission-mode": "default"'))
-        (self.repo / ".cotal" / "agents" / "zz-extra.md").write_text('"permission-mode": "bypassPermissions"\n')
-        self.forget_mode()
-        self.refresh()
-        self.assertIn('"permission-mode": "default"', rv.read_text())
-        self.assertIn('"permission-mode": "auto"', self.persona().read_text())
-
-    def test_missing_reviewer_is_made_and_the_tier_table_kept(self):
-        self.setup_project()
-        self.persona("reviewer").unlink()
-        table = self.e.store(self.repo) / "lanes.tsv"
-        table.write_text(table.read_text() + "# own row\n")
-        own = table.read_text()
-        r = self.refresh()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("persona reviewer: created", r.stdout)
-        self.assertEqual(table.read_text(), own)
-
-    def test_bad_persona_changes_nothing(self):
-        self.setup_project()
-        self.persona().write_text(self.persona().read_text() + "stale\n")
-        self.persona("reviewer").write_text("broken\n")
-        r = self.refresh()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("stale", self.persona().read_text())
-        self.assertNotIn("run without --refresh", r.stderr)
-
-    def test_running_reviewer_seat_is_named(self):
-        self.setup_project()
-        self.persona("reviewer").write_text(self.persona("reviewer").read_text() + "stale\n")
-        self.e.set_state(agents=[{"name": "lane-3-review", "cwd": "/x", "role": "reviewer"}])
-        r = self.refresh()
-        self.assertIn("restart: needed lane-3-review (persona changed)", r.stdout)
-
-    def test_a_lane_whose_key_ends_in_review_is_not_a_reviewer(self):
-        self.setup_project()
-        self.persona("reviewer").write_text(self.persona("reviewer").read_text() + "stale\n")
-        self.e.set_state(agents=[{"name": "code-review", "cwd": "/x", "role": "lane"}])
-        self.assertIn("restart: none", self.refresh().stdout)
-
-    def test_abbreviated_flags_are_refused_not_ignored(self):
-        self.setup_project()
-        for flag in (["--perm", "bypassPermissions"], ["--coord", "claude/sonnet"], ["--no-design"]):
-            r = self.refresh(*flag)
-            self.assertEqual(r.returncode, 2, flag)
-            self.assertIn("unrecognized", r.stderr)
-
-    def test_the_removed_opencode_flag_is_refused_on_refresh(self):
-        self.setup_project()
-        r = self.refresh("--opencode", "none")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("--opencode", r.stderr)
-
-    def test_refresh_keeps_the_table(self):
-        self.setup_project()
-        table = self.e.store(self.repo) / "lanes.tsv"
-        before = table.read_text()
-        r = self.refresh()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(table.read_text(), before)
-        self.assertIn("lanes.tsv kept (same as the defaults)", r.stdout)
-
-    def test_refresh_rewrites_a_missing_table_from_the_defaults(self):
-        self.setup_project()
-        table = self.e.store(self.repo) / "lanes.tsv"
-        table.unlink()
-        self.assertEqual(self.refresh().returncode, 0)
-        self.assertIn("swift\tnone\t-\t-\n", table.read_text())
-
-    def test_refresh_says_nothing_about_an_opencode_tier(self):
-        self.setup_project("--tiers", str(self._old_table()))
-        r = self.refresh()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("OpenCode tier", r.stderr)
-        self.assertNotIn("sandbox required", r.stderr)
-
-    def _old_table(self):
-        f = self.e.home / "old.tsv"
-        f.write_text("tier\tharness\tmodel\tpermission\nswift\topencode\tgw/m\t-\ndeep\tclaude\topus\tinherit\n")
-        return f
-
-    def test_refresh_keeps_a_persona_on_a_hosted_model_without_a_warning(self):
-        self.setup_project()
-        text = self.persona().read_text()
-        text = re.sub(r"^agent: \S+$", "agent: opencode", text, flags=re.M)
-        self.persona().write_text(re.sub(r"^model: \S+$", "model: opencode/old", text, flags=re.M))
-        r = self.refresh()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("warning", r.stderr)
-        self.assertRegex(self.persona().read_text(), r"(?m)^model: opencode/old$")
-
-    def test_non_utf8_persona_is_a_clean_failure_and_writes_nothing(self):
-        self.setup_project()
-        self.persona().write_bytes(self.persona().read_bytes() + b"\xff")
-        before = self.persona("reviewer").read_text()
-        r = self.refresh()
-        self.assertEqual(r.returncode, 1)
-        self.assertNotIn("Traceback", r.stderr)
-        self.assertIn("cannot read a persona", r.stderr)
-        self.assertEqual(self.persona("reviewer").read_text(), before)
-
-    def test_a_mode_no_persona_records_is_said_out_loud(self):
-        self.setup_project()
-        for name in ("coordinator", "reviewer"):
-            text = self.persona(name).read_text()
-            text = re.sub(r'"permission-mode": "\w+"', '"x": "y"', text)
-            self.persona(name).write_text(re.sub(r"permission mode is `\w+`", "mode", text))
-        self.forget_mode()
-        r = self.refresh()
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("permission-mode: unknown", r.stdout)
-
-    def test_missing_tier_file_is_a_clean_refusal_before_any_write(self):
-        self.setup_project()
-        self.persona().write_text(self.persona().read_text() + "stale\n")
-        r = self.refresh("--tiers", str(self.e.home / "nope.tsv"))
-        self.assertEqual(r.returncode, 2)
-        self.assertNotIn("Traceback", r.stderr)
-        self.assertIn("stale", self.persona().read_text())
-
-    def test_non_utf8_tier_table_is_a_clean_failure(self):
-        self.setup_project()
-        (self.e.store(self.repo) / "lanes.tsv").write_bytes(b"\xff\xfe\n")
-        r = self.refresh()
-        self.assertEqual(r.returncode, 1)
-        self.assertNotIn("Traceback", r.stderr)
-
-    def test_tier_report_names_the_differing_rows(self):
-        self.setup_project()
-        table = self.e.store(self.repo) / "lanes.tsv"
-        table.write_text(table.read_text() + "mine\tclaude\topus\n")
-        r = self.refresh()
-        self.assertIn("only in the project: mine; only in the defaults: none", r.stdout)
-
-    def test_flags_that_would_be_ignored_are_refused(self):
-        self.setup_project()
-        for flag in (["--coordinator", "claude/sonnet"], ["--permission-mode=default"]):
-            r = self.refresh(*flag)
-            self.assertEqual(r.returncode, 2, flag)
-            self.assertIn("no effect with --refresh", r.stderr)
-        r = self.refresh("--no-design-lead")  # accepted and does nothing: it is not in the refused list
-        self.assertEqual(r.returncode, 0, r.stderr)
-        r = self.refresh("--design-lead", "claude/sonnet")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("design lead is retired", r.stderr)
-
-    def test_not_a_repository_is_refused_and_nothing_cloned(self):
-        r = self.e.run(str(self.e.home / "nowhere"), "--refresh", adapt=True)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("--refresh only works", r.stderr)
-
-    def test_cannot_combine_with_readapt(self):
-        r = self.e.run(str(self.repo), "--refresh", "--readapt", adapt=True)
         self.assertEqual(r.returncode, 2)
 
 
@@ -3292,14 +1991,14 @@ class LaneTierTests(unittest.TestCase):
         self.assertIn("model=sonnet", r.stdout)
 
     def test_comments_and_the_shipped_template_parse(self):
-        r = subprocess.run([str(TIER_TOOL), "--check", str(ROOT / "orchestrators" / "orca-cotal" / "templates" / "lanes.tsv")],
+        r = subprocess.run([str(TIER_TOOL), "--check", str(ROOT / "orchestrators" / "native-orca" / "templates" / "lanes.tsv")],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.splitlines(), ["swift none -", "standard claude sonnet", "deep claude opus", "top none -"])
 
 
 class SettingsStoreTests(unittest.TestCase):
-    """The per-project store under ~/.config/lane-control/projects/<folder>/, outside .cotal/ (SET-1)."""
+    """The per-project store under ~/.config/lane-control/projects/<folder>/, outside the repo (SET-1)."""
     def setUp(self):
         self.e = Env()
         self.addCleanup(self.e.close)
@@ -3311,47 +2010,10 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r
 
-    def legacy(self, table_text=None):
-        """Put the project back as a setup from before the store left it: record and table in .cotal/, no store."""
-        rec = self.e.settings(self.repo)
-        old = {k: rec[k] for k in ("port", "opencode", "opencode_model", "claude_setup", "own_models") if k in rec}
-        (self.repo / ".cotal" / "lane-control.json").write_text(json.dumps(old))
-        (self.repo / ".cotal" / "lanes.tsv").write_bytes(table_text if table_text is not None else (self.store / "lanes.tsv").read_bytes())
-        shutil.rmtree(self.store)
-        return old
-
-    def test_setup_writes_the_store_and_nothing_of_it_into_cotal(self):
-        self.run_setup("--private", "shot*.png", "--coordinator", "claude/sonnet", "--name", "Shop")
-        self.assertTrue((self.store / "lanes.tsv").is_file())
-        st = self.e.settings(self.repo)
-        self.assertEqual(st["private"], ["shot*.png"])
-        self.assertNotIn("design_lead", st)
-        self.assertEqual(st["models"], {"coordinator": "claude/sonnet", "reviewer": "claude/opus"})
-        self.assertEqual(st["models"]["coordinator"], "claude/sonnet")
-        self.assertEqual((st["name"], st["root"], st["permission_mode"]), ("Shop", str(self.repo), "auto"))
-        self.assertFalse((self.repo / ".cotal" / "lanes.tsv").exists())
-        self.assertFalse((self.repo / ".cotal" / "lane-control.json").exists())
-        self.assertTrue((self.repo / ".cotal" / "agents" / "coordinator.md").is_file())
-        self.assertIn(str(self.store / "lanes.tsv"), (self.repo / ".cotal" / "agents" / "coordinator.md").read_text())
-
     def test_the_store_is_private_to_its_owner(self):
         self.run_setup()
         self.assertEqual((self.store / "settings.json").stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.store.stat().st_mode & 0o777, 0o700)
-
-    def test_a_run_without_flags_reuses_the_store(self):
-        self.run_setup("--private", "shot*.png", "--coordinator", "claude/sonnet", "--permission-mode",
-                       "bypassPermissions", "--name", "Shop")
-        self.run_setup()
-        st = self.e.settings(self.repo)
-        self.assertEqual((st["models"]["coordinator"], st["permission_mode"], st["name"]),
-                         ("claude/sonnet", "bypassPermissions", "Shop"))
-        text = (self.repo / ".cotal" / "agents" / "coordinator.md").read_text()
-        self.assertIn("model: sonnet", text)
-        self.assertIn("bypassPermissions", text)
-        self.assertIn("Shop", text)
-        self.assertFalse((self.repo / ".cotal" / "agents" / "design-lead.md").exists())
-        self.assertIn("You route UI work yourself, as ordinary lanes", text)
 
     def test_private_globs_add_up_and_a_later_run_never_drops_one(self):
         self.run_setup("--private", "a*.png")
@@ -3397,71 +2059,6 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertTrue((xdg / "lane-control" / "projects" / store_key(self.repo) / "settings.json").is_file())
         self.assertFalse(self.store.exists())
 
-    def test_a_project_set_up_before_the_store_is_moved_once_and_says_what(self):
-        self.run_setup("--port", "14777", "--name", "Shop", "--coordinator", "claude/sonnet")
-        edited = (self.store / "lanes.tsv").read_bytes() + b"# the owner's own note\n"
-        self.legacy(edited)
-        r = self.run_setup()
-        self.assertIn("settings: moved", r.stdout)
-        self.assertIn("lane-control.json", r.stdout)
-        self.assertIn("lanes.tsv", r.stdout)
-        self.assertEqual((self.store / "lanes.tsv").read_bytes(), edited)
-        self.assertFalse((self.repo / ".cotal" / "lanes.tsv").exists())
-        self.assertFalse((self.repo / ".cotal" / "lane-control.json").exists())
-        st = self.e.settings(self.repo)
-        self.assertEqual(st["port"], 14777)
-        # what the old record never held comes from the personas, so a re-run without flags keeps it
-        self.assertEqual(st["models"]["coordinator"], "claude/sonnet")
-        self.assertIn("model: sonnet", (self.repo / ".cotal" / "agents" / "coordinator.md").read_text())
-        self.assertNotIn("settings: moved", self.run_setup().stdout)  # once
-
-    def test_refresh_moves_a_project_too_and_keeps_an_edited_table(self):
-        self.run_setup()
-        edited = (self.store / "lanes.tsv").read_bytes().replace(b"swift", b"swiftest")
-        self.legacy(edited)
-        r = self.e.run(str(self.repo), "--refresh", adapt=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("settings: moved", r.stdout)
-        self.assertEqual((self.store / "lanes.tsv").read_bytes(), edited)
-        self.assertEqual(self.e.settings(self.repo)["root"], str(self.repo))
-
-    def test_a_store_table_that_differs_from_the_old_one_wins_and_the_old_stays(self):
-        self.run_setup()
-        mine = (self.store / "lanes.tsv").read_bytes()
-        (self.repo / ".cotal" / "lanes.tsv").write_bytes(mine + b"# old\n")
-        r = self.run_setup()
-        self.assertEqual((self.store / "lanes.tsv").read_bytes(), mine)
-        self.assertEqual((self.repo / ".cotal" / "lanes.tsv").read_bytes(), mine + b"# old\n")
-        self.assertIn("left where it is", r.stderr)
-
-    def test_a_store_that_has_the_same_table_lets_the_old_copy_go(self):
-        self.run_setup()
-        (self.repo / ".cotal" / "lanes.tsv").write_bytes((self.store / "lanes.tsv").read_bytes())
-        self.assertIn("removed", self.run_setup().stdout)
-        self.assertFalse((self.repo / ".cotal" / "lanes.tsv").exists())
-
-    def test_store_values_win_over_the_old_record(self):
-        self.run_setup("--port", "14888")
-        (self.repo / ".cotal" / "lane-control.json").write_text(json.dumps({"port": 14999, "opencode": "none"}))
-        self.run_setup()
-        st = self.e.settings(self.repo)
-        self.assertEqual(st["port"], 14888)
-        self.assertFalse((self.repo / ".cotal" / "lane-control.json").exists())
-
-    def test_refresh_fills_what_the_store_lacks(self):
-        self.run_setup()
-        st = self.e.settings(self.repo)
-        for k in ("models", "permission_mode"):
-            st.pop(k)
-        (self.store / "settings.json").write_text(json.dumps(st))
-        r = self.e.run(str(self.repo), "--refresh", adapt=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        st = self.e.settings(self.repo)
-        self.assertEqual(st["models"]["coordinator"], "claude/opus")
-        self.assertNotIn("design_lead", st)
-        self.assertNotIn("persona design-lead", r.stdout)
-        self.assertIn("You route UI work yourself, as ordinary lanes", (self.repo / ".cotal" / "agents" / "coordinator.md").read_text())
-
     def test_an_old_design_lead_setting_is_dropped_and_said(self):
         self.run_setup()
         st = self.e.settings(self.repo)
@@ -3473,27 +2070,6 @@ class SettingsStoreTests(unittest.TestCase):
         st = self.e.settings(self.repo)
         self.assertNotIn("design_lead", st)
         self.assertNotIn("design-lead", st["models"])
-
-    def test_show_prints_the_store_and_writes_nothing(self):
-        self.run_setup("--private", "shot*.png")
-        before = {p: p.read_bytes() for p in self.store.iterdir()}
-        r = self.e.run(str(self.repo), "--show", adapt=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        for needle in (str(self.store), "shot*.png", "lanes.tsv", "tiers: swift"):
-            self.assertIn(needle, r.stdout)
-        self.assertNotIn("design_lead", r.stdout)
-        self.assertNotIn("sandbox-ports", r.stdout)
-        self.assertEqual({p: p.read_bytes() for p in self.store.iterdir()}, before)
-
-    def test_show_on_an_old_project_says_it_is_not_moved_and_moves_nothing(self):
-        self.run_setup()
-        self.legacy()
-        r = self.e.run(str(self.repo), "--show", adapt=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("not moved yet", r.stdout)
-        self.assertIn("(not there yet)", r.stdout)
-        self.assertTrue((self.repo / ".cotal" / "lanes.tsv").exists())
-        self.assertFalse(self.store.exists())
 
     def test_show_on_something_that_is_not_a_repo_fails_plainly(self):
         d = self.e.home / "plain"
@@ -3516,16 +2092,6 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual(self.e.settings(other)["private"], ["b*.png"])
         self.assertTrue(self.e.store(self.repo).name.startswith("app-"))
 
-    def test_a_store_keyed_on_the_folder_name_alone_moves_to_the_path_key(self):
-        first = self.e.home / ".config" / "lane-control" / "projects" / "app"
-        first.mkdir(parents=True)
-        (first / "notes").write_text("5432\n")
-        r = self.run_setup()
-        self.assertIn("settings: moved", r.stdout)
-        self.assertFalse(first.exists())
-        self.assertEqual((self.store / "notes").read_text(), "5432\n")
-        self.assertTrue((self.store / "settings.json").is_file())
-
     def test_a_name_only_store_of_another_checkout_stays_where_it_is(self):
         first = self.e.home / ".config" / "lane-control" / "projects" / "app"
         first.mkdir(parents=True)
@@ -3534,73 +2100,8 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertTrue((first / "settings.json").exists())
         self.assertEqual(self.e.settings(self.repo)["root"], str(self.repo))
 
-    def test_a_normal_run_that_changes_a_running_persona_says_restart(self):
-        self.run_setup("--name", "Shop")
-        self.legacy()
-        p = self.repo / ".cotal" / "agents" / "coordinator.md"
-        p.write_text(p.read_text().replace(str(self.store / "lanes.tsv"), str(self.repo / ".cotal" / "lanes.tsv")))
-        r = self.run_setup()
-        self.assertIn("persona coordinator: updated", r.stdout)
-        self.assertRegex(r.stdout, r"restart: needed coordinator \(persona changed\)")
-
     def test_a_first_run_names_no_restart(self):
         self.assertNotIn("restart:", self.run_setup().stdout)
-
-    def test_lane_tier_on_the_old_path_says_it_moved(self):
-        self.run_setup()
-        r = subprocess.run([str(TIER_TOOL), str(self.repo / ".cotal" / "lanes.tsv"), "standard"], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("moved to the project's settings store", r.stderr)
-
-    def test_the_project_name_survives_the_move(self):
-        self.run_setup("--name", "Shop")
-        self.legacy()
-        self.e.log.write_text("")
-        self.run_setup()
-        self.assertEqual(self.e.settings(self.repo)["name"], "Shop")
-        self.assertNotIn("space create app", " ".join(self.e.calls()))
-        self.assertIn("Shop coordinator;", (self.repo / ".cotal" / "agents" / "coordinator.md").read_text())
-
-    def test_refresh_takes_the_permission_mode_from_the_store(self):
-        self.run_setup()
-        st = self.e.settings(self.repo)
-        (self.store / "settings.json").write_text(json.dumps({**st, "permission_mode": "bypassPermissions"}))
-        r = self.e.run(str(self.repo), "--refresh", adapt=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        for n in ("coordinator", "reviewer"):
-            self.assertIn('"permission-mode": "bypassPermissions"', (self.repo / ".cotal" / "agents" / f"{n}.md").read_text())
-
-    def test_personas_with_different_modes_are_left_alone_and_none_is_stored(self):
-        self.run_setup("--permission-mode", "bypassPermissions")
-        rv = self.repo / ".cotal" / "agents" / "reviewer.md"
-        rv.write_text(rv.read_text().replace("bypassPermissions", "default"))
-        before = {n: (self.repo / ".cotal" / "agents" / f"{n}.md").read_text() for n in ("coordinator", "reviewer")}
-        self.legacy()
-        r = self.e.run(str(self.repo), "--refresh", adapt=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("permission-mode: mixed", r.stdout)
-        self.assertNotIn("permission_mode", self.e.settings(self.repo))
-        for n, text in before.items():
-            self.assertEqual((self.repo / ".cotal" / "agents" / f"{n}.md").read_text(), text)
-
-    def test_refresh_name_is_stored(self):
-        self.run_setup("--name", "A")
-        self.assertEqual(self.e.run(str(self.repo), "--refresh", "--name", "B", adapt=True).returncode, 0)
-        self.assertEqual(self.e.settings(self.repo)["name"], "B")
-        self.e.run(str(self.repo), "--refresh", adapt=True)
-        self.assertIn("B coordinator;", (self.repo / ".cotal" / "agents" / "coordinator.md").read_text())
-
-    def test_a_moved_checkout_gets_a_new_store_and_a_warning_naming_the_old_one(self):
-        self.run_setup()
-        old_store = self.store
-        new = self.e.home / "elsewhere" / "app"  # the checkout moved to another parent, same folder name
-        new.parent.mkdir()
-        self.repo.rename(new)
-        r = self.e.run(str(new), "--refresh", adapt=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("belongs to " + str(self.repo) + ", which is gone", r.stderr)
-        self.assertIn(str(old_store), r.stderr)
-        self.assertNotEqual(self.e.store(new), old_store)
 
     def test_a_store_from_before_with_own_models_takes_any_pin(self):
         self.run_setup()
@@ -3621,43 +2122,6 @@ class SettingsStoreTests(unittest.TestCase):
             self.assertNotIn("Traceback", r.stderr)
             self.assertIn(key, r.stderr)
 
-    def mixed_personas(self):
-        self.run_setup("--permission-mode", "bypassPermissions")
-        agents = self.repo / ".cotal" / "agents"
-        for n, mode in (("reviewer", "default"),):  # the coordinator keeps bypassPermissions, so they differ
-            (agents / f"{n}.md").write_text((agents / f"{n}.md").read_text().replace("bypassPermissions", mode))
-        st = self.e.settings(self.repo)
-        st.pop("permission_mode")
-        (self.store / "settings.json").write_text(json.dumps(st))
-        return agents
-
-    def test_a_normal_run_keeps_each_personas_mode_when_they_differ(self):
-        agents = self.mixed_personas()
-        before = {n: (agents / f"{n}.md").read_text() for n in ("coordinator", "reviewer")}
-        self.run_setup("--no-start")
-        for n, text in before.items():
-            self.assertEqual((agents / f"{n}.md").read_text(), text, n)
-        self.assertNotIn("permission_mode", self.e.settings(self.repo))
-        self.run_setup("--no-start", "--permission-mode", "default")  # a flag still makes them one
-        self.assertEqual(self.e.settings(self.repo)["permission_mode"], "default")
-
-    def test_a_normal_run_with_one_recorded_mode_keeps_it_without_a_flag(self):
-        self.run_setup("--permission-mode", "bypassPermissions")
-        st = self.e.settings(self.repo)
-        st.pop("permission_mode")
-        (self.store / "settings.json").write_text(json.dumps(st))
-        self.run_setup("--no-start")
-        self.assertEqual(self.e.settings(self.repo)["permission_mode"], "bypassPermissions")
-        self.assertIn("bypassPermissions", (self.repo / ".cotal" / "agents" / "coordinator.md").read_text())
-
-    def test_a_renamed_checkout_warns_naming_the_old_store(self):
-        self.run_setup()
-        new = self.repo.parent / "renamed"
-        self.repo.rename(new)
-        r = self.e.run(str(new), "--refresh", adapt=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(str(self.store), r.stderr)
-
     def test_a_refused_pin_leaves_nothing_behind(self):
         d = self.e.home / "fresh"
         d.mkdir()
@@ -3665,21 +2129,6 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("expected <claude|opencode>/<model>", r.stderr)
         self.assertFalse((d / ".git").exists())
-
-    def test_an_old_record_with_own_models_takes_any_pin_on_a_project_not_yet_moved(self):
-        self.run_setup()
-        (self.repo / ".cotal" / "lane-control.json").write_text(json.dumps({"own_models": ["my/x"]}))
-        r = self.e.run(str(self.repo), "--coordinator", "opencode/my/z", "--no-start")
-        self.assertEqual(r.returncode, 0, r.stderr)
-
-    def test_a_migrating_run_with_no_start_still_names_a_running_coordinator(self):
-        self.run_setup()
-        self.legacy()
-        p = self.repo / ".cotal" / "agents" / "coordinator.md"
-        p.write_text(p.read_text().replace(str(self.store / "lanes.tsv"), str(self.repo / ".cotal" / "lanes.tsv")))
-        r = self.e.run(str(self.repo), "--no-start")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(r.stdout, r"restart: needed coordinator")
 
     def test_refresh_name_on_a_project_never_set_up_stores_nothing(self):
         r = self.e.run(str(self.repo), "--refresh", "--name", "Z", adapt=True)
@@ -3723,7 +2172,7 @@ class TierChoiceTests(unittest.TestCase):
         status, out, ask = self.in_terminal([])
         self.assertEqual(status, 0)
         ask.assert_not_called()
-        self.assertEqual(self.table.read_text(), (ROOT / "orchestrators" / "orca-cotal" / "templates" / "lanes.tsv").read_text())
+        self.assertEqual(self.table.read_text(), (ROOT / "orchestrators" / "native-orca" / "templates" / "lanes.tsv").read_text())
         self.assertEqual(self.row(), "swift\tnone\t-\t-")
         self.assertNotIn("opencode: ", out)
 
@@ -3814,32 +2263,6 @@ class AttachedRepoTests(unittest.TestCase):
     def calls(self, prefix):
         return [c for c in self.e.calls() if c.startswith(prefix)]
 
-    def test_the_attached_repo_gets_the_repo_steps_and_no_space_or_agents(self):
-        r = self.setup("--with", str(self.plugins))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        added = " ".join(self.calls("orca repo add"))
-        self.assertIn(str(self.repo), added)
-        self.assertIn(str(self.plugins), added)
-        self.assertEqual(len(self.calls("cotal space create")), 1)
-        self.assertEqual(len(self.calls("cotal spawn coordinator")), 1)
-        self.assertEqual(len(self.calls("cotal spawn")), 1)  # the coordinator only, none for the plugins repo
-        self.assertFalse((self.plugins / ".cotal" / "agents").exists())
-        self.assertTrue((self.plugins / ".cotal" / "orca.yaml.proposed").exists())  # drafted from its lockfile
-        self.assertEqual(self.e.settings(self.repo)["attached"], [str(self.plugins)])
-        self.assertFalse((self.e.store(self.plugins) / "settings.json").exists())
-
-    def test_the_coordinator_persona_names_the_attached_repo_and_one_without_has_no_placeholder(self):
-        self.setup("--with", str(self.plugins))
-        text = (self.repo / ".cotal" / "agents" / "coordinator.md").read_text()
-        self.assertIn(f"`{self.plugins}`", text)
-        self.assertNotIn("{{", text)
-        other = self.e.repo("solo")
-        r = self.e.run(str(other))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        solo = (other / ".cotal" / "agents" / "coordinator.md").read_text()
-        self.assertNotIn("attached repos", solo)
-        self.assertNotIn("{{", solo)
-
     def test_a_rerun_without_the_flag_keeps_the_attached_repo(self):
         self.setup("--with", str(self.plugins))
         self.e.log.write_text("")
@@ -3848,33 +2271,6 @@ class AttachedRepoTests(unittest.TestCase):
         self.assertIn(str(self.plugins), " ".join(self.calls("orca repo list")) + r.stdout)
         self.assertIn("orca-repo: exists", r.stdout)
         self.assertEqual(self.e.settings(self.repo)["attached"], [str(self.plugins)])
-
-    def test_show_and_refresh_on_the_primary_cover_it_and_on_the_attached_repo_refuse(self):
-        self.setup("--with", str(self.plugins))
-        shown = self.e.run(str(self.repo), "--show", adapt=True)
-        self.assertEqual(shown.returncode, 0, shown.stderr)
-        self.assertIn(f"attached repo: {self.plugins}", shown.stdout)
-        refreshed = self.e.run(str(self.repo), "--refresh", adapt=True)
-        self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
-        self.assertIn(str(self.plugins), refreshed.stdout)
-        for flag in ("--show", "--refresh"):
-            r = self.e.run(str(self.plugins), flag, adapt=True)
-            self.assertEqual(r.returncode, 1, flag)
-            self.assertIn(f"attached to the project at {self.repo}", r.stderr)
-
-    def test_a_stale_attached_checkout_is_refused_before_anything_changes(self):
-        git("checkout", "-q", "--detach", cwd=self.plugins)
-        r = self.setup("--with", str(self.plugins), adapt=True)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn(f"attached repo {self.plugins}", r.stderr)
-        self.assertIn("detached HEAD", r.stderr)
-        self.assertIn("Nothing was changed", r.stderr)
-        self.assertEqual(self.calls("orca repo add"), [])
-        self.assertEqual(self.e.agent_runs(), [])
-        self.assertFalse((self.e.store(self.repo) / "settings.json").exists())
-        warned = self.setup("--with", str(self.plugins))  # --skip-adapt only warns, like for the first repo
-        self.assertEqual(warned.returncode, 0, warned.stderr)
-        self.assertIn("warning: attached repo", warned.stderr)
 
     def test_a_repo_that_is_its_own_project_or_attached_elsewhere_is_refused(self):
         solo = self.e.repo("solo")
@@ -3890,7 +2286,7 @@ class AttachedRepoTests(unittest.TestCase):
         r = self.e.run(str(self.plugins))  # and the attached repo is not made a project of its own
         self.assertEqual(r.returncode, 1)
         self.assertIn("attached to the project at", r.stderr)
-        self.assertFalse((self.plugins / ".cotal" / "agents").exists())
+        self.assertFalse((self.plugins / ".lane-control").exists())
 
     def test_the_repo_itself_a_non_repo_and_a_mixed_flag_are_refused(self):
         self.assertIn("project's own repo", self.setup("--with", str(self.repo)).stderr)
@@ -3899,24 +2295,9 @@ class AttachedRepoTests(unittest.TestCase):
         r = self.setup("--with", str(plain))
         self.assertEqual(r.returncode, 1)
         self.assertIn("not a git repository", r.stderr)
-        self.assertFalse(any((plain / n).exists() for n in (".git", ".cotal")))
+        self.assertFalse(any((plain / n).exists() for n in (".git", ".lane-control")))
         r = self.e.run(str(self.repo), "--show", "--with", str(self.plugins), adapt=True)
         self.assertEqual(r.returncode, 2)
-
-    def test_onboarding_covers_the_attached_repo_with_its_own_yes_and_commit(self):
-        self.e.script_agents(sonnet=[WRITE, WRITE], opus=[PASS, PASS])
-        m = load()
-        out = Tty()
-        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
-                mock.patch("builtins.input", return_value="y"), contextlib.redirect_stdout(out), \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            status = m.main([str(self.repo), "--with", str(self.plugins)])
-        self.assertEqual(status, 0, err.getvalue())
-        for d in (self.repo, self.plugins):
-            self.assertIn(ADAPTED_FILE, git("ls-tree", "-r", "--name-only", "HEAD", cwd=d))
-            self.assertIn("lane-control", (d / "AGENTS.md").read_text())
-        self.assertFalse((self.plugins / ".cotal" / "agents").exists())
-        self.assertEqual(len(self.e.agent_runs()), 4)
 
     def test_a_gone_stored_repo_is_skipped_on_skip_adapt_and_named_otherwise(self):
         self.assertEqual(self.setup("--with", str(self.plugins)).returncode, 0)

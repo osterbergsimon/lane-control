@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Set up a project on native Orca and start its coordinator.
 
-  project-setup <git-url|dir> [<host>] [--orchestrator native-orca|orca-cotal] [--name N] [--dest DIR] [--coordinator HARNESS/MODEL]
+  project-setup <git-url|dir> [<host>] [--name N] [--dest DIR] [--coordinator HARNESS/MODEL]
                 [--permission-mode auto|bypassPermissions|default]
-                [--port N] [--tiers FILE] [--no-start]
+                [--tiers FILE] [--no-start]
                 [--private GLOB]... [--adapter HARNESS/MODEL] [--adapt-reviewer HARNESS/MODEL]
                 [--readapt | --skip-adapt | --refresh | --show] [--write-orca-yaml] [--with <dir|git-url>]...
                 [--no-desktop-lanes] [--pair-by-hand] [--no-machine-setup] [--orca-port N]
@@ -28,8 +28,9 @@ said as `cannot tell` and nothing is started, so there is never a second one. Th
 main checkout's CLAUDE.local.md gets the coordinator's persona anchor (core/anchor.py): a session started there by hand
 is told to read the persona; the rest of that file is kept, and it is never committed. The design lead is retired (docs/superpowers/specs/2026-11-21-design-kit-design.md): what is left of
 one is moved or named, never deleted silently; --design-lead is refused and --no-design-lead does nothing. Claude and
-OpenCode (v2, opencode2) both take every role; nothing is ever typed into a terminal. A project keeps the
-orchestrator it was set up with (the store, or a .cotal/ folder) unless --orchestrator names another.
+OpenCode (v2, opencode2) both take every role; nothing is ever typed into a terminal. Native Orca is the one
+orchestrator: Orca + Cotal is gone (2026-12-03), so --orchestrator orca-cotal is refused with one line and --port (its
+broker's) is ignored with one; a project once set up on it is set up on native Orca.
 
 With a host (`<host>` after the repo, or --host; the repo is then a URL or a path on the host), native Orca runs it
 there and drives it from here (orchestrators/native-orca/remote.md): Orca's server on the host, paired here
@@ -43,12 +44,10 @@ lane-tunnel, a systemd user service), so the host's coordinator can run lanes he
 --no-machine-setup. The link is never in arguments, logs, files or the store: only the environment's name is kept.
 --check <repo> <host> lists every prerequisite of that run, and the box's persona anchors, and changes nothing.
 --check <dir>, with no host, says whether this machine's project has its coordinator persona and anchor as setup writes
-them (exit 1 if not), and changes nothing. --remove-host undoes the desktop lanes and says where to revoke the link. A
-project
-the host runs on Orca + Cotal keeps that path, as does --orchestrator orca-cotal.
+them (exit 1 if not), and changes nothing. --remove-host undoes the desktop lanes and says where to revoke the link.
 
-Runs on the execution host as a normal user (never root) and needs a reachable Orca runtime (`orca status`), `cotal`
-with the @cotal-ai/orca extension, and the harnesses it will launch. Every step is skipped when already done; a
+Runs on the execution host as a normal user (never root) and needs a reachable Orca runtime (`orca status`) and the
+harnesses it will launch. Every step is skipped when already done; a
 re-run reports `exists` for each.
 
 Before the Orca steps, a headless adapting agent writes the project's files into .lane-control/ and a reviewer on
@@ -60,19 +59,19 @@ drafted orca.yaml (from the lockfiles; Orca reads its setup script from the work
 since Orca makes lane worktrees from origin/<branch>. A no, no terminal or a failed push commits and pushes nothing more
 and the agents still start. Nothing else is ever committed or pushed.
 
---with attaches a second repo to the project (e.g. an app and its plugins repo): one space, one manager, one
-coordinator, rooted at the first repo; the attached one gets lanes from that coordinator and nothing else of its own. It
+--with attaches a second repo to the project (e.g. an app and its plugins repo): one coordinator, rooted at the
+first repo; the attached one gets lanes from that coordinator and nothing else of its own. It
 gets the per-repo work the first one gets (Orca registration, the stale-checkout refusal, the private-file deny, the
-adapted files and generated sections with AGENTS.md's pointer line, orca.yaml, the same commit rules) but no space,
-manager or coordinator. --private globs apply to every repo of the project, each relative to its own root. The attached repos are kept in the project's settings store and covered by later runs, --refresh and --show.
+adapted files and generated sections with AGENTS.md's pointer line, orca.yaml, the same commit rules) but no
+coordinator. --private globs apply to every repo of the project, each relative to its own root. The attached repos are kept in the project's settings store and covered by later runs, --refresh and --show.
 A repo that is its own project, or attached to another, is refused. Lanes branch from each repo's own default branch.
 
 --refresh is for a project set up earlier, after lane-control's personas or skill changed: it re-renders the personas
-in .cotal/agents/ (keeping each one's harness, model and permission mode), reinstalls the skill, leaves the project's
-tier table alone and says which running agents keep the old text until restarted. No adapting or reviewing
-agent, no broker, no Orca worktree, no commit.
+in .lane-control/ (the stored pins, the current additions), reinstalls the skills and hooks, leaves the project's
+tier table alone and says which running sessions keep the old text until restarted. No adapting or reviewing
+agent, no Orca worktree, no commit but a retired design lead's move on the owner's yes.
 
-The tier table is decided once per project: a full --tiers, else the defaults (orchestrators/orca-cotal/templates/lanes.tsv). A re-run keeps the
+The tier table is decided once per project: a full --tiers, else the defaults (orchestrators/native-orca/templates/lanes.tsv). A re-run keeps the
 project's table unless --tiers gives another. Nothing is refused by model or harness (owner 2026-11-24): the project's
 table is the only place that says which models it uses.
 
@@ -93,11 +92,10 @@ stored or put in an argv (core/tiersuggest.py). It shows the suggestion with eac
 whether to write it as the project's lanes.tsv; nothing else runs, and on no (or no terminal) nothing is written and
 it exits 3: edit the table shown and pass it with --tiers.
 
-Per-project settings live outside the repo and outside .cotal/ (which Cotal owns), in
+Per-project settings live outside the repo, in
 ~/.config/lane-control/projects/<folder name>-<short hash of its path>/: settings.json (models per role, permission mode,
---private globs, broker port) and lanes.tsv (the tier table). Flags update
-the store and a run without them reuses it; --show prints it. A project set up before the store existed is moved there
-once, automatically, and the run says what moved. Only the rendered personas stay in .cotal/agents/. No secret goes in.
+--private globs) and lanes.tsv (the tier table). Flags update the store and a run without them reuses it; --show prints
+it. No secret goes in.
 """
 import argparse
 import contextlib
@@ -114,7 +112,6 @@ import stat
 import subprocess
 import sys
 import time
-import zlib
 from pathlib import Path
 from typing import NamedTuple
 
@@ -198,16 +195,12 @@ LC = HERE  # the path personas and ~/.agents/bin name: .../lane-control/current 
 TREE = HERE  # the installed tree it points at (what a box is sent)
 LC_SHA = None  # its sha; None for a plain copy that is neither a checkout nor an install
 GENERATED = DOC.GENERATED  # the generated coordination's own file, at the repo root; AGENTS.md only points to it
-OC = HERE / "orchestrators" / "orca-cotal"  # this orchestrator's personas, skill and templates
+NATIVE = HERE / "orchestrators" / "native-orca"  # the one orchestrator's personas, skills and templates
 HARNESSES = ("claude", "opencode")
-MODES = ("auto", "bypassPermissions", "default")
-NATIVE_MODES = MODES + ("acceptEdits", "plan", "dontAsk")  # Claude's own modes; native Orca passes them to Claude as given
-ORCHESTRATORS = ("native-orca", "orca-cotal")
-DEFAULT_ORCHESTRATOR = "native-orca"  # for a project with no flag, no stored choice and no Cotal footprint
-ORCHESTRATOR = "orca-cotal"  # this run's, set in main(); the shared steps read it where the two paths differ
-PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
+NATIVE_MODES = ("auto", "bypassPermissions", "default",
+                "acceptEdits", "plan", "dontAsk")  # Claude's own modes; native Orca passes them to Claude as given
+COTAL_GONE = "Orca + Cotal is gone (2026-12-03): native Orca is the one orchestrator; run without --orchestrator"
 ORCA = "orca"  # resolved in main(): ORCA_CLI, the Orca host CLI, the desktop shim, then PATH (may be OrcaSlicer)
-PORTS = range(14200, 15000)
 LANE_TOOLS = ("lane-limits.sh", "lane-heavy", "lane-room", "lane-tier", "design-shots")  # the library first: a new tool never sees an old one
 # A host gets the whole installed tree at the same sha (copy_to_host), never a list of files.
 
@@ -225,10 +218,6 @@ def slug(name: str) -> str:
     return s or "project"
 
 
-def derive_port(project_slug: str) -> int:
-    return 14200 + zlib.crc32(project_slug.encode()) % 800
-
-
 def harness_model(spec: str) -> tuple:
     harness, _, model = spec.partition("/")
     if harness not in HARNESSES or not model:
@@ -241,17 +230,15 @@ RETIRED = ("the design lead is retired (owner, 2026-11-21): frontend work runs a
            f"and every frontend lane gets the design reviewer ({DESIGN_KIT})")
 
 
-ATTACHED_RULE = ("- This project also has attached repos, which you open lanes in (the skill's section \"A lane in an "
-                 "attached repo\"): {paths}. Each keeps its own beads workspace and default branch.\n")
+ATTACHED_RULE = ("- This project also has attached repos, which you open lanes in: {paths}. Each keeps its own beads\n"
+                 "  workspace and default branch; start a lane there with `worker-start --worktree new-top-level --repo\n"
+                 "  path:<attached repo>` (the native-orca-lanes skill, \"A lane in an attached repo\").\n")
 
 
 def render_persona(text: str, harness: str, model: str, mode: str, project: str, tiers: str = "",
                    reviewer: str = "", attached: tuple = ()) -> str:
-    # allow-dangerously-skip-permissions puts bypass in Claude's Shift+Tab mode cycle, without starting in it.
-    launch = ("events: false" if harness == "opencode" else
-              f'launchOptions: {{ "permission-mode": "{mode}", "allow-dangerously-skip-permissions": "" }}')
     rule = ATTACHED_RULE.format(paths=", ".join(f"`{a}`" for a in attached)) if attached else ""
-    return (text.replace("{{ATTACHED}}\n", rule).replace("{{HARNESS}}", harness).replace("{{MODEL}}", model).replace("{{LAUNCH}}", launch)
+    return (text.replace("{{ATTACHED}}\n", rule).replace("{{HARNESS}}", harness).replace("{{MODEL}}", model)
             .replace("{{PROJECT}}", project).replace("{{MODE}}", mode).replace("{{TIERS}}", tiers)
             .replace("{{REVIEWER}}", reviewer).replace("{{LANE_CONTROL}}", str(LC)))
 
@@ -265,20 +252,6 @@ def orca_cli() -> str:
         if c and os.access(str(c), os.X_OK):
             return str(c)
     return shutil.which("orca") or "orca"
-
-
-def free_port(start: int) -> int:
-    """The first port from `start` (wrapping inside PORTS) that nothing listens on at 127.0.0.1."""
-    import socket
-    order = [p for p in PORTS if p >= start] + [p for p in PORTS if p < start] if start in PORTS else [start]
-    for p in order:
-        with socket.socket() as s:
-            try:
-                s.bind(("127.0.0.1", p))
-                return p
-            except OSError:
-                continue
-    raise Fail("no free broker port in 14200-14999")
 
 
 SETTING_KEYS = ("root", "name", "models", "permission_mode", "private", "port",
@@ -300,13 +273,8 @@ def store_key(repo: Path) -> str:
 
 
 def store_dir(repo: Path) -> Path:
-    """The project's settings store, outside the repo and outside .cotal/ (which Cotal owns)."""
+    """The project's settings store, outside the repo."""
     return config_home() / "lane-control" / "projects" / store_key(repo)
-
-
-def keyed_by_name_only(repo: Path) -> Path:
-    """The store folder of the first version, keyed by the folder name alone."""
-    return config_home() / "lane-control" / "projects" / repo.name
 
 
 def store_table(repo: Path) -> Path:
@@ -344,111 +312,6 @@ def settings(repo: Path, drop: tuple = (), **kw) -> dict:
             store_dir(repo).chmod(0o700)
             write_atomic(f, (json.dumps(data, indent=2) + "\n").encode(), 0o600)
     return data
-
-
-def persona_mode(text: str):
-    """The mode a persona was rendered with: its launch line (Claude), else its body line (opencode)."""
-    m = (re.search(r'"permission-mode": "(\w+)"', text) or re.search(r"permission mode is `(\w+)`", text))
-    return m.group(1) if m else None
-
-
-def persona_pins(agents: Path) -> tuple:
-    """(models, mode, mixed) the rendered personas in `agents` carry: {role: "harness/model"}, their mode (None when none
-    records one or they differ), and whether they differ. A retired design lead's persona is not read."""
-    models, modes, texts = {}, set(), {}
-    for n in ("coordinator", "reviewer"):
-        try:
-            texts[n] = (agents / f"{n}.md").read_text()
-        except (OSError, UnicodeDecodeError):
-            continue
-        h, m = re.search(r"^agent: (\S+)$", texts[n], re.M), re.search(r"^model: (\S+)$", texts[n], re.M)
-        if h and m:
-            models[n] = f"{h.group(1)}/{m.group(1)}"
-        if persona_mode(texts[n]):
-            modes.add(persona_mode(texts[n]))
-    return models, (next(iter(modes)) if len(modes) == 1 else None), len(modes) > 1
-
-
-def migrate(repo: Path) -> None:
-    """Moves a project set up before the store existed: .cotal/lane-control.json into settings.json and .cotal/lanes.tsv
-    into lanes.tsv. Once, automatically, and it says what moved. An edited table is copied byte for byte; a file the
-    store already has wins and the old one stays where it is, named. Pins the personas carry fill in what the old record
-    never held (models, mode), so a re-run without flags keeps them."""
-    cotal, said = repo / ".cotal", []
-    if not store_dir(repo).exists():
-        parent, seen = store_dir(repo).parent, {}
-        for other in sorted(parent.glob(f"{repo.name}-*")) if parent.is_dir() else []:
-            try:
-                root = json.loads((other / "settings.json").read_text()).get("root")
-            except (OSError, ValueError, AttributeError):
-                continue
-            if isinstance(root, str) and root != str(repo.resolve()) and not Path(root).exists():
-                seen[other] = root
-        try:  # a renamed checkout: its coordinator persona still names the old store's table
-            m = re.search(r"([^\s`]*/lane-control/projects/[^/\s`]+)/lanes\.tsv",
-                          (cotal / "agents" / "coordinator.md").read_text())
-        except (OSError, UnicodeDecodeError):
-            m = None
-        if m and Path(m.group(1)) != store_dir(repo) and Path(m.group(1)).is_dir():
-            seen.setdefault(Path(m.group(1)), "")
-        for other, root in seen.items():
-            print(f"warning: {other} was this checkout's store" + (f" (it belongs to {root}, which is gone)" if root else "")
-                  + f". This checkout ({repo}) has a new store; if it is that project moved or renamed, copy lanes.tsv, "
-                  f"and the settings you want from there into {store_dir(repo)}", file=sys.stderr, flush=True)
-    first = keyed_by_name_only(repo)
-    if first.is_dir() and not store_dir(repo).exists():
-        try:
-            other = json.loads((first / "settings.json").read_text()).get("root")
-        except (OSError, ValueError, AttributeError):
-            other = None
-        if other in (None, str(repo)) and first != store_dir(repo):  # a folder of another checkout of that name is not ours
-            os.rename(first, store_dir(repo))
-            said.append(f"{first} -> {store_dir(repo)} (the store is keyed on the checkout's path now)")
-    old_rec, old_tab, new_tab = cotal / "lane-control.json", cotal / "lanes.tsv", store_table(repo)
-    st = settings(repo)
-    if old_rec.is_file():
-        try:
-            old = json.loads(old_rec.read_text())
-            if not isinstance(old, dict):
-                raise ValueError("not a JSON object")
-        except (OSError, ValueError) as e:
-            raise Fail(f"cannot read {old_rec}: {e}; fix or remove it")
-        kept = {k: v for k, v in old.items() if k in SETTING_KEYS and k not in st}
-        st = settings(repo, **kept) if kept else st
-        old_rec.unlink()
-        said.append(f"{old_rec.relative_to(repo)} -> {store_dir(repo) / 'settings.json'} ({', '.join(sorted(kept)) or 'nothing new'})")
-    if old_tab.is_file():
-        data = old_tab.read_bytes()
-        if not new_tab.exists():
-            write_atomic(new_tab, data)
-            old_tab.unlink()
-            said.append(f"{old_tab.relative_to(repo)} -> {new_tab} (copied as it was)")
-        elif new_tab.read_bytes() == data:
-            old_tab.unlink()
-            said.append(f"{old_tab.relative_to(repo)} removed (the store has the same table)")
-        else:
-            print(f"warning: {old_tab} differs from {new_tab}; the store's table is the one used, and this old one was "
-                  "left where it is", file=sys.stderr, flush=True)
-    models, mode, mixed = persona_pins(cotal / "agents")
-    fill = {}
-    if "coordinator" in models and "models" not in st:
-        fill.update(models=models)
-        try:
-            named = re.search(r"^description: (.+?) coordinator;", (cotal / "agents" / "coordinator.md").read_text(), re.M)
-        except (OSError, UnicodeDecodeError):
-            named = None
-        if named and "name" not in st:  # a project set up with --name keeps its space and its persona text
-            fill["name"] = named.group(1)
-        if mode and "permission_mode" not in st:
-            fill["permission_mode"] = mode
-        if mixed:  # storing one of them could widen another's mode
-            say("permission-mode", "mixed", "the personas carry different modes, so none is stored and each keeps its own; "
-                "set permission_mode in settings.json to make them one")
-        said.append("models and permission mode read from the personas in .cotal/agents/")
-    if said or fill:
-        settings(repo, root=str(repo), **fill)
-    if said:
-        say("settings", "moved", "; ".join(said))
 
 
 def say(step: str, what: str, detail: str = "") -> None:
@@ -636,23 +499,6 @@ def host_argv(argv: list, value_flags: set, drop_positional: "str | None") -> li
     return out
 
 
-def on_host(host: str, argv: list, target: str, value_flags: set = frozenset()) -> int:
-    """The Orca + Cotal host path: copy what project-setup needs to the host and run it there with the same
-    arguments minus the host."""
-    if not remote_target_ok(target):
-        print("project-setup: with a host, give a URL or an absolute (or ~/) path on the host", file=sys.stderr)
-        return 2
-    place = Place(host)
-    place.legacy = True  # the Orca + Cotal path keeps its ssh command lines as they were (main checked the host)
-    try:
-        if "--show" not in argv:  # --show sends nothing: the host's own copy shows its store
-            copy_to_host(place)
-    except Fail as e:
-        print(f"project-setup: {e}", file=sys.stderr)
-        return 1
-    return reexec(place, host_argv(argv, value_flags, host))
-
-
 def reexec_ssh_args():
     """ssh for the re-exec on the host: with a terminal (-t) when we have one, so the host run can ask the owner."""
     return ssh_base() + (["-t"] if sys.stdin.isatty() else [])
@@ -663,7 +509,7 @@ def reexec(place: "Place", args: list) -> int:
     started from here."""
     tty = sys.stdin.isatty()
     cmd = remote_cmd("scripts/project-setup", [*args, "--via-host"])
-    return subprocess.run([*reexec_ssh_args(), *([] if place.legacy else ["--"]), place.host, cmd],
+    return subprocess.run([*reexec_ssh_args(), "--", place.host, cmd],
                           stdin=None if tty else subprocess.DEVNULL).returncode
 
 
@@ -680,8 +526,6 @@ class Place:
     environment orca-host-install names it (`--environment <env>`), and host commands go over ssh. Files (the store,
     launcher, personas and hooks) are written where project-setup runs: on a host by the host's own copy, which
     uses Place() there."""
-
-    legacy = False  # the Orca + Cotal host path: ssh lines as before phase 6
 
     def __init__(self, host: "str | None" = None):
         self.host = host
@@ -711,8 +555,6 @@ class Place:
     def ssh_argv(self, cmd: str, tty: bool = False) -> list:
         if not self.host:
             raise ValueError("this machine has no ssh command line")
-        if self.legacy:
-            return [*ssh_base(), *(["-t"] if tty else []), self.host, cmd]
         return [*ssh_base(), *(["-t"] if tty else SSH_BATCH), "--", self.host, cmd]
 
     def ssh(self, cmd: str, input: "str | None" = None, timeout: float = 300) -> subprocess.CompletedProcess:
@@ -879,26 +721,6 @@ def ruled_out(argv: list, checkout: Path, title: "str | None") -> bool:
 
 
 LOCAL = Place()  # this machine
-
-
-def preflight(needed_harnesses):
-    if not LOCAL.found():
-        raise Fail("Orca CLI not found (on an Orca host it is ~/.orca/cli/bin/orca; or set ORCA_CLI)")
-    p = LOCAL.run("status", "--json", check=False, timeout=30)
-    try:
-        rt = json.loads(p.stdout)["result"]["runtime"]
-        ok = rt.get("reachable") and rt.get("state") == "ready"
-    except (json.JSONDecodeError, KeyError, TypeError):
-        ok = False
-    if not ok:
-        raise Fail("orca runtime not reachable (`orca status`): start orcad or connect the host in Orca first")
-    if not shutil.which("cotal"):
-        raise Fail("cotal not on PATH (npm i -g cotal-ai)")
-    if "@cotal-ai/orca" not in run(["cotal", "ext", "list"], check=False, timeout=60).stdout:
-        raise Fail("cotal has no Orca runtime: run `cotal ext add @cotal-ai/orca`")
-    for h in sorted(needed_harnesses):
-        if not shutil.which(h):
-            raise Fail(f"{h} not on PATH, but this project launches {h} agents")
 
 
 def bd_workspace(repo):
@@ -1094,9 +916,9 @@ def lane_cleanup(repo: Path) -> None:
 
 def host_hygiene():
     os.umask(0o022)
-    for d in (Path.home() / ".config", Path.home() / ".config" / "cotal"):
-        if d.is_dir():
-            d.chmod(d.stat().st_mode & ~0o020)
+    d = Path.home() / ".config"
+    if d.is_dir():
+        d.chmod(d.stat().st_mode & ~0o020)
 
 
 def resolve_repo(target: str, dest: Path, name: str) -> Path:
@@ -1167,27 +989,8 @@ def lane_tools(home: Path):
     say("lane-tools", "created" if fresh else ("updated" if changed else "exists"), f"{names} in {bin_dir}")
 
 
-def skills():
-    """User-level, because lane worktrees carry only committed files: ~/.agents/skills, linked for Claude and OpenCode.
-    The machine's lane tools go with them, so whatever installs the skill (a setup, a refresh) installs those too."""
-    home = Path(os.environ.get("HOME", str(Path.home())))
-    lane_tools(home)
-    root = home / ".agents" / "skills"
-    fresh = not (root / "orca-cotal-lanes").exists()
-    changed = False
-    if not (root / "orca-cli").exists():
-        LOCAL.run("skills", "install", "--skill", "orca-cli", "--agent", "universal", "--json")
-        changed = True
-    changed |= install_skill(home, "orca-cotal-lanes",
-                             {"SKILL.md": (OC / "skills" / "orca-cotal-lanes" / "SKILL.md").read_text(),
-                              "brief.md": (OC / "templates" / "lane-brief.md").read_text()}, also=("orca-cli",))
-    state = "created" if fresh else ("updated" if changed else "exists")
-    say("skills", state, f"orca-cli, orca-cotal-lanes in {root}")
-    return state
-
-
 def native_skills():
-    """The native path's lane skill (orchestrators/native-orca/skills), installed like the Cotal path's, with the
+    """The skills lanes use (native-orca-lanes, component-gallery, away-improve and the design skills), with the
     machine's lane tools. Orca's own orchestration guide stays Orca's (`orca-ide skills get orchestration`)."""
     home = Path(os.environ.get("HOME", str(Path.home())))
     lane_tools(home)
@@ -1283,52 +1086,6 @@ def write_if_changed(path: Path, text: str) -> str:
     return state
 
 
-def cotal_space(repo: Path, space: str):
-    shown = run(["cotal", "space", "show", space, "--json"], cwd=repo, check=False)
-    try:
-        info = json.loads(shown.stdout)
-    except json.JSONDecodeError:
-        info = {}
-    if info.get("outcome") == "ok" and info.get("result"):
-        root = info["result"].get("root")
-        if root and Path(root) != repo:
-            raise Fail(f"space {space} already belongs to {root}; pass another --name")
-        say("space", "exists", space)
-        return
-    run(["cotal", "space", "create", space, "--root", str(repo)], cwd=repo)
-    run(["cotal", "telemetry", "off"], cwd=repo, check=False)
-    say("space", "created", space)
-
-
-def claude_wiring(repo: Path, space: str):
-    """Cotal's Claude plugin and wake channel for this space; recorded only once `cotal setup` succeeded."""
-    if settings(repo).get("claude_setup"):
-        say("claude-wiring", "exists", space)
-        return
-    run(["cotal", "setup", "--destination", "local", "-H", "claude", "--runtime", "orca", "--project", str(repo),
-         "-s", space, "-y", "--configure-only"], cwd=repo, timeout=600)
-    settings(repo, claude_setup=True)
-    say("claude-wiring", "created", space)
-
-
-def with_cotal_ignored(text: str) -> str:
-    lines = text.splitlines()
-    if ".cotal/" in lines or ".cotal" in lines:
-        return text
-    nl = "\r\n" if "\r\n" in text else "\n"
-    return text + ("" if not text or text.endswith("\n") else nl) + ".cotal/" + nl
-
-
-def ignore_cotal(repo: Path) -> str:
-    gi = repo / ".gitignore"
-    text = read_raw(gi)
-    new = with_cotal_ignored(text)
-    if new == text:
-        return "exists"
-    write_raw(gi, new)
-    return "updated"
-
-
 class Refused(Fail):
     """A choice project-setup will not run (exit 2), found before anything is written."""
 
@@ -1394,125 +1151,6 @@ def choose_tiers(repo: Path, a, default_table: Path) -> str:
         return table.read_text()
     except (OSError, UnicodeDecodeError) as e:
         raise Fail(f"cannot read a tier table: {getattr(e, 'filename', None) or e}")
-
-
-def personas_and_tiers(repo: Path, project: str, coord, reviewer, mode: str, tier_text: str,
-                       attached: tuple = ()) -> list:
-    """tier_text: the project's table, from choose_tiers."""
-    table = str(store_table(repo))
-    review_persona = str(repo / ".cotal" / "agents" / "reviewer.md")
-    before = (repo / ".cotal" / "agents" / "coordinator.md").exists()
-    roles = [("coordinator", coord), ("reviewer", reviewer)]
-    changed = []  # personas that existed and now read differently: a running agent keeps the old text
-    for name, (h, m) in roles:
-        text = render_persona((OC / "personas" / f"{name}.md").read_text(), h, m,
-                              mode.get(name, "default") if isinstance(mode, dict) else mode, project, table,
-                              review_persona, attached=attached)
-        state = write_if_changed(repo / ".cotal" / "agents" / f"{name}.md", text)
-        say(f"persona {name}", state, f"{h}/{m}")
-        if state == "updated":
-            changed.append(name)
-    say("tiers", write_if_changed(store_table(repo), tier_text), str(store_table(repo)))
-    say("gitignore", ignore_cotal(repo), ".cotal/")
-    record_version(repo, before)
-    return changed
-
-
-def restart_notice(repo: Path, project: str, needs: dict) -> None:
-    """Says which running agents keep an old persona or skill until restarted. needs: {role: why}."""
-    try:
-        live = live_agents(repo, slug(project))
-    except Fail:
-        say("restart", "unknown", "no live agent list (broker not running?); restart these if running: "
-            + ", ".join(sorted(needs)))
-        return
-    def running(n):  # reviewers run per lane as <key>-review, role reviewer
-        return [a for a, v in live.items() if a == n or (n == "reviewer" and v.get("role") == "reviewer")]
-    todo = [(", ".join(running(n)), why) for n, why in sorted(needs.items()) if running(n)]
-    if todo:
-        say("restart", "needed", "; ".join(f"{n} ({why})" for n, why in todo)
-            + ". They keep the old text until restarted (stop, then start again)")
-    else:
-        say("restart", "none", "no changed role is running")
-
-
-def refresh(repo: Path, project: str, mode: str, tiers: Path, reviewer: tuple) -> int:
-    """Refresh mode: an onboarded project picks up lane-control's current personas and skill. Each persona keeps the
-    harness, model and permission mode it was set up with (a missing reviewer persona, from before it existed, is made
-    from `reviewer` and the mode of the others), the project's own tier table is never replaced, and nothing is
-    adapted, launched or committed. Running agents keep their old persona: they are listed to restart."""
-    agents = repo / ".cotal" / "agents"
-    if not (agents / "coordinator.md").is_file():
-        raise Fail(f"{repo} has no .cotal/agents/coordinator.md: it was not set up; run project-setup without --refresh")
-    try:
-        old = {n: (agents / f"{n}.md").read_text() for n in ("coordinator", "reviewer")
-               if (agents / f"{n}.md").is_file()}
-    except (OSError, UnicodeDecodeError) as e:
-        raise Fail(f"cannot read a persona in {agents}: {getattr(e, 'filename', None) or e}")
-    named = re.search(r"^description: (.+?) coordinator;", old["coordinator"], re.M)
-    project = project or settings(repo).get("name") or (named.group(1) if named else repo.name)
-
-    stored = settings(repo)
-    forced = stored.get("permission_mode") if stored.get("permission_mode") in MODES else None  # the store wins
-    modes = {n: forced or persona_mode(t) for n, t in old.items()}
-    others = forced or next((v for v in modes.values() if v), mode)  # a persona with no record: what the others carry
-    if not any(modes.values()):
-        say("permission-mode", "unknown", f"no persona records it, so they are rendered with `{mode}`; if the project "
-            f"ran another, correct it in {agents}")
-    table = store_table(repo)
-    texts = {}
-    for name in ("coordinator", "reviewer"):
-        if name in old:
-            h = re.search(r"^agent: (\S+)$", old[name], re.M)
-            m = re.search(r"^model: (\S+)$", old[name], re.M)
-            if not (h and m):
-                raise Fail(f"{agents / (name + '.md')} has no agent/model lines to keep; nothing was changed")
-            harness, model = h.group(1), m.group(1)
-        else:
-            pin = (stored.get("models") or {}).get(name)  # the store's pin for a persona that is missing
-            harness, model = harness_model(pin) if isinstance(pin, str) and name != "reviewer" else reviewer
-        texts[name] = (harness, model, render_persona((OC / "personas" / f"{name}.md").read_text(), harness, model,
-                                                      modes.get(name) or others, project, str(table),
-                                                      str(agents / "reviewer.md"),
-                                                      attached=tuple(attached_of(stored))))
-    try:
-        check_tier_table(tiers.read_text())
-        default_text = tiers.read_text()
-        own_text = table.read_text() if table.exists() else None
-    except (OSError, UnicodeDecodeError) as e:
-        raise Fail(f"cannot read a tier table: {getattr(e, 'filename', None) or e}")
-    if own_text is None:
-        say("tiers", write_if_changed(table, default_text), f"{table} (was missing)")
-    elif own_text == default_text:
-        say("tiers", "exists", f"{table} kept (same as the defaults)")
-    else:
-        def rows(text):
-            return {l for l in text.splitlines() if l.strip() and not l.startswith("#")}
-        mine, theirs = rows(own_text) - rows(default_text), rows(default_text) - rows(own_text)
-        key = lambda rs: ", ".join(sorted(r.split("\t")[0] for r in rs)) or "none"
-        say("tiers", "exists", f"{table} kept, differs from the defaults: only in the project: {key(mine)}; "
-            f"only in the defaults: {key(theirs)}")
-    changed = []
-    kept = {"root": str(repo),
-            "models": {**{n: f"{h}/{m}" for n, (h, m, _) in texts.items()}, **(stored.get("models") or {})}}
-    if len({v for v in modes.values() if v}) == 1 and not forced:
-        kept["permission_mode"] = others
-    settings(repo, **{k: v for k, v in kept.items() if k not in stored})  # fills what the store lacks, never overrides
-    for name, (harness, model, text) in texts.items():
-        state = write_if_changed(agents / f"{name}.md", text)
-        say(f"persona {name}", state, f"{harness}/{model}")
-        if state != "exists":
-            changed.append(name)
-    retire_design_lead(repo, project, None)
-    skill = skills()
-    needs = {n: "persona changed" for n in changed}
-    if skill != "exists":
-        needs.setdefault("coordinator", "skill changed")
-    if not needs:
-        say("restart", "none", "nothing changed")
-        return 0
-    restart_notice(repo, project, needs)
-    return 0
 
 
 SETUP_MARKER = "orca-setup-done"
@@ -1621,77 +1259,13 @@ def setup_script(repo: Path, write: bool):
         (repo / "orca.yaml").write_text(text)
         say("setup-script", "written", "orca.yaml (review it, then commit it: lanes only get it once committed)")
     else:
-        f = (store_dir(repo) if ORCHESTRATOR == "native-orca" else repo / ".cotal") / "orca.yaml.proposed"
+        f = store_dir(repo) / "orca.yaml.proposed"
         if f.is_file() and f.read_text() == text:
             say("setup-script", "exists", f"{f} (not committed as orca.yaml yet)")
             return
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(text)
         say("setup-script", "proposed", f"{f} (review it and commit it as orca.yaml)")
-
-
-def services(repo: Path, space: str):
-    inv = jrun(["cotal", "svc", "--json", "-s", space], cwd=repo)["result"]["services"]
-    return {s["name"]: s["state"] for s in inv}
-
-
-def start_stack(repo: Path, space: str, port_flag) -> bool:
-    """Broker and manager up. True when this run started the manager, False when it was already running."""
-    svc = services(repo, space)
-    recorded = settings(repo).get("port")
-    if svc.get("stack-broker") == "running":
-        say("broker", "exists", f"nats://127.0.0.1:{recorded or port_flag or derive_port(space)}")
-    else:
-        port = port_flag or recorded or free_port(derive_port(space))
-        settings(repo, port=port)
-        run(["cotal", "up", "--no-manager", "--server", f"nats://127.0.0.1:{port}", "--space", space], cwd=repo)
-        say("broker", "created", f"nats://127.0.0.1:{port}")
-        svc = services(repo, space)
-    if svc.get("mgr") == "running":
-        say("manager", "exists", "mgr (runtime orca)")
-        return False
-    if "mgr" not in svc:
-        # PATH (starting with the Orca CLI's folder) lets Cotal's Orca driver find `orca-ide`/`orca`: Cotal's schema
-        # refuses COTAL_* names here, so COTAL_ORCA_BIN can't be passed on.
-        # OPENCODE_API_KEY: passed by name; Cotal forwards it from the manager to each OpenCode agent.
-        refs = {v: v for v in PROXY_VARS + ("PATH",) if v in os.environ}
-        if os.environ.get("OPENCODE_API_KEY"):
-            refs["OPENCODE_API_KEY"] = "OPENCODE_API_KEY"
-        definition = {"schemaVersion": 1, "space": space,
-                      "launch": {"type": "adapter", "adapter": "manager-service",
-                                 "options": {"root": str(repo), "runtime": "orca"}},
-                      "readiness": {"type": "adapter", "timeoutMs": 60000}, "envRefs": refs}
-        f = repo / ".cotal" / "mgr-service.json"
-        f.write_text(json.dumps(definition, indent=2) + "\n")
-        run(["cotal", "svc", "add", "mgr", "--file", str(f), "-s", space], cwd=repo)
-    run(["cotal", "svc", "start", "mgr", "-s", space], cwd=repo)
-    say("manager", "created", "mgr (runtime orca)")
-    return True
-
-
-def guard_marker(space: str) -> Path:
-    """The window guard's marker for a rested or paused space, next to its state file (as in scripts/window-guard.sh)."""
-    f = os.environ.get("GUARD_STATE_FILE") or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") \
-        / "lane-control" / "window-guard.state"
-    return Path(f).parent / "paused" / space
-
-
-def live_agents(repo: Path, space: str) -> dict:
-    items = jrun(["cotal", "ps", "--json", "-s", space], cwd=repo)["result"]["items"]
-    return {a["name"]: a for a in items if a.get("status") == "running"}
-
-
-def spawn(repo: Path, space: str, name: str, harness: str, model: str, mode: str, cwd: Path, kickoff: str) -> bool:
-    """True when the agent was started now (its kickoff was delivered), False when it was already running."""
-    if name in live_agents(repo, space):
-        say(f"agent {name}", "exists", str(cwd))
-        return False
-    cmd = ["cotal", "spawn", name, "-d", "--harness", harness, "-m", model, "--cwd", str(cwd)]
-    cmd += (["--no-events"] if harness == "opencode" else
-            ["--opt", f"permission-mode={mode}", "--opt", "allow-dangerously-skip-permissions="])
-    run(cmd + ["-p", kickoff, "--space", space], cwd=repo, timeout=300)
-    say(f"agent {name}", "created", f"{harness}/{model} in {cwd}")
-    return True
 
 
 def claude_trusts(repo: Path) -> bool:
@@ -1757,12 +1331,6 @@ def ensure_claude_trust(repo: Path, record: bool = False):
     say("claude-trust", "created", str(repo))
 
 
-def verify(repo: Path, space: str):
-    if "coordinator" not in live_agents(repo, space):
-        raise Fail("verify: not live: coordinator")
-    say("verify", "ok", "coordinator live")
-
-
 # --- onboarding: adapted files, reviewed, committed only on the owner's yes ----------------------------------------
 
 ADAPTED = ".lane-control"
@@ -1783,7 +1351,7 @@ DIFF_LIMIT = 60000  # bytes of diff in a prompt; one argument may hold at most 1
 FINDINGS_LIMIT = 30000  # bytes of reviewer findings in a prompt
 STOPPED = 3  # exit status: the owner's answer is needed, and no Orca step ran
 READ_TOOLS = ("Read", "Glob", "Grep")
-TEMPLATES = OC / "templates" / "adapt"
+TEMPLATES = NATIVE / "templates" / "adapt"
 PROMPTS = ("prompt.md", "review-prompt.md", "check-prompt.md", "answers-prompt.md")  # the prompts; every other file there is a template to adapt
 ADAPT_RULES = f"""
 Rules for this run:
@@ -1828,26 +1396,22 @@ def without_section(text: str) -> str:
 
 def agents_text(text: str) -> str:
     """AGENTS.md's text as project-setup leaves it: the hand-written text, any generated section from before
-    AGENTS.lane-control.md moved out (lane-control's; on native Orca the native-orca adapter's too), and exactly one
-    pointer line to that file. Nothing else changes (core/agentsdoc.py)."""
+    AGENTS.lane-control.md moved out (lane-control's and the native-orca adapter's), and exactly one pointer line to
+    that file. Nothing else changes (core/agentsdoc.py)."""
     without_section(text)
     out = DOC.drop_block(text, SECTION_BEGIN, SECTION_END)
     try:
-        if ORCHESTRATOR == "native-orca":
-            return native_module("adapter").pointer_text(out)
-        return DOC.with_pointer(out)
+        return native_module("adapter").pointer_text(out)
     except ValueError as e:
         raise Fail(str(e))
 
 
 def generated_text(text: str) -> str:
     """AGENTS.lane-control.md's text with lane-control's section, replaced in place when present, else added (a new
-    file starts with its header); on native Orca also the native-orca adapter's section
-    (orchestrators/native-orca/adapter.py, the one implementation of it). Anything else in the file is kept."""
+    file starts with its header), and the native-orca adapter's section (orchestrators/native-orca/adapter.py, the one
+    implementation of it). Anything else in the file is kept."""
     without_section(text)
     out = DOC.put_block(DOC.generated_base(text), SECTION, SECTION_BEGIN, SECTION_END)
-    if ORCHESTRATOR != "native-orca":
-        return out
     try:
         return native_module("adapter").section_text(out)
     except ValueError as e:
@@ -1890,11 +1454,11 @@ def check_agents_md(repo: Path):
 
 
 def check_gitignore(repo: Path):
-    """.gitignore must be as committed, or exactly that plus the .cotal/ line, for the same reason."""
+    """.gitignore must be as committed, for the same reason."""
     head = head_text(repo, ".gitignore")
-    if read_raw(repo / ".gitignore") not in ((head,) if ORCHESTRATOR == "native-orca" else (head, with_cotal_ignored(head))):
+    if read_raw(repo / ".gitignore") != head:
         hint = " (an earlier project-setup may have rewritten its line endings)" if "\r\n" in head else ""
-        raise Fail(f".gitignore has uncommitted changes besides .cotal/{hint}; commit or undo them and run again. "
+        raise Fail(f".gitignore has uncommitted changes{hint}; commit or undo them and run again. "
                    "Nothing was committed")
 
 
@@ -1915,10 +1479,9 @@ def write_section(repo: Path):
             raise Fail(f"{path} has uncommitted changes besides lane-control's own (made while this run went on?); "
                        "commit or undo them and run again. Nothing was written")
         plan.append((f, path, text, rewrite(text), what))
-    blocks = [("lane-control", SECTION, SECTION_BEGIN, SECTION_END)]
-    if ORCHESTRATOR == "native-orca":
-        a = native_module("adapter")
-        blocks.append(("native-orca", a.TEMPLATE.read_text().rstrip("\n"), a.BEGIN, a.END))
+    a = native_module("adapter")
+    blocks = [("lane-control", SECTION, SECTION_BEGIN, SECTION_END),
+              ("native-orca", a.TEMPLATE.read_text().rstrip("\n"), a.BEGIN, a.END)]
     for f, path, text, new, what in plan:
         if new == text:
             say("agents-md", "exists", f"{f.name}: {what}")
@@ -2051,7 +1614,7 @@ def git_z(repo: Path, *args) -> list:
 
 
 def agent_cmd(model: str, prompt: str, write: bool, deny: tuple = ()) -> list:
-    """A plain headless Claude run: no Orca or Cotal space exists yet, and neither is needed.
+    """A plain headless Claude run: no Orca session exists yet, and none is needed.
 
     Permissions are what the job needs: read the project except the private paths in `deny` (see private_rules); write
     only inside .lane-control/, and only for the adapting agent. No shell, so neither can run project code or git; no
@@ -2121,7 +1684,7 @@ def kept_suggestions(repo: Path) -> Path:
 
 
 def adapter_record(repo: Path) -> Path:
-    """Where a finished adapter run is recorded: in the settings store, so neither .cotal/ nor the repo carries it."""
+    """Where a finished adapter run is recorded: in the settings store, so the repo does not carry it."""
     return store_dir(repo) / "adapter-done.json"
 
 
@@ -2162,8 +1725,6 @@ def move_role_files(repo: Path) -> None:
     """Native Orca: a role file an onboarding agent wrote at .lane-control/<role>.md (where the shared prompts put
     them) is that role's additions, so it moves to .lane-control/additions/. The rendered personas are set aside while
     the agents run (rendered_aside), so whatever is there now is the agent's."""
-    if ORCHESTRATOR != "native-orca":
-        return
     for role in NATIVE_ROLES:
         f = repo / ADAPTED / f"{role}.md"
         if not f.is_file() or f.is_symlink() or tracked(repo, f):  # a committed file is the owner's: never moved
@@ -2339,8 +1900,7 @@ def leftover_text(kept: Path) -> str:
     return ""
 
 
-COORDINATOR_KICKOFF = ("Read AGENTS.md and AGENTS.lane-control.md and the orca-cotal-lanes skill, then tell the "
-                       "owner in one line that you are ready.")
+COORDINATOR_KICKOFF = ""  # the coordinator's first message: native_main sets it from NATIVE_KICKOFF
 
 
 def coordinator_kickoff() -> str:
@@ -2743,8 +2303,7 @@ def ask_and_apply_answers(repo: Path, project: str, adapter: tuple, before: dict
     text = (fill("answers-prompt.md", project)
             .replace("{{QUESTIONS}}", clip("\n".join(f"{n}. {q}" for n, q, _ in given), FINDINGS_LIMIT))
             .replace("{{ANSWERS}}", clip("\n".join(f"{n}. {a}" for n, _, a in given), FINDINGS_LIMIT)))
-    if ORCHESTRATOR == "native-orca":
-        text += NATIVE_PLACEMENT
+    text += NATIVE_PLACEMENT
     try:
         run_agent(repo, adapter, text, write=True)
         move_role_files(repo)
@@ -2821,9 +2380,6 @@ def onboard(repo: Path, project: str, adapter: tuple, reviewer: tuple, again: bo
             raise Fail(f"git has no {key} here, so the owner's commit can't be made; set it and run again")
     check_agents_md(repo)
     check_gitignore(repo)
-    # Before the agent starts, so nothing in .cotal/ can pass for its work; committed with its files.
-    if ORCHESTRATOR == "orca-cotal":
-        say("gitignore", ignore_cotal(repo), ".cotal/")
     before = snapshot(repo)
     visibility = repo_visibility(repo)
     say("visibility", visibility, "from the git host" if visibility != "unknown" else "gh could not say; the adapter treats it as public")
@@ -2905,9 +2461,9 @@ def attach_refusal(primary: Path, d: Path):
     root = attached_to(d)
     if root is not None and root.resolve() != primary.resolve():  # attached to this very project: a re-run
         return f"{d} is already attached to the project at {root}"
-    if (store_dir(d) / "settings.json").is_file() or (d / ".cotal" / "agents" / "coordinator.md").is_file():
-        return (f"{d} is already a lane-control project of its own: it has its own space and coordinator, so it "
-                "cannot be attached to another")
+    if (store_dir(d) / "settings.json").is_file():
+        return (f"{d} is already a lane-control project of its own: it has its own coordinator, so it cannot be "
+                "attached to another")
     root = attached_to(primary)
     if root is not None:
         return f"{primary} is attached to the project at {root}, so it cannot have repos attached itself"
@@ -2992,18 +2548,6 @@ def validate_settings(repo: Path, st: dict) -> None:
         raise Fail(f"{f}: models must map each role to a harness/model string")
 
 
-def peek_repo(target: str, dest: Path, name: str):
-    """The repo project-setup would use, without creating, cloning or moving anything; None when there is none yet."""
-    if re.match(r"^(https?|ssh|git|file)://|^[\w.-]+@[\w.-]+:", target):
-        path = dest / name
-        return path if (path / ".git").exists() else None
-    d = Path(target).expanduser().resolve()
-    if not d.is_dir():
-        return None
-    top = run(["git", "rev-parse", "--show-toplevel"], cwd=d, check=False)
-    return Path(top.stdout.strip()) if top.returncode == 0 else None
-
-
 def resolve_settings(repo: Path, a) -> dict:
     """What this run uses, flag over the store over the default, and the store updated with it: models per role, whether
     the permission mode and the --private globs (which add to the stored ones, so no run
@@ -3017,57 +2561,25 @@ def resolve_settings(repo: Path, a) -> dict:
             pins[role] = harness_model(spec)
         except SystemExit:
             raise Fail(f"{store_dir(repo) / 'settings.json'}: models.{role} is {spec!r}, expected <claude|opencode>/<model>")
-    mode = a.permission_mode or st.get("permission_mode")
-    persona_modes = {}
-    if not mode:  # nothing says it: the personas already rendered do, and when they differ each keeps its own
-        _, mode, mixed = persona_pins(repo / ".cotal" / "agents")
-        if mixed:
-            for n in ("coordinator", "reviewer"):
-                try:
-                    persona_modes[n] = persona_mode((repo / ".cotal" / "agents" / f"{n}.md").read_text()) or "default"
-                except (OSError, UnicodeDecodeError):
-                    pass
-            mode = "default"  # the most restrictive, for a persona that is new
-        mode = mode or "auto"
-    modes = NATIVE_MODES if ORCHESTRATOR == "native-orca" else MODES
-    if mode not in modes:
-        raise Fail(f"{store_dir(repo) / 'settings.json'}: permission_mode {mode!r} must be one of {', '.join(modes)}")
+    mode = a.permission_mode or st.get("permission_mode") or "auto"
+    if mode not in NATIVE_MODES:
+        raise Fail(f"{store_dir(repo) / 'settings.json'}: permission_mode {mode!r} must be one of "
+                   f"{', '.join(NATIVE_MODES)}")
     private = list(dict.fromkeys([*(st.get("private") or []), *a.private]))
     for g in private:
         if bad_glob(g):
             raise Fail(f"{store_dir(repo) / 'settings.json'}: private glob {g!r} is not a glob relative to the repo root")
     changes = {"root": str(repo), "models": {r: f"{h}/{m}" for r, (h, m) in pins.items()},
-               "private": private, "orchestrator": ORCHESTRATOR}
-    if not persona_modes:
-        changes["permission_mode"] = mode
+               "private": private, "orchestrator": "native-orca", "permission_mode": mode}
     if a.name:
         changes["name"] = a.name
-    if ORCHESTRATOR == "native-orca":  # before anything is written: a refused run leaves the store as it was
-        why = native_pin_refusal(pins, mode)
-        if why:
-            raise Refused(why)
+    why = native_pin_refusal(pins, mode)  # before anything is written: a refused run leaves the store as it was
+    if why:
+        raise Refused(why)
     check_written_models([(f"the {r}", h, m) for r, (h, m) in pins.items() if f"{h}/{m}" != stored.get(r)], a,
                          "The settings store was not changed")
     settings(repo, **changes)
-    return {"pins": pins, "mode": mode, "modes": persona_modes, "private": private, "name": a.name or st.get("name")}
-
-
-def which_orchestrator(flag, repo, default: str = None) -> str:
-    """The flag; else the one the project's store records; else orca-cotal for a project with a .cotal/ folder (set up
-    on Orca + Cotal before the store said so); else the default. A re-run never switches a project by leaving out
-    the flag."""
-    if flag:
-        return flag
-    if repo is not None:
-        try:
-            stored = json.loads((store_dir(repo) / "settings.json").read_text()).get("orchestrator")
-        except (OSError, ValueError, AttributeError):
-            stored = None
-        if stored in ORCHESTRATORS:
-            return stored
-        if (repo / ".cotal").is_dir():
-            return "orca-cotal"
-    return default or DEFAULT_ORCHESTRATOR
+    return {"pins": pins, "mode": mode, "private": private, "name": a.name or st.get("name")}
 
 
 def suggest_tiers(a) -> int:
@@ -3171,26 +2683,17 @@ def show(repo: Path) -> int:
     for d in attached_of(st):
         dp = Path(d)
         state = "missing" if not dp.is_dir() else "adapted" if onboarded(dp) else "not adapted yet"
-        print(f"attached repo: {d} ({state}; no space or coordinator of its own)")
-    old = [f".cotal/{n}" for n in ("lane-control.json", "lanes.tsv") if (repo / ".cotal" / n).is_file()]
-    if keyed_by_name_only(repo).is_dir() and not d.exists():
-        old.append(str(keyed_by_name_only(repo)))
-    if old:
-        print(f"not moved yet: {', '.join(old)} (project-setup moves them on its next run, also with --refresh)")
+        print(f"attached repo: {d} ({state}; no coordinator of its own)")
     drift = drift_line(repo)
     if drift:
         print(drift)
-    if ORCHESTRATOR == "native-orca":
-        print(f"rendered personas: {repo / ADAPTED} (<role>.md; additions in {repo / ADDITIONS})")
-    else:
-        print("rendered personas: " + str(repo / ".cotal" / "agents") + " (Cotal reads them there)")
+    print(f"rendered personas: {repo / ADAPTED} (<role>.md; additions in {repo / ADDITIONS})")
     return 0
 
 
 # --- native Orca (docs/superpowers/specs/2026-11-19-native-orca-setup-design.md, section 11) ------------------------
 
 BINARIES = {"claude": "claude", "opencode": "opencode2"}  # what each harness adapter starts
-NATIVE = HERE / "orchestrators" / "native-orca"
 NATIVE_ROLES = ("coordinator", "reviewer", "design-reviewer", "debugger")  # rendered into each project's .lane-control/
 ADDITIONS = f"{ADAPTED}/additions"  # the adapted text per role, kept and committed; rendered in on every setup and refresh
 EXCLUDE_BEGIN = "# lane-control: begin (files project-setup writes in this checkout; never committed)"
@@ -3210,7 +2713,7 @@ NATIVE_PLACEMENT = f"""
 
 
 def native_module(name: str):
-    """orchestrators/native-orca/<name>.py (render, adapter), loaded by path."""
+    """orchestrators/native-orca/<name>.py (the adapter), loaded by path."""
     import importlib.util
     spec = importlib.util.spec_from_file_location(f"native_orca_{name}", NATIVE / f"{name}.py")
     mod = importlib.util.module_from_spec(spec)
@@ -3238,11 +2741,9 @@ def additions(repo: Path, role: str) -> str:
 
 def native_persona(repo: Path, role: str, harness: str, model: str, mode: str, project: str,
                    attached: tuple = ()) -> str:
-    """One role's persona for this project: the native values first (render.prepare), then render_persona's, then
-    the project's additions at the end."""
-    text = native_module("render").prepare((NATIVE / "personas" / f"{role}.md").read_text(), attached=attached)
-    text = render_persona(text, harness, model, mode, project, str(store_table(repo)),
-                          str(repo / ADAPTED / "reviewer.md"), attached=attached)
+    """One role's persona for this project: render_persona's values, then the project's additions at the end."""
+    text = render_persona((NATIVE / "personas" / f"{role}.md").read_text(), harness, model, mode, project,
+                          str(store_table(repo)), str(repo / ADAPTED / "reviewer.md"), attached=attached)
     extras = extras_section(repo) if role == "coordinator" else ""
     return text.rstrip("\n") + "\n" + extras + additions(repo, role)
 
@@ -3409,9 +2910,6 @@ def check_local(a) -> int:
         return 2
     repo = Path(top.stdout.strip()).resolve()
     try:
-        if which_orchestrator(a.orchestrator, repo) != "native-orca":
-            say("check", "skipped", "(persona anchors are native Orca's; this project is on another orchestrator)")
-            return 0
         st = settings(repo)
         anchor, persona = load_anchor(), repo / ADAPTED / "coordinator.md"
         fix = f"project-setup {shlex.quote(str(repo))}" + (" --refresh" if "models" in st else "")
@@ -3518,25 +3016,16 @@ def leftover_worktree_state(wt: Path) -> str:
     return f"{len(dirty)} uncommitted, {ahead or '?'} unpushed"
 
 
-def retire_design_lead(repo: Path, project: str, place: "Place | None") -> None:
+def retire_design_lead(repo: Path, project: str, place: Place) -> None:
     """What is left of a design lead (design-kit spec, section 8). Its committed additions move into DESIGN.md on the
-    owner's yes. A session or worktree of it is named, never stopped or removed. On native Orca (`place`), its rendered
-    persona is removed only when no design-lead session runs: that session's compaction hook reads it."""
+    owner's yes. A session or worktree of it is named, never stopped or removed. Its rendered persona is removed only
+    when no design-lead session runs: that session's compaction hook reads it."""
     rels = [r for r in DESIGN_LEAD_FILES if (repo / r).is_file() and tracked(repo, repo / r)]
     if rels:
         move_design_lead_files(repo, rels)
     title = f"{project} design lead"
     ask = ("ask it for its handover (`bd remember handover-design-lead`), then close its terminal and worktree "
            "yourself; setup never stops or removes it")
-    running = False
-    if place is None:  # Orca + Cotal: the agent named design-lead in the project's space
-        try:
-            running = "design-lead" in live_agents(repo, slug(project))
-        except Fail:
-            running = False
-        if running:
-            say("design-lead", "running", f"the retired design lead still runs in {slug(project)}: {ask}")
-        return
     try:
         rid = next((r["id"] for r in place.jrun("repo", "list")["result"]["repos"] if Path(r["path"]) == repo), None)
         rows = [w for w in place.jrun("worktree", "list")["result"]["worktrees"]
@@ -4142,8 +3631,7 @@ def resume_standing(repo: Path, force: bool = False, yes: bool = False) -> int:
     """project-pause start on native Orca: start the standing sessions that are missing, each resuming its recorded
     session (Claude --resume, OpenCode --session) when there is one, and mark the project awake. force: also when the
     live check cannot tell, on the owner's yes (forced_start)."""
-    global ORCHESTRATOR, ORCA
-    ORCHESTRATOR = "native-orca"
+    global ORCA
     add_orca_cli_to_path()
     ORCA = orca_cli()
     p = native_project(repo)
@@ -4167,7 +3655,7 @@ def resume_standing(repo: Path, force: bool = False, yes: bool = False) -> int:
 
 
 def native_preflight(needed: set, place: Place = LOCAL):
-    """Orca's runtime reachable and each standing role's harness on PATH; no Cotal."""
+    """Orca's runtime reachable and each standing role's harness on PATH."""
     if not place.found():
         raise Fail("Orca CLI not found (orca-ide; on an Orca host ~/.orca/cli/bin/orca; or set ORCA_CLI)")
     p = place.run("status", "--json", check=False, timeout=30)
@@ -4184,7 +3672,7 @@ def native_preflight(needed: set, place: Place = LOCAL):
 
 
 def native_main(a, tiers: Path) -> int:
-    """The native-Orca path: no Cotal space, broker or manager."""
+    """Set up a project on this machine's Orca (the steps in the module's docstring)."""
     global ORCA
     add_orca_cli_to_path()
     ORCA = orca_cli()
@@ -5318,7 +4806,7 @@ def host_server(place: Place, port: "int | None", pin: "list | None" = None) -> 
                     continue
         else:
             raise Fail("no free port in 6769-6868 here for the tunnel to the host's Orca server; pass --orca-port")
-    tool = tool_path("LANE_ORCA_HOST_INSTALL", "orchestrators/orca-cotal/scripts/orca-host-install")
+    tool = tool_path("LANE_ORCA_HOST_INSTALL", "orchestrators/native-orca/scripts/orca-host-install")
     try:
         r = subprocess.run([tool, place.host, "--pair", "--port", str(port), *(pin or [])], stdin=subprocess.DEVNULL,
                            timeout=900)
@@ -5367,17 +4855,9 @@ def native_on_host(a, argv: list, host: str, value_flags: set) -> int:
     try:
         if not LOCAL.found():
             raise Fail("Orca CLI not found here (orca-ide; or set ORCA_CLI)")
-        if not a.show:  # the copy and the question need no Orca server on the host yet; --show sends nothing
+        if not a.show:  # the copy needs no Orca server on the host yet; --show sends nothing
             copy_to_host(place)
         rest = host_argv(argv, value_flags, host)
-        r = place.ssh(remote_cmd("scripts/project-setup", [*rest, "--via-host", "--which-orchestrator"]), timeout=120)
-        which = (r.stdout.strip().splitlines() or [""])[-1]
-        if r.returncode != 0 or which not in ORCHESTRATORS:
-            raise Fail(f"{host}'s copy of project-setup did not say which orchestrator the project is on"
-                       + (f": {r.stderr.strip().splitlines()[-1]}" if r.stderr.strip() else ""))
-        if which == "orca-cotal":
-            say("orchestrator", "orca-cotal", f"(the project is on Orca + Cotal on {host}; its own path runs there)")
-            return reexec(place, rest)
         if a.show or a.refresh:  # the host's own --show or --refresh, and nothing else: no server, link or machine
             return reexec(place, rest)
         pairing_preview(place, not a.no_desktop_lanes, a.pair_by_hand)  # a native-Orca box project: before its server
@@ -5606,8 +5086,8 @@ def box_pairing(args: list) -> int:
 
 
 ADVANCED_EPILOG = ("Rare options (other models and modes, a tier table, an attached repo, the beads repo's name, a box: "
-                   "the host, its pairing, tunnel and Orca server; a model gateway; another orchestrator; the adapting agents; "
-                   "retired flags): project-setup --help --advanced. With no repo, the git repo of "
+                   "the host, its pairing, tunnel and Orca server; a model gateway; the adapting agents; "
+                   "retired flags) are listed by project-setup --help --advanced. With no repo, the git repo of "
                    "the folder you are in is set up: native Orca, Claude, the default tiers.")
 
 
@@ -5625,12 +5105,9 @@ def main(argv=None) -> int:
                     help="a git URL or a folder (default: the git repo of the folder you are in)")
     ap.add_argument("host_pos", nargs="?", metavar="host",
                     help=rare("an SSH host (as ssh names it): set the project up there, driven from this machine's Orca"))
-    ap.add_argument("--orchestrator", choices=ORCHESTRATORS,
-                    help=rare("native-orca (the default for a new project) or orca-cotal; a project keeps the one it was "
-                              "set up with unless this names another"))
+    ap.add_argument("--orchestrator", help=argparse.SUPPRESS)  # native-orca, the only one: an old call still works
     ap.add_argument("--host", help=rare("the same as the host after the repo"))
     ap.add_argument("--via-host", action="store_true", help=argparse.SUPPRESS)  # added by --host for the host's copy
-    ap.add_argument("--which-orchestrator", action="store_true", help=argparse.SUPPRESS)  # the host's copy answers
     ap.add_argument("--desktop-environment", help=argparse.SUPPRESS)  # the host's copy records it (direction 2)
     ap.add_argument("--remove-host", metavar="HOST",
                     help=rare("the host forgets this machine's Orca (direction 2), its tunnel stops, and you are told where "
@@ -5682,14 +5159,14 @@ def main(argv=None) -> int:
                     help=rare("accepted and does nothing: the design lead is retired, so no project has one"))
     ap.add_argument("--write-orca-yaml", action="store_true",
                     help=rare("when orca.yaml is not committed, leave the drafted setup script as orca.yaml in the repo (uncommitted) "
-                              "instead of .cotal/orca.yaml.proposed; never commits by itself"))
+                              "instead of orca.yaml.proposed in the settings store; never commits by itself"))
     ap.add_argument("--reviewer",
                     help=rare("default harness/model of the reviewer persona (default claude/opus); leads pick one per lane "
                               "from the tiers"))
     ap.add_argument("--permission-mode", help=rare("Claude permission mode (default auto); native-orca also takes "
                                                    "acceptEdits, plan and dontAsk for Claude roles (plan leaves an "
                                                    "unattended coordinator unable to act)"))
-    ap.add_argument("--port", type=int, help=rare("Orca + Cotal only: the broker's port"))
+    ap.add_argument("--port", type=int, help=argparse.SUPPRESS)  # Orca + Cotal's broker: ignored, with one line
     ap.add_argument("--tiers", help=rare("a full tier table to use as it is"))
     ap.add_argument("--suggest-tiers", metavar="PROVIDER",
                     help=rare("suggest the project's tier table from a gateway's model list, rows opencode/PROVIDER/<alias> "
@@ -5705,7 +5182,7 @@ def main(argv=None) -> int:
     ap.add_argument("--no-start", action="store_true", help="set the project up and start no coordinator")
     ap.add_argument("--with", action="append", default=[], dest="with_repos", metavar="DIR|GIT-URL",
                     help=rare("attach a second repo to the project (repeatable): lanes from this project's coordinator, no "
-                              "space, manager or coordinator of its own. Kept in the settings store; later runs cover it"))
+                              "coordinator of its own. Kept in the settings store; later runs cover it"))
     ap.add_argument("--private", action="append", default=[], metavar="GLOB",
                     help="a tracked file or folder agents must never read: a glob from the repo root, repeatable "
                          "(git-ignored files are always denied); kept, a later run adds and never drops one")
@@ -5790,23 +5267,14 @@ def main(argv=None) -> int:
     if a.desktop_environment is not None and not ENV_NAME.fullmatch(a.desktop_environment):
         print("project-setup: --desktop-environment takes an environment name", file=sys.stderr)
         return 2
-    global ORCHESTRATOR
-    base = a.name or re.sub(r"\.git$", "", a.target.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1])
-    if host:  # the target is on the host: without a flag its own copy decides there, from its store and .cotal/
-        ORCHESTRATOR = a.orchestrator or DEFAULT_ORCHESTRATOR
-    else:
-        try:
-            peek = peek_repo(a.target, Path(a.dest).expanduser(), slug(base))
-        except Fail:
-            peek = None  # no usable git here: the run below says so
-        # A project the store or a .cotal/ folder puts on a path keeps it, here or copied over by --host.
-        ORCHESTRATOR = which_orchestrator(a.orchestrator, peek)
-    if a.which_orchestrator:
-        print(ORCHESTRATOR)
-        return 0
-    modes = NATIVE_MODES if ORCHESTRATOR == "native-orca" else MODES
-    if a.permission_mode is not None and a.permission_mode not in modes:
-        print(f"project-setup: --permission-mode must be one of {', '.join(modes)}", file=sys.stderr)
+    if a.orchestrator is not None and a.orchestrator != "native-orca":
+        print(f"project-setup: {COTAL_GONE}" if a.orchestrator == "orca-cotal" else
+              f"project-setup: --orchestrator {a.orchestrator}: native-orca is the only orchestrator", file=sys.stderr)
+        return 2
+    if a.port is not None:
+        print(f"project-setup: note: --port ignored: {COTAL_GONE}", file=sys.stderr)
+    if a.permission_mode is not None and a.permission_mode not in NATIVE_MODES:
+        print(f"project-setup: --permission-mode must be one of {', '.join(NATIVE_MODES)}", file=sys.stderr)
         return 2
     if a.design_lead:
         print(f"project-setup: --design-lead: {RETIRED}. Nothing was changed", file=sys.stderr)
@@ -5827,7 +5295,7 @@ def main(argv=None) -> int:
         print(f"project-setup: --adapter and --adapt-reviewer must be different models, both are {adapter[1]}",
               file=sys.stderr)
         return 2
-    tiers = Path(a.tiers or OC / "templates" / "lanes.tsv").expanduser()
+    tiers = Path(a.tiers or NATIVE / "templates" / "lanes.tsv").expanduser()
     if a.with_repos and (a.refresh or a.show):
         print("project-setup: --with attaches a repo and cannot go with --refresh or --show (they cover the repos "
               "already attached; run without them to attach another)", file=sys.stderr)
@@ -5836,8 +5304,8 @@ def main(argv=None) -> int:
         ignored = [f for f in ("--coordinator", "--permission-mode")
                    if any(x == f or x.startswith(f + "=") for x in argv)]
         if ignored:
-            print(f"project-setup: {' '.join(ignored)} has no effect with --refresh: each persona keeps what it "
-                  "has (only --reviewer is used, for a reviewer persona that is missing)", file=sys.stderr)
+            print(f"project-setup: {' '.join(ignored)} has no effect with --refresh: it renders the pins and mode "
+                  "the settings store has; run without --refresh to change them", file=sys.stderr)
             return 2
     if a.check:
         return check_host(a, host) if host else check_local(a)
@@ -5848,164 +5316,11 @@ def main(argv=None) -> int:
             print(f"project-setup: {e}", file=sys.stderr)
             return 1
     if host:
-        if a.orchestrator == "orca-cotal":
-            return on_host(host, argv, a.target, value_flags)
         return native_on_host(a, argv, host, value_flags)
     if not tiers.is_file():
         print(f"project-setup: tier table {tiers} not found", file=sys.stderr)
         return 2
-    global ORCA
-    if ORCHESTRATOR == "native-orca":
-        return native_main(a, tiers)
-    if a.show:
-        try:
-            d = Path(a.target).expanduser().resolve()
-            top = run(["git", "rev-parse", "--show-toplevel"], cwd=d, check=False) if d.is_dir() else None
-            if top is None or top.returncode != 0:
-                raise Fail(f"{d} is not an existing git repository; --show only works on a set-up project")
-            root = attached_to(Path(top.stdout.strip()))
-            if root is not None:
-                raise Fail(f"{top.stdout.strip()} is attached to the project at {root}, not a project of its own: "
-                           f"run --show on {root}")
-            return show(Path(top.stdout.strip()))
-        except Fail as e:
-            print(f"project-setup: {e}", file=sys.stderr)
-            return 1
-    if a.refresh:
-        add_orca_cli_to_path()
-        ORCA = orca_cli()
-        try:
-            host_hygiene()
-            d = Path(a.target).expanduser().resolve()
-            top = run(["git", "rev-parse", "--show-toplevel"], cwd=d, check=False) if d.is_dir() else None
-            if top is None or top.returncode != 0:
-                raise Fail(f"{d} is not an existing git repository; --refresh only works on a set-up project")
-            say("repo", "exists", top.stdout.strip())
-            repo = Path(top.stdout.strip())
-            root = attached_to(repo)
-            if root is not None:
-                raise Fail(f"{repo} is attached to the project at {root}, not a project of its own: run --refresh on {root}")
-            why = stale_checkout(repo, quick=True)
-            if why:  # a refresh works on any checkout, but says so
-                print(f"project-setup: warning: {why}", file=sys.stderr)
-            migrate(repo)
-            st = settings(repo)
-            validate_settings(repo, st)
-            stored_reviewer = (st.get("models") or {}).get("reviewer") if isinstance(st.get("models"), dict) else None
-            rc = refresh(repo, a.name or "", st.get("permission_mode") or "auto", tiers,
-                           harness_model(a.reviewer or stored_reviewer or DEFAULT_PINS["reviewer"]))
-            for d in attached_of(st):  # the attached repos: looked at, never changed
-                dp = Path(d)
-                if not dp.is_dir():
-                    print(f"project-setup: warning: attached repo {d} is not there any more", file=sys.stderr)
-                    continue
-                why = stale_checkout(dp, quick=True)
-                say("attached", "exists", f"{d}" + (" (adapted)" if onboarded(dp) else " (not adapted: run project-setup without --refresh)"))
-                if why:
-                    print(f"project-setup: warning: attached repo {d}: {why}", file=sys.stderr)
-            if rc == 0 and a.name:  # only once refresh has accepted the project
-                settings(repo, name=a.name)
-            return rc
-        except Fail as e:
-            print(f"project-setup: {e}", file=sys.stderr)
-            return 1
-    add_orca_cli_to_path()
-    ORCA = orca_cli()
-    # Cotal's Orca driver otherwise tries `orca-ide`, then whatever `orca` is on PATH.
-    os.environ.setdefault("COTAL_ORCA_BIN", ORCA)
-    base = a.name or re.sub(r"\.git$", "", a.target.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1])
-    try:
-        preflight(set())  # the agents' harnesses are checked once the project's settings are known
-        host_hygiene()
-        repo = resolve_repo(a.target, Path(a.dest).expanduser(), slug(base))
-        why = stale_checkout(repo, quick=a.skip_adapt)
-        if why and a.skip_adapt:  # works on any checkout (project-pause start), but says so
-            print(f"project-setup: warning: {why}", file=sys.stderr)
-        elif why:  # anything that may commit does not
-            raise Fail(f"{why}. Nothing was changed")
-        beads_report(repo, a.beads_repo)
-        migrate(repo)
-        validate_settings(repo, settings(repo))
-        drop_design_lead_settings(repo)
-        root = attached_to(repo)
-        if root is not None:  # before a project of its own is made out of it
-            raise Fail(f"{repo} is attached to the project at {root}, so it is not a project of its own: it gets its "
-                       "lanes from that project's coordinator. Nothing was changed")
-        stored_attached = attached_of(settings(repo))
-        attached = prepare_attached(repo, stored_attached, a.with_repos, Path(a.dest).expanduser(), a.skip_adapt)
-        cfg = resolve_settings(repo, a)
-        if attached:
-            # a stored repo that is gone stays listed: only the owner takes it out
-            settings(repo, attached=list(dict.fromkeys([*stored_attached, *(str(d) for d in attached)])))
-        coord, reviewer = cfg["pins"]["coordinator"], cfg["pins"]["reviewer"]
-        PRIVATE_GLOBS[:] = cfg["private"]
-        mode = cfg["mode"]
-        modes = {r: cfg["modes"].get(r, mode) for r in ("coordinator", "reviewer")}
-        late = {coord[0]}
-        for h in sorted(late):
-            if not shutil.which(h):
-                raise Fail(f"{h} not on PATH, but this project launches {h} agents")
-        needed = late
-        tier_text = choose_tiers(repo, a, tiers)
-        tier_harnesses = {h for _, h, _ in check_tier_table(tier_text)} & set(HARNESSES)
-        tier_harnesses.add(reviewer[0])  # started per lane, like a tier's harness
-        missing_tier = sorted(h for h in tier_harnesses if not shutil.which(h))
-        if missing_tier:
-            print(f"project-setup: note: tier harness not on PATH: {' '.join(missing_tier)}", file=sys.stderr)
-        # An agent tab can't answer Claude's first-start trust prompt, and the launch times out on it. Trusting the
-        # folder is the owner's call, so it is never written for them.
-        if "claude" in needed and not a.no_start:
-            ensure_claude_trust(repo, record=a.trust_folder)
-        project = cfg["name"] or repo.name
-        if not a.skip_adapt and not onboard(repo, project, adapter, adapt_reviewer, a.readapt):
-            return STOPPED
-        if not a.skip_adapt:  # also on a re-run: a declined or failed push is offered again
-            publish_onboarding(repo)
-        for d in attached:  # the same per-repo work; no space, personas or agents of their own
-            if not a.skip_adapt:
-                if not onboard_attached(d, project, adapter, adapt_reviewer, a.readapt):
-                    return STOPPED
-                publish_onboarding(d)
-        space = slug(project)
-        repo_id = orca_repo(repo)
-        for d in attached:
-            orca_repo(d)
-            setup_script(d, a.write_orca_yaml)
-        skill = skills()
-        cotal_space(repo, space)
-        if "claude" in needed | tier_harnesses:
-            claude_wiring(repo, space)
-        changed = personas_and_tiers(repo, project, coord, reviewer, modes, tier_text, tuple(str(d) for d in attached))
-        retire_design_lead(repo, project, None)
-        needs = {n: "persona changed" for n in changed}
-        if skill == "updated":
-            needs.setdefault("coordinator", "skill changed")
-        setup_script(repo, a.write_orca_yaml)
-        if a.no_start:
-            if needs:
-                restart_notice(repo, project, needs)
-            say("start", "skipped", "--no-start")
-            return 0
-        start_stack(repo, space, a.port)
-        if needs:  # before the spawns below, so only agents that were already running are named
-            restart_notice(repo, project, needs)
-        global LEFTOVER_DELIVERED
-        LEFTOVER_DELIVERED = spawn(repo, space, "coordinator", *coord, modes["coordinator"], repo, coordinator_kickoff())
-        if LEFTOVER_DELIVERED:  # a coordinator that was just started is awake: the guard sends it orders again
-            guard_marker(space).unlink(missing_ok=True)
-        verify(repo, space)
-        print(f"summary: {project} · space {space} · broker 127.0.0.1:{settings(repo).get('port')} · orca repo {repo_id}")
-        print(f"  open Orca: the project {repo.name}, its main checkout (coordinator)")
-        return 0
-    except Fail as e:
-        print(f"project-setup: {e}", file=sys.stderr)
-        return 1
-    finally:
-        if LEFTOVER and not LEFTOVER_DELIVERED:  # the file is gone: nothing the owner left open may vanish silently
-            print("\nLeft open at the commit and not given to a coordinator in this run (it was not started now). "
-                  "Bring it to the coordinator yourself:\n" + LEFTOVER, file=sys.stderr)
-        if agent_spent:
-            print(f"agent time used: {minutes(agent_spent)} of {minutes(AGENT_LIMIT)}")
+    return native_main(a, tiers)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_project_setup import ROOT, git
+from setup_fixture import ROOT, git
 from test_project_setup_native import NativeEnv, SETUP, load
 
 TUNNEL = ROOT / "core" / "scripts" / "lane-tunnel"
@@ -533,16 +533,6 @@ class DirectionOneTests(Case):
         self.assertEqual(self.e.lines(".machine-setup"), [])
         self.assertIn("machine setup: skipped", r.stdout)
 
-    def test_a_cotal_project_on_the_host_keeps_the_cotal_path(self):
-        (self.repo / ".cotal" / "agents").mkdir(parents=True)
-        r = self.e.setup(str(self.repo), "box", "--no-start")
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertTrue([l for l in self.e.lines("", self.e.box) if l.startswith("cotal space")])
-        self.assertEqual(self.e.lines(".machine-setup"), [])
-        self.assertEqual(self.e.jlines(".install"), [])  # setup asks the host first; Cotal's path needs no new server
-        self.assertEqual(self.e.jlines(".node", self.e.box) and
-                         [x for x in self.e.jlines(".node", self.e.box) if "stdin_sha256" in x], [])
-
     def test_an_unreachable_host_is_a_message_and_changes_nothing_here(self):
         r = self.e.setup(str(self.repo), "box", "--no-start", env_extra={"STUB_SSH_DOWN": "1"})
         self.assertNotEqual(r.returncode, 0)
@@ -842,11 +832,7 @@ class ReviewRound1Tests(Case):
         # M2: argparse stops the plain positional form, not --host=-o... or --remove-host=-o...
         for args in (["--host=-oProxyCommand=touch_x", str(self.repo)], ["--remove-host=-oProxyCommand=touch_x"],
                      [str(self.repo), "--host", "box\nx"], [str(self.repo), "--host", "box name"],
-                     ["--remove-host", "box;id"],
-                     # N9: the Orca + Cotal host path keeps its old ssh lines, so this check is what guards it
-                     ["--host=-oProxyCommand=touch_x", str(self.repo), "--orchestrator", "orca-cotal"],
-                     [str(self.repo), "--host", "box name", "--orchestrator", "orca-cotal"],
-                     [str(self.repo), "--host", "box\nx", "--orchestrator", "orca-cotal"]):
+                     ["--remove-host", "box;id"]):
             r = self.e.setup(*args, "--no-start")
             self.assertEqual(r.returncode, 2, (args, r.stderr + r.stdout))
             self.assertIn("host", r.stderr)
@@ -1134,13 +1120,6 @@ class CheckTests(Case):
         for s in ('Settings > Servers > "Share this computer"', "127.0.0.1", "hidden prompt", "ssh's stdin",
                   "orca pair"):
             self.assertIn(s, out[steps:steps + 1200])
-
-    def test_a_cotal_box_project_gets_no_steps_for_a_link_it_is_never_asked(self):
-        (self.repo / ".cotal" / "agents").mkdir(parents=True)
-        rc, out = self.e.pty_setup(str(self.repo), "box", "--no-start")
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("Before setup asks", out)
-        self.assertNotIn("pairing: direction", out)
 
     def test_a_fresh_host_run_without_a_terminal_asks_nothing(self):
         r = self.e.setup(str(self.repo), "box", "--no-start")

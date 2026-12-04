@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from test_project_setup import Env, ROOT, Tty, git  # the shared stub environment
+from setup_fixture import Env, ROOT, Tty, git  # the shared stub environment
 
 CORE = ROOT / "core" / "scripts"
 GENERATED = "AGENTS.lane-control.md"
@@ -127,9 +127,9 @@ class MoveTests(unittest.TestCase):
             real = CORE / name
             self.assertTrue(real.is_file() and not real.is_symlink(), name)
             self.assertTrue(os.access(real, os.X_OK), name)
-            for old in (ROOT / "scripts" / name, ROOT / "orchestrators" / "orca-cotal" / "scripts" / name):
-                self.assertTrue(old.is_symlink(), old)
-                self.assertEqual(old.resolve(), real.resolve(), old)
+            old = ROOT / "scripts" / name
+            self.assertTrue(old.is_symlink(), old)
+            self.assertEqual(old.resolve(), real.resolve(), old)
 
 
 class OrchestratorChoiceTests(Case):
@@ -139,30 +139,38 @@ class OrchestratorChoiceTests(Case):
         self.assertFalse([c for c in self.e.calls() if c.startswith("cotal")], self.e.calls())
         self.assertEqual(self.e.settings(self.repo)["orchestrator"], "native-orca")
 
-    def test_a_cotal_project_keeps_orca_cotal_without_the_flag(self):
-        agents = self.repo / ".cotal" / "agents"
+    def test_a_project_set_up_on_orca_cotal_is_set_up_on_native_orca(self):
+        agents = self.repo / ".cotal" / "agents"  # Orca + Cotal's footprint, and a store that names it
         agents.mkdir(parents=True)
         (agents / "coordinator.md").write_text("---\nagent: claude\nmodel: opus\n---\n")
+        store = self.e.store(self.repo)
+        store.mkdir(parents=True)
+        (store / "settings.json").write_text(json.dumps({"root": str(self.repo), "orchestrator": "orca-cotal"}))
         r = self.e.run(str(self.repo), "--no-start")
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertTrue([c for c in self.e.calls() if c.startswith("cotal space")], self.e.calls())
-        self.assertEqual(self.e.settings(self.repo)["orchestrator"], "orca-cotal")
-
-    def test_the_stored_orchestrator_is_kept_without_the_flag(self):
-        r = self.e.run(str(self.repo), "--no-start", "--orchestrator", "orca-cotal")
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.e.log.unlink()
-        r = self.e.run(str(self.repo), "--no-start")
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertTrue([c for c in self.e.calls() if c.startswith("cotal space")], self.e.calls())
-
-    def test_the_flag_wins_over_the_store(self):
-        self.e.run(str(self.repo), "--no-start", "--orchestrator", "orca-cotal")
-        self.e.log.unlink()
-        r = self.e.run(str(self.repo), "--no-start", "--orchestrator", "native-orca")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertFalse([c for c in self.e.calls() if c.startswith("cotal")], self.e.calls())
         self.assertEqual(self.e.settings(self.repo)["orchestrator"], "native-orca")
+        self.assertTrue((self.repo / ".lane-control" / "coordinator.md").is_file())
+
+    def test_orchestrator_orca_cotal_is_refused_in_one_line_and_nothing_is_written(self):
+        r = self.e.run(str(self.repo), "--no-start", "--orchestrator", "orca-cotal")
+        self.assertEqual(r.returncode, 2, r.stderr + r.stdout)
+        self.assertEqual(r.stderr.strip().splitlines(), [
+            "project-setup: Orca + Cotal is gone (2026-12-03): native Orca is the one orchestrator; run without "
+            "--orchestrator"])
+        self.assertEqual(self.e.calls(), [])
+        self.assertFalse(self.e.store(self.repo).exists())
+
+    def test_orchestrator_native_orca_still_works(self):
+        r = self.e.run(str(self.repo), "--no-start", "--orchestrator", "native-orca")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.e.settings(self.repo)["orchestrator"], "native-orca")
+
+    def test_the_broker_port_is_ignored_with_one_line(self):
+        r = self.e.run(str(self.repo), "--no-start", "--port", "14300")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("project-setup: note: --port ignored: Orca + Cotal is gone (2026-12-03)", r.stderr)
+        self.assertNotIn("port", self.e.settings(self.repo))
 
     def test_an_unknown_orchestrator_is_a_usage_error(self):
         r = self.e.run(str(self.repo), "--orchestrator", "rove")
@@ -197,11 +205,6 @@ class RolePinTests(Case):
             self.assertEqual(r.returncode, 0, (mode, r.stderr))
             self.assertEqual(self.e.settings(self.repo)["permission_mode"], mode)
 
-    def test_cotal_path_keeps_its_three_modes(self):
-        r = self.e.run(str(self.repo), "--orchestrator", "orca-cotal", "--permission-mode", "plan", "--no-start")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("auto, bypassPermissions, default", r.stderr)
-
 
 # --- Task 3.2 ------------------------------------------------------------------------------------------------------
 
@@ -219,7 +222,7 @@ class RenderTests(Case):
             status = m.main([str(self.repo), *args])
         return m, status, err.getvalue()
 
-    def test_prepare_runs_before_render_persona(self):
+    def test_render_persona_renders_each_role_once(self):
         seen = []
         m = load()
         real = m.render_persona
@@ -232,9 +235,8 @@ class RenderTests(Case):
             status = m.main([str(self.repo), "--skip-adapt", "--no-start", "--with", str(self.e.repo("api"))])
         self.assertEqual(status, 0, err.getvalue())
         self.assertEqual(len(seen), len(ROLES))
-        for text in seen:  # render.prepare() filled these, so render_persona never puts the Cotal text in
+        for text in seen:  # the native personas, as render_persona fills them
             self.assertNotIn("{{DESIGN_ROUTE}}", text)
-            self.assertNotIn("{{ATTACHED}}", text)
 
     def test_four_roles_rendered_with_native_text_for_both_harnesses(self):
         for coord in ("claude/opus", "opencode/gw/m1"):
@@ -616,7 +618,7 @@ def session_record(e, checkout, role, harness):
 
 
 class NativeSkillTests(Case):
-    """UP-7: the native path installs its lane skill the way the Cotal path installs orca-cotal-lanes."""
+    """UP-7: project-setup installs the native lane skill."""
 
     def skill(self):
         return self.e.home / ".agents" / "skills" / "native-orca-lanes"
@@ -1456,43 +1458,12 @@ class AnswersTests(Case):
 
 
 class HostTests(Case):
-    """M4: --host with --orchestrator orca-cotal is the Orca + Cotal host path as on main (phase 6: without a flag it
-    is the native host path, tests/test_remote_native.py)."""
+    """--via-host runs the native path on the box (the host path itself: tests/test_remote_native.py)."""
 
     def ssh(self):
         ssh = self.e.bin / "ssh"
         ssh.write_text('#!/bin/sh\necho "ssh $*" >> "$STUB_LOG"\ncat > /dev/null\n')
         ssh.chmod(0o755)
-
-    def test_the_orca_md_commands_copy_and_reexec_as_before(self):
-        self.ssh()
-        shapes = (["https://example.com/acme/shop.git", "--host", "user@host", "--name", "Shop", "--coordinator",
-                   "claude/opus", "--permission-mode", "bypassPermissions",
-                   "--reviewer", "claude/opus", "--trust-folder", "--orchestrator", "orca-cotal"],
-                  ["~/code/shop", "user@host", "--no-design-lead", "--no-start", "--orchestrator", "orca-cotal"])
-        for args in shapes:
-            self.e.log.unlink(missing_ok=True)
-            r = self.e.run(*args, adapt=True)
-            self.assertEqual(r.returncode, 0, (args, r.stderr))
-            calls = [c for c in self.e.calls() if c.startswith("ssh ")]
-            self.assertEqual(len(calls), 2, calls)
-            self.assertIn('p="$d/current/scripts/project-setup"', calls[1])
-            self.assertIn("--via-host", calls[1])
-            self.assertNotIn("--host", calls[1].replace("--via-host", ""))
-            self.assertNotIn(" user@host", calls[1].split(" ", 2)[2])  # the host is ssh's, not the host run's
-            self.assertIn("--orchestrator orca-cotal", calls[1])
-
-    def test_a_cotal_only_permission_mode_is_still_refused_locally(self):
-        self.ssh()
-        r = self.e.run("~/code/shop", "--host", "user@host", "--permission-mode", "plan", "--orchestrator", "orca-cotal")
-        self.assertEqual(r.returncode, 2)
-        self.assertEqual(self.e.calls(), [])
-
-    def test_on_the_host_a_cotal_project_runs_the_cotal_path(self):
-        (self.repo / ".cotal" / "agents").mkdir(parents=True)
-        r = self.e.run(str(self.repo), "--via-host", "--no-start")
-        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertTrue([c for c in self.e.calls() if c.startswith("cotal space")])
 
     def test_on_the_host_a_native_project_runs_the_native_path(self):
         self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)  # set up on native there already
@@ -1642,7 +1613,7 @@ class Round2Tests(Case):
         self.assertTrue(limits and all(int(x) <= 100 for x in limits), limits)
 
     def test_a_new_project_over_host_runs_the_native_path_there(self):
-        # R2-2, phase 6: the host's copy has no store and no .cotal/ for it yet, so it takes the default.
+        # R2-2: the host's copy has no store for it yet, so it takes the default.
         r = self.e.run(str(self.repo), "--via-host", "--no-start")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertFalse([c for c in self.e.calls() if c.startswith("cotal")])
@@ -1693,7 +1664,6 @@ class Round2Tests(Case):
         f.write_text("adapted\n")
         git("add", str(f), cwd=self.repo)
         git("commit", "-q", "-m", "adapted", cwd=self.repo)
-        m.ORCHESTRATOR = "native-orca"
         with contextlib.redirect_stdout(io.StringIO()):
             m.move_role_files(self.repo)
         self.assertEqual(f.read_text(), "adapted\n")

@@ -76,7 +76,7 @@ Keep attribution if you prefer it; then drop the Identity line from your AGENTS.
 | Path | What |
 |---|---|
 | `core/` | shared doctrine (`roles.md`, `model-routing.md`, `issues.md`, `reliability.md`, `machine.md`), the config and limits examples, the ledger, the machine caps and watch scripts; `core/README.md` lists the old paths kept as links for live machines |
-| `orchestrators/` | `native-orca/` (`record.md`, `setup.md`, `remote.md`, personas, skills, scripts, templates), what project-setup still reads of the deleted `orca-cotal/`, and the trial checklist |
+| `orchestrators/` | `native-orca/` (`record.md`, `setup.md`, `remote.md`, personas, skills, scripts, templates) and the trial checklist |
 | `scripts/` | links to scripts at their old paths |
 | `tests/` | `python3 tests/run.py` (each test file in its own process, in parallel; AGENTS.md, Checks) or the serial `python3 -m unittest discover -s tests`; `test-orca-host-install.sh` runs against a real host |
 

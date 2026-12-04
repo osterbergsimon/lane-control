@@ -122,6 +122,19 @@ Never check a sandboxed lane's branch out on the host, never `gh pr checkout` it
 shell: `lane-control sandbox check <KEY> --sha <sha> -- <command>`. A push that changes CI configuration is refused
 until the owner runs `lane-control lane approve-ci <KEY> <sha>`; never run it for them.
 
+**A lane in an attached repo.** Your persona lists the project's attached repos when it has any. A lane there runs
+like any other, with these changes:
+- First the checkout check (section 1, step 6) in that repo: `git -C <repo> fetch origin`, `git -C <repo> status -sb`,
+  `git -C <repo> rev-list --count HEAD..origin/<default>`. Detached, on another branch or behind: hold the lane and
+  tell the owner, as for your own checkout.
+- Start it with `--worktree new-top-level --repo path:<repo>`, not `new-child`: a child of your workspace in another
+  repo is not tested, so these lanes sit beside yours in Orca. It branches from that repo's own default branch (an
+  OpenCode lane's or an extras lane's `worktree create`: `--repo path:<repo> --base-branch origin/<its default>`).
+- Start the agent in that worktree, and brief it with that repo's AGENTS.md and AGENTS.lane-control.md (and its
+  `.lane-control/project.md`); every other step is the same.
+- The lane's issue lives in that repo's own beads workspace: run `bd` for it from that repo's folder. Never move an
+  issue between repos.
+
 Then mirror it on the lane's worktree card, so the owner sees it at a glance:
 `orca-ide worktree set --worktree <lane> --comment "<KEY> <tier> <harness>/<model>: <one line>"`.
 

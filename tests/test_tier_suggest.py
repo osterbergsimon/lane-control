@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_project_setup import ROOT, SCRIPT, Env, load  # noqa: E402
+from setup_fixture import ROOT, SCRIPT, Env, load  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "core"))
 import tiersuggest as T  # noqa: E402
@@ -188,7 +188,7 @@ class SuggestRunTests(unittest.TestCase):
         self.assertIn("deep\topencode\tlitellm/code\t-\n", text)
         self.assertEqual([p.name for p in self.e.store(self.repo).iterdir()], ["lanes.tsv"])
         self.assertNotIn(KEY, out)
-        self.assertEqual(self.e.calls(), [])  # no orca, cotal or agent
+        self.assertEqual(self.e.calls(), [])  # no orca or agent
 
     def test_no_writes_nothing(self):
         self.opencode_config(self.gateway(*self.LITELLM))
@@ -205,8 +205,8 @@ class SuggestRunTests(unittest.TestCase):
         self.assertIn("replaces", ask.call_args[0][0])
         mine = self.table.read_text()
         self.assertIn("litellm/chat", mine)
-        r = subprocess.run([sys.executable, str(SCRIPT), str(self.repo), "--skip-adapt", "--no-start",
-                            "--orchestrator", "orca-cotal"], env=self.e.env, capture_output=True, text=True)
+        r = subprocess.run([sys.executable, str(SCRIPT), str(self.repo), "--skip-adapt", "--no-start"],
+                           env=self.e.env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.table.read_text(), mine)
 

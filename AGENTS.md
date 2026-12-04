@@ -3,11 +3,10 @@
 Scripts, personas, skills and written doctrine for running software projects with coding agents (README.md).
 Shared doctrine and scripts are in `core/` (`roles.md`, `model-routing.md`, `issues.md`, `reliability.md`,
 `machine.md`, `core/scripts/`). One orchestrator: native Orca, in `orchestrators/native-orca/` (record, setup,
-scripts, personas, skills, templates); `orchestrators/orca-cotal/` holds only what project-setup still reads. Every
-file in `scripts/` is a link kept at an old path (`core/README.md`). Scripts find the repo root by `.lane-control-root`.
+scripts, personas, skills, templates). Every file in `scripts/` is a link kept at an old path (`core/README.md`). Scripts find the repo root by `.lane-control-root`.
 
 ## Checks
-- The suite (about 3000 tests in 46 files, stubs for Orca and Cotal in `tests/stubs/`) is not fast: about 20 minutes
+- The suite (about 3000 tests in 46 files, stubs for Orca, the agents and a gateway in `tests/stubs/`) is not fast: about 20 minutes
   one file after another, so run it through `~/.agents/bin/lane-heavy` in the background and read only the summary.
   `python3 tests/run.py` is the way: each `tests/test_*.py` file in its own process, `-j N` at a time (default: the
   cpu count, at most 8), one line per file and the tail of a failing one, exit 1 on any failure; `--files test_a
