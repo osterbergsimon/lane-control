@@ -1050,20 +1050,6 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(exclude.read_text(), before)
         self.assertFalse((self.e.home / ".local" / "state" / "lane-control" / "extras").exists())
 
-    def test_the_onboarding_agents_get_no_mcp_and_no_extras(self):
-        from test_project_setup_native import load as load_setup
-        m = load_setup()
-        for write in (False, True):
-            cmd = m.agent_cmd("sonnet", "go", write)
-            self.assertIn("--strict-mcp-config", cmd)  # no MCP server, the project's .mcp.json included
-            self.assertIn("--restricted", cmd)  # no user, project or local settings files
-            tools = cmd[cmd.index("--tools") + 1].split(",")
-            self.assertNotIn("Skill", tools)
-            self.assertNotIn("Bash", tools)
-            self.assertNotIn("--mcp-config", cmd)
-            self.assertNotIn("--plugin-dir", cmd)
-
-
 SB_T = load("lc_sandbox_ext_t", ROOT / "core" / "sandbox.py")
 
 

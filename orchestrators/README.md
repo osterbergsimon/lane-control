@@ -13,8 +13,9 @@ box), the night manager, personas, skills, templates, scripts, and the module pr
 ## What lane-control writes into a project
 Generated coordination goes to its own file, never into the text the project's people write (coordinator's call
 2026-11-20; the owner may change it):
-- `AGENTS.lane-control.md` at the repo root holds every generated section: project-setup's lane-control section and
-  the native-orca section, each between its comment markers. Nobody edits it by hand.
+- `AGENTS.lane-control.md` at the repo root holds every generated section: lane-control's own section and the
+  native-orca section, each between its comment markers. The onboarding lane writes them with `native-orca/adapter.py
+  sections` (EASE-5); project-setup brings an onboarded project's up to date. Nobody edits it by hand.
 - `AGENTS.md` gets exactly one pointer line to that file (it ends `<!-- lane-control:pointer -->`) and nothing else;
   the project's own rules stay there, untouched. A symlinked AGENTS.md gets the line in its target.
 - A re-run replaces each marked section in place and never adds a second block or a second pointer.

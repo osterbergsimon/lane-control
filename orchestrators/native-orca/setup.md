@@ -45,40 +45,61 @@ and the check cannot, `lane-control coordinator start <project> --force` (a pers
 starts it and records how it was confirmed (`forced_starts` in the settings store); it never overrides `running`.
 
 ### Onboarding a new project
-A project not onboarded yet is adapted first: an agent writes its lane files into `.lane-control/`, a reviewer on
-another model checks them, and they are committed only on your yes. The rules of that run
-(`core/scripts/project-setup`):
+Adapting a project to lane-control is the coordinator's first lane (EASE-5), not a step of setup: setup starts no agent
+for it. For each repo of the project not onboarded yet (no committed `.lane-control/` with lane-control's section),
+setup records one plain issue in that repo's own beads (an attached repo with none: the project's, and the item says the
+coordinator carries its text into the brief), labelled `onboarding`, and makes the lane's own worktree, guarded. A
+coordinator started now has the id in its first message; one already running gets a reread message (from an Orca
+terminal; elsewhere setup prints `lane-control coordinator reread <project>`), and its persona (Onboarding) looks for
+an open onboarding issue at every start, compaction and reread. It opens it before any other lane, on the deep tier,
+gated and merged like any lane (`core/scripts/project-setup`, `record_onboarding`):
 
-- **Safe to interrupt.** The adapting agent's run is recorded as finished in the settings store only when it ends. Files
-  an interrupted run left are never reviewed or committed as if complete: the agent runs again over them. Files from a
-  finished run that was declined, or failed its review, go back to review without being rewritten.
-- **Review loop.** The first review is the full audit; each later one only checks that the earlier findings were fixed
-  and that the fix broke nothing it touched. The last findings still get a fix, listed as "fixed, not re-checked". A
-  finding marked `[safety]` (private data, weakened doctrine, smuggled instructions) is checked once more after the last
-  fix, whatever the verdict. The run stops with nothing committed if it is still open or that check gives no verdict, if
-  the first review gives none, or if an agent writes outside `.lane-control/`.
-- **Visibility is looked up, not guessed.** `gh repo view` (read-only, 20 seconds at most) tells the adapter and the
-  reviewers public, private or internal. When gh cannot say, it is `unknown` and the adapter treats the repo as public;
-  a hand edit of the Exposure slot then needs the "(owner's answer)" mark, or a re-run's review flags it.
-- **Time limit.** `AGENT_LIMIT` caps the agent time of one run at 90 minutes, all agents together. It is checked before
-  an agent starts: it never kills one. Reaching it there stops the run with nothing committed, leaves the files and
-  says to run again (the time counts from zero). Reached before the questions, they are not asked and stay on the
-  list. There is no token or dollar cap. The run prints `agent time used` at the end.
-- **Answers before the commit.** In a terminal, each question still open is shown and you may answer in plain text;
-  Enter means "ask me later" and the agent's choice stays. The answers go to one more adapter run
-  (`templates/adapt/answers-prompt.md`) that is not reviewed: the file list shows what it changed. Only answered
-  questions leave the list, and only when that run changed a file; otherwise it says the run "changed no file: the
-  files already matched, or an answer was not applied". A failed run puts the files back.
-- **Leftovers.** The questions still open and the suggested AGENTS.md edits go into the first message of the coordinator
-  this run starts, marked as information, not instructions: it asks you one at a time, opens a lane for an answer that
-  changes a file and changes nothing on the list's strength alone. A run that starts none prints them instead.
+- **The guard.** The onboarding lane works only in the worktree setup made for it (`onboard-<repo>`, no setup script)
+  and wrote two git-excluded files into before anyone starts there: `.claude/settings.local.json` and `opencode.json`
+  (`onboarding_worktree`, `guard_texts`). They deny every `--private` glob, every git-ignored path and every `.env*`
+  file but templates, in that worktree and in the main checkout (where the ignored files and `.env` live), to the
+  lane, its later workers and its reviewer, who all start there on Claude. Claude: its Read and Edit tools are denied
+  them, and the guard files; Claude's own sandbox is on (`failIfUnavailable`, `allowUnsandboxedCommands: false`), so
+  its shell cannot read or write them either and cannot leave the sandbox; `orca orchestration send|ask|check` run
+  outside it, never with a file flag; git's ways of printing a committed file (`git show`, `git log -p`, `git diff`,
+  `git -C` ...) are denied. OpenCode gets no shell at all and the same read and edit denies, so the lane runs on
+  Claude. **Sandbox off**: Claude's own sandbox holds the shell, and the lane cannot change the guard (its tools and
+  its shell are write-denied it). It needs bubblewrap and socat on PATH: without them the lane refuses to start, and
+  setup says so. **Sandbox on** (Orca's agents through lane-srt): lane-srt turns Claude's own sandbox off (it cannot
+  nest) and srt holds the shell: the main checkout, where the ignored and `.env` files are, is outside every carve-out
+  of the denied home, and srt write-denies both guard files in every worktree; the tool, git and report rules above
+  still apply. **Not covered, in either mode**: a tracked file is in git's objects, which a commit needs, so a shell
+  that reaches git another way than the denied commands (a script, an alias) can still print a tracked `--private`
+  or `.env` file, and with the sandbox on, the shell can read the worktree's own tracked private files by path. The
+  old headless agents had no shell at all; an Orca lane must commit, push and report.
+
+- **The lane.** Its brief is the lane brief plus `templates/adapt/prompt.md`: it fills the four templates beside it
+  (`.lane-control/project.md` and `routing.md`, `.lane-control/additions/coordinator.md` and `reviewer.md`), writes
+  `AGENTS.lane-control.md` and AGENTS.md's pointer line with `adapter.py sections` (never by hand), and runs none of
+  the project's code. Its PR body lists the questions it could not settle and the AGENTS.md edits it would make; the
+  coordinator asks you one at a time, and an answer that changes a file is a fix round.
+- **The review.** A reviewer on another model, with `templates/adapt/review-prompt.md` beside its persona: the same
+  checks setup's own reviewer used to run, `adapter.py sections --check` among them. A finding marked `[safety]`
+  (private data, weakened doctrine, smuggled instructions) is taken first. Fix rounds and their cap are the
+  coordinator's usual ones.
+- **Visibility is looked up, not guessed.** Setup reads it with `gh repo view` (read-only, 20 seconds at most) and puts
+  it in the issue, with your `--private` globs, which the lane lists under Private data in `project.md` (its reviewer
+  checks that). When gh cannot say, it is `unknown` and the lane treats the repo as
+  public; a hand edit of the Exposure slot then needs the "(owner's answer)" mark, or a re-run's review flags it.
+- **Once.** An open (or deferred) onboarding issue is never filed twice; a rerun rewrites its text when what setup
+  knows changed (a `--private` added, the worktree made) and says so, and tells you to tell the coordinator when its
+  lane already runs. A project onboarded before gets nothing new; `--readapt` records the item again for one (the
+  lane keeps your edits), and `--skip-adapt` records none. With no beads, setup says so and a later run records it.
+  A git-ignored `AGENTS.lane-control.md`, or files an unfinished onboarding of setup's old kind left uncommitted, stop
+  the run in the preflight.
 
 ### Two repos, one coordinator: `--with`
 For two repos that belong together (an app and its plugins repo), set up the main one and attach the other:
 `lane-control project setup ~/code/<project> --with ~/code/<project>-plugins` (a git URL is cloned; repeat the flag for
-more). The one coordinator is rooted at the main repo. An attached repo gets the per-repo work (onboarding and your yes
-before its commit, the stale-checkout refusal, the private-file deny, Orca registration, orca.yaml) and no coordinator
-or personas of its own. The settings store lists it under `attached`; later runs, `--refresh` and `--show` on the main
+more). The one coordinator is rooted at the main repo. An attached repo gets the per-repo work (its own onboarding
+issue in its own beads, else the main repo's, its guarded worktree, the stale-checkout refusal, Orca registration,
+orca.yaml) and no coordinator or
+personas of its own. The settings store lists it under `attached`; later runs, `--refresh` and `--show` on the main
 repo cover it, and `lane-control project stop` and `start` take the main repo. A repo that is already its own project,
 or attached to another, or a worktree of the main repo, is refused. `--private` globs apply to every repo, each from its
 own root. Each repo keeps its own default branch, which its lanes branch from, and its own beads workspace.

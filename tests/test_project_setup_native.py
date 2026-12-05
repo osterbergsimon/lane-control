@@ -50,6 +50,65 @@ keep_running(name)  # it stays in the fake /proc, unless the test says the agent
 """
 
 
+BD_STUB = """#!/usr/bin/env python3
+import json, os, sys
+home = @HOME@
+a = sys.argv[1:]
+with open(os.path.join(home, "bd.log"), "a") as log:
+    log.write(json.dumps({"argv": a, "cwd": os.getcwd()}) + "\\n")
+store = os.path.join(home, "bd-issues.json")
+issues = json.load(open(store)) if os.path.isfile(store) else []
+def opt(name):
+    for i, x in enumerate(a):
+        if x == name and i + 1 < len(a):
+            return a[i + 1]
+        if x.startswith(name + "="):
+            return x.split("=", 1)[1]
+    return None
+if a[:1] in (["create"], ["list"]) and os.environ.get("STUB_BD_FAIL"):
+    print("Error: no beads database found", file=sys.stderr)
+    sys.exit(1)
+here = os.path.realpath(os.path.join(os.getcwd(), ".beads"))  # each repo's beads are its own (EASE-5 r1 M4)
+if a[:1] == ["create"]:
+    body = sys.stdin.read() if "--stdin" in a or opt("--body-file") == "-" else (opt("--description") or opt("-d") or "")
+    issue = {"id": "app-%d" % (len(issues) + 1), "title": opt("--title"), "status": "open", "description": body,
+             "labels": [l for l in (opt("--labels") or opt("-l") or "").split(",") if l],
+             "issue_type": opt("--type") or opt("-t") or "task", "beads": here}
+    issues.append(issue)
+    json.dump(issues, open(store, "w"))
+    print(issue["id"] if "--silent" in a else json.dumps(issue))
+    sys.exit(0)
+if a[:1] == ["list"]:
+    label, status = opt("--label") or opt("-l"), opt("--status") or opt("-s")
+    rows = [i for i in issues if (not label or label in i["labels"]) and i.get("beads", here) == here and
+            (i["status"] in status.split(",") if status else i["status"] != "closed")]
+    print(json.dumps(rows) if "--json" in a else "\\n".join(i["id"] + " " + i["title"] for i in rows))
+    sys.exit(0)
+if a[:1] == ["update"] and len(a) > 1:
+    for i in issues:
+        if i["id"] == a[1] and i.get("beads", here) == here:
+            if opt("--body-file") == "-":
+                i["description"] = sys.stdin.read()
+            if opt("--status"):
+                i["status"] = opt("--status")
+            json.dump(issues, open(store, "w"))
+            sys.exit(0)
+    print("Error: no issue found matching %s" % a[1], file=sys.stderr)
+    sys.exit(1)
+if a[:1] != ["recall"] or len(a) < 2:
+    sys.exit(1)
+f = os.path.join(home, a[1])
+v = open(f).read() if os.path.isfile(f) else None
+if "--json" in a:
+    print(json.dumps({"found": v is not None, "key": a[1], "schema_version": 1, "value": v or ""}))
+elif v is None:
+    print('No memory with key "%s"' % a[1], file=sys.stderr)
+else:
+    print(v, end="")
+sys.exit(0 if v is not None else 1)
+"""
+
+
 class NativeEnv(Env):
     """Env plus opencode2 and bd; runs project-setup with no orchestrator flag unless a test passes one."""
 
@@ -61,18 +120,11 @@ class NativeEnv(Env):
             p.write_text(SESSION)
             p.chmod(0o755)
         # bd: `bd recall <key> [--json]` answers from $HOME/<key> (the stub's send writes it) as bd 1.0.4 does: a
-        # missing key exits 1 (`found: false` with --json); `bd where` fails.
+        # missing key exits 1 (`found: false` with --json); `bd where` fails. `bd create` and `bd list` keep issues in
+        # $HOME/bd-issues.json (create prints the id with --silent; list filters by --label and --status, --json);
+        # every call's argv and folder go to $HOME/bd.log. $STUB_BD_FAIL=1 fails create and list.
         bd = self.bin / "bd"
-        bd.write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
-                      "a = sys.argv[1:]\n"
-                      "if a[:1] != ['recall'] or len(a) < 2:\n    sys.exit(1)\n"
-                      f"f = os.path.join({str(self.home)!r}, a[1])\n"
-                      "v = open(f).read() if os.path.isfile(f) else None\n"
-                      "if '--json' in a:\n"
-                      "    print(json.dumps({'found': v is not None, 'key': a[1], 'schema_version': 1, 'value': v or ''}))\n"
-                      "elif v is None:\n    print(f'No memory with key \"{a[1]}\"', file=sys.stderr)\n"
-                      "else:\n    print(v, end='')\n"
-                      "sys.exit(0 if v is not None else 1)\n")
+        bd.write_text(BD_STUB.replace("@HOME@", repr(str(self.home))))
         bd.chmod(0o755)
         self.env.pop("COTAL_NAME", None)  # the tests may run inside an agent's shell
         self.env["XDG_CONFIG_HOME"] = str(self.home / ".config")
@@ -575,28 +627,309 @@ WRITE_NATIVE = {"write": {ADDITION: "## First turn\nRead docs/plan.md.\n", ".lan
 PASS = {"say": "Looks right.\nVERDICT: PASS"}
 
 
-class NativeOnboardingTests(Case):
-    def test_onboarding_commits_the_native_section_by_the_adapter(self):
-        self.e.script_agents(sonnet=[WRITE_NATIVE], opus=[PASS])
-        m = load()
-        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
-                mock.patch("builtins.input", return_value="y"), contextlib.redirect_stdout(Tty()) as out, \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            status = m.main([str(self.repo), "--no-start"])
-        self.assertEqual(status, 0, err.getvalue() + out.getvalue())
-        committed = git("show", "--name-only", "--format=", "HEAD", cwd=self.repo).splitlines()
-        self.assertEqual(sorted(committed), sorted(["AGENTS.md", GENERATED, ADDITION, ".lane-control/project.md"]))
-        agents = (self.repo / "AGENTS.md").read_text()
-        generated = (self.repo / GENERATED).read_text()
-        self.assertEqual(agents.count("<!-- lane-control:pointer -->"), 1)
-        self.assertNotIn("<!-- lane-control:begin -->", agents)
-        self.assertNotIn("<!-- orchestrator: native-orca -->", agents)
-        self.assertEqual(generated.count("<!-- lane-control:begin -->"), 1)
-        self.assertEqual(generated.count("<!-- orchestrator: native-orca -->"), 1)
-        adapter_prompt = self.e.agent_runs()[0]["prompt"]
-        self.assertIn(".lane-control/additions/", adapter_prompt)
-        self.assertEqual((self.repo / ADDITION).read_text(), "## First turn\nRead docs/plan.md.\n")
-        self.assertTrue((self.repo / ".lane-control" / "settings.md").is_file())
+def onboard_by_hand(repo):
+    """A project onboarded before EASE-5: its adapted files and the generated sections committed."""
+    (repo / ".lane-control" / "additions").mkdir(parents=True, exist_ok=True)
+    (repo / ".lane-control" / "project.md").write_text("facts\n")
+    (repo / ADDITION).write_text("## First turn\nRead docs/plan.md.\n")
+    adapter = load().native_module("adapter")
+    (repo / GENERATED).write_text(adapter.generated_text(""))
+    (repo / "AGENTS.md").write_text(adapter.agents_text((repo / "AGENTS.md").read_text()
+                                                        if (repo / "AGENTS.md").exists() else ""))
+    git("add", ".lane-control/project.md", ADDITION, GENERATED, "AGENTS.md", cwd=repo)
+    git("commit", "-q", "-m", "onboarded", cwd=repo)
+
+
+class OnboardingItemTests(Case):
+    """EASE-5 (lc-a0jb.4): setup starts no agent to adapt the project. It records the onboarding as one plain issue in
+    the project's beads, and the coordinator opens it as its first lane (its persona's First run)."""
+
+    def setUp(self):
+        super().setUp()
+        beads = self.e.home / "app-beads" / ".beads"
+        beads.mkdir(parents=True)
+        (self.repo / ".beads").symlink_to(beads)
+        (self.repo / ".git" / "info" / "exclude").write_text(".beads\n")
+
+    def issues(self):
+        f = self.e.home / "bd-issues.json"
+        return json.loads(f.read_text()) if f.exists() else []
+
+    def creates(self):
+        f = self.e.home / "bd.log"
+        rows = [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+        return [r for r in rows if r["argv"][:1] == ["create"]]
+
+    def coordinators(self):
+        return [x for x in self.e.sessions() if x["role"] == "coordinator"]
+
+    def test_setup_records_one_onboarding_issue_and_starts_no_agent(self):
+        r = self.e.run(str(self.repo), "--private", "secrets/**", adapt=True, env_extra={"STUB_GH": "PRIVATE"})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.e.agent_runs(), [])  # no claude -p: setup adapts nothing itself
+        self.assertEqual(git("log", "--format=%s", cwd=self.repo), "init")  # and commits nothing for it
+        self.assertFalse((self.repo / ".lane-control" / "project.md").exists())
+        self.assertFalse((self.repo / GENERATED).exists())
+        [issue] = self.issues()
+        self.assertEqual(issue["labels"], ["onboarding"])
+        self.assertEqual(issue["issue_type"], "task")
+        self.assertIn("app", issue["title"])
+        body = issue["description"]
+        self.assertIn(str(load().TEMPLATES / "prompt.md").replace(str(ROOT), ""), body)  # the brief, by its path
+        self.assertIn("private", body)  # the visibility gh gave
+        self.assertIn("secrets/**", body)  # the --private globs
+        self.assertIn("deep", body)
+        self.assertEqual({c["cwd"] for c in self.creates()}, {str(self.repo)})  # the project's own beads
+        self.assertRegex(r.stdout, r"onboarding: recorded")
+        first = self.coordinators()[0]["argv"][-1]
+        self.assertIn("app-1", first)  # the coordinator is told its first lane
+
+    def test_a_rerun_records_no_second_issue(self):
+        self.assertEqual(self.e.run(str(self.repo), adapt=True).returncode, 0)
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(len(self.issues()), 1)
+        self.assertRegex(r.stdout, r"onboarding: exists\s+.*app-1")
+
+    def test_an_onboarded_project_gets_nothing_new(self):
+        onboard_by_hand(self.repo)
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.creates(), [])
+        self.assertEqual(self.e.agent_runs(), [])
+        self.assertEqual(git("log", "-1", "--format=%s", cwd=self.repo), "onboarded")
+
+    def test_readapt_records_it_again_for_an_onboarded_project(self):
+        onboard_by_hand(self.repo)
+        r = self.e.run(str(self.repo), "--readapt", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(len(self.issues()), 1)
+        self.assertIn("already", self.issues()[0]["description"])  # the lane keeps the owner's edits
+
+    def test_skip_adapt_records_nothing(self):
+        r = self.e.run(str(self.repo))  # --skip-adapt
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.creates(), [])
+
+    def test_no_beads_says_so_and_still_starts_the_coordinator(self):
+        (self.repo / ".beads").unlink()
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.creates(), [])
+        self.assertRegex(r.stdout, r"onboarding: skipped\s+.*beads")
+        self.assertEqual(len(self.coordinators()), 1)
+
+    def test_a_failing_bd_is_said_and_stops_nothing(self):
+        r = self.e.run(str(self.repo), adapt=True, env_extra={"STUB_BD_FAIL": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.issues(), [])
+        self.assertRegex(r.stdout, r"onboarding: skipped\s+.*no beads database found")
+
+    def test_an_attached_repo_without_beads_gets_its_issue_in_the_projects_beads_with_how_to_carry_it(self):
+        other = self.e.repo("plugins")
+        r = self.e.run(str(self.repo), "--with", str(other), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        titles = [i["title"] for i in self.issues()]
+        self.assertEqual(len(titles), 2, titles)
+        body = next(i for i in self.issues() if "plugins" in i["title"])["description"]
+        self.assertIn(str(other), body)
+        # r1 M4: its lane's bd cannot see the project's beads, so the item says who carries it
+        self.assertIn("the coordinator puts its whole text into the lane's brief", body)
+        self.assertEqual({c["cwd"] for c in self.creates()}, {str(self.repo)})
+
+    def test_an_attached_repo_with_beads_gets_its_issue_in_its_own_beads(self):
+        # r1 M4: its lane runs `bd show <id>` in its own folder (native-orca-lanes: never moved between repos)
+        other = self.e.repo("plugins")
+        (self.e.home / "plugins-beads" / ".beads").mkdir(parents=True)
+        (other / ".beads").symlink_to(self.e.home / "plugins-beads" / ".beads")
+        (other / ".git" / "info" / "exclude").write_text(".beads\n")
+        r = self.e.run(str(self.repo), "--with", str(other), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        mine = next(i for i in self.issues() if "plugins" in i["title"])
+        self.assertEqual(mine["beads"], str((self.e.home / "plugins-beads" / ".beads").resolve()))
+        self.assertNotIn("whole text into the lane's brief", mine["description"])
+        self.assertEqual({c["cwd"] for c in self.creates()}, {str(self.repo), str(other)})
+        self.assertIn(f"in {other}'s own beads", self.coordinators()[0]["argv"][-1])
+
+    def test_a_same_named_attached_repo_gets_an_issue_of_its_own(self):
+        # r1 m2: the duplicate check is by the repo's path, not its folder name
+        other = self.e.home / "elsewhere" / "app"
+        other.mkdir(parents=True)
+        git("init", "-q", "-b", "main", cwd=other)
+        git("commit", "-q", "--allow-empty", "-m", "init", cwd=other)
+        r = self.e.run(str(self.repo), "--with", str(other), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(len(self.issues()), 2, self.issues())
+        self.assertTrue(any(str(other) in i["title"] for i in self.issues()))
+
+    def test_a_deferred_issue_is_not_filed_again(self):
+        # r1 n1
+        self.assertEqual(self.e.run(str(self.repo), adapt=True).returncode, 0)
+        self.set_issue(status="deferred")
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(len(self.issues()), 1)
+        self.assertRegex(r.stdout, r"onboarding: exists\s+app-1")
+
+    def set_issue(self, **kw):
+        f = self.e.home / "bd-issues.json"
+        rows = json.loads(f.read_text())
+        rows[0].update(kw)
+        f.write_text(json.dumps(rows))
+
+    def test_a_private_glob_added_later_reaches_the_open_issue(self):
+        # r1 M1: an open item's text follows what setup knows now
+        self.assertEqual(self.e.run(str(self.repo), adapt=True).returncode, 0)
+        r = self.e.run(str(self.repo), "--private", "secrets/**", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"onboarding: updated\s+app-1")
+        self.assertEqual(len(self.issues()), 1)
+        self.assertIn("secrets/**", self.issues()[0]["description"])
+        r = self.e.run(str(self.repo), adapt=True)  # nothing new: left as it is
+        self.assertRegex(r.stdout, r"onboarding: exists\s+app-1")
+
+    def test_an_issue_whose_lane_runs_is_updated_and_the_owner_told(self):
+        self.assertEqual(self.e.run(str(self.repo), adapt=True).returncode, 0)
+        self.set_issue(status="in_progress")
+        r = self.e.run(str(self.repo), "--private", "secrets/**", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"onboarding: updated\s+app-1.*while its lane runs: tell the coordinator")
+        self.assertIn("secrets/**", self.issues()[0]["description"])
+
+    def lane_spawn_stub(self):
+        f = self.e.home / "lane-spawn-stub"
+        f.write_text('#!/bin/sh\necho "$@" >> "$HOME/lane-spawn.log"\n')
+        f.chmod(0o755)
+        return f
+
+    def test_a_running_coordinator_is_told_of_a_new_issue_by_message(self):
+        # r1 M5: the kickoff reaches only a coordinator started now; one already running gets a reread message, which
+        # its persona answers by looking for an onboarding issue. Nothing is typed into its terminal
+        self.assertEqual(self.e.run(str(self.repo)).returncode, 0)  # --skip-adapt: started, nothing recorded
+        r = self.e.run(str(self.repo), adapt=True, env_extra={"ORCA_TERMINAL_HANDLE": "term_9",
+                                                              "LANE_SPAWN": str(self.lane_spawn_stub())})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"session coordinator: exists")
+        self.assertRegex(r.stdout, r"onboarding: told\s+app coordinator: a reread message.*app-1")
+        self.assertEqual((self.e.home / "lane-spawn.log").read_text(), f"coordinator reread {self.repo}\n")
+        self.assertFalse([c for c in self.e.calls() if c.startswith("orca terminal send")], self.e.calls())
+
+    def test_outside_orca_the_owner_gets_the_command_that_tells_it(self):
+        self.assertEqual(self.e.run(str(self.repo)).returncode, 0)
+        env = {k: v for k, v in self.e.env.items() if k != "ORCA_TERMINAL_HANDLE"}
+        r = subprocess.run([sys.executable, str(SETUP), str(self.repo)], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"onboarding: tell\s+.*app-1.*`lane-control coordinator reread app` in an Orca "
+                                   r"terminal")
+        r = self.e.run(str(self.repo), adapt=True)  # nothing new: nothing said again
+        self.assertNotIn("onboarding: tell", r.stdout)
+
+    def test_the_preflight_row_covers_every_repo_of_the_run(self):
+        # r1 m5: the main repo onboarded, an attached one not: the row is there, and says exists once it is recorded
+        onboard_by_hand(self.repo)
+        other = self.e.repo("plugins")
+        r = self.e.run(str(self.repo), "--with", str(other), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"preflight onboarding: makes \(plugins: ")
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertRegex(r.stdout, r"preflight onboarding: exists \(plugins: open as app-1")
+
+    def test_an_ignored_generated_file_stops_the_run_before_anything(self):
+        # r1 m3: the lane could not commit it
+        (self.repo / ".gitignore").write_text(f"{GENERATED}\n")
+        git("add", ".gitignore", cwd=self.repo)
+        git("commit", "-q", "-m", "ignore", cwd=self.repo)
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"preflight files: stop \(.*gitignored")
+        self.assertEqual(self.issues(), [])
+        self.assertEqual(self.coordinators(), [])
+
+    def test_files_an_unfinished_old_onboarding_left_stop_the_run(self):
+        # r1 m6: the pull of the lane's merge would be refused over them
+        (self.repo / ".lane-control" / "additions").mkdir(parents=True)
+        (self.repo / ".lane-control" / "project.md").write_text("half\n")
+        (self.repo / GENERATED).write_text("half\n")
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"preflight files: stop \(.*unfinished onboarding \(.lane-control/project.md, "
+                                   + re.escape(GENERATED))
+        self.assertEqual(self.issues(), [])
+
+    def guarded(self, *args):
+        self.e.set_state(git_worktrees=True)
+        r = self.e.run(str(self.repo), *args, adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rows = [w for w in json.loads(self.e.state.read_text())["worktrees"] if w["name"] == "onboard-app"]
+        self.assertEqual(len(rows), 1, rows)
+        return r, Path(rows[0]["path"])
+
+    def test_the_onboarding_lane_gets_a_guarded_worktree_of_its_own(self):
+        # r1 B1: --private, git-ignored and .env paths are denied to the lane and its reviewer by files setup writes
+        # in their worktree before anyone starts there, which nothing in it can change
+        (self.repo / "secrets").mkdir()
+        (self.repo / "secrets" / "key.txt").write_text("k\n")
+        (self.repo / ".env.local").write_text("TOKEN=x\n")
+        (self.repo / ".env.example").write_text("TOKEN=\n")
+        (self.repo / ".gitignore").write_text("data/\n.env\n")
+        git("add", "secrets", ".env.local", ".env.example", ".gitignore", cwd=self.repo)
+        git("commit", "-q", "-m", "files", cwd=self.repo)
+        (self.repo / "data").mkdir()
+        (self.repo / "data" / "rows.csv").write_text("x\n")
+        (self.repo / ".env").write_text("SECRET=1\n")
+        r, wt = self.guarded("--private", "secrets/**")
+        made = next(json.loads(l) for l in Path(str(self.e.log) + ".argv").read_text().splitlines()
+                    if json.loads(l)[1:3] == ["worktree", "create"])
+        self.assertEqual(made[made.index("--setup") + 1], "skip")  # the lane runs no project code
+        self.assertEqual(made[made.index("--parent-worktree") + 1], f"path:{self.repo}")
+        cl = json.loads((wt / ".claude" / "settings.local.json").read_text())
+        deny = cl["permissions"]["deny"]
+        for path in (wt / "secrets" / "key.txt", wt / ".env.local", self.repo / ".env", self.repo / "secrets/key.txt"):
+            self.assertIn(f"Read(/{path})", deny)
+            self.assertIn(f"Edit(/{path})", deny)
+        self.assertIn(f"Read(/{self.repo}/data/**)", deny)
+        self.assertIn(f"Read(/{wt}/secrets/**)", deny)  # the glob itself too
+        self.assertFalse([d for d in deny if ".env.example" in d or ".beads" in d], deny)  # a template; bd needs it
+        self.assertIn(f"Edit(/{wt}/.claude/**)", deny)  # the guard itself
+        self.assertIn("Bash(git show:*)", deny)
+        box = cl["sandbox"]
+        self.assertEqual((box["enabled"], box["failIfUnavailable"], box["allowUnsandboxedCommands"]),
+                         (True, True, False))
+        self.assertIn(str(self.repo / ".env"), box["filesystem"]["denyRead"])
+        self.assertIn(str(wt / "secrets" / "key.txt"), box["filesystem"]["denyRead"])
+        self.assertIn(f"{wt}/.claude", box["filesystem"]["denyWrite"])
+        common = self.repo / ".git"  # a commit and the lane's bd write there; git's config and hooks stay unwritable
+        self.assertIn(f"{common}/objects", box["filesystem"]["allowWrite"])
+        self.assertIn(str((self.e.home / "app-beads" / ".beads").resolve()), box["filesystem"]["allowWrite"])
+        self.assertFalse([w for w in box["filesystem"]["allowWrite"] if w.endswith(("config", "hooks"))])
+        self.assertIn("orca orchestration send *", box["excludedCommands"])
+        oc = json.loads((wt / "opencode.json").read_text())["permission"]
+        self.assertEqual(oc["bash"], "deny")
+        self.assertEqual(oc["read"][str(self.repo / ".env")], "deny")
+        self.assertEqual(git("status", "--porcelain", cwd=wt), "")  # both git-excluded: the lane cannot commit them
+        body = self.issues()[0]["description"]
+        self.assertIn(f"Worktree: {wt}", body)
+        self.assertIn("never on OpenCode", body)
+        self.assertRegex(r.stdout, rf"onboarding: guarded\s+{re.escape(str(wt))}")
+        r = self.e.run(str(self.repo), adapt=True)  # a rerun finds the worktree and writes the guard again
+        self.assertRegex(r.stdout, rf"onboarding: guarded\s+{re.escape(str(wt))}")
+        self.assertEqual(sum(1 for l in Path(str(self.e.log) + ".argv").read_text().splitlines()
+                             if json.loads(l)[1:3] == ["worktree", "create"]), 1)
+
+    def test_a_file_that_is_not_the_guard_is_never_written_over(self):
+        r, wt = self.guarded()
+        (wt / "opencode.json").write_text("{}\n")
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"onboarding: warning\s+app: no guarded worktree for its lane \(.*is not the guard")
+        self.assertEqual((wt / "opencode.json").read_text(), "{}\n")
+        self.assertIn("Worktree: none yet", self.issues()[0]["description"])  # the lane waits; never elsewhere
+
+    def test_the_old_agent_flags_are_ignored_with_a_note(self):
+        r = self.e.run(str(self.repo), "--adapter", "claude/sonnet", "--adapt-reviewer", "claude/opus", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("--adapter ignored", r.stderr)
+        self.assertIn("--adapt-reviewer ignored", r.stderr)
 
 
 # --- Task 3.3 ------------------------------------------------------------------------------------------------------
@@ -694,16 +1027,6 @@ class StartTests(Case):
         cfg = json.loads((self.e.home / ".claude.json").read_text())
         self.assertTrue(cfg["projects"][str(self.repo)]["hasTrustDialogAccepted"])
         self.assertTrue(self.e.creates())
-
-    def test_first_message_carries_what_the_owner_left_open(self):
-        m = load()
-        m.LEFTOVER = "## Questions for the owner\n- Which port does the dev server use?"
-        with mock.patch.dict(os.environ, self.e.env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            status = m.main([str(self.repo), "--skip-adapt", "--no-design-lead"])
-        self.assertEqual(status, 0, err.getvalue())
-        self.assertTrue(m.LEFTOVER_DELIVERED)
-        self.assertIn("Which port does the dev server use?", self.session("coordinator")["argv"][-1])
 
     def test_a_running_session_is_not_started_twice(self):
         self.e.set_state(terminals=[{"handle": "term_9", "title": "✳ app coordinator",
@@ -1397,15 +1720,13 @@ class RerunTests(Case):
         return out.getvalue()
 
     def test_a_rerun_adds_nothing_twice(self):
-        self.e.script_agents(sonnet=[WRITE_NATIVE], opus=[PASS])
+        onboard_by_hand(self.repo)
         self.setup_in_terminal()
         head = git("rev-parse", "HEAD", cwd=self.repo)
         out = self.setup_in_terminal()  # onboarded and running: every step finds itself done
         self.assertEqual(git("rev-parse", "HEAD", cwd=self.repo), head)
-        # tests/stubs/fake_agent.py stands in for claude both headless (-p) and as a started session
-        headless = [r for r in self.e.agent_runs(sessions=True) if "-p" in r["argv"]]
-        started = [r for r in self.e.agent_runs(sessions=True) if "-p" not in r["argv"]]
-        self.assertEqual(len(headless), 2)  # the first run's adapter and reviewer only
+        self.assertEqual([s for s in self.e.sessions() if "-p" in s["argv"]], [])  # no agent adapts (EASE-5)
+        started = [s for s in self.e.sessions() if s["role"] == "coordinator"]
         agents = (self.repo / "AGENTS.md").read_text()
         generated = (self.repo / GENERATED).read_text()
         self.assertEqual(agents.count("<!-- lane-control:pointer -->"), 1)
@@ -1424,7 +1745,7 @@ class RerunTests(Case):
 
 
     def test_a_rerun_moves_sections_left_in_agents_md_to_their_own_file_once(self):
-        self.e.script_agents(sonnet=[WRITE_NATIVE], opus=[PASS])
+        onboard_by_hand(self.repo)
         self.setup_in_terminal()
         hand = "# Rules\n\nWritten by hand.\n"
         generated = (self.repo / GENERATED).read_text()
@@ -1506,25 +1827,6 @@ class ReviewFixTests(Case):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertEqual(self.titles(), [])
 
-    def test_role_files_written_where_the_base_prompt_says_land_in_additions(self):
-        # Important 4: the adapter follows the base prompt (.lane-control/<name>); they become the additions.
-        wrote = {"write": {".lane-control/coordinator.md": "## First turn\nRead docs/plan.md.\n",
-                           ".lane-control/project.md": "facts\n"}}
-        self.e.script_agents(sonnet=[wrote], opus=[PASS])
-        m = load()
-        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
-                mock.patch("builtins.input", return_value="y"), contextlib.redirect_stdout(Tty()) as out, \
-                contextlib.redirect_stderr(io.StringIO()) as err:
-            status = m.main([str(self.repo), "--no-start"])
-        self.assertEqual(status, 0, err.getvalue() + out.getvalue())
-        committed = git("show", "--name-only", "--format=", "HEAD", cwd=self.repo).splitlines()
-        self.assertEqual(sorted(committed), sorted(["AGENTS.md", GENERATED, ADDITION, ".lane-control/project.md"]))
-        self.assertEqual((self.repo / ADDITION).read_text(), "## First turn\nRead docs/plan.md.\n")
-        self.assertFalse((self.repo / ".lane-control" / "coordinator.md").exists())
-        review = [r for r in self.e.agent_runs() if "-p" in r["argv"]][1]["prompt"]
-        self.assertIn(".lane-control/additions/", review)
-
-
 # --- coordinator's review of PR #39 ----------------------------------------------------------------------------------
 
 
@@ -1594,38 +1896,6 @@ class SeamTests(Case):
                            "hello", place=Box())
         self.assertIn("\n/box/bin/orca-ide --environment box orchestration run-create --objective 'app coordinator'",
                       f.read_text())
-
-
-class AnswersTests(Case):
-    def test_answers_on_native_go_to_additions_never_to_the_rendered_persona(self):
-        # M3: a set-up project; the answers run edits the role file where the base prompt says.
-        self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
-        settings = (self.repo / ".lane-control" / "settings.md").read_text()
-        adapt = {"write": {ADDITION: "## First turn\nRead docs/plan.md.\n", ".lane-control/project.md": "facts\n",
-                           ".lane-control/SUGGESTIONS.md": "## AGENTS.md edits you would make\n- none\n\n"
-                                                           "## Questions for the owner\n- Which port does it use?\n"}}
-        answers = {"write": {".lane-control/coordinator.md": "## First turn\nRead docs/plan.md.\nUse port 8080.\n"}}
-        self.e.script_agents(sonnet=[adapt, answers], opus=[PASS])
-        replies = iter(["8080"])
-        m = load()
-        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
-                mock.patch("builtins.input", side_effect=lambda *_: next(replies, "y")), \
-                contextlib.redirect_stdout(Tty()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
-            status = m.main([str(self.repo), "--no-start"])
-        self.assertEqual(status, 0, err.getvalue() + out.getvalue())
-        runs = [r for r in self.e.agent_runs() if "-p" in r["argv"]]
-        self.assertEqual(len(runs), 3)  # adapter, reviewer, answers
-        self.assertIn(".lane-control/additions/", runs[2]["prompt"])
-        for run in (runs[0], runs[2]):  # R2-5: a running session's persona files stay readable throughout
-            self.assertIn("settings.md", run["lane_files"])
-        committed = git("show", "--name-only", "--format=", "HEAD", cwd=self.repo).splitlines()
-        self.assertIn(ADDITION, committed)
-        self.assertNotIn(".lane-control/coordinator.md", committed)
-        added = (self.repo / ADDITION).read_text()
-        self.assertIn("Use port 8080.", added)
-        self.assertNotIn("## Rules", added)
-        self.assertFalse((self.repo / ".lane-control" / "coordinator.md").exists())  # it went to the additions
-        self.assertEqual((self.repo / ".lane-control" / "settings.md").read_text(), settings)
 
 
 class HostTests(Case):
@@ -1826,19 +2096,6 @@ class Round2Tests(Case):
         self.live_agent("claude", sys.executable, "-c", "import time; time.sleep(60)", cwd=self.e.home)
         self.e.run(str(self.repo), "--no-design-lead")
         self.assertEqual(len(self.started()), 2)
-
-    def test_a_tracked_role_file_is_never_moved(self):
-        # R2-4: an attached repo onboarded on Orca + Cotal keeps its committed adapted file where it is.
-        m = load()
-        f = self.repo / ".lane-control" / "coordinator.md"
-        f.parent.mkdir()
-        f.write_text("adapted\n")
-        git("add", str(f), cwd=self.repo)
-        git("commit", "-q", "-m", "adapted", cwd=self.repo)
-        with contextlib.redirect_stdout(io.StringIO()):
-            m.move_role_files(self.repo)
-        self.assertEqual(f.read_text(), "adapted\n")
-        self.assertFalse((self.repo / ".lane-control" / "additions").exists())
 
     def test_the_store_key_reads_the_resolved_checkout_like_the_night_precheck(self):
         # R2-7: a checkout named through a symlink of another name keys the same store.
@@ -2228,7 +2485,7 @@ class OnboardDefaultsTests(Case):
     RARE = ("--host", "--remove-host", "--no-desktop-lanes", "--pair-by-hand", "--no-machine-setup", "--orca-from",
             "--orca-bundle", "--orca-version", "--tunnel-auth-sock", "--tunnel-ssh", "--tunnel-no-enable",
             "--tunnel-remote-port", "--orca-port", "--suggest-tiers", "--gateway",
-            "--gateway-key-env", "--adapter", "--adapt-reviewer", "--readapt", "--design-lead", "--no-design-lead",
+            "--gateway-key-env", "--readapt", "--design-lead", "--no-design-lead",
             "--no-model-check", "--dest", "--reviewer", "--permission-mode", "--tiers", "--beads-repo", "--with",
             "--skip-adapt", "--write-orca-yaml")
     COMMON = ("--name", "--coordinator", "--private", "--no-start", "--trust-folder", "--check", "--refresh", "--show",
@@ -2251,8 +2508,11 @@ class OnboardDefaultsTests(Case):
         full = self.help("--advanced")
         for flag in (*self.COMMON, *self.RARE):
             self.assertRegex(full, rf"(?m)^  {re.escape(flag)}\b", flag)
-        for flag in ("--orchestrator", "--port", "--which-orchestrator"):  # Orca + Cotal's: not offered at all
+        for flag in ("--orchestrator", "--port", "--which-orchestrator"):  # retired
             self.assertNotRegex(full, rf"(?m)^  {re.escape(flag)}\b|\[{re.escape(flag)}\b", flag)
+        for flag in ("--adapter", "--adapt-reviewer"):  # EASE-5 r1 m1: retired, and the advanced help says so
+            self.assertRegex(full, rf"(?m)^  {re.escape(flag)} \S+\s+retired: ignored", flag)
+            self.assertNotRegex(short, rf"(?m)^  {re.escape(flag)}\b|\[{re.escape(flag)}\b", flag)
 
     def test_a_rare_option_still_works_without_advanced(self):
         r = self.e.run(str(self.repo), "--orchestrator", "native-orca", "--no-model-check", "--dest",
@@ -2381,12 +2641,16 @@ class OnePassTests(unittest.TestCase):
                 coord = [x for x in self.e.sessions() if x["role"] == "coordinator"]
                 self.assertEqual(len(coord), 1, out)
                 self.assertNotIn("run again", out.lower().replace("runs again", ""))
-                # the remote, made on a yes, holds the onboarding commit
+                # the remote, made on a yes, holds the default branch with orca.yaml; the adapted files are the
+                # coordinator's first lane (EASE-5), never committed by setup
                 self.assertEqual(git("remote", "get-url", "origin", cwd=repo), "https://github.com/acme/newapp.git")
                 self.assertEqual(git("rev-parse", "HEAD", cwd=repo),
                                  git("rev-parse", "main", cwd=self.remotes / "newapp.git"))
-                self.assertIn(".lane-control/project.md", git("ls-tree", "-r", "--name-only", "main",
-                                                              cwd=self.remotes / "newapp.git"))
+                pushed = git("ls-tree", "-r", "--name-only", "main", cwd=self.remotes / "newapp.git")
+                self.assertIn("orca.yaml", pushed)
+                self.assertNotIn(".lane-control/", pushed)
+                self.assertIn("onboarding: ", out)
+                self.assertIn("the default branch is pushed to it later", out)  # r1 m7: no onboarding commit now
                 # beads started in their own repo, linked, never committed in the project
                 self.assertTrue((repo / ".beads").is_symlink())
                 self.assertEqual(git("ls-files", ".beads", ".gitignore", cwd=repo), "")
@@ -2394,26 +2658,29 @@ class OnePassTests(unittest.TestCase):
                 self.assertEqual(git("status", "--porcelain", cwd=repo), "")  # never left dirty
                 self.assertTrue(any("no remote" in q for q in asked) and any("no beads" in q for q in asked), asked)
 
-    def test_the_remote_and_beads_are_asked_before_the_agents_run(self):
+    def test_the_remote_and_beads_are_asked_before_the_orca_yaml_and_the_onboarding_item(self):
         repo = self.fresh(1)
         status, out, asked = self.one_run(repo, "--trust-folder")
         self.assertEqual(status, 0, out)
         order = [i for i, q in enumerate(asked) if "no remote" in q or "no beads" in q]
-        commit = next(i for i, q in enumerate(asked) if "Commit these files" in q)
+        commit = next(i for i, q in enumerate(asked) if "Commit orca.yaml" in q)
         self.assertEqual(len(order), 2)
         self.assertLess(max(order), commit)
-        self.assertLess(out.index("remote: created"), out.index("adapt: running"))
+        self.assertLess(out.index("remote: created"), out.index("\nonboarding: "))
+        self.assertNotIn("adapt: running", out)
 
     def test_the_preflight_lists_the_questions_before_the_first_change(self):
         repo = self.fresh(1)
         status, out, asked = self.one_run(repo, "--trust-folder")
         self.assertEqual(status, 0, out)
-        for item in ("remote", "beads", "commit"):
+        for item in ("remote", "beads"):
             self.assertIn(f"preflight {item}: asks", out)
-        self.assertLess(out.index("preflight commit:"), out.index("remote: created"))
+        self.assertIn("preflight onboarding: makes", out)
+        self.assertLess(out.index("preflight onboarding:"), out.index("remote: created"))
 
-    def test_bd_inits_leftovers_stop_in_one_list_before_any_question(self):
-        # pain 3 (lc-a0jb): bd init committed .beads into the project and left a .gitignore: one run says both
+    def test_bd_inits_leftovers_are_said_and_its_gitignore_stops_nothing(self):
+        # pain 3 (lc-a0jb): bd init committed .beads into the project and left a .gitignore. EASE-5: setup commits no
+        # adapted files, so the loose .gitignore stops nothing and stays the owner's; the tracked .beads is said
         repo = self.fresh(1)
         (repo / ".beads").mkdir()
         (repo / ".beads" / "config.yaml").write_text("prefix: newapp\n")
@@ -2421,12 +2688,9 @@ class OnePassTests(unittest.TestCase):
         git("commit", "-q", "-m", "bd init", cwd=repo)
         (repo / ".gitignore").write_text("*.db\n")
         status, out, asked = self.one_run(repo, "--trust-folder")
-        self.assertEqual(status, 1, out)
-        self.assertEqual(asked, [])  # stopped before any question
-        self.assertIn("files: .gitignore has uncommitted changes", out)
         self.assertIn("git rm -r --cached .beads", out)
-        self.assertFalse((self.remotes / "newapp.git").exists())
-        self.assertFalse(git("remote", cwd=repo))
+        self.assertNotIn(".gitignore has uncommitted changes", out)
+        self.assertEqual(git("ls-files", ".gitignore", cwd=repo), "")  # never committed by setup
 
     def asked_remote(self, answers):
         """One run in a terminal with answers by question: `answers(question) -> str`."""
@@ -2569,12 +2833,13 @@ class PreflightTests(Case):
         (self.repo / ".gitignore").write_text("node_modules\n")  # left by a tool, not committed
         r = self.e.run(str(self.repo), adapt=True)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        for item in ("engine", "trust", "files"):
+        for item in ("engine", "trust"):
             self.assertIn(f"preflight {item}: stop", r.stdout)
+        self.assertIn("preflight files: ok", r.stdout)  # EASE-5: setup commits no adapted files, so a loose file stops nothing
         msg = r.stderr.split("stopped before changing anything", 1)[1]
-        self.assertIn("3 thing(s) to fix first", msg)
+        self.assertIn("2 thing(s) to fix first", msg)
         for needle in ("engine: orca runtime not reachable", "trust: Claude Code has not been told to trust",
-                       "files: .gitignore has uncommitted changes", "Nothing was changed"):
+                       "Nothing was changed"):
             self.assertIn(needle, msg)
         self.assertFalse(self.e.store(self.repo).exists())  # the settings store is not even made
         self.assertEqual([c for c in self.e.calls() if not c.startswith("orca status")], [])
@@ -2625,7 +2890,7 @@ class PreflightTests(Case):
         r = self.e.run("--check", str(self.repo), adapt=True)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertIn("preflight trust: asks", r.stdout)  # as the owner's run in a terminal would
-        self.assertIn("preflight commit: asks", r.stdout)
+        self.assertIn("preflight onboarding: makes", r.stdout)
         self.assertIn("preflight remote: asks", r.stdout)
         tail = r.stdout[r.stdout.index("commands only you run"):]
         self.assertIn(f"lane-control project setup {self.repo}", tail)
@@ -2660,17 +2925,6 @@ class PreflightTests(Case):
         self.assertNothingChanged(before)  # no .git, no install, no store, ~/.config still 0775
         self.assertFalse((d / ".git").exists())
         self.assertIn(f"lane-control project setup {d}", r.stdout[r.stdout.index("commands only you run"):])
-
-    def test_a_folders_loose_files_stop_before_git_init(self):
-        d = self.e.home / "code" / "plain"
-        d.mkdir(parents=True)
-        (d / ".gitignore").write_text("*.log\n")
-        self.e.trust(d)
-        before = self.tree()
-        r = self.e.run(str(d), adapt=True)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("preflight files: stop (.gitignore would be uncommitted in the new repository", r.stdout)
-        self.assertNothingChanged(before)
 
     def test_a_stopped_run_installs_and_chmods_nothing(self):
         # review M2: the install was made (or current switched) and ~/.config chmod'ed before the preflight
@@ -2738,14 +2992,6 @@ class PreflightTests(Case):
         msg = r.stderr.split("stopped before changing anything", 1)[1]
         self.assertIn("2 thing(s) to fix first", msg)
         self.assertNothingChanged(before)
-
-    def test_an_attached_repos_loose_files_stop_in_the_list(self):
-        api = self.e.repo("api")
-        (api / ".gitignore").write_text("dist\n")
-        r = self.e.run(str(self.repo), "--with", str(api), "--trust-folder", adapt=True)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn(f"preflight attached {api}: stop (.gitignore has uncommitted changes", r.stdout)
-        self.assertEqual(self.e.agent_runs(), [])  # stopped before the first repo's agents
 
     def test_a_settings_value_of_the_wrong_type_stops_in_the_list(self):
         # review M5: validate_settings ran after offer_remote and beads_report, which may make GitHub repos on a yes

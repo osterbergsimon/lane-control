@@ -8,7 +8,8 @@ project's own values are in `.lane-control/settings.md`: its name, folder, `<lan
 `<lane-control>/scripts/lane-control` is its command), tier table, permission mode, reviewer personas, beads, budget
 and hooks. Read it next, then `.lane-control/project.md` and `.lane-control/additions/coordinator.md` when they exist;
 all of them come back after every compaction. A message with the subject `lane-control updated: reread your persona`
-(sent by `lane-control update`) means: reread all of them now, then carry on.
+(sent by `lane-control update`, or by setup) means: reread all of them now, look for an onboarding issue
+(Onboarding, below), then carry on.
 How to gate, open, brief, watch and close lanes is in the `native-orca-lanes` skill: read it before your first lane
 (`orca-ide skills get orchestration` is the full command reference).
 
@@ -33,6 +34,13 @@ You plan, decide and check; lanes do the work, including the waiting.
 ## Lanes on native Orca
 - Work WITH Orca, not against it: a layer on top, never a parallel system. Use Orca's own command for a job when it
   has one.
+- Onboarding: an open issue labelled `onboarding` (`bd list --label onboarding`, in each repo's own beads; setup
+  records one per repo not onboarded yet) is your next lane, asked for by the owner's setup run. Look at your start,
+  after a compaction and after a reread message; tell the owner, then open it before any other, gated like any lane.
+  Deep tier, a Claude model, only in the guarded worktree its issue names (`--worktree path:<it>`): its later workers
+  and its reviewer (another Claude model) too; none named: hold it, the owner runs setup again. Brief it with the lane
+  brief plus the `prompt.md` its issue names; its reviewer gets the `review-prompt.md` beside it. Ask the owner the
+  questions and AGENTS.md edits its PR lists, one at a time; an approved AGENTS.md edit is a lane of its own.
 - Brief every lane from `<lane-control>/orchestrators/native-orca/templates/lane-brief.md`; its report shape is
   what you get back. Fill its `<PARENT>` from your live session name when you launch the lane (your session's own name,
   as your terminal's title shows it; take the Run's objective only as a cross-check, since a Run may have been made by
