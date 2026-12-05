@@ -314,37 +314,46 @@ def refuse_wide(path: str):
         die(f"refuses {path}: it is the root, $HOME or above it, not a worktree")
 
 
+def worker_rows() -> "tuple[list, str]":
+    """(Orca's worker rows, '' or what the list leaves out: it is cut, or holds only this terminal's Run)."""
+    gaps = []
+    rows = orcaworkers.rows(machineconf.orca_cli(), say=gaps.append)
+    return rows, "".join(f"; {g}, so a worker may be missing" for g in gaps)
+
+
 def resolve(target: str) -> "tuple[str, dict | None, str, bool]":
     """(worktree path, the governing worker row or None, a note on the worker, finished). Exits 2 on bad input."""
     if target.startswith("ctx_"):
         try:
-            rows = orcaworkers.rows(machineconf.orca_cli())
+            rows, gap = worker_rows()
         except RuntimeError as e:
             die(f"cannot look up dispatch {target}: {e}")
         row = next((w for w in rows if w.get("dispatchId") == target), None)
         if row is None:
-            die(f"no worker has dispatch {target} (orca-ide orchestration worker-list --json lists them)")
+            die(f"no worker {'among those read ' if gap else ''}has dispatch {target} (orca-ide orchestration "
+                f"worker-list --json lists them){gap}")
         path = row_path(row)
         if not path:
             die(f"dispatch {target} has no worktree in worker-list")
         path = os.path.realpath(path)
         refuse_wide(path)
-        return path, row, describe(row), is_done(row)
+        return path, row, describe(row) + gap, is_done(row)
     if not os.path.isdir(target):
         die(f"{target!r} is neither a worktree folder nor a dispatch id (ctx_...)")
     path = os.path.realpath(target)
     refuse_wide(path)
     try:
-        rows = orcaworkers.rows(machineconf.orca_cli())
+        rows, gap = worker_rows()
         mine = [w for w in rows if row_path(w) and os.path.realpath(row_path(w)) == path]
     except RuntimeError as e:
         return path, None, f"not known ({e})", False
     live = sorted((w for w in mine if not is_done(w)), key=exited_unfinished)  # an exited one only when no other
     if live:
-        return path, live[0], describe(live[0]) + (f" (and {len(live) - 1} more)" if len(live) > 1 else ""), False
+        more = f" (and {len(live) - 1} more)" if len(live) > 1 else ""
+        return path, live[0], describe(live[0]) + more + gap, False
     if mine:
-        return path, mine[0], describe(mine[0]) + " (every worker here is finished)", True
-    return path, None, "not known (no worker of Orca has this worktree)", False
+        return path, mine[0], describe(mine[0]) + f" (every worker {'read ' if gap else ''}here is finished){gap}", True
+    return path, None, f"not known (no worker {'read ' if gap else 'of Orca '}has this worktree){gap}", False
 
 
 def main(argv=None) -> int:

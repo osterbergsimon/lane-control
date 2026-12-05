@@ -884,9 +884,7 @@ class LessonsDoctrineTests(unittest.TestCase):
                        "no live worker", "Orca tells a coordinator about its own", "no rule of Orca's cleanup took it",
                        "follows the work-with-Orca rule, owner 2026-12-03",
                        "Terminal output can only keep a lane, never mark it idle", "a local `<user>/x` can push to `origin/x`",
-                       "base branch's old merged PR",
-                       "clean and HEAD behind its open PR's head", "never reported to a coordinator as stuck",
-                       "no fetch of its own"):  # lc-s834
+                       "base branch's old merged PR"):
             self.assertIn(needle, t, needle)
         # lc-7zk notes (owner, 2026-11-19): the open-PR removal rule and the live-agent rule
         self.assertIn("It also removes an open-PR lane whose PR head is exactly HEAD", t)

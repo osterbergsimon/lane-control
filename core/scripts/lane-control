@@ -505,8 +505,9 @@ def idle_workers(out: dict) -> None:
     """Workers on this machine whose report is in (a finished state) and whose agent still runs, its terminal not
     released: each holds memory for nothing (lc-sqpx). Read only; None when Orca's worker list cannot be read."""
     W = _load("lc_orcaworkers", "core/orcaworkers.py")
+    out["worker_list_gaps"] = gaps = []  # the list is cut, or holds only this terminal's Run
     try:
-        rows = W.rows(_load("lc_machineconf", "core/machineconf.py").orca_cli())
+        rows = W.rows(_load("lc_machineconf", "core/machineconf.py").orca_cli(), say=gaps.append)
     except RuntimeError:
         out["idle_workers"] = None
         return
@@ -557,6 +558,8 @@ def cmd_doctor(a) -> int:
     else:
         print(f"automations: {len(d['automations'])} read, "
               f"{sum(1 for x in d['automations'] if x['stale'])} name a path that is not current")
+    for why in d["worker_list_gaps"]:
+        print(f"workers: {why}, so an idle one may not be named")
     for t in d["todo"]:
         print(f"todo: {t}")
     if not d["todo"]:

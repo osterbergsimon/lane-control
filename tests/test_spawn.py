@@ -164,7 +164,7 @@ class PersonCheck(unittest.TestCase):
 
 
     @staticmethod
-    def paged(pages, endless=False, where="top"):
+    def paged(pages, endless=False, where="top", terms=()):
         """A Place whose worker-list is `pages` (lists of rows), the next cursor at the top or in result.page; endless:
         the last page names a next one for ever."""
         class Place:
@@ -172,7 +172,7 @@ class PersonCheck(unittest.TestCase):
 
             def jrun(self, *args):
                 if args[0] == "terminal":
-                    return {"result": {"terminals": []}}
+                    return {"result": {"terminals": list(terms)}}
                 self.asked.append(args)
                 i = int(args[args.index("--cursor") + 1]) if "--cursor" in args else 0
                 more = {"nextCursor": str(i + 1)} if endless or i + 1 < len(pages) else {}
@@ -191,13 +191,21 @@ class PersonCheck(unittest.TestCase):
                 self.assertIn(("--limit", "100", "--cursor", "1"), [a[-4:] for a in older.asked])
                 self.assertEqual(self.ask(place=self.paged([[{"terminal": "term_a"}], []], where=where)), "")
 
-    def test_a_cut_worker_list_refuses_and_says_so(self):
+    def test_a_cut_worker_list_does_not_refuse_for_good_and_says_so_in_one_line(self):
+        # review r1 m1: once Orca holds more rows than are read, every call was refused, with no way out
         self.proc_entry(500, ["/x/bin/fish"], 1)
-        why = self.ask(place=self.paged([[{"terminal": "term_a"}]], endless=True))
-        self.assertIn("Orca's worker list is cut at 100 pages", why)
-        self.assertIn("cannot tell a person runs it", why)
-        mine = self.paged([[{"terminal": "term_me"}]], endless=True)  # seen: the plain reason
-        self.assertIn("is a worker's", self.ask(place=mine))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.ask(place=self.paged([[{"terminal": "term_a"}]], endless=True)), "")
+        (line,) = err.getvalue().splitlines()
+        self.assertIn("Orca's worker list is cut at 100 pages", line)
+        self.assertIn("term_me is not among the rows read", line)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.ask(place=self.paged([[]])), "")  # a whole list: nothing to say
+            mine = self.paged([[{"terminal": "term_me"}]], endless=True)  # seen: still refused
+            self.assertIn("is a worker's", self.ask(place=mine))
+            marked = self.paged([[]], endless=True, terms=[{"handle": "term_me", "agentIdentity": "claude"}])
+            self.assertIn("plain terminal", self.ask(place=marked))
+        self.assertEqual(err.getvalue(), "")
 
     def test_a_page_with_no_worker_list_refuses(self):
         self.proc_entry(500, ["/x/bin/fish"], 1)

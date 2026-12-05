@@ -3710,7 +3710,9 @@ def agent_caller(place: "Place | None" = None, env=None, tty: "bool | None" = No
     """'' when a person runs this; else why not. For what only a person may do (lane new, --force): an agent's
     marker in the environment, no terminal on stdin, an agent among the parent processes, or (with `place`) Orca
     naming the calling terminal a worker's (every page of its worker list) or marking it an agent's. Every signal
-    counts and doubt refuses, a cut worker list too: none alone is proof, and environment variables can be dropped."""
+    counts and doubt refuses: none alone is proof, and environment variables can be dropped. One exception: a worker
+    list cut at the page cap does not refuse a terminal it has not read, or every call would be refused for good; the
+    other signals decide, as when only one page was read, and one line on stderr says so."""
     env = os.environ if env is None else env
     marks = [k for k in AGENT_ENV if env.get(k)]
     if marks:
@@ -3735,8 +3737,9 @@ def agent_caller(place: "Place | None" = None, env=None, tty: "bool | None" = No
     if any(t.get("handle") == me and t.get("agentIdentity") for t in rows):
         return (f"Orca marks its terminal {me} as an agent's ({next(t for t in rows if t.get('handle') == me)['agentIdentity']}):"
                 " run it in a plain terminal")
-    if cut:  # not seen is not "no worker's": an older row may name it
-        return f"{W.CUT} and its terminal {me} is not among the rows read, so it cannot tell a person runs it"
+    if cut:  # an older row may name it, but refusing would be for good once Orca holds more rows than are read
+        print(f"note: {W.CUT} and its terminal {me} is not among the rows read: taken as no worker's, the other "
+              "checks decide", file=sys.stderr)
     return ""
 
 

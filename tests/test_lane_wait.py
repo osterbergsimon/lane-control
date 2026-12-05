@@ -189,6 +189,19 @@ class LaneWaitTests(unittest.TestCase):
         self.assertIn("ctx_unknown000000", r.stderr)
         self.assertIn("worker-list", r.stderr)
 
+    def test_a_cut_worker_list_is_said(self):
+        # review r1 m2: a cut list was silent, and a dispatch not read was said to be no worker's
+        self.workers_file.write_text(json.dumps({"ok": True, "result": {"workers": [self.worker()],
+                                                                        "nextCursor": "more"}}))
+        r = self.run_wait("ctx_unknown000000")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("no worker among those read has dispatch ctx_unknown000000", r.stderr)
+        self.assertIn("Orca's worker list is cut at 100 pages", r.stderr)
+        for target in (DISPATCH, str(self.wt)):
+            r = self.run_wait(target)
+            (line,) = [l for l in r.stdout.splitlines() if l.startswith("worker: ")]
+            self.assertIn("Orca's worker list is cut at 100 pages", line, r.stdout)
+
     def test_a_dispatch_id_with_orca_down_is_exit_2_and_says_why(self):
         r = self.run_wait(DISPATCH, env={**self.env, "ORCA_FAIL": "1"})
         self.assertEqual(r.returncode, 2)
