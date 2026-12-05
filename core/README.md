@@ -88,7 +88,7 @@ setup; "library" is only read by other scripts. A **parked** script does not run
 | `core/scripts/pairing-code-stdin.cjs` | feeds a pairing code to Orca's CLI from stdin, so it is in no command line: on a box the desktop's link (direction 2), on the desktop the box's code (`orca-host-install`) | setup | [direction 2](../orchestrators/native-orca/remote.md#direction-2-the-boxs-coordinator-runs-lanes-here) |
 | `core/scripts/park-check.sh`, `scripts/park-check.sh` | **parked** (sends through `rove api`): daily check that parked lanes can be resumed | automation | [the check](issues.md#daily-parked-lane-check-script-no-tokens) |
 | `core/scripts/project-pause`, `scripts/project-pause` | `lane-control project rest\|wake\|stop\|start\|status <project>`: rests, wakes, stops or starts a project's coordinator; `start --force [--yes]` is what `lane-control coordinator start --force` runs | owner, coordinator | [stopping](../docs/getting-started.md#stopping) |
-| `core/scripts/project-setup`, `scripts/project-setup` | `lane-control project setup\|check\|refresh\|show <repo> [<host>]` and `lane-control project remove-host <host>`: sets a project up, here or on a box (direction 2's link made with `orca pair` after a yes, or by hand with `--pair-by-hand`); with `--check` lists what a box setup still needs; refreshes or removes it | owner | [native Orca setup](../orchestrators/native-orca/setup.md), [a box](../orchestrators/native-orca/remote.md) |
+| `core/scripts/project-setup`, `scripts/project-setup` | `lane-control project setup\|check <repo>`, `lane-control project refresh\|show <repo> [<host>]` and `lane-control box setup\|check <repo> <host>`, `lane-control box remove <host>`: sets a project up, here or on a box (direction 2's link made with `orca pair` after a yes, or by hand with `--pair-by-hand`); with `--check` lists what a box setup still needs; refreshes or removes it | owner | [native Orca setup](../orchestrators/native-orca/setup.md), [a box](../orchestrators/native-orca/remote.md) |
 | `core/scripts/queued-merge` | while the ratchet is on, the merge of a queued lane's PR into its own target (a PR number only; it refuses ratchet work and anything it cannot check, then merges pinned to the head) | coordinator | [away-improve](../docs/away-improve.md) |
 | `core/scripts/stale-claims.sh`, `scripts/stale-claims.sh` | **parked** (needs `rove api`): daily check for claimed issues with no live task | automation | [the check](issues.md#daily-stale-claim-check-script-no-tokens) |
 | `core/scripts/window-guard.sh`, `scripts/window-guard.sh` | **parked** (sends through `cotal send`): sends budget-window and low-memory orders | automation | [window steps](model-routing.md#weekly-ceiling-steps-and-window-steps-rule-enforced-by-scriptswindow-guardsh) |
@@ -109,7 +109,7 @@ uses it has been updated.
 | `scripts/stale-claims.sh`, `park-check.sh` | `core/scripts/` | a daily routine (`bash <repo>/scripts/...`) |
 | `scripts/window-guard-install` | `core/scripts/window-guard-install` | the install steps in the docs |
 | `scripts/project-setup`, `project-pause` | `core/scripts/` | settings.md (personas read in place), `project-setup --host` and the docs; `project-setup` also reports the integration branch's protection (read only, `protection.py`) |
-| `scripts/orca-host-install` | `orchestrators/native-orca/scripts/` | `project-setup <repo> <host>`, the repair lines `doctor` prints and the docs |
+| `scripts/orca-host-install` | `orchestrators/native-orca/scripts/` | `lane-control box setup <repo> <host>`, the repair lines `doctor` prints and the docs |
 | `roles.md`, `model-routing.md` | `core/` | a machine coordinator whose persona was rendered before the move reads them there |
 | `model-routing.md`, `reliability.md`, `lane-ledger.tsv` | `core/` | an old quickstart linked them into `~/.config/rove/` |
 
@@ -145,8 +145,8 @@ names. The install's own commands:
   renders nothing. They render `{{LANE_CONTROL}}` and the persona hook as `.../lane-control/current`, link the lane
   tools (a link is never turned back into a copy), and record the sha in the project's settings store (`lane_control`;
   `lane_control_dirty` when the rendered text was not the installed tree's); `--show` says `lane-control <a>
-  installed, project set up with <b>: run project-setup --refresh` when they differ. A box (`project-setup <repo>
-  <host>`, `machine-setup --host`) is sent the same tree at the same sha into its own `.../lane-control/<sha>/`: every
+  installed, project set up with <b>: run project-setup --refresh` when they differ. A box (`lane-control box setup
+  <repo> <host>`, `machine-setup --host`) is sent the same tree at the same sha into its own `.../lane-control/<sha>/`: every
   box command goes as `sh -c '...'` (a fish login shell runs it too), the box counts the entries before it writes the
   mark and switches `current` (a short stream lays nothing), and a box from before the install still runs its old
   copy until then. `--show` sends and switches nothing.

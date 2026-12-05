@@ -2453,7 +2453,7 @@ class RunTests(unittest.TestCase):
         for verb in ("repo add", "terminal create", "worktree create"):
             self.assertFalse(any(verb in c for c in new), f"rerun called {verb}: {new}")
         for line in r.stdout.splitlines():
-            if ":" in line and not line.startswith(("summary", "  ")):
+            if ":" in line and not line.startswith(("summary", "  ", "preflight")):  # the preflight only reads
                 self.assertRegex(line, r": (exists|skipped|updated|none|unknown)\b", line)
 
     def test_machine_tools_installed_next_to_each_other(self):
@@ -3145,7 +3145,7 @@ class AttachedRepoTests(unittest.TestCase):
         git("checkout", "-q", "--detach", cwd=self.plugins)
         r = self.setup("--with", str(self.plugins), adapt=True)
         self.assertEqual(r.returncode, 1)
-        self.assertIn(f"attached repo {self.plugins}", r.stderr)
+        self.assertIn(f"attached {self.plugins}: the checkout is on a detached HEAD", r.stderr)
         self.assertIn("detached HEAD", r.stderr)
         self.assertIn("Nothing was changed", r.stderr)
         self.assertEqual(self.calls("orca repo add"), [])

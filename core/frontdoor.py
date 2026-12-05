@@ -10,6 +10,15 @@ especially coordinators") run lane-spawn, which has no old name.
 2026-11-26, lc-7c6: "centralize and improve these things") run lane-extras, which has no old name either.
 `lane-control project gate ...` and `lane-control project hook ...` (lc-76o: lifecycle hooks) run it too.
 
+`lane-control box ...` (owner 2026-12-03, lc-a0jb.10: "it must be easy to use lane-control") runs project-setup with a
+host: a project set up on an SSH host, driven from this machine's Orca. Its options (--tunnel-*, the pairing, --orca-*)
+moved there from `lane-control project setup`, where they keep working and say the box form (BOX_FLAGS).
+`lane-control project remove-host` is `lane-control box remove` now (FORM_ALIASES).
+
+The commands only a person runs are one list, PERSON_ONLY: `lane-control person-only` prints it, docs/getting-started.md
+holds it as its table (tests/test_content.py checks they match), and project-setup prints the ones a run needs together
+(owner_block).
+
 The ratchet is unattended improvement (owner 2026-11-26: "only moves forward"), the mode lane-improve switches; its
 docs and its skill still call it away-improve mode in places. `lane-control improve ...` is kept as an alias.
 
@@ -24,15 +33,26 @@ PAUSE_VERBS = ("rest", "wake", "stop", "start", "status")
 RATCHET_VERBS = ("on", "off", "drained", "status", "rest", "pr", "cycle")
 WIDTH = 62  # the usage column of the help: with the text after it, a line fits in 100 columns
 MODES = ("--check", "--refresh", "--show", "--remove-host")  # project-setup's flags that have a form of their own
+# project-setup's options for a box (lane-control box setup): with one of them, or a host after the repo, an old
+# project-setup or `lane-control project setup|check` is a box form, and says so
+BOX_FLAGS = ("--host", "--no-desktop-lanes", "--pair-by-hand", "--no-machine-setup", "--orca-from", "--orca-bundle",
+             "--orca-version", "--orca-port", "--tunnel-auth-sock", "--tunnel-ssh", "--tunnel-no-enable",
+             "--tunnel-remote-port")
+# project-setup's options that take a value, so its positionals (the repo, the host) can be told apart; the same set as
+# its parser's (tests/test_front_door.py checks it)
+SETUP_VALUE_FLAGS = frozenset({
+    "--orchestrator", "--host", "--desktop-environment", "--remove-host", "--orca-from", "--orca-bundle",
+    "--orca-version", "--tunnel-auth-sock", "--tunnel-ssh", "--tunnel-remote-port", "--orca-port", "--name", "--dest",
+    "--coordinator", "--design-lead", "--reviewer", "--permission-mode", "--port", "--tiers", "--suggest-tiers",
+    "--gateway", "--gateway-key-env", "--beads-repo", "--with", "--private", "--adapter", "--adapt-reviewer"})
 
 # (group, verb): (script in core/scripts/, the arguments it puts before the rest, usage, one line for the help)
 ROUTES = {
-    ("project", "setup"): ("project-setup", [], "[<repo>] [<host>]", "set one up (default: this folder)"),
-    ("project", "check"): ("project-setup", ["--check"], "[<repo>] [<host>]", "what setup needs; changes nothing"),
+    ("project", "setup"): ("project-setup", [], "[<repo>]", "set one up (default: this folder)"),
+    ("project", "check"): ("project-setup", ["--check"], "[<repo>]", "what setup needs; changes nothing"),
     ("project", "refresh"): ("project-setup", ["--refresh"], "<repo> [<host>] [--dry-run]",
                              "settings.md, skill links again"),
     ("project", "show"): ("project-setup", ["--show"], "<repo> [<host>]", "print the project's settings"),
-    ("project", "remove-host"): ("project-setup", ["--remove-host"], "<host>", "undo a box's desktop lanes"),
     ("project", "rest"): ("project-pause", ["rest"], "<project>", "leave it alone; no agent stops"),
     ("project", "wake"): ("project-pause", ["wake"], "<project>", "undo rest"),
     ("project", "stop"): ("project-pause", ["stop"], "<project> [--wait S] [--no-handover]",
@@ -43,6 +63,9 @@ ROUTES = {
                             "skills, MCP, personas, plugins"),
     ("project", "gate"): ("lane-extras", ["gate"], "<project> <PR> [--head <sha>]", "lifecycle gate: green or not"),
     ("project", "hook"): ("lane-extras", ["hook"], "<project> <event> [--pr N] ...", "run an event's hooks now"),
+    ("box", "setup"): ("project-setup", ["--box"], "<repo> <host> [options]", "set a project up there"),
+    ("box", "check"): ("project-setup", ["--box", "--check"], "<repo> <host>", "what box setup needs; reads only"),
+    ("box", "remove"): ("project-setup", ["--box", "--remove-host"], "<host>", "undo its desktop lanes"),
     ("coordinator", "start"): ("lane-spawn", ["coordinator", "start"], "<project>|machine [--force]",
                                "start it unless it runs"),
     ("coordinator", "restart"): ("lane-spawn", ["coordinator", "restart"], "<project> [--wait S]",
@@ -99,6 +122,7 @@ ROUTES = {
 }
 
 GROUPS = {"project": "a project and its coordinator",
+          "box": "a box: a project on an SSH host, driven from this machine's Orca",
           "coordinator": "coordinators: start one (live check), restart it, or see whether it runs",
           "lane": "lanes: ask a project's coordinator for one, or list them", "machine": "this machine (or a box)",
           "lessons": "the lessons store, where this machine names one (LESSONS_STORE)",
@@ -106,6 +130,7 @@ GROUPS = {"project": "a project and its coordinator",
           "ratchet": "the ratchet, unattended improvement (presence is lane-away)",
           "sandbox": "srt for every agent (lane-srt); with a lane: the old bwrap one"}
 ALIASES = {"improve": "ratchet"}  # the name before the owner's rename (2026-11-26): works, and says the new one
+FORM_ALIASES = {("project", "remove-host"): ("box", "remove")}  # an old form: works, and says the new one (lc-a0jb.10)
 OLD = ("project-setup", "project-pause", "machine-setup", "machine-check", "lane-improve")
 # scripts only their forms run (lc-wja, lc-7c6, lc-3lm0, lc-vlt6): no old name to hint at (budget-state is run by
 # scripts and personas by its own name, as always)
@@ -131,9 +156,9 @@ Runs project-pause start <project>.
   --yes     with --force: do not ask""",
     ("project", "status"): """Says whether its coordinator runs, rests or is paused, and what else runs.
 Runs project-pause status <project>.""",
-    ("project", "remove-host"): """Undoes a box's desktop lanes (direction 2): the box forgets this machine's Orca
+    ("box", "remove"): """Undoes a box's desktop lanes (direction 2): the box forgets this machine's Orca
 environment, lane-tunnel@<host> here is stopped and removed, and it says where in Orca to revoke the
-link. Runs project-setup --remove-host <host>.""",
+link. Runs project-setup --remove-host <host>. (lane-control project remove-host is its old name.)""",
     ("budget", "state"): """Each metered budget's step now, from its usage feed and ceiling (`lane-control budget` alone does
 the same). --project <name> reads that project's own ceiling; --mark also writes the budget-stopped marker.
 Runs budget-state.""",
@@ -166,7 +191,11 @@ Exit 0 when something changed, 1 when nothing did.
 
 # The top help screen stays one screen (62 lines): these verbs share a line there; `lane-control <group> --help`
 # lists each one (SRT-3 r1 n1).
-SCREEN = {"project": ((("rest", "wake"), "<project>", "leave it alone; wake: undo"),),
+SCREEN = {"project": ((("rest", "wake"), "<project>", "leave it alone; wake: undo"),
+                      (("start", "status"), "<project>", "start missing agents; status: say"),),
+          "box": ((("setup", "check"), "<repo> <host> [options]", "set one up there; check: read only"),),
+          "lessons": ((("search", "read"), "<words...>|<path>", "notes in the store; one note"),),
+          "budget": ((("state", "steps"), "[--project <name>]", "each step now; the thresholds"),),
           "sandbox": ((("selftest", "inspect", "close"), "[<lane>]", "the bwrap lanes: suite, clone, end"),
                       (("allow", "deny"), "<item> [--write] [--project p]", "srt: deny wins"),
                       (("blocked", "show", "off", "on", "mask", "walk", "mcp", "relay"), "...",
@@ -193,8 +222,16 @@ def canonical(group: str) -> str:
     return ALIASES.get(group, group)
 
 
+def form_alias(argv: list):
+    """The new form of an old form (FORM_ALIASES) as `lane-control <group> <verb>`, or None."""
+    new = FORM_ALIASES.get((canonical(argv[0]), argv[1])) if len(argv) > 1 else None
+    return shlex.join(["lane-control", *new]) if new else None
+
+
 def route(argv: list):
     """`<group> <verb> rest...` -> (script, arguments), or None when no form matches."""
+    if len(argv) > 1 and (canonical(argv[0]), argv[1]) in FORM_ALIASES:
+        argv = [*FORM_ALIASES[(canonical(argv[0]), argv[1])], *argv[2:]]
     if len(argv) < 2 or (canonical(argv[0]), argv[1]) not in ROUTES:
         return None
     script, first = ROUTES[(canonical(argv[0]), argv[1])][:2]
@@ -225,6 +262,7 @@ def usage(group: str, verb: str) -> str:
 def verb_help(argv: list):
     """The front door's own help text for `<group> <verb> ... --help`, or None to pass --help to the script."""
     key = (canonical(argv[0]), argv[1]) if len(argv) > 1 else None
+    key = FORM_ALIASES.get(key, key)
     if key not in VERB_HELP or not any(x in ("-h", "--help") for x in argv[2:]):
         return None
     return f"usage: {usage(*key)}\n\n{VERB_HELP[key]}"
@@ -246,18 +284,23 @@ def new_form(old: str, argv: list) -> str:
     form, since the automation's own check records what it finds)."""
     a = list(argv)
     if old == "project-setup":
-        verb, first = "setup", []
+        group, verb, first = "project", "setup", []
+        box = "--box" in a
+        a = [x for x in a if x != "--box"]
         for i, x in enumerate(a):
             name, eq, val = x.partition("=")
             if name in MODES:
                 verb = name[2:]
                 if name == "--remove-host":  # its value stays right after it (review m2)
+                    group, verb = "box", "remove"
                     first = [val] if eq else a[i + 1:i + 2]
                     del a[i:i + (1 if eq else 2)]
                 else:
                     del a[i]
                 break
-        return shlex.join(["lane-control", "project", verb, *first, *a])
+        if verb in ("setup", "check") and (box or for_a_box(a)):
+            group = "box"
+        return shlex.join(["lane-control", group, verb, *first, *a])
     if old == "project-pause":
         return shlex.join(["lane-control", "project", *a]) if a[:1] and a[0] in PAUSE_VERBS else \
             "lane-control project rest|wake|stop|start|status <project>"
@@ -271,6 +314,28 @@ def new_form(old: str, argv: list) -> str:
     raise KeyError(old)
 
 
+def for_a_box(argv: list) -> bool:
+    """project-setup's arguments name a box: a host, after the repo or as --host. A box option (BOX_FLAGS) alone names
+    none: without a host project-setup sets the project up here (review m5), and says the option does nothing."""
+    positionals, i = 0, 0
+    while i < len(argv):
+        x = argv[i]
+        name = x.split("=", 1)[0]
+        if name == "--host":
+            return True
+        if x.startswith("-"):
+            i += 2 if name in SETUP_VALUE_FLAGS and "=" not in x else 1
+            continue
+        positionals += 1
+        i += 1
+    return positionals >= 2
+
+
+def box_note(argv: list) -> str:
+    """The one line an old box form says (lane-control project setup|check with a host, --remove-host without box)."""
+    return f"project-setup: note: this is `{new_form('project-setup', argv)}` now; this form keeps working"
+
+
 def for_a_person(stream=None) -> bool:
     """True when a person runs this in a terminal: not under the front door or a script it started, and with a terminal
     on stderr (not an automation, a script reading the output, ssh without -t)."""
@@ -279,18 +344,83 @@ def for_a_person(stream=None) -> bool:
 
 def hint(old: str, argv: list, stream=None) -> None:
     """One line on stderr with the new form, only for a person (for_a_person), never for project-setup's own runs on a
-    box. Never fails the command."""
+    box. Never fails the command. True when it said it."""
     try:
         stream = stream or sys.stderr
         person = for_a_person(stream) and not (old == "project-setup" and any(x in INTERNAL for x in argv))
         os.environ[ENV] = "1"  # what this script starts is not a person
         if not person:
-            return
+            return False
         if old == "machine-check" and not argv:  # the automation's own check: it records what it finds
             text = ("this is the machine check automation's own check, and it records what it finds; to look by hand "
                     "without using that up: `lane-control machine report`")
         else:
             text = f"this is now `{new_form(old, argv)}` (the old name keeps working)"
         print(f"{old}: note: {text}", file=stream, flush=True)
+        return True
     except Exception:  # a hint is never worth a failed command
         pass
+    return False
+
+
+# The commands only a person runs (EASE-1, lc-85bq, lc-a0jb.10): the one list. `lane-control person-only` prints it,
+# docs/getting-started.md "Commands only you run" holds it as its table (tests/test_content.py checks they match), and
+# project-setup prints the ones a run needs together (owner_block). (the commands of one row, why it is yours)
+PERSON_ONLY = (
+    (("lane-control project setup [<repo>]",),
+     "asks you: the remote, beads, Claude's folder question, the commit of the adapted files, the push. It does not "
+     "refuse an agent session, so agents print it for you and never run it"),
+    (("lane-control box setup <repo> <host>",),
+     "asks you what project setup asks, and whether this machine's Orca may pair with the box; like project setup, "
+     "agents print it for you"),
+    (("lane-control machine setup",),
+     "asks you for the machine coordinator's model and Claude's folder question; like project setup, agents print it "
+     "for you"),
+    (("lane-control project extras add|remove ...", "lane-control machine extras add|remove ..."),
+     "refuses an agent; then restart each coordinator, since a coordinator reads its extras when it starts"),
+    (("lane-control coordinator restart <project>",),
+     "refuses an agent, in one line naming this command; asks the coordinator to stop, then starts it again. A changed "
+     "persona needs none: `lane-control coordinator reread <project>`"),
+    (("lane-control coordinator start <project> --force",),
+     "refuses an agent; only when the live check cannot tell, and asks you once"),
+    (("lane-control lane new <project> <issue>",), "refuses an agent; the coordinator confirms with you"),
+    (("lane-control lane approve-ci <lane> <sha>",), "lets a sandboxed lane's CI change through"),
+    (("lane-control project gate|hook ... --skip-hook <name> --reason <why>",),
+     "refuses an agent; skips one failing hook once, recorded with the reason"),
+    (("lane-control sandbox off", "lane-control sandbox mask off", "lane-control sandbox allow <private address>",
+      "lane-control sandbox mcp allow <name>", "lane-control sandbox mcp drop <a denied name>"),
+     "refuses an agent (it is typed in your terminal): each widens what sandboxed agents reach (the opt-out from srt, "
+     "the mask, a private address, an MCP server, a deny taken away)"),
+    (("lane-control budget ceiling <pct>",), "only on your word"),
+    (("lane-control ratchet on",), "only on your word"),
+)
+PERSON_ONLY_HEAD = ("Some commands refuse an agent session or ask you yes or no, so they need your own terminal (in Orca, "
+                    "a terminal tab). Agents print them for you to paste; never run them for you.")
+
+
+def person_only_markdown() -> str:
+    """PERSON_ONLY as docs/getting-started.md's table."""
+    rows = ["| Command | Why it is yours |", "|---|---|"]
+    for cmds, why in PERSON_ONLY:
+        rows.append("| " + ", ".join("`" + c.replace("|", "\\|") + "`" for c in cmds) + f" | {why} |")
+    return "\n".join(rows)
+
+
+def person_only_text() -> str:
+    """PERSON_ONLY for a terminal: each command, then why it is yours, within 100 columns."""
+    import textwrap
+    out = ["Commands only you run", *textwrap.wrap(PERSON_ONLY_HEAD, 100), ""]
+    for cmds, why in PERSON_ONLY:
+        out += [f"  {c}" for c in cmds]
+        out += textwrap.wrap(why, 100, initial_indent="      ", subsequent_indent="      ")
+    out += ["", "Each is in docs/getting-started.md, \"Commands only you run\"."]
+    return "\n".join(out)
+
+
+def owner_block(lines: list) -> str:
+    """The commands a run needs from the person, together, ready to paste; "" for none."""
+    lines = list(dict.fromkeys(lines))
+    if not lines:
+        return ""
+    return "\n".join(["commands only you run: paste them in your own terminal (an agent prints them, never runs them; "
+                      "lane-control person-only lists them all)", *(f"  {ln}" for ln in lines)])

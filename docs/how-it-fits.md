@@ -86,7 +86,7 @@ More: [roles](../core/roles.md), [model routing](../core/model-routing.md), [nat
 | Budget config and weekly ceiling | `~/.config/rove/playbook.conf.sh` (an old folder name, still the default) and the ceiling file it names | you ([getting started](getting-started.md), step 2.2) |
 | In a project's repo | `AGENTS.lane-control.md` plus one pointer line in `AGENTS.md`, and the lane files in `.lane-control/`; the generated `settings.md` there is not committed | `lane-control project setup`, committing only on your yes |
 | Beads: issues and memories | a private repo `<project>-beads` in `~/code/`; the project's `.beads` is a git-ignored link to it | you, or `lane-control project setup` on your yes |
-| On a box | the desktop's installed tree at the same sha, in the box's own `~/.local/share/lane-control/<sha>/` and `current` | `lane-control project setup <repo> <host>`, on every run (kept when the box has that sha) |
+| On a box | the desktop's installed tree at the same sha, in the box's own `~/.local/share/lane-control/<sha>/` and `current` | `lane-control box setup <repo> <host>`, on every run (kept when the box has that sha) |
 
 Personas name `.../lane-control/current`, never a checkout or a lane worktree. A `git pull` changes nothing until
 `lane-control install`, or a setup or `--refresh` from that main checkout, moves `current` and with it every tool
@@ -152,7 +152,7 @@ More: [machine caps](../core/machine.md#machine-caps), [the limits example](../c
   project's running coordinator, a request for a lane for that issue. It is no approval: the coordinator asks you in
   its terminal, then gates, briefs, reviews and merges it as any lane; nothing is started directly. `lane-control lane list <project>` (and `lane status`)
   reads Orca's worker list: lane, issue, PR, CI, idle time.
-- **`lane-control project check <repo> <host>`**: run it before a box setup. It lists every prerequisite, says what is
+- **`lane-control box check <repo> <host>`**: run it before a box setup. It lists every prerequisite, says what is
   missing or could not be checked, and changes nothing. A listening port is not proof: it also checks each tunnel
   unit's state, restart counter and socket owner, that the box runs one Orca server (and which), and the box's SHELL
   ([remote.md](../orchestrators/native-orca/remote.md#a-listening-port-is-not-proof-lc-l78)).
@@ -309,7 +309,7 @@ on-report    a lane's report; the away watchdog's escalation     lane-control pr
 
 ## A box: two directions
 
-`lane-control project setup <repo> <host>` sets up both. They are separate connections with opposite roles. Both tunnels
+`lane-control box setup <repo> <host>` sets up both. They are separate connections with opposite roles. Both tunnels
 are `ssh` processes **on the desktop**, so the box never has to reach the desktop's network.
 
 **Why there are two.** In Orca's own model the coordinator runs on your computer (the client) and starts workers on
@@ -348,7 +348,7 @@ direction 2: the box's coordinator starts lanes on the desktop
 | Who makes the pairing code | the box's `orcad`, by itself; `orca-host-install` reads it over ssh | the desktop's Orca: `lane-control project setup` runs `orca pair` after your yes; or **you**, by hand (`--pair-by-hand`) |
 | Who saves it | `orca-host-install` gives it to `orca environment add` on the desktop on stdin | `lane-control project setup` sends it on ssh's stdin; the box runs `environment add --pairing-code -` |
 
-**Direction 1 is automatic.** `orchestrators/native-orca/scripts/orca-host-install <host> --pair` (`lane-control project
+**Direction 1 is automatic.** `orchestrators/native-orca/scripts/orca-host-install <host> --pair` (`lane-control box
 setup` runs it when the box's server does not answer yet) copies `orcad` and its Node runtime from the desktop's own
 Orca install, so the box downloads nothing, and checks Node's checksum. It starts `orcad` on the box's 127.0.0.1, opens
 the `-L` tunnel, reads the box's pairing code and adds the box to your Orca. No click and no code from you.
@@ -373,7 +373,7 @@ used network pairing remains. After, it prints the bind and the revoke steps.
 under an older name is reported with the remove-then-add steps (a box keeps one name per desktop).
 
 **The loopback option.** Answer no, or pass `--pair-by-hand`, to keep the desktop on 127.0.0.1: in the desktop's Orca,
-Settings > Servers > "Share this computer", choosing **127.0.0.1**, then paste that link at `lane-control project
+Settings > Servers > "Share this computer", choosing **127.0.0.1**, then paste that link at `lane-control box
 setup`'s hidden prompt. Only the window makes a link that does not widen the listener. Press Enter at the prompt, or
 pass `--no-desktop-lanes`, to skip direction 2. The two ends can use different ports (`--tunnel-remote-port` in
 `lane-control project setup`, `--remote-port` in `lane-tunnel`). Either link lets the box run commands as you on the
@@ -392,10 +392,10 @@ again; `lane-tunnel start` with the same options brings direction 2's back. Neit
 ControlMaster (`ControlPath=none`), and `lane-control doctor` says when a unit flaps, a box runs two Orca servers, or a
 box's user manager kept an old SHELL after a `chsh`.
 
-**The rest of what you do by hand for a box:** run `ssh <host>` once so its host key is known; run `lane-control project
+**The rest of what you do by hand for a box:** run `ssh <host>` once so its host key is known; run `lane-control box
 check <repo> <host>`; make sure ssh can log in without asking anything (for a smartcard or agent key, `lane-tunnel` has
 extra options; `orca-tunnel-<host>` has none); sign the agents in on the box; sign `gh` in there and let git use it, for
-beads; answer setup's yes/no questions, the link's among them. Removing: `lane-control project remove-host <host>`
+beads; answer setup's yes/no questions, the link's among them. Removing: `lane-control box remove <host>`
 undoes direction 2 only, prints how to drop direction 1, and you revoke the link.
 
 **Is `lane-tunnel` still needed?** This is about how direction 2 is carried; direction 2 itself stays. The tunnel is not

@@ -2404,6 +2404,30 @@ class OnePassTests(unittest.TestCase):
         self.assertLess(max(order), commit)
         self.assertLess(out.index("remote: created"), out.index("adapt: running"))
 
+    def test_the_preflight_lists_the_questions_before_the_first_change(self):
+        repo = self.fresh(1)
+        status, out, asked = self.one_run(repo, "--trust-folder")
+        self.assertEqual(status, 0, out)
+        for item in ("remote", "beads", "commit"):
+            self.assertIn(f"preflight {item}: asks", out)
+        self.assertLess(out.index("preflight commit:"), out.index("remote: created"))
+
+    def test_bd_inits_leftovers_stop_in_one_list_before_any_question(self):
+        # pain 3 (lc-a0jb): bd init committed .beads into the project and left a .gitignore: one run says both
+        repo = self.fresh(1)
+        (repo / ".beads").mkdir()
+        (repo / ".beads" / "config.yaml").write_text("prefix: newapp\n")
+        git("add", ".beads", cwd=repo)
+        git("commit", "-q", "-m", "bd init", cwd=repo)
+        (repo / ".gitignore").write_text("*.db\n")
+        status, out, asked = self.one_run(repo, "--trust-folder")
+        self.assertEqual(status, 1, out)
+        self.assertEqual(asked, [])  # stopped before any question
+        self.assertIn("files: .gitignore has uncommitted changes", out)
+        self.assertIn("git rm -r --cached .beads", out)
+        self.assertFalse((self.remotes / "newapp.git").exists())
+        self.assertFalse(git("remote", cwd=repo))
+
     def asked_remote(self, answers):
         """One run in a terminal with answers by question: `answers(question) -> str`."""
         m = load()
@@ -2532,6 +2556,452 @@ class OnePassTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PreflightTests(Case):
+    """EASE-1r (lc-a0jb.10): before it changes anything, setup reads everything the run needs and prints it as one list
+    (engine, checkout, remote, beads, .beads, files, trust, commit); every stop is in that one list, so one more run
+    does it, and a run with no terminal ends with the owner's command (core/frontdoor.py owner_block)."""
+
+    def test_every_stop_is_in_one_list_and_nothing_is_changed(self):
+        self.e.set_state(orca_up=False)
+        self.e.trust(self.repo, accepted=False)
+        (self.repo / ".gitignore").write_text("node_modules\n")  # left by a tool, not committed
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        for item in ("engine", "trust", "files"):
+            self.assertIn(f"preflight {item}: stop", r.stdout)
+        msg = r.stderr.split("stopped before changing anything", 1)[1]
+        self.assertIn("3 thing(s) to fix first", msg)
+        for needle in ("engine: orca runtime not reachable", "trust: Claude Code has not been told to trust",
+                       "files: .gitignore has uncommitted changes", "Nothing was changed"):
+            self.assertIn(needle, msg)
+        self.assertFalse(self.e.store(self.repo).exists())  # the settings store is not even made
+        self.assertEqual([c for c in self.e.calls() if not c.startswith("orca status")], [])
+        self.assertEqual(git("status", "--porcelain", cwd=self.repo), "?? .gitignore")
+        tail = r.stdout[r.stdout.index("commands only you run"):]  # no terminal: the owner's line, at the end
+        self.assertIn(f"lane-control project setup {self.repo}", tail)
+
+    def test_the_list_comes_first_and_an_ok_run_goes_on(self):
+        r = self.e.run(str(self.repo), "--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        rows = re.findall(r"^preflight (\S+): (\S+)", out, re.M)
+        self.assertEqual([i for i, _ in rows], ["engine", "checkout", "remote", "beads", ".beads", "files",
+                                                "settings"])
+        self.assertEqual(dict(rows)["engine"], "ok")
+        self.assertLess(out.index("preflight files:"), out.index("orca-repo:"))
+        asks = [i for i, s in rows if s == "asks"]  # beads: none here, and bd and gh are on PATH
+        self.assertEqual(asks, ["beads"])
+        tail = out[out.index("commands only you run"):]  # no terminal to ask in: the owner's line, at the end
+        self.assertIn(f"lane-control project setup {self.repo} --no-start --skip-adapt", tail)
+
+    def test_trust_is_a_question_in_a_terminal_and_a_stop_without_one(self):
+        self.e.trust(self.repo, accepted=False)
+        m = load()
+        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
+                mock.patch("builtins.input", return_value="n"), contextlib.redirect_stdout(Tty()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            m.main([str(self.repo), "--skip-adapt"])
+        self.assertIn("preflight trust: asks", out.getvalue())  # then setup asks it, as before
+        r = self.e.run(str(self.repo))
+        self.assertIn("preflight trust: stop", r.stdout)
+        r = self.e.run(str(self.repo), "--trust-folder")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("preflight trust: ok", r.stdout)
+
+    def test_tracked_beads_files_are_named_with_their_fix(self):
+        (self.repo / ".beads").mkdir()
+        (self.repo / ".beads" / "config.yaml").write_text("prefix: app\n")
+        git("add", ".beads", cwd=self.repo)
+        git("commit", "-q", "-m", "bd init", cwd=self.repo)
+        r = self.e.run(str(self.repo), "--no-start")
+        line = next(ln for ln in r.stdout.splitlines() if ln.startswith("preflight .beads:"))
+        self.assertIn("note", line)
+        self.assertIn("git rm -r --cached .beads", line)
+
+    def test_check_prints_the_list_and_the_owners_command_and_changes_nothing(self):
+        self.e.trust(self.repo, accepted=False)
+        r = self.e.run("--check", str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("preflight trust: asks", r.stdout)  # as the owner's run in a terminal would
+        self.assertIn("preflight commit: asks", r.stdout)
+        self.assertIn("preflight remote: asks", r.stdout)
+        tail = r.stdout[r.stdout.index("commands only you run"):]
+        self.assertIn(f"lane-control project setup {self.repo}", tail)
+        self.assertNotIn("--check", tail)
+        self.assertFalse(self.e.store(self.repo).exists())
+        self.assertEqual(git("status", "--porcelain", cwd=self.repo), "")
+
+    # --- EASE-1r review r1 ---------------------------------------------------------------------------------------
+
+    def tree(self):
+        """Everything under the scratch HOME (the repos, the store, the install, ~/.config's mode), less the stubs' own
+        logs and the HOME folder's mtime (a stub's first log line makes a file there)."""
+        snap = testhome.snapshot({str(self.e.home): None})
+        return {k: v for k, v in snap.items() if k != str(self.e.home) and not os.path.basename(k).startswith("stub.")}
+
+    def assertNothingChanged(self, before):
+        self.assertEqual(testhome.differences(before, self.tree()), [])
+
+    def test_a_folder_that_is_no_repo_yet_stops_before_git_init(self):
+        # review M2: the trust stop of a plain folder came after its git init and an "Initial commit"
+        d = self.e.home / "code" / "plain"
+        d.mkdir(parents=True)
+        (d / "notes.txt").write_text("mine\n")
+        (self.e.home / ".config").chmod(0o775)
+        before = self.tree()
+        r = self.e.run(str(d), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("preflight checkout: makes", r.stdout)
+        self.assertIn("preflight trust: stop", r.stdout)
+        self.assertIn("stopped before changing anything", r.stderr)
+        self.assertIn("Nothing was changed", r.stderr)
+        self.assertNothingChanged(before)  # no .git, no install, no store, ~/.config still 0775
+        self.assertFalse((d / ".git").exists())
+        self.assertIn(f"lane-control project setup {d}", r.stdout[r.stdout.index("commands only you run"):])
+
+    def test_a_folders_loose_files_stop_before_git_init(self):
+        d = self.e.home / "code" / "plain"
+        d.mkdir(parents=True)
+        (d / ".gitignore").write_text("*.log\n")
+        self.e.trust(d)
+        before = self.tree()
+        r = self.e.run(str(d), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("preflight files: stop (.gitignore would be uncommitted in the new repository", r.stdout)
+        self.assertNothingChanged(before)
+
+    def test_a_stopped_run_installs_and_chmods_nothing(self):
+        # review M2: the install was made (or current switched) and ~/.config chmod'ed before the preflight
+        self.e.trust(self.repo, accepted=False)
+        (self.e.home / ".config").chmod(0o775)
+        before = self.tree()
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("lane-control:", r.stdout)
+        self.assertNothingChanged(before)
+        self.assertEqual((self.e.home / ".config").stat().st_mode & 0o777, 0o775)
+
+    def test_a_stop_after_the_clone_says_what_was_made(self):
+        m = load()
+        rows = [("checkout", "ok", "on main"), ("files", "stop", "x")]
+        msg = m.preflight_stop(rows, made="the clone of file:///r/a.git in /c/a")
+        self.assertIn("Made before this list could be read: the clone of file:///r/a.git in /c/a; nothing else was "
+                      "changed", msg)
+        self.assertNotIn("Nothing was changed", msg)
+        self.assertIn("before changing anything", m.preflight_stop(rows))
+
+    def origin_ahead(self):
+        """self.repo with an origin, and origin one commit ahead of it (pushed from another clone)."""
+        bare = self.e.home / "origin.git"
+        git("init", "-q", "--bare", "-b", "main", str(bare), cwd=self.e.home)
+        git("remote", "add", "origin", str(bare), cwd=self.repo)
+        git("push", "-q", "-u", "origin", "main", cwd=self.repo)
+        other = self.e.home / "other"
+        git("clone", "-q", str(bare), str(other), cwd=self.e.home)
+        git("commit", "-q", "--allow-empty", "-m", "ahead", cwd=other)
+        git("push", "-q", "origin", "main", cwd=other)
+        return bare
+
+    def test_check_fetches_nothing_into_git(self):
+        # review M3: the preflight's stale_checkout ran git fetch, which wrote FETCH_HEAD, objects and refs
+        self.origin_ahead()
+        before = self.tree()
+        r = self.e.run("--check", str(self.repo), adapt=True)
+        self.assertIn("preflight checkout: stop", r.stdout)
+        self.assertIn("behind origin/main", r.stdout)
+        self.assertNothingChanged(before)
+        self.assertFalse((self.repo / ".git" / "FETCH_HEAD").exists())
+
+    def test_check_of_a_set_up_project_exits_0_and_lists_the_next_runs_stops(self):
+        # review M4: ONBOARDING.md says check exits 0 when the project has its coordinator
+        self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
+        self.origin_ahead()
+        r = self.e.run("--check", str(self.repo), adapt=True)
+        self.assertIn("check persona: ok", r.stdout)
+        self.assertIn("check persona anchor: ok", r.stdout)
+        self.assertIn("preflight checkout: stop", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("check: ok (nothing was changed; a setup run now would stop on checkout", r.stdout)
+
+    def test_an_attached_repos_stop_is_in_the_first_list(self):
+        # review M5: an attached repo was checked after the list, alone: run 1 named only trust, run 2 the attached
+        api = self.e.repo("api")
+        git("checkout", "-q", "--detach", cwd=api)
+        self.e.trust(self.repo, accepted=False)
+        before = self.tree()
+        r = self.e.run(str(self.repo), "--with", str(api), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("preflight trust: stop", r.stdout)
+        self.assertIn(f"preflight attached {api}: stop (the checkout is on a detached HEAD", r.stdout)
+        msg = r.stderr.split("stopped before changing anything", 1)[1]
+        self.assertIn("2 thing(s) to fix first", msg)
+        self.assertNothingChanged(before)
+
+    def test_an_attached_repos_loose_files_stop_in_the_list(self):
+        api = self.e.repo("api")
+        (api / ".gitignore").write_text("dist\n")
+        r = self.e.run(str(self.repo), "--with", str(api), "--trust-folder", adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"preflight attached {api}: stop (.gitignore has uncommitted changes", r.stdout)
+        self.assertEqual(self.e.agent_runs(), [])  # stopped before the first repo's agents
+
+    def test_a_settings_value_of_the_wrong_type_stops_in_the_list(self):
+        # review M5: validate_settings ran after offer_remote and beads_report, which may make GitHub repos on a yes
+        store = self.e.store(self.repo)
+        store.mkdir(parents=True)
+        (store / "settings.json").write_text(json.dumps({"root": str(self.repo), "private": "oops"}))
+        status, out, asked = OnePassTests.one_run(self, self.repo, "--trust-folder")
+        self.assertEqual(status, 1, out)
+        self.assertIn("preflight settings: stop", out)
+        self.assertIn("private must be a list", out)
+        self.assertEqual(asked, [])  # no remote, no beads question
+        self.assertNotIn("remote: created", out)
+
+    def test_the_owners_line_keeps_the_runs_options(self):
+        m = load()
+        line = m.setup_line(Path("/r/app"), ["--name", "gadget", ".", "--private", "secrets/*", "--check"])
+        self.assertEqual(line, "lane-control project setup /r/app --name gadget --private 'secrets/*'")
+
+
+class ReviewRound2Tests(Case):
+    """EASE-1r review r2: M1 (a URL stopped with no terminal names what is there), m1 (what stops a run is read before
+    git init, the umask is set before a clone, a failed install after a clone says the clone was made), m2 (a check's
+    git asks for no credential and waits 10s at most, and says which repo it could not reach), m3 (no lazy fetch in a
+    partial clone), m5 (a stored value setup would refuse stops in the list), n1 (a kept install prints the list
+    once)."""
+
+    def tree(self):
+        snap = testhome.snapshot({str(self.e.home): None})
+        return {k: v for k, v in snap.items() if k != str(self.e.home) and not os.path.basename(k).startswith("stub.")}
+
+    def assertNothingChanged(self, before):
+        self.assertEqual(testhome.differences(before, self.tree()), [])
+
+    def bare(self, name="lib"):
+        """A bare origin holding one commit with a file in it."""
+        src = self.e.repo(name + "-src")
+        (src / "README.md").write_text("hi\n")
+        git("add", "README.md", cwd=src)
+        git("commit", "-q", "-m", "readme", cwd=src)
+        bare = self.e.home / f"{name}.git"
+        git("clone", "-q", "--bare", str(src), str(bare), cwd=self.e.home)
+        return bare
+
+    def test_a_url_stopped_with_no_terminal_names_the_url_and_how_to_get_the_folder(self):
+        # M1: the trust stop and the owner's line named <dest>/<name>, which the stop before the clone never made
+        bare = self.bare()
+        url, dest = f"file://{bare}", self.e.home / "code"
+        path = dest / "lib"
+        r = self.e.run(url, "--dest", str(dest))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertFalse(path.exists())
+        trust = next(ln for ln in r.stdout.splitlines() if ln.startswith("preflight trust:"))
+        self.assertIn(f"`git clone {url} {path}`", trust)
+        self.assertLess(trust.index("git clone"), trust.index(f"`cd {path} && claude`"))
+        tail = r.stdout[r.stdout.index("commands only you run"):]
+        line = next(ln.strip() for ln in tail.splitlines() if "lane-control project setup" in ln)
+        self.assertEqual(line, f"lane-control project setup {url} --dest {dest} --skip-adapt")
+        git("clone", "-q", url, str(path), cwd=self.e.home)  # what the row says, then the line runs
+        self.e.trust(path)
+        r = subprocess.run([sys.executable, str(SETUP), *shlex.split(line)[3:]], env=self.e.env, capture_output=True,
+                           text=True)
+        self.assertNotIn("is not a directory", r.stderr)
+        self.assertIn("preflight trust: ok", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_folder_with_cotal_leftovers_stops_before_git_init(self):
+        # m1: refuse_here ran after the git init and its "Initial commit", then said "Nothing was changed"
+        d = self.e.home / "code" / "plain"
+        (d / ".cotal" / "agents").mkdir(parents=True)
+        self.e.trust(d)
+        before = self.tree()
+        r = self.e.run(str(d))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("move .cotal/ away and run again. Nothing was changed", r.stderr)
+        self.assertFalse((d / ".git").exists())
+        self.assertNothingChanged(before)
+
+    def test_a_clone_and_a_git_init_under_a_loose_umask_are_not_group_writable(self):
+        # m1: host_hygiene's umask 022 came after resolve_repo, so the clone and git init took the caller's 002
+        bare = self.bare()
+        dest = self.e.home / "code"
+        plain = self.e.home / "code" / "plain"
+        plain.mkdir(parents=True)
+        self.e.trust(plain)
+        for target in (f"file://{bare}", str(plain)):
+            r = subprocess.run([sys.executable, str(SETUP), target, "--dest", str(dest), "--no-start", "--skip-adapt"],
+                               env=self.e.env, capture_output=True, text=True, preexec_fn=lambda: os.umask(0o002))
+            self.assertIn("repo: created", r.stdout, r.stdout + r.stderr)
+        self.assertEqual((dest / "lib" / "README.md").stat().st_mode & 0o777, 0o644)
+        for d in (dest / "lib" / ".git" / "objects", plain / ".git" / "objects", plain / ".git"):
+            self.assertEqual(d.stat().st_mode & 0o777, 0o755, d)
+
+    def test_a_failed_install_after_a_clone_says_the_clone_was_made(self):
+        # m1: use_install's "nothing was changed" followed the clone
+        bare = self.bare()
+        url, dest = f"file://{bare}", self.e.home / "code"
+        tar = self.e.bin / "tar"
+        tar.write_text("#!/bin/sh\necho 'tar: No space left on device' >&2\nexit 2\n")
+        tar.chmod(0o755)
+        r = self.e.run(url, "--dest", str(dest), "--no-start")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue((dest / "lib" / ".git").is_dir())
+        self.assertIn(f"Made before it: the clone of {url} in {dest / 'lib'}; nothing else was changed", r.stderr)
+        self.assertNotIn("nothing was changed", r.stderr)
+
+    def test_a_check_asks_git_for_no_credential_and_changes_no_environment(self):
+        # m2, m3: the reads run with no terminal prompt, no askpass, no lazy fetch; the caller's own are restored
+        m = load()
+        own = {"GIT_ASKPASS": "/opt/askpass", "SSH_ASKPASS": "/opt/askpass"}
+        with mock.patch.dict(os.environ, own):
+            for k in ("GIT_TERMINAL_PROMPT", "GIT_NO_LAZY_FETCH", "SSH_ASKPASS_REQUIRE", "GCM_INTERACTIVE"):
+                os.environ.pop(k, None)
+            with m.reads_only():
+                inside = dict(os.environ)
+            after = dict(os.environ)
+        self.assertEqual(inside["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(inside["GIT_NO_LAZY_FETCH"], "1")
+        self.assertEqual(inside["SSH_ASKPASS_REQUIRE"], "never")
+        self.assertEqual(inside["GCM_INTERACTIVE"], "never")
+        self.assertNotEqual(inside["GIT_ASKPASS"], "/opt/askpass")
+        self.assertEqual(subprocess.run([inside["GIT_ASKPASS"], "Username:"], capture_output=True).returncode, 1)
+        self.assertEqual({k: after.get(k) for k in own}, own)
+        for k in ("GIT_TERMINAL_PROMPT", "GIT_NO_LAZY_FETCH", "SSH_ASKPASS_REQUIRE", "GCM_INTERACTIVE"):
+            self.assertNotIn(k, after)
+
+    def test_a_check_against_an_origin_that_wants_a_login_never_prompts(self):
+        # m2: in a terminal, `Username for ...:` came up in the middle of the read-only check and waited 60s
+        import http.server
+        import threading
+
+        class Login(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="x"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Login)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        git("remote", "add", "origin", f"http://127.0.0.1:{srv.server_port}/app.git", cwd=self.repo)
+        start = time.time()
+        pid, fd = __import__("pty").fork()
+        if pid == 0:
+            try:
+                os.execve(sys.executable, [sys.executable, str(SETUP), "--check", str(self.repo)], self.e.env)
+            finally:
+                os._exit(127)
+        out = b""
+        while time.time() < start + 40:
+            import select
+            ready, _, _ = select.select([fd], [], [], 0.5)
+            if ready:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out += chunk
+        else:
+            os.kill(pid, 9)
+        os.waitpid(pid, 0)
+        os.close(fd)
+        text = out.decode(errors="replace")
+        self.assertNotIn("Username for", text)
+        self.assertNotIn("Password for", text)
+        self.assertLess(time.time() - start, 30, text)
+        self.assertIn("preflight checkout:", text)
+
+    def test_a_check_against_an_origin_that_hangs_ends_in_10s_and_names_the_repo(self):
+        # m2: 60s per repo, then a note that named no repo; and the hung ssh is not left running
+        pids = self.e.home / "hang.pids"
+        hang = self.e.bin / "hang-ssh"
+        hang.write_text(f"#!/bin/sh\necho $$ >> {pids}\nexec sleep 100\n")
+        hang.chmod(0o755)
+        git("remote", "add", "origin", "ssh://git@example.invalid/app.git", cwd=self.repo)
+        start = time.time()
+        r = self.e.run("--check", str(self.repo), adapt=True, env_extra={"GIT_SSH": str(hang)})
+        self.assertLess(time.time() - start, 30, r.stdout + r.stderr)
+        self.assertIn(f"could not reach origin of {self.repo}", r.stderr)
+        for pid in [int(p) for p in pids.read_text().split()]:
+            for _ in range(20):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                os.kill(pid, 9)
+                self.fail(f"the origin's ssh {pid} was left running")
+
+    def test_check_in_a_partial_clone_fetches_nothing(self):
+        # m3: `git cat-file -e <tip>` lazy-fetched origin's tip from the promisor remote into .git/objects
+        bare = self.bare()
+        git("config", "uploadpack.allowFilter", "true", cwd=bare)
+        git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=bare)
+        clone = self.e.home / "src" / "partial"
+        git("clone", "-q", "--filter=blob:none", f"file://{bare}", str(clone), cwd=self.e.home)
+        self.e.trust(clone)
+        other = self.e.home / "other"
+        git("clone", "-q", str(bare), str(other), cwd=self.e.home)
+        (other / "new.txt").write_text("new\n")
+        git("add", "new.txt", cwd=other)
+        git("commit", "-q", "-m", "ahead", cwd=other)
+        git("push", "-q", "origin", "main", cwd=other)
+        before = self.tree()
+        r = self.e.run("--check", str(clone), adapt=True)
+        self.assertIn("preflight checkout: stop", r.stdout, r.stdout + r.stderr)
+        self.assertNothingChanged(before)
+
+    def test_a_stored_value_setup_would_refuse_stops_in_the_list(self):
+        # m5: settings_row checked types only; resolve_settings refused the value after the install, the remote and
+        # the beads offers
+        store = self.e.store(self.repo)
+        store.mkdir(parents=True)
+        for st, needle in (({"permission_mode": "yolo"}, "permission_mode 'yolo' must be one of"),
+                           ({"models": {"coordinator": "nope"}}, "models.coordinator is 'nope'"),
+                           ({"private": ["/etc/*"]}, "private glob '/etc/*'")):
+            with self.subTest(st=st):
+                (store / "settings.json").write_text(json.dumps({"root": str(self.repo), **st}))
+                before = self.tree()
+                r = self.e.run(str(self.repo), "--trust-folder")
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn("preflight settings: stop", r.stdout)
+                self.assertIn(needle, r.stdout)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertNothingChanged(before)  # nothing installed, written or offered
+                r = self.e.run("--check", str(self.repo), adapt=True)
+                self.assertIn("preflight settings: stop", r.stdout)
+                self.assertIn("a setup run now would stop on", r.stdout)
+        (store / "settings.json").write_text(json.dumps({"root": str(self.repo), "permission_mode": "yolo"}))
+        r = self.e.run(str(self.repo), "--trust-folder", "--permission-mode", "auto")  # the flag wins, as in setup
+        self.assertIn("preflight settings: ok", r.stdout)
+
+    def test_a_kept_install_prints_the_list_once(self):
+        # n1: the kept tree re-ran the whole preflight after this checkout had printed it
+        self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)  # installs this checkout's HEAD
+        clone, lane = self.e.home / "lc-main", self.e.home / "lc-lane"
+        subprocess.run(["git", "clone", "-q", str(ROOT), str(clone)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(clone), "worktree", "add", "-q", "-b", "lane", str(lane)], check=True,
+                       capture_output=True)
+        for rel in ("core/scripts/project-setup", "core/install.py", "core/frontdoor.py"):  # this tree's, as it is
+            shutil.copy(ROOT / rel, lane / rel)
+        (lane / "README.md").write_text((lane / "README.md").read_text() + "\nlane\n")
+        subprocess.run(["git", "-C", str(lane), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "lane"],
+                       check=True, capture_output=True)
+        r = self.e.run(str(self.repo), "--no-start", env_extra={"LANE_CONTROL_SWITCH": ""},
+                       script=lane / "core" / "scripts" / "project-setup")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("the kept install", r.stderr)
+        self.assertEqual(r.stdout.count("preflight: read"), 1, r.stdout)
 
 
 class InstallTests(Case):

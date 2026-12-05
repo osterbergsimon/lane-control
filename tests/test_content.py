@@ -1438,7 +1438,7 @@ class OrcaCanaryTests(unittest.TestCase):
     def test_remote_doc_says_what_orca_pair_does_to_the_desktop(self):
         # PAIN-1 (lc-bmk): setup mints the link with `orca pair` by default; the step says it widens the desktop
         t = flat(self.REMOTE)
-        step = t[t.index("1. By default `lane-control project setup <repo> <host>` makes the link"):t.index("2. By hand")]
+        step = t[t.index("1. By default `lane-control box setup <repo> <host>` makes the link"):t.index("2. By hand")]
         for needle in ("`orca pair`", "refusing to widen to all interfaces", "Settings > Servers", "every interface"):
             self.assertIn(needle, step, needle)
 
@@ -1878,7 +1878,7 @@ class DesignKitOnABoxTests(unittest.TestCase):
         for needle in ("~/.agents/bin/design-shots", "`component-gallery` skill", "`design-skills missing`",
                        "git and the network on the box",
                        "Playwright and a browser on the box, which setup never installs",
-                       "next `lane-control project setup <repo> <host>` or `lane-control project refresh <repo> <host>` "
+                       "next `lane-control box setup <repo> <host>` or `lane-control project refresh <repo> <host>` "
                        "(both install the lane tools, `design-shots` "
                        "among them, and the skills)"):
             self.assertIn(needle, t, needle)
@@ -3645,12 +3645,13 @@ class FrontDoorDocsTests(unittest.TestCase):
                 "docs/how-it-fits.md": ("lane-control machine setup", "lane-control project setup",
                                         "lane-control project refresh <project>", "lane-control project check",
                                         "lane-control ratchet on"),
-                "orchestrators/native-orca/setup.md": ("lane-control project setup <repo> <host>",
+                "orchestrators/native-orca/setup.md": ("lane-control box setup <repo> <host>",
                                                        "lane-control machine setup", "lane-control machine setup --check",
-                                                       "lane-control project remove-host"),
-                "orchestrators/native-orca/remote.md": ("lane-control project setup <repo> <host>",
-                                                        "lane-control project check <repo> <host>",
-                                                        "lane-control project remove-host <host>"),
+                                                       "lane-control box remove"),
+                "orchestrators/native-orca/remote.md": ("lane-control box setup <repo> <host>",
+                                                        "lane-control box check <repo> <host>",
+                                                        "lane-control box remove <host>",
+                                                        "lane-control box setup --help"),
                 "docs/away-improve.md": ("lane-control ratchet on", "lane-control ratchet off",
                                          "lane-control ratchet status", "lane-control ratchet drained",
                                          "lane-control ratchet pr <project>", "lane-control ratchet cycle <project>"),
@@ -3923,7 +3924,8 @@ class PersonOnlyCommandsTests(unittest.TestCase):
                   "coordinator restart": ("test_spawn.py", "restart is for a person at a terminal"),
                   "lane new": ("test_spawn.py", "is for a person at a terminal"),
                   "--force": ("test_spawn.py", "def test_force_is_refused_when_an_agent_may_run_it"),
-                  "--skip-hook": ("test_hooks.py", "def test_an_agent_cannot_skip")}
+                  "--skip-hook": ("test_hooks.py", "def test_an_agent_cannot_skip"),
+                  "sandbox off": ("test_lane_srt.py", "def test_off_is_a_persons_only_and_shown")}
         rows = [ln for ln in s.splitlines() if ln.startswith("| `") and "refuses an agent" in ln]
         self.assertGreaterEqual(len(rows), 4)
         for row in rows:
@@ -3931,6 +3933,78 @@ class PersonOnlyCommandsTests(unittest.TestCase):
             self.assertIsNotNone(key, row)
             f, needle = proofs[key]
             self.assertIn(needle, (ROOT / "tests" / f).read_text(), (row, f))
+
+    def test_every_refusal_of_an_agent_is_in_the_one_list(self):
+        # EASE-1r review M6: from the refusals to the list (the test above goes from the list to the refusals, so it
+        # cannot see a refusal the list lacks). Each "the owner's, typed in a terminal" refusal of sandbox-policy, and
+        # each "for a person at a terminal" one, names a command of core/frontdoor.py PERSON_ONLY.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lc_frontdoor_refusals", ROOT / "core" / "frontdoor.py")
+        fd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fd)
+        listed = " ".join(c for cmds, _ in fd.PERSON_ONLY for c in cmds)
+        # (script, text of one refusal, the command of PERSON_ONLY it is)
+        refusals = (("sandbox-policy", "`sandbox mcp allow` is the owner's", "lane-control sandbox mcp allow <name>"),
+                    ("sandbox-policy", "`sandbox mcp drop {a.name}` takes away a deny",
+                     "lane-control sandbox mcp drop <a denied name>"),
+                    ("sandbox-policy", "is a private address: allowed",
+                     "lane-control sandbox allow <private address>"),
+                    ("sandbox-policy", "`sandbox off` is the owner's", "lane-control sandbox off"),
+                    ("sandbox-policy", "`sandbox mask off` is the owner's", "lane-control sandbox mask off"),
+                    ("lane-extras", "is for a person at a terminal", "lane-control project extras add|remove ..."),
+                    ("lane-spawn", "restart is for a person at a terminal", "lane-control coordinator restart"),
+                    ("lane-spawn", "{what} is for a person at a terminal", "lane-control lane new <project> <issue>"),
+                    ("project-setup", "--force is for a person at a terminal",
+                     "lane-control coordinator start <project> --force"))
+        markers = ("typed in a terminal", "for a person at a terminal")
+        for script in sorted({s for s, _, _ in refusals}):
+            text = (ROOT / "core" / "scripts" / script).read_text()
+            found = sum(text.count(m) for m in markers) - text.count("y typed in a terminal")  # how a yes was given
+            mine = [r for r in refusals if r[0] == script]
+            self.assertEqual(found, len(mine), f"{script}: a refusal of an agent with no row here and in PERSON_ONLY")
+            for _, needle, cmd in mine:
+                self.assertIn(needle, text, (script, needle))
+                self.assertIn(cmd, listed, cmd)
+
+    def test_no_doc_teaches_an_old_box_form(self):
+        # EASE-1r review m2: a box is lane-control box setup|check|remove; the old forms work but no doc teaches them
+        # (history, research and the one line that says the old form keeps working aside)
+        files = subprocess.run(["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True, text=True).stdout.split()
+        for f in files:
+            if f.startswith(("docs/research/", "docs/superpowers/")) or f.endswith("record.md"):
+                continue
+            text = " ".join((ROOT / f).read_text().split())
+            for hit in self.old_box_forms(text):
+                self.fail(f"{f}: {hit}")
+
+    @staticmethod
+    def old_box_forms(text: str) -> list:
+        """Each old box form in text that its own sentence does not call the old form (EASE-1r review r2 n1: a host
+        as user@host or --host, project-setup <url> <host>; and an "old name" anywhere within 200 characters no
+        longer excuses a hit)."""
+        host = r"(?:<host>|example-host|trial-vps|--host\b|(?<![\w.:/-])[\w.-]+@[\w.-]+(?![\w.:/@-]))"
+        old = re.compile(rf"lane-control project (?:setup|check)\b[^`#]{{0,60}}?{host}"
+                         r"|lane-control project remove-host|project-setup --remove-host"
+                         rf"|project-setup (?:--check )?(?!--)\S+ {host}")
+        hits = []
+        for m in old.finditer(text):
+            start = max(text.rfind(". ", 0, m.start()), text.rfind("\n", 0, m.start())) + 1
+            end = text.find(". ", m.end())
+            sentence = text[start:end if end >= 0 else len(text)]
+            if not ("keeps working" in sentence or "old name" in sentence or "older form" in sentence):
+                hits.append(m.group(0))
+        return hits
+
+    def test_the_old_box_form_guard_catches_every_spelling(self):
+        for s in ("Run `project-setup git@github.com:o/a.git trial-vps` to set it up.",
+                  "Run `lane-control project setup <repo> --host box` there.",
+                  "Run `lane-control project setup ~/code/app me@box.example` there.",
+                  "Run `lane-control project setup <repo> <host>`. Its old name was project-setup."):
+            self.assertTrue(self.old_box_forms(s), s)
+        for s in ("Run `lane-control project setup git@github.com:o/a.git` here.",
+                  "Run `lane-control project setup ~/code/app --name app` here.",
+                  "The older form, `lane-control project setup <repo> <host>`, keeps working."):
+            self.assertEqual(self.old_box_forms(s), [], s)
 
     def test_the_lessons_store_and_the_machine_coordinator_say_terminal_then_restart(self):
         gs = " ".join((ROOT / "docs" / "getting-started.md").read_text().split())
@@ -3949,6 +4023,21 @@ class PersonOnlyCommandsTests(unittest.TestCase):
         self.assertIn("They do not refuse an agent session", t)
         self.assertIn("`--name <project>`", t)
         self.assertIn("Setup names the remote and the beads repo after `<project>`", t)
+
+    def test_the_table_is_the_one_list(self):
+        # EASE-1r (lc-a0jb.10): core/frontdoor.py PERSON_ONLY is the one list; the table is it, word for word
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lc_frontdoor_pc", ROOT / "core" / "frontdoor.py")
+        fd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fd)
+        gs = (ROOT / "docs" / "getting-started.md").read_text()
+        s = gs.split("\n## Commands only you run")[1].split("\n## ")[0]
+        table = "\n".join(ln for ln in s.splitlines() if ln.startswith("|"))
+        self.assertEqual(table, fd.person_only_markdown())
+        self.assertIn("lane-control person-only", s)
+        t = " ".join((ROOT / "ONBOARDING.md").read_text().split())
+        self.assertIn("`lane-control person-only` prints that list", t)
+        self.assertIn("It ends with `commands only you run`", t)
 
     def test_the_onboarding_prompt_points_at_the_list(self):
         self.assertIn("docs/getting-started.md", (ROOT / "ONBOARDING.md").read_text())

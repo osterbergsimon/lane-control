@@ -13,6 +13,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,13 +74,18 @@ SAMPLES = [
 
 def expected(old, argv):
     """What the new form gives the script: the same arguments in the same order, except that project-setup's mode flag
-    (with --remove-host's value) comes first, and machine-check alone becomes its read-only --peek."""
+    (with --remove-host's value) comes first, a box form (a host after the repo, a box option: lane-control box setup|
+    check, lc-a0jb.10) puts --box first, and machine-check alone becomes its read-only --peek."""
     if old == "project-setup":
+        modes = [x.partition("=")[0] for x in argv if x.partition("=")[0] in F.MODES]
+        if modes[:1] in ([], ["--check"]) and F.for_a_box([x for x in argv if x != "--check"]):
+            return ["--box", *(["--check"] if modes else []),
+                    *[x for x in argv if x != "--check"]]
         for i, x in enumerate(argv):
             name, eq, val = x.partition("=")
             if name in F.MODES:
-                if name == "--remove-host":
-                    head = [name, val] if eq else argv[i:i + 2]
+                if name == "--remove-host":  # lane-control box remove
+                    head = ["--box", name, val] if eq else ["--box", *argv[i:i + 2]]
                     return head + argv[:i] + argv[i + (1 if eq else 2):]
                 return [name] + argv[:i] + argv[i + 1:]
     if old == "machine-check" and not argv:
@@ -102,7 +108,10 @@ class Table(unittest.TestCase):
         setup = (SCRIPTS / "project-setup").read_text()
         for flag in F.MODES:
             self.assertIn(f'"{flag}"', setup)
-            self.assertEqual(F.ROUTES[("project", flag[2:])][:2], ("project-setup", [flag]))
+            self.assertEqual(F.route(["project", flag[2:], "x"])[0], "project-setup")
+        self.assertEqual(F.ROUTES[("box", "remove")][:2], ("project-setup", ["--box", "--remove-host"]))
+        self.assertEqual(F.ROUTES[("box", "setup")][:2], ("project-setup", ["--box"]))
+        self.assertEqual(F.ROUTES[("box", "check")][:2], ("project-setup", ["--box", "--check"]))
         self.assertEqual(F.ROUTES[("project", "setup")][:2], ("project-setup", []))
         self.assertEqual(F.ROUTES[("machine", "setup")][:2], ("machine-setup", []))
         self.assertEqual(F.ROUTES[("machine", "report")][:2], ("machine-check", ["--peek"]))
@@ -115,8 +124,8 @@ class Table(unittest.TestCase):
         # review m1: `machine check` is the Orca automation's name (machine-check); no form takes it for another job
         self.assertNotIn(("machine", "check"), F.ROUTES)
         self.assertNotIn(("machine", "changes"), F.ROUTES)  # it reads, so it is named for what it does: report
-        self.assertEqual(set(F.GROUPS), {"project", "coordinator", "lane", "machine", "lessons", "budget", "ratchet",
-                                         "sandbox"})
+        self.assertEqual(set(F.GROUPS), {"project", "box", "coordinator", "lane", "machine", "lessons", "budget",
+                                         "ratchet", "sandbox"})
         self.assertEqual(F.ALIASES, {"improve": "ratchet"})
         self.assertNotIn("away", F.GROUPS)  # presence is lane-away
 
@@ -155,7 +164,9 @@ class Table(unittest.TestCase):
         try:
             for old, argv, want in (("project-setup", ["--check", "/srv/app"], "`lane-control project check /srv/app`"),
                                     ("project-setup", ["--name", "x", "--remove-host", "h"],
-                                     "`lane-control project remove-host h --name x`"),
+                                     "`lane-control box remove h --name x`"),
+                                    ("project-setup", ["/srv/app", "trial-vps", "--name", "x"],
+                                     "`lane-control box setup /srv/app trial-vps --name x`"),
                                     ("machine-check", ["--last"], "`lane-control machine report --last`"),
                                     ("machine-check", [], "records what it finds; to look by hand without using that "
                                                           "up: `lane-control machine report`"),
@@ -214,8 +225,9 @@ def run_pty(argv, env):
         out_file.close()
 
 
-class Dispatch(unittest.TestCase):
-    """lane-control in a scratch tree whose old scripts are stubs."""
+class DispatchBase(unittest.TestCase):
+    """lane-control in a scratch tree whose old scripts are stubs; no tests of its own (review n1: a class with tests
+    subclassed ran them all a second time)."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -243,6 +255,8 @@ class Dispatch(unittest.TestCase):
     def run_(self, argv, stdin="yes\n"):
         return subprocess.run(argv, input=stdin, capture_output=True, text=True, env=self.env, timeout=60)
 
+
+class Dispatch(DispatchBase):
     def test_each_new_form_runs_the_old_script_with_the_same_arguments_in_order(self):
         cli = str(self.tree / "scripts" / "lane-control")  # through the link, as ~/.agents/bin/lane-control is
         for old, argv in SAMPLES:
@@ -304,7 +318,7 @@ class Dispatch(unittest.TestCase):
         for old in F.OLD:
             self.assertIn(old, t)
         self.assertIn("lane-control improve (now ratchet)", t)
-        groups = [t.index(h) for h in ("A project", "Coordinators:", "Lanes:", "This machine",
+        groups = [t.index(h) for h in ("A project", "A box:", "Coordinators:", "Lanes:", "This machine",
                                        "The budget:", "The ratchet, unattended improvement", "The install")]
         self.assertEqual(groups, sorted(groups))
         bare = self.run_([self.cli])
@@ -467,3 +481,194 @@ class OldNames(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BoxForm(unittest.TestCase):
+    """EASE-1r (lc-a0jb.10): a box is `lane-control box setup|check|remove`; its options moved there from project setup,
+    where they keep working and say the box form; `lane-control project remove-host` is `box remove` now."""
+
+    def setUp(self):
+        import importlib.machinery
+        loader = importlib.machinery.SourceFileLoader("project_setup_box", str(SCRIPTS / "project-setup"))
+        self.setup = importlib.util.module_from_spec(importlib.util.spec_from_loader("project_setup_box", loader))
+        loader.exec_module(self.setup)
+
+    def test_the_value_flags_are_project_setups_own(self):
+        ap = self.setup.parser(advanced=True)
+        own = {s for act in ap._actions if act.option_strings and act.nargs is None for s in act.option_strings}
+        self.assertEqual(set(F.SETUP_VALUE_FLAGS), own - {"-h", "--help"})
+        flags = {s for act in ap._actions for s in act.option_strings}
+        for f in F.BOX_FLAGS:
+            self.assertIn(f, flags, f)
+
+    def test_a_host_is_a_box_form(self):
+        for argv in (["~/code/app", "trial-vps"], ["~/code/app", "--host", "h"], ["~/code/app", "--host=h"],
+                     ["--name", "x", "git@github.com:o/a.git", "h"], ["~/code/app", "h", "--tunnel-no-enable"]):
+            self.assertTrue(F.for_a_box(argv), argv)
+        # review m5: a box option with no host names no box (project-setup sets the project up here)
+        for argv in ([], ["~/code/app"], ["~/code/app", "--name", "app"], ["--private", "secrets/*", "~/code/app"],
+                     ["~/code/app", "--coordinator=claude/opus"], ["~/code/app", "--tunnel-no-enable"],
+                     ["~/code/app", "--orca-version", "1.4.251"], ["~/code/app", "--no-machine-setup"]):
+            self.assertFalse(F.for_a_box(argv), argv)
+        self.assertEqual(F.new_form("project-setup", ["/srv/app", "--no-machine-setup"]),
+                         "lane-control project setup /srv/app --no-machine-setup")
+
+    def test_the_box_options_show_in_the_box_help_only(self):
+        main = self.setup.parser().format_help()
+        box = self.setup.parser(box=True).format_help()
+        for f in F.BOX_FLAGS:
+            self.assertNotIn(f, main)
+            self.assertIn(f, box)
+        self.assertIn("lane-control box setup <repo> <host>", box)
+        self.assertIn("lane-control box setup --help", " ".join(main.split()))
+
+    def test_box_is_dropped_from_the_boxs_own_run(self):
+        vf = set(F.SETUP_VALUE_FLAGS)
+        self.assertEqual(self.setup.host_argv(["--box", "git@x:o/a.git", "h", "--name", "a"], vf, "h"),
+                         ["git@x:o/a.git", "--name", "a"])
+
+    def run_setup(self, *argv):
+        env = {k: v for k, v in os.environ.items() if k != F.ENV}
+        return subprocess.run([sys.executable, str(SCRIPTS / "project-setup"), *argv], capture_output=True, text=True,
+                              env=env, timeout=60, stdin=subprocess.DEVNULL)
+
+    def test_a_box_form_needs_the_host(self):
+        r = self.run_setup("--box", "/nonexistent/app")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("lane-control box setup <repo> <host>", r.stderr)
+
+    def test_the_old_box_form_works_and_says_the_new_one(self):
+        # two Orca sources are refused before anything runs: the note comes first, then the same refusal as before
+        two = ["--orca-from", "/x", "--orca-bundle", "/y"]
+        r = self.run_setup("/nonexistent/app", "trial-vps", *two)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("project-setup: note: this is `lane-control box setup /nonexistent/app trial-vps", r.stderr)
+        self.assertIn("this form keeps working", r.stderr)
+        self.assertIn("exclude each other", r.stderr)
+        r = self.run_setup("--box", "/nonexistent/app", "trial-vps", *two)
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("note:", r.stderr)
+
+    def test_remove_host_is_box_remove_and_says_so(self):
+        self.assertEqual(F.route(["project", "remove-host", "h"]), F.route(["box", "remove", "h"]))
+        self.assertEqual(F.form_alias(["project", "remove-host", "h"]), "lane-control box remove")
+        self.assertIsNone(F.form_alias(["box", "remove", "h"]))
+        self.assertNotIn(("project", "remove-host"), F.ROUTES)  # not on the help screen twice
+
+
+class BoxDispatch(DispatchBase):
+    def test_the_old_form_runs_the_same_and_says_the_new_one(self):
+        r = self.run_([self.cli, "project", "remove-host", "trial-vps"])
+        self.assertEqual(r.returncode, 7)
+        self.assertEqual(json.loads(r.stdout)["args"], ["--box", "--remove-host", "trial-vps"])
+        self.assertIn("`lane-control project remove-host` is now `lane-control box remove`", r.stderr)
+        self.assertIn("lane-control box remove", self.run_([self.cli, "project", "remove-host", "--help"]).stdout)
+
+    def test_box_help_lists_its_forms_then_the_box_help(self):
+        r = self.run_([self.cli, "box", "--help"])
+        self.assertEqual(r.returncode, 7)  # the stub's: project-setup --box --help, the box options' help
+        for v in ("setup", "check", "remove"):
+            self.assertIn(f"lane-control box {v}", r.stdout)
+        self.assertEqual(json.loads(r.stdout.splitlines()[-1])["args"], ["--box", "--help"])
+
+
+class PersonOnly(unittest.TestCase):
+    """EASE-1r (lc-a0jb.10): the commands only a person runs are one list (F.PERSON_ONLY), printed from there."""
+
+    def test_lane_control_person_only_prints_the_list(self):
+        env = {**{k: v for k, v in os.environ.items() if k != F.ENV}}
+        r = subprocess.run([str(SCRIPTS / "lane-control"), "person-only"], capture_output=True, text=True, env=env,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), F.person_only_text().strip())
+        for cmds, _ in F.PERSON_ONLY:
+            for c in cmds:
+                self.assertIn(f"  {c}\n", r.stdout)
+        self.assertLessEqual(max(len(x) for x in r.stdout.splitlines()), 100)
+        h = subprocess.run([str(SCRIPTS / "lane-control"), "help"], capture_output=True, text=True, env=env).stdout
+        self.assertRegex(h, r"\n  lane-control person-only\b")
+
+    def test_every_listed_command_is_a_form_of_the_front_door(self):
+        for cmds, why in F.PERSON_ONLY:
+            self.assertTrue(why)
+            for c in cmds:
+                words = c.split()
+                self.assertEqual(words[0], "lane-control", c)
+                self.assertIsNotNone(F.route([words[1], words[2].split("|")[0], "x"]), c)
+
+    def test_the_owner_block_is_one_block_without_repeats(self):
+        self.assertEqual(F.owner_block([]), "")
+        b = F.owner_block(["lane-control project setup /a", "lane-control project setup /a", "lane-control x"])
+        self.assertEqual(b.count("lane-control project setup /a"), 1)
+        self.assertTrue(b.startswith("commands only you run"))
+        self.assertIn("lane-control person-only", b.splitlines()[0])
+
+
+class BoxReview(unittest.TestCase):
+    """EASE-1r review r1: m3 (--remove-host's old spelling says box remove), m4 (the box help is short, its errors name
+    the verb), m5 (a box option with no host sets up here and says so), n1 (no test runs twice)."""
+
+    def run_setup(self, *argv, env_extra=None):
+        """project-setup in a scratch HOME whose ssh, orca and lane-tunnel only fail: no host or Orca is reached."""
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        bin_ = Path(home.name) / "bin"
+        bin_.mkdir()
+        for name, code in (("ssh", 255), ("orca", 1), ("orca-ide", 1)):
+            (bin_ / name).write_text(f"#!/bin/sh\nexit {code}\n")
+            (bin_ / name).chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k not in (F.ENV, "ORCA_CLI", "LANE_SSH_CONFIG")}
+        env.update(testhome.env_for(Path(home.name)), PATH=f"{bin_}:{os.environ.get('PATH', '')}",
+                   LANE_TUNNEL="/bin/false", **(env_extra or {}))
+        return subprocess.run([sys.executable, str(SCRIPTS / "project-setup"), *argv], capture_output=True, text=True,
+                              env=env, timeout=60, stdin=subprocess.DEVNULL)
+
+    def test_remove_host_under_its_old_spelling_names_box_remove(self):
+        # the stubs fail every step after the note; the host record is looked for under the scratch HOME
+        r = self.run_setup("--remove-host", "no-such-host.invalid")
+        self.assertIn("project-setup: note: this is `lane-control box remove no-such-host.invalid` now", r.stderr)
+        r = self.run_setup("--box", "--remove-host", "no-such-host.invalid")
+        self.assertNotIn("note: this is", r.stderr)
+
+    def test_box_remove_without_a_host_names_the_form(self):
+        r = self.run_setup("--box", "--remove-host")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("lane-control box remove takes the host: lane-control box remove <host>", r.stderr)
+        self.assertNotIn("argument --remove-host", r.stderr)
+        self.assertLess(len(r.stderr.splitlines()), 3)
+
+    def test_box_check_without_a_host_names_box_check(self):
+        r = self.run_setup("--box", "--check", "/nonexistent/app")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("lane-control box check takes the repo and the host: lane-control box check <repo> <host>",
+                      r.stderr)
+        self.assertNotIn("box setup", r.stderr)
+
+    def test_the_box_help_is_short_and_its_own(self):
+        for verb, argv in (("setup", ["--box", "--help"]), ("check", ["--box", "--check", "--help"])):
+            r = self.run_setup(*argv)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out = r.stdout
+            self.assertTrue(out.startswith(f"usage: lane-control box {verb} <repo> <host> [options]\n"), out[:200])
+            self.assertLessEqual(len(out.splitlines()), 60 if verb == "setup" else 30, out)
+            for absent in ("default: the git repo of the folder you are in", "--refresh", "--show", "--advanced",
+                           "--check", "--readapt", "--suggest-tiers", "with a host:"):
+                self.assertNotIn(absent, out, (verb, absent))
+        setup = self.run_setup("--box", "--help").stdout
+        for f in F.BOX_FLAGS:
+            self.assertIn(f, setup)
+
+    def test_a_box_option_with_no_host_says_it_does_nothing(self):
+        r = self.run_setup("/nonexistent/app", "--no-machine-setup", "--tunnel-no-enable")
+        self.assertIn("--no-machine-setup --tunnel-no-enable go with a box (lane-control box setup <repo> <host>); "
+                      "with no host they do nothing, and the project is set up on this machine", r.stderr)
+        self.assertNotIn("lane-control box setup /nonexistent/app", r.stderr + r.stdout)
+
+    def test_the_project_start_row_reads(self):
+        rows = dict(F.screen_rows("project"))
+        self.assertEqual(rows["lane-control project start|status <project>"], "start missing agents; status: say")
+
+    def test_no_dispatch_test_runs_twice(self):
+        for cls in (BoxDispatch, Dispatch):
+            self.assertNotIn(Dispatch, cls.__mro__[1:])
+        self.assertFalse([n for n in vars(DispatchBase) if n.startswith("test_")])
