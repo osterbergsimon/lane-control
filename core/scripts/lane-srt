@@ -54,6 +54,10 @@ what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come aft
   (r1 B1, r2 B1). A start with a lane role
   (LANE_ROLE and LANE_PERSONA set outside: a coordinator's, which `lane-control coordinator start` starts through
   lane-srt) writes its session record.
+- The helpers srt starts (its socat bridges; TCM7): the runner records them outside every sandbox, a watcher stops
+  them when the runner is killed (srt stops them itself on any other end), and each start stops those of a record
+  whose runner is gone (by pid and start time, never by name; core/srthelpers.py). `lane-control sandbox check`
+  reports any left.
 - `--version`, `-v`, `--help`, `-h` and `models` alone (Orca's probes) run plainly."""
 import fcntl
 import hashlib
@@ -72,6 +76,7 @@ sys.path.insert(0, str(ROOT / "core"))
 import gitrecords as G  # noqa: E402
 import harnesses as H  # noqa: E402
 import srt as S  # noqa: E402
+import srthelpers as Hp  # noqa: E402
 import srtpolicy as P  # noqa: E402
 
 INSIDE = ROOT / "core" / "srt-inside"
@@ -857,6 +862,9 @@ def main(argv: list) -> int:
     if agent in ("opencode", "opencode2"):
         oc_keys = opencode_data(loc["project"], policy, real)
     make_claude_dir(wt)
+    for owner, hit in Hp.sweep():  # TCM7: what a killed run left (by its recorded pid and start time, never by name)
+        say(f"stopped what an ended session left running (its runner, pid {owner}, is gone): "
+            f"{'; '.join(Hp.describe(h) for h in hit)}")
     hold_worktree(wt, loc["gitdir"], loc["common"])
     try:
         names = json.loads(leftovers_file(wt).read_text()).get("names", [])
@@ -979,6 +987,12 @@ def main(argv: list) -> int:
     run = os.environ.get("LANE_SRT_RUN")  # tests: a stub in place of node + srt-run.mjs
     cmd = [run] if run else [S.which("node"), str(RUNNER)]
     cmd += [pkg, str(settings), str(vlog), agent, "--", *inner]
+    me = Hp.proc_stat(os.getpid()) if Hp.supported() else None
+    if me:  # TCM7: the runner records srt's helpers there; the watcher stops them if the runner is killed
+        record = Hp.record_path(os.getpid(), me["start"])
+        record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)  # the state folder: no sandbox writes it
+        env["LANE_SRT_HELPERS"] = str(record)
+        Hp.start_watcher(record)
     os.execve(cmd[0], cmd, env)
     return 0  # not reached
 

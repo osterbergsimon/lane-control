@@ -8,7 +8,9 @@
         (groups c and d) and the escape probes (SRT-4, core/srtescape.py: a stand-in agent under the real lane-srt
         in a scratch HOME tries every escape the reviews found; one line each, and any that escapes makes the check
         `not ready` with its name). Then whether agents run under srt (SRT-3): the policy file, Orca's custom command
-        per agent (read only: setting it is the owner's step, printed as a todo line) and the relay. Prints each
+        per agent (read only: setting it is the owner's step, printed as a todo line), the relay, and srt's helpers
+        an ended session left running (TCM7: reported, never stopped here; the next lane-srt start stops the ones it
+        recorded). Prints each
         step and exactly what to do for each one that is not ready, and the log. Exit 0 ready (srt works here), 1
         not ready. It never edits Orca's settings and, without --install, writes nothing outside its temp dir (removed
         when it ends) but its log: one file, `~/.local/state/lane-control/srt-check.log` (or --log), rewritten by
@@ -185,6 +187,7 @@ def readiness(work: Path, log, probes=None, keep: bool = False, escapes=None) ->
 
 def agents_part() -> dict:
     """Whether agents run under srt: the policy file, Orca's custom command per agent (read only), the relay."""
+    import srthelpers as Hp
     import srtpolicy as P
     relay = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "lane-relay"), "status"],
                            capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
@@ -196,7 +199,7 @@ def agents_part() -> dict:
     return {"policy": str(pol), "policy_exists": pol.exists(), "sandbox": st, "off_by": who,
             "orca": [{"agent": ag, "label": label, "custom_command": want, "state": state}
                      for ag, label, want, state in P.orca_steps()],
-            "relay": (relay.stdout or relay.stderr).strip(), "gh": P.gh_step()}
+            "relay": (relay.stdout or relay.stderr).strip(), "gh": P.gh_step(), "helpers": Hp.report_lines()}
 
 
 def print_agents(part: dict) -> None:
@@ -215,6 +218,8 @@ def print_agents(part: dict) -> None:
     print(f"gh inside (D8): {gh}")
     if todo:
         print(f"todo: {todo}")
+    for line in part.get("helpers") or []:  # TCM7: srt's bridges an ended session left running (reported only)
+        print(line)
 
 
 def check_log() -> Path:

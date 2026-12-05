@@ -198,6 +198,7 @@ write lies where no sandbox writes, or is made so that no link is followed:
 | srt's settings per launch, the worktree's lock and its placeholder record | `~/.local/state/lane-control/srt/run/` | no sandbox writes the state folder |
 | `opencode-flags.json` (which OpenCode takes `--standalone`), `terminals/<handle>.json` (each terminal's Orca, for the relay) | `~/.local/state/lane-control/srt/` | the state folder; the record is made new and moved into place |
 | the violation log per launch (core/srt-run.mjs) | `~/.local/state/lane-control/srt/violations/<project>/` | the state folder |
+| the record of srt's helpers per launch (core/srt-run.mjs), removed by the watcher or the next start (TCM7) | `~/.local/state/lane-control/srt/run/helpers/<pid>-<start>.json` | the state folder; made new and moved into place, read back without following a link, as a regular file of yours under 64 KiB |
 | the relay's lock, pid file, `relay.jsonl` and `relay.log` | `~/.local/state/lane-control/srt/` | the state folder |
 | the relay's answer, `<id>.result.json`, and the removal of a sent `<id>.msg.json` | the terminal's outbox (a sandbox writes it) | made with `O_CREAT\|O_EXCL\|O_NOFOLLOW` or not at all; an unlink never follows a link |
 | the outbox, the TMPDIR, the cache root, OpenCode's database folder, `log`, `shell`, `tool-output`, Claude's folder for the worktree (folders) | the state folder, `~/.cache/lane-agents-tmp/<project>/`, `~/.cache/lane-agents/`, `~/.local/share/lane-agents/<project>/`, `~/.local/share/opencode/`, `~/.claude/projects/` | made in a folder no sandbox writes |
@@ -255,6 +256,50 @@ a stand-in agent under the real srt in a scratch home):
   OpenCode's `auth.json` is not readable from it.
 - In the main checkout (r2 M4, live test): `git status` and `git log` work, `git add` and making `.git/commondir` are
   refused.
+
+## The helpers srt starts (TCM7)
+
+srt 0.0.83 on Linux starts one or two socat bridges per launch (`socat UNIX-LISTEN:<tmp>/claude-http-<id>.sock,fork
+TCP:localhost:<its proxy>`) as children of the runner (core/srt-run.mjs, the process lane-srt becomes), and stops
+them whenever the runner exits: at the agent's normal end, when the agent is killed (`kill -9` too: bwrap ends, the
+runner exits), and on TERM, INT or HUP to the runner. Only a runner that is itself killed (SIGKILL: a tool's timeout,
+the OOM killer, `kill -9` of lane-srt) never gets to: its bridges ran on, reparented, for days (three from reviewers'
+probe runs in scratch HOMEs, 2026-12-05). So (core/srthelpers.py):
+
+- **The record.** Right after srt has started them, the runner writes the children it gained while srt initialized
+  (the bridges; never a child it had before, such as a job a wrapper started before it exec'd lane-srt: r1 M1) to
+  `~/.local/state/lane-control/srt/run/helpers/<pid>-<start>.json`, where no sandbox writes: its own pid and start
+  time (the owner), the boot (`/proc/sys/kernel/random/boot_id`), and each helper's pid, start time (clock ticks
+  since boot, `/proc/<pid>/stat`), name and command line. The path reaches the runner in `LANE_SRT_HELPERS`, which
+  it takes out of the environment before the agent starts.
+- **The watcher.** Before its exec, lane-srt starts a watcher (`srthelpers.py watch`), double forked into a session
+  of its own with no terminal and none of lane-srt's files but a pidfd on lane-srt itself (the runner after the
+  exec). When the runner ends, however it ends, the watcher stops the recorded helpers that still run (TERM, KILL
+  after 2 s), removes their sockets and the record, and exits. A terminal's HUP or a kill of the start's process
+  group does not reach it.
+- **The sweep.** Each lane-srt start reads every record: one whose owner still runs (its pid names a process started
+  at the recorded time, in this boot) is another live session's and is left alone; for any other, its helpers that
+  still run are stopped, then the record is removed, and lane-srt says so on one line (`stopped what an ended session
+  left running (its runner, pid <n>, is gone): socat pid <m> (<socket>), started <time>`).
+- **The check.** `lane-control sandbox check` ends with `sandbox helpers: none left running`, or a line per record
+  whose owner is gone and whose helpers still run (the next start stops them), and a line per srt bridge of yours
+  that no record names and whose runner is gone (parent pid 1 or systemd: a run under another HOME, or from before
+  this; never one in another PID namespace, such as inside a sandbox): those it never stops; if they are yours, stop
+  each by the pid shown.
+
+Nothing an agent can shape reaches the check raw (r1 M2): a name or socket path from a record or /proc prints with
+every character but letters, digits and `._/:@+=-` as `?`, inside its own line, and a `todo:` line is only
+lane-control's own text, never a pid or path it found. A record that does not read (damaged, or not in the shape the
+runner writes) is renamed `<name>.damaged` with one log line, and no start or check stops on it (r1 m1).
+
+A process is signalled only when its pid, start time and name are the record's, in the record's boot, and it runs as
+you: never by name or command line alone, so a pid the system has since given to another process is never touched.
+Where the kernel has pidfds, each is held by one before that check and signalled through it, so not even a pid freed
+and reused between the check and the signal is hit (r1 n1).
+lane-srt starts the relay too (`ensure`): one per machine, shared by every session, never a session's helper. What it
+does not cover: macOS (srt starts no bridges there; nothing is recorded), a runner killed in the moment between srt
+starting the bridges and its record, and a watcher killed with its runner, whose helpers run until the next start
+under the same HOME (or until you stop them by the check's line).
 
 ## OpenCode's database (SRT-3 r2 M5)
 
