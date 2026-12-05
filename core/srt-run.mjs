@@ -8,8 +8,9 @@
 // Exit: the command's status; 2 when srt refuses (bad settings, missing bwrap): the command never runs unsandboxed.
 //
 // LANE_SRT_HELPERS (TCM7, core/srthelpers.py): where to record the helpers srt started for this run (its socat
-// bridges: this process's children once srt is initialized), so that a watcher and the next lane-srt start stop them
-// if this process is killed before it can. Taken out of the environment before the command starts.
+// bridges: the children this process gained while srt initialized, never one it had before, such as a job a wrapper
+// started before it exec'd lane-srt), so that a watcher and the next lane-srt start stop them if this process is
+// killed before it can. Taken out of the environment before the command starts.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -71,20 +72,36 @@ function procStat(pid) {
   return { state: f[0], ppid: Number(f[1]), start: Number(f[19]), comm: s.slice(s.indexOf('(') + 1, rp) };
 }
 
-// The helpers srt has started for this run: this process's children now (its bridges), with what identifies each
-// (pid and start time; core/srthelpers.py stops a process only when both still match), written new and moved into
-// place in lane-srt's state folder, where no sandbox writes. Best effort: a run without a record still runs, and srt
-// stops its bridges itself whenever this process exits rather than being killed.
-function recordHelpers() {
+// This process's running children now, each as `<pid>:<start time>` (a pid alone may have been reused since).
+function children() {
+  const out = new Map();
+  if (process.platform !== 'linux') return out;
+  try {
+    for (const d of fs.readdirSync('/proc')) {
+      if (!/^[0-9]+$/.test(d)) continue;
+      const st = procStat(d);
+      if (st && st.ppid === process.pid && st.state !== 'Z') out.set(`${d}:${st.start}`, st);
+    }
+  } catch {
+    // no /proc: nothing recorded
+  }
+  return out;
+}
+
+// The helpers srt has started for this run: the children this process gained while srt initialized (its bridges),
+// never one it had before (r1 M1: a child it inherited is no helper of srt's and is never recorded, so never stopped),
+// with what identifies each (pid and start time; core/srthelpers.py stops a process only when both still match),
+// written new and moved into place in lane-srt's state folder, where no sandbox writes. Best effort: a run without a
+// record still runs, and srt stops its bridges itself whenever this process exits rather than being killed.
+function recordHelpers(before) {
   if (!helpersPath || process.platform !== 'linux') return;
   try {
     const me = procStat(process.pid);
     const helpers = [];
     const sockets = [];
-    for (const d of fs.readdirSync('/proc')) {
-      if (!/^[0-9]+$/.test(d)) continue;
-      const st = procStat(d);
-      if (!st || st.ppid !== process.pid || st.state === 'Z') continue;
+    for (const [key, st] of children()) {
+      if (before.has(key)) continue;
+      const d = key.split(':')[0];
       let argv = [];
       try {
         argv = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8').split('\0').slice(0, -1);
@@ -119,12 +136,13 @@ let child;
 const stopEarly = (sig) => process.exit(sig === 'SIGINT' ? 130 : 143);
 process.once('SIGINT', stopEarly);
 process.once('SIGTERM', stopEarly);
+const inherited = children(); // TCM7 r1 M1: what this process had before srt started anything
 try {
   await SandboxManager.initialize(loaded.config, undefined, true);
 } catch (e) {
   refuse(e instanceof Error ? e.message : String(e));
 }
-recordHelpers();
+recordHelpers(inherited);
 const store = SandboxManager.getSandboxViolationStore();
 store.subscribe(() => record(store));
 let wrapped;

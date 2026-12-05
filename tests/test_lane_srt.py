@@ -3398,15 +3398,17 @@ PY
 
     # ---- TCM7: srt's helpers (its socat bridges) never outlive the session ----
 
-    def helper_start(self, agent_sh: str):
-        """lane-srt claude under the real srt in a session of its own, the stub agent running agent_sh; returns the
-        process and its record of srt's helpers (the bridges), once the runner has written it."""
+    def helper_start(self, agent_sh: str, wrap: "list | None" = None):
+        """lane-srt claude under the real srt in a session of its own, the stub agent running agent_sh (lane-srt
+        exec'd by the command `wrap`, when given); returns the process and its record of srt's helpers (the bridges),
+        once the runner has written it."""
         if not os.path.lexists(self.bin / "bwrap"):
             (self.bin / "bwrap").symlink_to(live_bwrap())
         self.env["PATH"] = f"{self.bin}:{os.environ['PATH']}"
         write_exec(self.bin / "claude", "#!/bin/sh\n" + agent_sh)
         env = {**self.env, "LANE_SRT_PKG": self.real_pkg, "LANE_SRT_RUN": ""}
-        proc = subprocess.Popen([sys.executable, str(SCRIPTS / "lane-srt"), "claude"], cwd=str(self.wt), env=env,
+        proc = subprocess.Popen([*(wrap or []), sys.executable, str(SCRIPTS / "lane-srt"), "claude"],
+                                cwd=str(self.wt), env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 start_new_session=True)
         self.addCleanup(self.helper_cleanup, proc)
@@ -3509,6 +3511,23 @@ PY
                       f"socat pid {left[0]['pid']}", r.stderr)
         self.assertEqual(self.helpers_left(rec), [])
         self.assertEqual(Hp.report_lines()[-1:], ["sandbox helpers: none left running"])
+
+    def test_tcm7_r1_m1_a_job_the_wrapper_started_outlives_a_normal_end(self):
+        # r1 M1: a wrapper that starts a job and then execs lane-srt (`bash -c 'sleep 62 & exec "$@"'`) hands the
+        # job to the runner as its child; it is no helper of srt's, is never recorded, and a normal end leaves it
+        job_out = self.tmp / "job.pid"
+        wrap = ["bash", "-c", f'sleep 62 >/dev/null 2>&1 & echo $! > {job_out}; exec "$@"', "wrapper"]
+        proc, rec = self.helper_start("sleep 1\necho agent-done\n", wrap=wrap)  # asserts: socat only
+        job = int(job_out.read_text())
+        job_start = Hp.proc_stat(job)["start"]
+        self.addCleanup(lambda: Hp.running(job, job_start) and os.kill(job, signal.SIGKILL))
+        self.assertNotIn(job, [h["pid"] for h in rec["helpers"]])
+        out, _ = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("agent-done", out)
+        self.assertEqual(self.helpers_left(rec), [])  # srt's bridges are gone, and the record
+        time.sleep(2)  # the watcher has had its time (it stops at once, then waits at most STOP_WAIT)
+        self.assertTrue(Hp.running(job, job_start), "a job the runner inherited was stopped")
 
     def test_r6_a_planted_fsmonitor_in_a_named_submodule_never_runs_outside(self):
         # r6, probed: inside a lane, a named submodule's git dir (the lane's entry's modules/lib) was writable: the

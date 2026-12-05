@@ -19,9 +19,17 @@ reparented, until someone kills them. So:
 
 A process is stopped only when its pid, its start time (in clock ticks since boot, /proc/<pid>/stat) and its name are
 what the record says, in the boot the record names, and it runs as this user: never by name or pattern alone, so a pid
-the system has handed to another process since is never signalled. The record lives where no sandbox writes; it is
-read without following a link, as a regular file under a size cap.
+the system has handed to another process since is never signalled. Where the kernel has pidfds, the process is held
+by one before that check and signalled through it, so not even a pid freed and reused between check and signal is hit
+(r1 n1). The record lives where no sandbox writes; it is read without following a link, as a regular file under a
+size cap; one that does not read is set aside (renamed `<name>.damaged`) with one log line, never a crash (r1 m1).
+
+Nothing an agent can influence reaches a report raw (r1 M2): a name, path or command line from a record or /proc is
+reduced to a safe charset (`safe`) and never makes a line of its own, and a `todo:` line is only lane-control's own
+text. A bridge in another PID namespace than the checker's (inside a sandbox: srt's bwrap has its own) is never taken
+for an orphan.
 """
+import errno
 import json
 import os
 import re
@@ -37,6 +45,16 @@ STOP_WAIT = 2.0  # seconds a helper gets after TERM before KILL (srt itself give
 # srt's bridge sockets: <tmpdir>/claude-http-<16 hex>.sock and claude-socks-<16 hex>.sock
 SOCKET_NAME = re.compile(r"claude-(http|socks)-[0-9a-f]{16}\.sock")
 BRIDGE_ARG = re.compile(r"UNIX-LISTEN:([^,]*/claude-(?:http|socks)-[0-9a-f]{16}\.sock)(,|$)")
+SAFE_MAX = 160
+UNSAFE = re.compile(r"[^A-Za-z0-9._/:@+=-]")
+
+
+def safe(text, limit: int = SAFE_MAX) -> str:
+    """What a report may print of a name, path or command line it did not write (a record's, or /proc's, which an
+    agent can shape: a process's name, its arguments): letters, digits and `._/:@+=-` only, each other character
+    (a space, a newline, an escape byte, a control character, anything not ASCII) as `?`, cut at `limit`."""
+    text = UNSAFE.sub("?", str(text))
+    return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
 def state_dir() -> Path:
@@ -85,6 +103,14 @@ def uid_of(pid: int) -> "int | None":
         return None
 
 
+def pid_ns(pid) -> "str | None":
+    """The PID namespace pid runs in (/proc/<pid>/ns/pid); None when it cannot be read."""
+    try:
+        return os.readlink(f"/proc/{int(pid)}/ns/pid")
+    except (OSError, ValueError):
+        return None
+
+
 def cmdline(pid: int) -> list:
     try:
         with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
@@ -123,12 +149,16 @@ def record_path(pid: int, start: int) -> Path:
     return records_dir() / f"{int(pid)}-{int(start)}.json"
 
 
+def is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 def read_record(path: Path) -> "dict | None":
     """A record as written by core/srt-run.mjs: a regular file under the cap, opened without following a link or
-    blocking; None when it is not one, or its owner or helpers are not in the shape written."""
+    blocking; None when it is not one, or its owner, helpers or sockets are not in the shape written."""
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
+    except (OSError, ValueError):
         return None
     try:
         st = os.fstat(fd)
@@ -136,23 +166,38 @@ def read_record(path: Path) -> "dict | None":
             return None
         with os.fdopen(fd, "rb", closefd=False) as f:
             d = json.loads(f.read(RECORD_MAX + 1).decode("utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
         return None
     finally:
         os.close(fd)
     if not isinstance(d, dict) or not isinstance(d.get("owner"), dict) or not isinstance(d.get("helpers"), list):
         return None
+    if not isinstance(d.get("sockets", []), list) or not isinstance(d.get("boot", ""), str):
+        return None
     o = d["owner"]
-    if not all(isinstance(o.get(k), int) and not isinstance(o.get(k), bool) for k in ("pid", "start")):
+    if not all(is_int(o.get(k)) for k in ("pid", "start")):
         return None
     helpers = []
     for h in d["helpers"]:
-        if (isinstance(h, dict) and isinstance(h.get("comm"), str) and
-                all(isinstance(h.get(k), int) and not isinstance(h.get(k), bool) for k in ("pid", "start"))):
-            helpers.append(h)
+        if isinstance(h, dict) and isinstance(h.get("comm"), str) and all(is_int(h.get(k)) for k in ("pid", "start")):
+            argv = h.get("argv")
+            helpers.append(dict(h, argv=[a for a in argv if isinstance(a, str)] if isinstance(argv, list) else []))
     d["helpers"] = helpers
-    d["sockets"] = [s for s in d.get("sockets") or [] if isinstance(s, str)]
+    d["sockets"] = [s for s in d.get("sockets") or [] if isinstance(s, str) and "\0" not in s]
     return d
+
+
+def set_aside(path: Path) -> None:
+    """A record that does not read (damaged, or not in the shape core/srt-run.mjs writes) is renamed
+    `<name>.damaged`, out of every later read, with one log line; it is never followed, read again or removed."""
+    aside = path.with_name(path.name + ".damaged")
+    try:
+        if os.path.lexists(aside):
+            return
+        os.rename(path, aside)
+    except OSError:
+        return  # gone already (another sweep set it aside), or the folder is not ours to change: left out all the same
+    print(f"srt helpers: set aside a record that does not read: {safe(aside)}", file=sys.stderr)
 
 
 def records() -> list:
@@ -169,6 +214,8 @@ def records() -> list:
         r = read_record(d / n)
         if r is not None:
             out.append((d / n, r))
+        else:
+            set_aside(d / n)
     return out
 
 
@@ -197,32 +244,76 @@ def remove_socket(path: str) -> bool:
             return False
         os.unlink(path)
         return True
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
-def stop(rec: dict, wait: float = STOP_WAIT) -> list:
-    """TERM each helper of rec that still runs, KILL any still there after `wait`; each checked again just before
-    its signal. Then its bridge sockets go. Returns the helpers it signalled."""
-    hit = []
-    for h in live_helpers(rec):
-        try:
-            os.kill(h["pid"], signal.SIGTERM)
-            hit.append(h)
-        except OSError:
-            pass
-    deadline = time.monotonic() + wait
-    while hit and time.monotonic() < deadline and any(running(h["pid"], h["start"], h["comm"]) for h in hit):
-        time.sleep(0.05)
-    for h in hit:
-        if running(h["pid"], h["start"], h["comm"]):
+class Held:
+    """One recorded helper, held for signalling: by a pidfd opened before its identity is checked, where the kernel
+    has them (a pidfd names that one process for good: a pid freed and reused after the check is never hit), else by
+    its bare pid, checked again just before each signal."""
+
+    def __init__(self, h: dict):
+        self.h, self.fd = h, None
+        self.bare = not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"))
+        if not self.bare:
             try:
-                os.kill(h["pid"], signal.SIGKILL)
-            except OSError:
+                self.fd = os.pidfd_open(h["pid"])
+            except OSError as e:
+                self.bare = e.errno == errno.ENOSYS  # a kernel without pidfds: the bare pid, checked just before
+            except (OverflowError, ValueError):
                 pass
+
+    def ours(self) -> bool:
+        """It is the recorded process (pid, start time, name, this user), still running."""
+        return running(self.h["pid"], self.h["start"], self.h["comm"])
+
+    def ended(self) -> bool:
+        if self.fd is not None:
+            p = select.poll()
+            p.register(self.fd, select.POLLIN)
+            if p.poll(0):
+                return True  # the pidfd's own process has exited
+        return not self.ours()
+
+    def signal(self, sig: int) -> bool:
+        if not self.ours():
+            return False
+        try:
+            if self.fd is not None:
+                signal.pidfd_send_signal(self.fd, sig)
+            elif self.bare:
+                os.kill(self.h["pid"], sig)
+            else:
+                return False  # it could not be held (it ended as it was opened): never signalled by a bare pid
+            return True
+        except (OSError, OverflowError):
+            return False
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+
+def stop(rec: dict, wait: float = STOP_WAIT) -> list:
+    """TERM each helper of rec that still runs, KILL any still there after `wait`; each held by a pidfd and checked
+    again just before its signal. Then its bridge sockets go. Returns the helpers it signalled."""
+    held = [Held(h) for h in live_helpers(rec)]
+    try:
+        hit = [x for x in held if x.signal(signal.SIGTERM)]
+        deadline = time.monotonic() + wait
+        while hit and time.monotonic() < deadline and not all(x.ended() for x in hit):
+            time.sleep(0.05)
+        for x in hit:
+            if not x.ended():
+                x.signal(signal.SIGKILL)
+    finally:
+        for x in held:
+            x.close()
     for s in rec["sockets"]:
         remove_socket(s)
-    return hit
+    return [x.h for x in hit]
 
 
 def remove(path: Path) -> None:
@@ -249,9 +340,12 @@ def sweep() -> list:
 
 
 def describe(h: dict) -> str:
+    """One helper, for a report or lane-srt's log: its name and socket reduced to a safe charset (`safe`), its pid
+    and start time as numbers."""
     argv = h.get("argv") if isinstance(h.get("argv"), list) else []
     sock = next((m.group(1) for a in argv if isinstance(a, str) for m in [BRIDGE_ARG.search(a)] if m), "")
-    return f"{h['comm']} pid {h['pid']}" + (f" ({sock})" if sock else "") + f", started {started_at(h['start'])}"
+    return (f"{safe(h['comm'], 32)} pid {int(h['pid'])}" + (f" ({safe(sock)})" if sock else "") +
+            f", started {started_at(int(h['start']))}")
 
 
 def leftovers() -> list:
@@ -276,6 +370,7 @@ def orphan_bridges() -> list:
         return []
     named = {(h["pid"], h["start"]) for _, rec in records() for h in rec["helpers"]}
     me = os.getuid()
+    ns = pid_ns(os.getpid())
     out = []
     for d in os.listdir("/proc"):
         if not d.isdigit():
@@ -284,6 +379,8 @@ def orphan_bridges() -> list:
         st = proc_stat(pid)
         if not st or st["comm"] != "socat" or st["state"] in ("Z", "X") or uid_of(pid) != me:
             continue
+        if ns is None or pid_ns(pid) != ns:
+            continue  # in another PID namespace (inside a sandbox: an agent's, whatever it is named), or unreadable
         sock = next((m.group(1) for a in cmdline(pid) for m in [BRIDGE_ARG.search(a)] if m), "")
         if not sock or (pid, st["start"]) in named:
             continue
@@ -307,8 +404,8 @@ def report_lines() -> list:
     for h in orphans:
         lines.append(f"sandbox helpers: an srt bridge with no runner and no lane-srt record: {describe(h)} (a run "
                      f"under another HOME, or from before lane-srt recorded its helpers)")
-    if orphans:
-        lines.append(f"todo: if they are yours, stop them yourself: kill {' '.join(str(h['pid']) for h in orphans)}")
+    if orphans:  # lane-control's own words only: nothing a process found running could have shaped
+        lines.append("todo: if they are yours, stop each yourself by the pid shown above (kill <pid>)")
     if not lines:
         lines.append("sandbox helpers: none left running")
     return lines
