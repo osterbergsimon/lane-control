@@ -15,9 +15,10 @@ or whose period is draining (`off`, the end time) while a lane is still recorded
 What it reads per project: its cycle (`lane-improve cycle`: phase, item, PR, round, the lane's dispatch and worktree, the other
 dispatches working for it such as its reviewer, its deadline and the coordinator's own address), the last merge on origin's
 away/<date> (git), and Orca's own word on the workers: `orchestration worker-show` for each recorded dispatch and
-`orchestration worker-list` for any worker on the lane's worktree. A worker is live only when Orca says `live` with the
-outcome in progress. A terminal that exists, a port that answers or a worker Orca cannot speak for is not proof: "cannot
-tell" counts as not live, and the message says so.
+`orchestration worker-list` (every page) for any worker on the lane's worktree. A worker is live only when Orca says
+`live` with the outcome in progress. A worker list that cannot be read, or is cut at the page cap, is said as unknown,
+never as no worker there. A terminal that exists, a port that answers or a worker Orca cannot speak for is not proof:
+"cannot tell" counts as not live, and the message says so.
 What is due:
   NUDGE     to the coordinator: nothing live and nothing merged or recorded for WATCHDOG_MIN (45) minutes. Not in the merge
             phase (it waits on CI; its deadline covers it), not for a new cycle once a cap is reached or the period drains.
@@ -64,6 +65,7 @@ sys.path.insert(0, str(HERE.parent))
 import hooks  # noqa: E402
 import improve  # noqa: E402
 import machineconf  # noqa: E402
+import orcaworkers  # noqa: E402
 
 ORCA_TIMEOUT = 20
 GIT_TIMEOUT = 30
@@ -125,23 +127,33 @@ def worker(dispatch: str) -> "tuple[bool, str]":
 
 
 class Workers:
-    """Orca's worker list, read once a round: the live workers on a worktree."""
+    """Orca's worker list, read once a round, every page: the live workers on a worktree."""
 
     def __init__(self):
-        self.rows, self.why = None, ""
+        self.rows, self.why, self.cut = None, "", False
+
+    @staticmethod
+    def _page(cursor):
+        res, why = orca_json("orchestration", "worker-list", *orcaworkers.page_args(cursor))
+        if res is None:
+            raise RuntimeError(why)
+        return res
 
     def on(self, worktree: str) -> "tuple[list, str]":
+        """(the live workers seen on the worktree, why there may be others or '')."""
         if self.rows is None and not self.why:
-            res, why = orca_json("orchestration", "worker-list", "--limit", "100")
-            if res is None or not isinstance(res.get("workers"), list):
-                self.why = f"Orca's worker list could not be read ({why or 'no list'})"
-            else:
-                self.rows = [w for w in res["workers"] if isinstance(w, dict)]
+            try:
+                self.rows, _scope, self.cut = orcaworkers.pages(self._page)
+            except RuntimeError as e:
+                self.why = f"Orca's worker list could not be read ({e})"
+            if self.cut:
+                self.why = f"{orcaworkers.CUT}, so an older worker is not seen: it cannot tell that none runs there"
+                err(self.why)
         if self.rows is None:
             return [], self.why
         live = [str(w.get("dispatchId")) for w in self.rows if w.get("liveness") == "live"
                 and w.get("outcome") == "in_progress" and machineconf._same_dir(str(w.get("workspace", "")).split("::")[-1], worktree)]
-        return live, ""
+        return live, self.why
 
 
 def last_merge(checkout: Path, branch: str) -> "tuple[dt.datetime | None, str]":
@@ -293,11 +305,13 @@ class Round:
                     ok, what = worker(d)
                     live = live or ok
                     said.append(f"worker {d}: {what}")
-        on_tree = []
+        on_tree, unsure = [], ""
         if lane_out and rec.get("worktree"):
-            on_tree, why = self.workers.on(rec["worktree"])
-            said.append(f"live workers on the worktree (Orca's worker list): {', '.join(on_tree) or 'none'}"
-                        if not why else f"workers on the worktree: unknown ({why})")
+            on_tree, unsure = self.workers.on(rec["worktree"])
+            if on_tree or not unsure:
+                said.append(f"live workers on the worktree (Orca's worker list): {', '.join(on_tree) or 'none'}")
+            if unsure:
+                said.append(f"{'other ' if on_tree else ''}workers on the worktree: unknown ({unsure})")
             live = live or bool(on_tree)
         dl = improve._when(rec.get("deadline")) if lane_out else None
         budget = int(rec.get("budget_min") or improve.DEFAULT_LANE_BUDGET_MIN)
@@ -319,7 +333,8 @@ class Round:
             nxt = ("act on a lane that reported, or start the next cycle if none is out and the limits allow"
                    if cycles_open else "act on the lane that is still out (no new cycle: the project is wrapping up)")
             self.coord_msgs.append(("NUDGE", p, key, budget, [
-                f"away watchdog: {p} has had nothing live and nothing merged or recorded for {idle} min. Resume (load the "
+                f"away watchdog: {p} has had nothing {'seen ' if unsure else ''}live and nothing merged or recorded for "
+                f"{idle} min. Resume (load the "
                 f"away-improve skill): `lane-improve cycle <project>` shows where it stands; {nxt}. " + tail, "", *ev],
                 c.checkout, rec.get("address", "")))
         if not live and idle >= conf["WATCHDOG_ESCALATE_MIN"] and rec.get("phase") != "merge" or (

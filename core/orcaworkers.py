@@ -1,16 +1,40 @@
-"""Orca's supervised workers (`orca-ide orchestration worker-list`), as lane-sweep and lane-wait read them. Read only."""
+"""Orca's supervised workers (`orca-ide orchestration worker-list`), read page after page: the one pager (pages) and the
+rows lane-sweep and lane-wait read. Read only. A cut list is said: a worker not in it is not known to be gone."""
 import json
 import subprocess
 
-PAGES = 20  # of 100 rows, newest first: a cut list lacks only the oldest
+PAGES = 100  # of 100 rows, newest first: a cut list lacks only the oldest
+CUT = f"Orca's worker list is cut at {PAGES} pages"
 DONE_STATES = {"succeeded", "failed", "cancelled", "canceled", "completed", "abandoned", "stopped", "released"}
+
+
+def page_args(cursor: "str | None") -> list:
+    """The arguments of one page of a worker-list: the first (cursor None), or the one after it."""
+    return ["--limit", "100", *(["--cursor", cursor] if cursor else [])]
+
+
+def pages(fetch) -> "tuple[list, dict, bool]":
+    """(worker rows, scope, cut) of a worker-list: `fetch(cursor)` gives one page's `result` (page_args). The next
+    page's cursor is result.nextCursor in the concise view and result.page.nextCursor with --full (Orca 1.4.286). cut:
+    PAGES pages were read and Orca names more, so a worker not among the rows may still exist and run. What `fetch`
+    raises passes through; RuntimeError for a page with no worker list."""
+    found, scope, cursor = [], {}, None
+    for _ in range(PAGES):
+        res = fetch(cursor)
+        if not isinstance(res, dict) or not isinstance(res.get("workers"), list):
+            raise RuntimeError("a page of Orca's worker list holds no list of workers")
+        found += [w for w in res["workers"] if isinstance(w, dict)]
+        scope = scope or res.get("scope") or {}
+        cursor = res.get("nextCursor") or (res.get("page") or {}).get("nextCursor")
+        if not cursor:
+            return found, scope, False
+    return found, scope, True
 
 
 def rows(orca: str, say=None) -> list:
     """Every worker row of `worker-list --json`, all pages. Raises RuntimeError with Orca's own message. `say` is told
     when rows are missing: the list was cut, or Orca scoped it to the calling terminal's Run."""
-    found, cursor, scope = [], None, None
-    for _ in range(PAGES):
+    def page(cursor):
         cmd = [orca, "orchestration", "worker-list", "--json"] + (["--cursor", cursor] if cursor else [])
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -20,14 +44,12 @@ def rows(orca: str, say=None) -> list:
         if r.returncode != 0 or not data.get("ok", False):
             msg = (data.get("error") or {}).get("message") or r.stderr.strip().splitlines()[-1:] or f"exit {r.returncode}"
             raise RuntimeError(f"orca-ide orchestration worker-list: {msg if isinstance(msg, str) else msg[0]}")
-        res = data.get("result") or {}
-        found += [w for w in res.get("workers") or [] if isinstance(w, dict)]
-        cursor, scope = res.get("nextCursor"), (res.get("scope") or {}).get("source")
-        if not cursor:
-            break
-    if say and cursor:
-        say(f"Orca's worker list is cut at {PAGES} pages")
-    if say and scope == "bound":
+        return data.get("result") or {}
+
+    found, scope, cut = pages(page)
+    if say and cut:
+        say(CUT)
+    if say and scope.get("source") == "bound":
         say("Orca's worker list holds only the Run bound to this terminal")
     return found
 

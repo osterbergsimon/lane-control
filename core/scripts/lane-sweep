@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""lane-sweep: find merged, parked, stuck and broken lanes (Orca worktrees that are not a main checkout) on this
-machine (spec section 8; reliability.md entry 30).
+"""lane-sweep: find merged, parked, superseded, stuck and broken lanes (Orca worktrees that are not a main checkout)
+on this machine (spec section 8; reliability.md entry 30).
 
   lane-sweep                    report only
   lane-sweep --apply            also remove the lanes the rules below allow
@@ -39,6 +39,11 @@ last push, the last commit and the last terminal output. Parked: an open PR, a c
 HEAD, or HEAD is behind the pushed branch with no live terminal. An Orca older than 1.4.272 lacks those worker notices,
 and a worker list that cannot be read, is cut, or holds only the calling terminal's Run (stderr says which) shows fewer
 workers: their lanes are reported STUCK too.
+
+Superseded: a lane the stuck check looks at, with a clean tree and HEAD behind its open PR's head (a later worker
+carried the PR on), idle terminals or not. It is listed in a section of its own after the findings, is no finding (no
+STUCK line, nobody woken) and is not removed. Git here decides it, from the commits this repo has (the stuck check's own
+fetch of the lane's branch included); a PR head it lacks is not fetched for this.
 
 Worktrees on another Orca host (hostId not local) are left to that machine's sweep. Lanes listed in
 ~/.config/lane-control/lane-sweep.hold (one worktree path per line, `#` comments; LANE_SWEEP_HOLD) are skipped (`~`
@@ -243,6 +248,7 @@ class Sweep:
     def __init__(self, apply: bool, stuck_hours: float):
         self.apply, self.stuck_hours, self.now = apply, stuck_hours, time.time()
         self.lines, self.findings = [], []
+        self.superseded = []  # printed in their own section; never a finding
         self.watched = None  # supervised(), read once, when a lane first looks stuck
         self.preview = None  # cleanup.preview(), read once, when a lane first could be removed
 
@@ -370,6 +376,12 @@ class Sweep:
         if os.path.realpath(path) in self.watched:
             return  # Orca tells its coordinator when it stops
         git(path, "fetch", "-q", remote, rb, timeout=120)
+        # behind its open PR's head and clean: nothing of it is missing there. Local git only: a PR head this repo has
+        # not fetched is not "behind", and nothing is fetched to find out
+        prhead = (opened or {}).get("headRefOid", "")
+        if opened and not dirty and head != prhead and is_ancestor(path, head, prhead):
+            return self.superseded.append(f"SUPERSEDED {path} (#{opened['number']} open; clean, and HEAD {head[:7]} is "
+                                          f"behind its head {prhead[:7]}){tag}")
         pushed = git(path, "log", "-1", "--format=%ct", f"{remote}/{rb}")
         times.append(int(pushed) if pushed and pushed.isdigit() else 0)
         if self.now - max(times) < limit:
@@ -469,6 +481,9 @@ def main(argv) -> int:
         return 0 if new else 1
     for line in sweep.lines:
         print(line)
+    if sweep.superseded:
+        print("Superseded lanes (not stuck; information only):")
+        print("\n".join(sweep.superseded))
     if not findings:
         print("nothing found")
     return 10 if findings else 0

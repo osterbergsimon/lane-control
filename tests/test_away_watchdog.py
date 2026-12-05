@@ -20,7 +20,8 @@ from test_machine_setup import write_exec  # noqa: E402
 NOON = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0).timestamp()
 
 # orca-ide stand-in for the watchdog: `terminal list`, `orchestration worker-show` and `orchestration send`, answered from
-# $WD_ORCA (JSON: terminals, workers {dispatch: {verdict, outcome}}, send_fail [addresses], down); every argv is logged as
+# $WD_ORCA (JSON: terminals, workers {dispatch: {verdict, outcome}}, list (worker-list rows, newest first), list_page (rows
+# a page, else --limit or 100), send_fail [addresses], down); every argv is logged as
 # a JSON line to $WD_ORCA_LOG, and each accepted message (its body read from --body-file) is kept in state["sent"].
 WD_ORCA_STUB = r"""
 #!/usr/bin/env python3
@@ -45,8 +46,17 @@ if a[:2] == ["orchestration", "worker-show"]:
     if w is None:
         out(None, False, "no such dispatch")
     out({"projection": {"liveness": {"verdict": w["verdict"]}, "outcome": w["outcome"], "stage": {"activity": "working"}}})
-if a[:2] == ["orchestration", "worker-list"]:
-    out({"workers": st.get("list", [])})
+if a[:2] == ["orchestration", "worker-list"]:  # paged by --cursor
+    rows, size, start = st.get("list", []), st.get("list_page") or int(opt("--limit") or 100), int(opt("--cursor") or 0)
+    if "list_fail_after" in st and start >= st["list_fail_after"]:
+        out(None, False, "stub: page lost")
+    more = {"nextCursor": str(start + size)} if start + size < len(rows) else {}
+    page = {"workers": rows[start:start + size]}
+    if st.get("list_cursor") == "page":  # where Orca 1.4.286 puts it with --full
+        page["page"] = more
+    else:
+        page.update(more)
+    out(page)
 if a[:2] == ["orchestration", "send"]:
     if "--body" in a:
         print("stub: a body must go through --body-file", file=sys.stderr); sys.exit(1)
@@ -386,6 +396,54 @@ class WatchdogReviewTests(WatchTest):
         self.assertIn("live workers on the worktree (Orca's worker list): ctx_zombie", body)
         self.assertIn("only once Orca shows every worker on it settled or stopped", body)
         self.assertIn("never reuse the worktree", body)
+
+
+class WatchdogPageTests(WatchTest):
+    """lc-tlsp: Orca's worker list is read page after page, and a cut one never says that no worker is there."""
+
+    def row(self, dispatch, folder):
+        return {"dispatchId": dispatch, "liveness": "live", "outcome": "in_progress", "workspace": f"repo::{folder}"}
+
+    def on_tree(self, dispatch="ctx_old"):
+        return self.row(dispatch, self.tmp / "lane-wt")
+
+    def newer(self, n=1):
+        return [self.row(f"ctx_new{i}", self.tmp / "elsewhere") for i in range(n)]
+
+    def test_a_live_worker_on_a_later_page_counts_wherever_orca_puts_the_cursor(self):
+        self.build_lane(live=False)
+        for where, minutes in (("top", 130), ("page", 131)):
+            with self.subTest(cursor=where):
+                self.orca_state(list=[*self.newer(2), self.on_tree()], list_page=1, list_cursor=where)
+                r = self.watch(minutes)
+                self.assertEqual(r.stdout, "", r.stderr)
+
+    def test_a_cut_list_is_said_and_never_reads_as_no_worker(self):
+        self.build_lane(live=False)
+        self.orca_state(list=[*self.newer(100), self.on_tree()], list_page=1)  # one more than the cap reads
+        r = self.watch(50)
+        self.assertIn("SENT NUDGE shop", r.stdout, r.stderr)
+        body = self.sent()[0]["body"]
+        self.assertIn("workers on the worktree: unknown (Orca's worker list is cut at 100 pages", body)
+        self.assertNotIn("(Orca's worker list): none", body)
+        self.assertNotIn("nothing live", body)
+        self.assertIn("nothing seen live", body)
+        self.assertIn("cut at 100 pages", r.stderr)
+
+    def test_a_cut_list_with_a_live_worker_on_the_worktree_says_there_may_be_more(self):
+        self.build_lane(budget=30, live=False)
+        self.orca_state(list=[self.on_tree("ctx_seen"), *self.newer(100)], list_page=1)
+        self.watch(40)
+        body = self.sent()[0]["body"]
+        self.assertIn("(Orca's worker list): ctx_seen", body)
+        self.assertIn("cut at 100 pages", body)
+
+    def test_a_later_page_that_cannot_be_read_is_not_a_whole_list(self):
+        self.build_lane(live=False)
+        self.orca_state(list=[*self.newer(1), self.on_tree()], list_page=1, list_fail_after=1)
+        self.watch(50)
+        self.assertIn("workers on the worktree: unknown (Orca's worker list could not be read (stub: page lost))",
+                      self.sent()[0]["body"])
 
 
 class CycleStateTests(WatchTest):
