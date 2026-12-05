@@ -632,7 +632,20 @@ class DoctorPruneTests(Scratch):
         self.assertIn("orca-ide orchestration worker-release --dispatch <id>", todo[0])
         for other in ("d-gone", "d-busy", "d-box"):
             self.assertNotIn(other, todo[0])
+        self.assertNotIn("workers: ", r.stdout)  # a whole list: nothing to say
         self.assertEqual(json.loads(self.cli("doctor", "--json", "--no-ssh").stdout)["idle_workers"], ["d-idle"])
+
+    def test_doctor_says_when_the_worker_list_is_cut(self):
+        # review r1 m2: an idle worker among the rows not read was silently not named
+        self.cli("install", "--from", str(self.src))
+        page = json.dumps({"ok": True, "result": {"workers": [], "nextCursor": "more"}})
+        (self.tmp / "orca-stub").write_text(
+            f"#!/bin/sh\ncase \"$1 $2\" in\n  'orchestration worker-list') echo '{page}';;\n"
+            "  *) echo '{\"ok\": true, \"result\": {\"automations\": []}}';;\nesac\n")
+        r = self.cli("doctor", "--no-ssh")
+        self.assertIn("workers: Orca's worker list is cut at 100 pages", r.stdout)
+        d = json.loads(self.cli("doctor", "--json", "--no-ssh").stdout)
+        self.assertIn("cut at 100 pages", d["worker_list_gaps"][0])
 
     def test_doctor_on_a_desktop_that_only_drives_boxes_names_no_skills(self):
         self.cli("install", "--from", str(self.src))  # m8: no project and no lane skill here

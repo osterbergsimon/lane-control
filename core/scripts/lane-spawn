@@ -75,6 +75,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import orcaworkers  # noqa: E402
 import prlookup  # noqa: E402
 
 
@@ -563,17 +564,14 @@ def lane_new(target: str, issue: str, tier: "str | None", note: "str | None") ->
 
 
 def all_pages(place, *args) -> "tuple[list, dict]":
-    """(worker rows, scope) of a worker-list, page after page. The next page's cursor is result.nextCursor in the
-    concise view and result.page.nextCursor with --full (Orca 1.4.286)."""
-    rows, cursor, scope = [], None, {}
-    for _ in range(20):
-        r = (place.jrun(*args, "--limit", "100", *(["--cursor", cursor] if cursor else [])).get("result") or {})
-        rows += [w for w in (r.get("workers") or []) if isinstance(w, dict)]
-        scope = scope or r.get("scope") or {}
-        cursor = r.get("nextCursor") or (r.get("page") or {}).get("nextCursor")
-        if not cursor:
-            break
-    return rows, scope
+    """(worker rows, scope) of a worker-list, page after page (orcaworkers.pages); scope["cut"] when Orca names more
+    pages than are read."""
+    try:
+        rows, scope, cut = orcaworkers.pages(
+            lambda cursor: place.jrun(*args, *orcaworkers.page_args(cursor)).get("result"))
+    except RuntimeError as e:
+        raise ps.Fail(str(e)) from None
+    return rows, {**scope, "cut": cut}
 
 
 def worker(w: dict) -> dict:
@@ -720,8 +718,10 @@ def lane_list(target: str, full: bool) -> int:
               "and its CI `?`", file=sys.stderr)
     if scope.get("source") == "bound":
         print("note: this terminal is bound to an Orca Run, and Orca lists only that Run's workers")
+    if scope.get("cut"):
+        print(f"note: {orcaworkers.CUT}: a lane whose workers are all older is not listed")
     if not rows:
-        print(f"{project}: no lane in Orca's worker list")
+        print(f"{project}: no lane " + ("among the workers read" if scope.get("cut") else "in Orca's worker list"))
         return 0
     if not full:
         width = max(len(r["lane"]) for r in rows)

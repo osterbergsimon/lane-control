@@ -3114,12 +3114,23 @@ def parent_agent(proc: str = "/proc", pid: "int | None" = None) -> str:
     return "the process tree is deeper than 64, so it cannot tell a person runs it"
 
 
+def orca_workers():
+    """core/orcaworkers.py, the one pager of Orca's worker list."""
+    core = str(HERE / "core")
+    if core not in sys.path:
+        sys.path.insert(0, core)
+    import orcaworkers
+    return orcaworkers
+
+
 def agent_caller(place: "Place | None" = None, env=None, tty: "bool | None" = None, proc: str = "/proc",
                  pid: "int | None" = None) -> str:
     """'' when a person runs this; else why not. For what only a person may do (lane new, --force): an agent's
     marker in the environment, no terminal on stdin, an agent among the parent processes, or (with `place`) Orca
-    naming the calling terminal a worker's or marking it an agent's. Every signal counts and doubt refuses: none
-    alone is proof, and environment variables can be dropped."""
+    naming the calling terminal a worker's (every page of its worker list) or marking it an agent's. Every signal
+    counts and doubt refuses: none alone is proof, and environment variables can be dropped. One exception: a worker
+    list cut at the page cap does not refuse a terminal it has not read, or every call would be refused for good; the
+    other signals decide, as when only one page was read, and one line on stderr says so."""
     env = os.environ if env is None else env
     marks = [k for k in AGENT_ENV if env.get(k)]
     if marks:
@@ -3132,16 +3143,21 @@ def agent_caller(place: "Place | None" = None, env=None, tty: "bool | None" = No
     me = env.get("ORCA_TERMINAL_HANDLE")
     if not me:
         return ""
+    W = orca_workers()
     try:
         rows = place.jrun("terminal", "list")["result"]["terminals"]
-        workers = (place.jrun("orchestration", "worker-list", "--limit", "100").get("result") or {}).get("workers")
-    except (Fail, KeyError, TypeError) as e:
+        workers, _scope, cut = W.pages(
+            lambda cursor: place.jrun("orchestration", "worker-list", *W.page_args(cursor)).get("result"))
+    except (Fail, KeyError, TypeError, AttributeError, RuntimeError) as e:
         return f"Orca's terminal or worker list could not be read ({e}), so it cannot tell a person runs it"
-    if any(isinstance(w, dict) and me in (w.get("terminal"), w.get("agentTerminalHandle")) for w in workers or []):
+    if any(me in (w.get("terminal"), w.get("agentTerminalHandle")) for w in workers):
         return f"its terminal {me} is a worker's in Orca's worker list"
     if any(t.get("handle") == me and t.get("agentIdentity") for t in rows):
         return (f"Orca marks its terminal {me} as an agent's ({next(t for t in rows if t.get('handle') == me)['agentIdentity']}):"
                 " run it in a plain terminal")
+    if cut:  # an older row may name it, but refusing would be for good once Orca holds more rows than are read
+        print(f"note: {W.CUT} and its terminal {me} is not among the rows read: taken as no worker's, the other "
+              "checks decide", file=sys.stderr)
     return ""
 
 
