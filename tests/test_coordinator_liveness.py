@@ -476,7 +476,7 @@ class Anchor(Case):
             r = self.e.run(str(self.repo), "--check", adapt=True)
             self.assertEqual(r.returncode, 1, r.stdout)
             self.assertIn(f"check persona anchor: {state}", r.stdout)
-            self.assertIn("--refresh", r.stdout)
+            self.assertIn(f"lane-control project refresh {self.repo}", r.stdout)  # the front door's form (lc-a0jb.10)
             self.assertEqual(self.snapshot(), before)
 
     def test_check_of_a_project_not_set_up_says_so(self):
