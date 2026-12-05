@@ -2404,6 +2404,30 @@ class OnePassTests(unittest.TestCase):
         self.assertLess(max(order), commit)
         self.assertLess(out.index("remote: created"), out.index("adapt: running"))
 
+    def test_the_preflight_lists_the_questions_before_the_first_change(self):
+        repo = self.fresh(1)
+        status, out, asked = self.one_run(repo, "--trust-folder")
+        self.assertEqual(status, 0, out)
+        for item in ("remote", "beads", "commit"):
+            self.assertIn(f"preflight {item}: asks", out)
+        self.assertLess(out.index("preflight commit:"), out.index("remote: created"))
+
+    def test_bd_inits_leftovers_stop_in_one_list_before_any_question(self):
+        # pain 3 (lc-a0jb): bd init committed .beads into the project and left a .gitignore: one run says both
+        repo = self.fresh(1)
+        (repo / ".beads").mkdir()
+        (repo / ".beads" / "config.yaml").write_text("prefix: newapp\n")
+        git("add", ".beads", cwd=repo)
+        git("commit", "-q", "-m", "bd init", cwd=repo)
+        (repo / ".gitignore").write_text("*.db\n")
+        status, out, asked = self.one_run(repo, "--trust-folder")
+        self.assertEqual(status, 1, out)
+        self.assertEqual(asked, [])  # stopped before any question
+        self.assertIn("files: .gitignore has uncommitted changes", out)
+        self.assertIn("git rm -r --cached .beads", out)
+        self.assertFalse((self.remotes / "newapp.git").exists())
+        self.assertFalse(git("remote", cwd=repo))
+
     def asked_remote(self, answers):
         """One run in a terminal with answers by question: `answers(question) -> str`."""
         m = load()
@@ -2532,6 +2556,86 @@ class OnePassTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PreflightTests(Case):
+    """EASE-1r (lc-a0jb.10): before it changes anything, setup reads everything the run needs and prints it as one list
+    (engine, checkout, remote, beads, .beads, files, trust, commit); every stop is in that one list, so one more run
+    does it, and a run with no terminal ends with the owner's command (core/frontdoor.py owner_block)."""
+
+    def test_every_stop_is_in_one_list_and_nothing_is_changed(self):
+        self.e.set_state(orca_up=False)
+        self.e.trust(self.repo, accepted=False)
+        (self.repo / ".gitignore").write_text("node_modules\n")  # left by a tool, not committed
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        for item in ("engine", "trust", "files"):
+            self.assertIn(f"preflight {item}: stop", r.stdout)
+        msg = r.stderr.split("stopped before changing anything", 1)[1]
+        self.assertIn("3 thing(s) to fix first", msg)
+        for needle in ("engine: orca runtime not reachable", "trust: Claude Code has not been told to trust",
+                       "files: .gitignore has uncommitted changes", "Nothing was changed"):
+            self.assertIn(needle, msg)
+        self.assertFalse(self.e.store(self.repo).exists())  # the settings store is not even made
+        self.assertEqual([c for c in self.e.calls() if not c.startswith("orca status")], [])
+        self.assertEqual(git("status", "--porcelain", cwd=self.repo), "?? .gitignore")
+        tail = r.stdout[r.stdout.index("commands only you run"):]  # no terminal: the owner's line, at the end
+        self.assertIn(f"lane-control project setup {self.repo}", tail)
+
+    def test_the_list_comes_first_and_an_ok_run_goes_on(self):
+        r = self.e.run(str(self.repo), "--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        rows = re.findall(r"^preflight (\S+): (\S+)", out, re.M)
+        self.assertEqual([i for i, _ in rows], ["engine", "checkout", "remote", "beads", ".beads", "files"])
+        self.assertEqual(dict(rows)["engine"], "ok")
+        self.assertLess(out.index("preflight files:"), out.index("orca-repo:"))
+        asks = [i for i, s in rows if s == "asks"]  # beads: none here, and bd and gh are on PATH
+        self.assertEqual(asks, ["beads"])
+        tail = out[out.index("commands only you run"):]  # no terminal to ask in: the owner's line, at the end
+        self.assertIn(f"lane-control project setup {self.repo} --no-start --skip-adapt", tail)
+
+    def test_trust_is_a_question_in_a_terminal_and_a_stop_without_one(self):
+        self.e.trust(self.repo, accepted=False)
+        m = load()
+        with mock.patch.dict(os.environ, self.e.env, clear=True), mock.patch("sys.stdin", Tty()), \
+                mock.patch("builtins.input", return_value="n"), contextlib.redirect_stdout(Tty()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            m.main([str(self.repo), "--skip-adapt"])
+        self.assertIn("preflight trust: asks", out.getvalue())  # then setup asks it, as before
+        r = self.e.run(str(self.repo))
+        self.assertIn("preflight trust: stop", r.stdout)
+        r = self.e.run(str(self.repo), "--trust-folder")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("preflight trust: ok", r.stdout)
+
+    def test_tracked_beads_files_are_named_with_their_fix(self):
+        (self.repo / ".beads").mkdir()
+        (self.repo / ".beads" / "config.yaml").write_text("prefix: app\n")
+        git("add", ".beads", cwd=self.repo)
+        git("commit", "-q", "-m", "bd init", cwd=self.repo)
+        r = self.e.run(str(self.repo), "--no-start")
+        line = next(ln for ln in r.stdout.splitlines() if ln.startswith("preflight .beads:"))
+        self.assertIn("note", line)
+        self.assertIn("git rm -r --cached .beads", line)
+
+    def test_check_prints_the_list_and_the_owners_command_and_changes_nothing(self):
+        self.e.trust(self.repo, accepted=False)
+        r = self.e.run("--check", str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("preflight trust: asks", r.stdout)  # as the owner's run in a terminal would
+        self.assertIn("preflight commit: asks", r.stdout)
+        self.assertIn("preflight remote: asks", r.stdout)
+        tail = r.stdout[r.stdout.index("commands only you run"):]
+        self.assertIn(f"lane-control project setup {self.repo}", tail)
+        self.assertNotIn("--check", tail)
+        self.assertFalse(self.e.store(self.repo).exists())
+        self.assertEqual(git("status", "--porcelain", cwd=self.repo), "")
+
+    def test_the_owners_line_keeps_the_runs_options(self):
+        m = load()
+        line = m.setup_line(Path("/r/app"), ["--name", "gadget", ".", "--private", "secrets/*", "--check"])
+        self.assertEqual(line, "lane-control project setup /r/app --name gadget --private 'secrets/*'")
 
 
 class InstallTests(Case):

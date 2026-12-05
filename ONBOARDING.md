@@ -11,7 +11,8 @@ Rules for this session:
   until they say it is done. That block is the one below that starts with `# owner: paste in a terminal`.
   `lane-control project setup` and `lane-control machine setup` are such commands. They do not refuse an agent
   session (some others do), so this rule is what keeps them the owner's. Their `--check` forms only read, so you may
-  run those. Every such command is listed in `docs/getting-started.md`, "Commands only you run".
+  run those. Every such command is listed in `docs/getting-started.md`, "Commands only you run", and
+  `lane-control person-only` prints that list.
 - Never commit, push or edit files in the project yourself (`git init` on the owner's yes is the one exception). Never
   run `bd init` in the project: bd 1.x commits `.beads` into it. Setup starts beads in a private `<project>-beads` repo
   instead. Never print a secret or open a file that holds one.
@@ -43,6 +44,8 @@ Detect these, then tell the owner what you found in one short list:
 - git: `git -C <folder> rev-parse --show-toplevel` (a repo or not), `git remote -v` (a remote or none), and
   `git config user.name` and `user.email` (setup refuses without them).
 - Already set up: `lane-control project check <folder>` exits 0 when this project has its coordinator. Then go to d.
+  It only reads. Before setup it lists every `preflight` item: what setup will ask the owner (`asks`) and what would
+  stop it (`stop`), all at once. It ends with `commands only you run`: the setup line for the owner's block.
 - Engines: `claude`, `opencode2` and `opencode` on PATH. Setting up a project needs Claude even when the lanes run on
   OpenCode, because the agents that adapt the project's files run on Claude.
 - Orca: `orca-ide status` (on Linux; `orca status` elsewhere) shows the app running.
@@ -84,7 +87,8 @@ Then ask, in one message, only what you could not detect. That is at most four q
    - Without `--trust-folder`, Claude's folder question: setup opens Claude; answer yes, then type /exit.
    - Some minutes of agents adapting the project's files, then whether to commit them: yes.
    - Whether to commit orca.yaml and push to origin: yes.
-   One run gets to the coordinator: answer yes and nothing needs a second run.
+   One run gets to the coordinator: answer yes and nothing needs a second run. Any `stop` that
+   `lane-control project check <folder>` listed is fixed first (tell the owner each one, together).
    The setup starts the coordinator at its end. Print the block with only the lines and flags that apply and the real
    folder and globs filled in. Keep the full path `~/.agents/bin/lane-control`: it works when that folder is not on
    the owner's PATH. Then wait:

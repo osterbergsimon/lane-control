@@ -34,7 +34,8 @@ orchestrator: Orca + Cotal is gone (2026-12-03), so --orchestrator orca-cotal is
 broker's) is ignored with one; a project once set up on it is set up on native Orca, except that one whose choices are
 still only in .cotal/ (set up before the settings store) stops with one line saying what to carry over.
 
-With a host (`<host>` after the repo, or --host; the repo is then a URL or a path on the host), native Orca runs it
+With a host (`lane-control box setup <repo> <host>`, which adds --box; the old form, `<host>` after the repo or --host
+without --box, works and says the box form; the repo is then a URL or a path on the host), native Orca runs it
 there and drives it from here (orchestrators/native-orca/remote.md): Orca's server on the host, paired here
 (orca-host-install, when it does not answer yet); lane-control copied to the host and the steps above run there by
 its own copy; then, unless --no-desktop-lanes, the desktop's link for the host (in a terminal only): by default made
@@ -45,8 +46,13 @@ on ssh's stdin and is saved there as an Orca environment, with a reverse tunnel 
 lane-tunnel, a systemd user service), so the host's coordinator can run lanes here; then machine-setup there, unless
 --no-machine-setup. The link is never in arguments, logs, files or the store: only the environment's name is kept.
 --check <repo> <host> lists every prerequisite of that run, and the box's persona anchors, and changes nothing.
---check <dir>, with no host, says whether this machine's project has its coordinator persona and anchor as setup writes
+--check <dir>, with no host, prints the preflight (below) and says whether this machine's project has its coordinator persona and anchor as setup writes
 them (exit 1 if not), and changes nothing. --remove-host undoes the desktop lanes and says where to revoke the link.
+
+Before it changes anything, a preflight reads all the run needs (Orca and the harnesses, the checkout, the remote,
+beads, beads files tracked in the project, uncommitted .gitignore or AGENTS.md, Claude's folder trust, the commit
+question) and prints it as one list; every stop is in that list and ends the run there, nothing changed. Run without
+a terminal, it ends with the commands only the owner runs (core/frontdoor.py PERSON_ONLY, owner_block).
 
 Runs on the execution host as a normal user (never root) and needs a reachable Orca runtime (`orca status`) and the
 harnesses it will launch. Every step is skipped when already done; a
@@ -194,6 +200,20 @@ def _hooks():
 
 
 HOOKS = _hooks()
+
+
+def _frontdoor():
+    """core/frontdoor.py: the front door's forms (the box form, lc-a0jb.10) and the one list of the commands only a
+    person runs (PERSON_ONLY, owner_block)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("lc_frontdoor", HERE / "core" / "frontdoor.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+FD = _frontdoor()
+HINTED = False  # run by a person under its old name: the front door's hint already gave the new form (__main__)
 HEALTH = _boxhealth()  # a listening port is not proof (BOX-1, lc-l78): --check reads units, sockets, runtimes, SHELL
 LC = INSTALL.named(HERE)  # the path personas and ~/.agents/bin name: .../lane-control/current when installed
 TREE = HERE  # the installed tree it points at (what a box is sent)
@@ -470,7 +490,7 @@ def copy_to_host(place: "Place", repo: "str | None" = None) -> None:
                                indent=2).encode())
 
 
-LOCAL_ONLY_FLAGS = {"--no-desktop-lanes": False, "--pair-by-hand": False, "--no-machine-setup": False, "--orca-port": True, "--host": True,
+LOCAL_ONLY_FLAGS = {"--box": False, "--no-desktop-lanes": False, "--pair-by-hand": False, "--no-machine-setup": False, "--orca-port": True, "--host": True,
                     "--tunnel-auth-sock": True, "--tunnel-ssh": True, "--tunnel-no-enable": False,
                     "--tunnel-remote-port": True,
                     "--orca-from": True, "--orca-bundle": True, "--orca-version": True}
@@ -3081,7 +3101,10 @@ def check_local(a) -> int:
     try:
         st = settings(repo)
         anchor, persona = load_anchor(), repo / SETTINGS_MD
-        fix = f"project-setup {shlex.quote(str(repo))}" + (" --refresh" if "models" in st else "")
+        line = setup_line(repo, ARGV)
+        fix = FD.new_form("project-setup", ["--refresh", str(repo)]) if "models" in st else line
+        rows = preflight(repo, a, LOCAL, True)  # as the owner's run in a terminal would find it
+        say_preflight(rows)
         has = persona.is_file()
         say("check persona", "ok" if has else "missing", f"({persona})" if has else f"(no {persona}: {fix})")
         f = repo / anchor.FILE
@@ -3094,8 +3117,12 @@ def check_local(a) -> int:
     except Fail as e:
         print(f"project-setup: {e}", file=sys.stderr)
         return 1
-    ok = has and state == "ok" and extras_ok
-    say("check", "ok" if ok else "missing", "(nothing was changed)")
+    stops = [item for item, s, _ in rows if s == "stop"]
+    ok = has and state == "ok" and extras_ok and not stops
+    say("check", "ok" if ok else "missing", "(nothing was changed)" + (f"; setup would stop on {', '.join(stops)}"
+                                                                       if stops else ""))
+    if not has:  # not set up yet: the owner's command, with what the preflight says it asks
+        print("\n" + FD.owner_block([line]))
     return 0 if ok else 1
 
 
@@ -3867,6 +3894,183 @@ def native_preflight(needed: set, place: Place = LOCAL):
             raise Fail(f"{BINARIES[h]} not on PATH, but this project starts {h} sessions")
 
 
+OWNER_NEEDS = []  # the commands this run needs from the person: printed together at its end (FD.owner_block)
+
+
+def owner_needs(line: str) -> None:
+    if line not in OWNER_NEEDS:
+        OWNER_NEEDS.append(line)
+
+
+def say_owner_needs() -> None:
+    block = FD.owner_block(OWNER_NEEDS)
+    if block:
+        print("\n" + block, flush=True)
+
+
+def setup_line(repo: Path, argv: list) -> str:
+    """The front-door command that runs this setup on repo again, for the owner's terminal: argv with the repo first and
+    absolute, without --check."""
+    rest, i = [x for x in argv if x != "--check"], 0
+    while i < len(rest):  # the first positional is the repo
+        x = rest[i]
+        if x.startswith("-"):
+            i += 2 if x.split("=", 1)[0] in FD.SETUP_VALUE_FLAGS and "=" not in x else 1
+            continue
+        del rest[i]
+        break
+    return FD.new_form("project-setup", [str(repo), *rest])
+
+
+def repo_exists(target: str, dest: Path, name: str) -> bool:
+    """Whether resolve_repo finds the repo there already (it clones or inits it otherwise)."""
+    if re.match(r"^(https?|ssh|git|file)://|^[\w.-]+@[\w.-]+:", target):
+        return (dest / name / ".git").exists()
+    d = Path(target).expanduser()
+    return d.is_dir() and run(["git", "rev-parse", "--show-toplevel"], cwd=d, check=False).returncode == 0
+
+
+def coordinator_harness(repo: "Path | None", a) -> str:
+    """The harness the coordinator will run on: --coordinator, else the store's, else the default (resolve_settings
+    decides it for good, and refuses a bad one)."""
+    spec = a.coordinator
+    if not spec and repo is not None:
+        try:
+            models = settings(repo).get("models")
+            spec = models.get("coordinator") if isinstance(models, dict) else None
+        except Fail:
+            spec = None
+    return str(spec or DEFAULT_PINS["coordinator"]).split("/", 1)[0]
+
+
+def engine_row(a, place: Place, harness: str, adapting: bool) -> tuple:
+    """("engine", ok|stop, detail): Orca's runtime ready, and on PATH the harness the coordinator starts on (unless
+    --no-start) and claude when the onboarding agents run."""
+    stops, bins = [], []
+    if not place.found():
+        stops.append("Orca CLI not found (orca-ide; on an Orca host ~/.orca/cli/bin/orca; or set ORCA_CLI)")
+    else:
+        p = place.run("status", "--json", check=False, timeout=30)
+        try:
+            rt = json.loads(p.stdout)["result"]["runtime"]
+            up = rt.get("reachable") and rt.get("state") == "ready"
+        except (json.JSONDecodeError, KeyError, TypeError):
+            up = False
+        if not up:
+            stops.append("orca runtime not reachable (`orca-ide status`): open Orca, or connect the host in Orca first")
+    needed = {} if a.no_start else {harness: f"this project starts {harness} sessions"}
+    if adapting:
+        needed.setdefault("claude", "the onboarding agents use it")
+    for h, why in sorted(needed.items()):
+        if shutil.which(BINARIES.get(h, h)):
+            bins.append(BINARIES.get(h, h))
+        else:
+            stops.append(f"{BINARIES.get(h, h)} not on PATH, but {why}")
+    return ("engine", "stop" if stops else "ok",
+            "; ".join(stops) or "Orca ready" + (f", {' and '.join(bins)} on PATH" if bins else ""))
+
+
+def adapt_runs(repo: Path, a) -> bool:
+    """Whether this run's onboarding runs its agents (onboard: not committed before, again, or left uncommitted)."""
+    if a.skip_adapt or a.refresh:
+        return False
+    return a.readapt or not onboarded(repo) or any(p.startswith(ADAPTED + "/") for p, _ in git_changes(repo))
+
+
+def preflight(repo: Path, a, place: Place, terminal: bool, engine: "tuple | None" = None) -> list:
+    """(item, state, detail) for everything a setup run of repo needs, read before it changes anything (EASE-1,
+    lc-a0jb.10: every stop used to need a full rerun of its own): state is ok; asks (setup asks you, in a terminal);
+    note (setup goes on without it; the detail says what to do); or stop (setup would stop on it, so the run stops
+    now, every stop in one list). terminal: whether the run can ask (--check: as the owner's run would). Reads only."""
+    rows = []
+    adapting = adapt_runs(repo, a)
+    harness = coordinator_harness(repo, a)
+    rows.append(engine or engine_row(a, place, harness, adapting))
+    why = stale_checkout(repo, quick=a.skip_adapt)
+    if why and a.skip_adapt:
+        print(f"project-setup: warning: {why}", file=sys.stderr)
+    branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=repo, check=False).stdout.strip()
+    rows.append(("checkout", ("note" if a.skip_adapt else "stop") if why else "ok", why or f"on {branch}"))
+    named = a.name or settings(repo).get("name") or repo.name
+    url = run(["git", "config", "--get", "remote.origin.url"], cwd=repo, check=False).stdout.strip()
+    if url:
+        rows.append(("remote", "ok", re.sub(r"(?<=://)[^/@]*@", "", url)))
+    elif a.skip_adapt:
+        rows.append(("remote", "note", "none: lanes branch from the local branch until there is one"))
+    else:
+        rows.append(("remote", "asks", f"none: setup offers to create the private GitHub repo <your account>/{named} "
+                                       "and add it as origin"))
+    b = load_beads()
+    state = b.inspect(repo)
+    problems = [d for _, w, d in b.check(repo, state) if w in b.PROBLEMS]
+    if not shutil.which("bd") or state.kind == "other":
+        rows.append(("beads", "note", "; ".join(problems)))
+    elif state.kind == "none":
+        rows.append(("beads", "asks", f"none: setup offers to start them in a private {named}-beads repo on GitHub, "
+                                      "or to restore them") if shutil.which("gh") else
+                    ("beads", "note", "none, and gh is not installed here to start them; " + "; ".join(problems)))
+    elif state.kind == "folder":
+        rows.append(("beads", "asks", "a plain .beads folder in the project: setup offers the move to a private "
+                                      "beads repo, linked as .beads"))
+    else:
+        rows.append(("beads", "note" if problems else "ok", "; ".join(problems) or
+                     f".beads -> {state.beads_repo}/.beads"))
+    tracked = [f for f in run(["git", "ls-files", "--", ".beads"], cwd=repo, check=False).stdout.splitlines() if f]
+    rows.append((".beads", "note", f"{len(tracked)} file(s) under .beads are tracked in this project's git (bd init "
+                                   "commits them): untrack them (`git rm -r --cached .beads`, then commit); until "
+                                   "then setup leaves beads where they are") if tracked else
+                (".beads", "ok", "nothing of beads is tracked in the project"))
+    files = []
+    if not a.skip_adapt:
+        try:
+            refuse_tracked(repo, NATIVE_ROLES)
+        except Fail as e:
+            files.append(str(e))
+    if adapting:
+        for key in ("user.name", "user.email"):
+            if not run(["git", "config", "--get", key], cwd=repo, check=False).stdout.strip():
+                files.append(f"git has no {key} here, so the owner's commit can't be made; set it")
+        for check in (check_agents_md, check_gitignore):
+            try:
+                check(repo)
+            except Fail as e:
+                files.append(str(e).replace(" and run again. Nothing was committed", "")
+                             .replace("; commit or undo them and run again", "; commit or undo them")
+                             .replace(". Nothing was committed", ""))
+    rows.append(("files", "stop" if files else "ok", "; ".join(files) or "nothing in the way of the commit"))
+    if harness == "claude" and not a.no_start:
+        how = (f"Run `cd {repo} && claude` once, answer 'Yes, I trust this folder', exit, and run project-setup again "
+               "(or rerun with --trust-folder to answer yes without asking).")
+        if claude_trusts(repo):
+            rows.append(("trust", "ok", f"Claude Code trusts {repo}"))
+        elif a.trust_folder:
+            rows.append(("trust", "ok", "setup answers Claude Code's folder question with yes (--trust-folder)"))
+        elif terminal:
+            rows.append(("trust", "asks", f"Claude Code has not been told to trust {repo}: setup opens Claude for "
+                                          "you to answer (or pass --trust-folder)"))
+        else:
+            rows.append(("trust", "stop", f"Claude Code has not been told to trust {repo} yet. {how}"))
+    if adapting:
+        rows.append(("commit", "asks", "after its agents adapt the project's files: whether to commit them, then "
+                                       "orca.yaml and the push"))
+    return rows
+
+
+def say_preflight(rows: list) -> None:
+    say("preflight", "read", "(what this run needs, before it changes anything)")
+    for item, state, detail in rows:
+        say(f"preflight {item}", state, f"({detail})" if detail else "")
+
+
+def preflight_stop(rows: list) -> "str | None":
+    """The one message for every stop the preflight found, or None."""
+    stops = [(item, detail) for item, state, detail in rows if state == "stop"]
+    if not stops:
+        return None
+    return (f"stopped before changing anything: {len(stops)} thing(s) to fix first, all listed here so one more run "
+            "does it. Nothing was changed\n" + "\n".join(f"  {item}: {detail}" for item, detail in stops))
+
+
 def native_main(a, tiers: Path) -> int:
     """Set up a project on this machine's Orca (the steps in the module's docstring)."""
     global ORCA
@@ -3895,16 +4099,18 @@ def native_main(a, tiers: Path) -> int:
         except Fail as e:
             print(f"project-setup: {e}", file=sys.stderr)
             return 1
+    terminal = has_terminal()
     try:
         place = Place()
-        native_preflight(set(), place)
+        dest = Path(a.dest).expanduser()
+        engine = None
+        if not repo_exists(a.target, dest, slug(base)):  # nothing to read before it is cloned or made: Orca first
+            engine = engine_row(a, place, coordinator_harness(None, a), not a.skip_adapt)
+            if engine[1] == "stop":
+                say_preflight([engine])
+                raise Fail(preflight_stop([engine]))
         host_hygiene()
-        repo = resolve_repo(a.target, Path(a.dest).expanduser(), slug(base))
-        why = stale_checkout(repo, quick=a.skip_adapt)
-        if why and a.skip_adapt:
-            print(f"project-setup: warning: {why}", file=sys.stderr)
-        elif why:
-            raise Fail(f"{why}. Nothing was changed")
+        repo = resolve_repo(a.target, dest, slug(base))
         why = cotal_leftovers(repo, a)  # before anything is written
         if why:
             raise Fail(why)
@@ -3912,6 +4118,13 @@ def native_main(a, tiers: Path) -> int:
         if root is not None:
             raise Fail(f"{repo} is attached to the project at {root}, so it is not a project of its own: it gets its "
                        "lanes from that project's coordinator. Nothing was changed")
+        rows = preflight(repo, a, place, terminal, engine if engine else None)
+        say_preflight(rows)
+        if not terminal and any(state in ("asks", "stop") for _, state, _ in rows):
+            owner_needs(setup_line(repo, ARGV))  # what it would ask, or a stop a terminal run answers: the owner's
+        why = preflight_stop(rows)
+        if why:
+            raise Fail(why)
         stored_attached = attached_of(settings(repo))
         attached = prepare_attached(repo, stored_attached, a.with_repos, Path(a.dest).expanduser(), a.skip_adapt)
         named = a.name or settings(repo).get("name") or repo.name  # the remote and beads repo follow it
@@ -3996,6 +4209,7 @@ def native_main(a, tiers: Path) -> int:
         print(f"project-setup: {e}", file=sys.stderr)
         return 1
     finally:
+        say_owner_needs()
         if LEFTOVER and not LEFTOVER_DELIVERED:
             print("\nLeft open at the commit and not given to a coordinator in this run (it was not started now). "
                   "Bring it to the coordinator yourself:\n" + LEFTOVER, file=sys.stderr)
@@ -5294,28 +5508,41 @@ def box_pairing(args: list) -> int:
         return 1
 
 
-ADVANCED_EPILOG = ("Rare options (other models and modes, a tier table, an attached repo, the beads repo's name, a box: "
-                   "the host, its pairing, tunnel and Orca server; a model gateway; the adapting agents; "
-                   "retired flags) are listed by project-setup --help --advanced. With no repo, the git repo of "
+ADVANCED_EPILOG = ("Rare options (other models and modes, a tier table, an attached repo, the beads repo's name, a model "
+                   "gateway, the adapting agents, retired flags) are listed by project-setup --help --advanced; a "
+                   "box's (the host, its pairing, tunnel and Orca server) by lane-control box setup --help. With no repo, the git repo of "
                    "the folder you are in is set up: native Orca, Claude, the default tiers.")
 
 
-def main(argv=None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    advanced = "--advanced" in argv  # the full help (OB-1, lc-y098); every option works without it
+BOX_HELP = ("lane-control box setup <repo> <host>: set a project up on an SSH host (a box) and drive it from this "
+            "machine's Orca (orchestrators/native-orca/remote.md). The repo is a git URL or a path on the host. "
+            "lane-control box check <repo> <host> lists what it needs and changes nothing; lane-control box remove "
+            "<host> undoes its desktop lanes.")
+ARGV = []  # this run's arguments as given (setup_line)
 
+
+def parser(advanced: bool = False, box: bool = False) -> argparse.ArgumentParser:
+    """project-setup's options. advanced: every option in the help (OB-1, lc-y098); box: the box form's help
+    (lane-control box setup, lc-a0jb.10), with its options. Every option works without either."""
     def rare(text: str) -> str:
         """A rare option's help: shown by --help --advanced only."""
         return text if advanced else argparse.SUPPRESS
 
-    ap = argparse.ArgumentParser(allow_abbrev=False, prog="project-setup", description=__doc__.split("\n\n")[0],
-                                 epilog=None if advanced else ADVANCED_EPILOG)
+    def boxed(text: str) -> str:
+        """A box option's help: shown by lane-control box setup --help and --help --advanced."""
+        return text if advanced or box else argparse.SUPPRESS
+
+    ap = argparse.ArgumentParser(allow_abbrev=False, prog="lane-control box setup" if box else "project-setup",
+                                 description=BOX_HELP if box else __doc__.split("\n\n")[0],
+                                 epilog=None if advanced or box else ADVANCED_EPILOG)
     ap.add_argument("target", nargs="?", metavar="repo",
                     help="a git URL or a folder (default: the git repo of the folder you are in)")
     ap.add_argument("host_pos", nargs="?", metavar="host",
-                    help=rare("an SSH host (as ssh names it): set the project up there, driven from this machine's Orca"))
+                    help=boxed("an SSH host (as ssh names it): set the project up there, driven from this machine's "
+                               "Orca"))
+    ap.add_argument("--box", action="store_true", help=argparse.SUPPRESS)  # lane-control box ...: a host needed
     ap.add_argument("--orchestrator", help=argparse.SUPPRESS)  # native-orca, the only one: an old call still works
-    ap.add_argument("--host", help=rare("the same as the host after the repo"))
+    ap.add_argument("--host", help=boxed("the same as the host after the repo"))
     ap.add_argument("--via-host", action="store_true", help=argparse.SUPPRESS)  # added by --host for the host's copy
     ap.add_argument("--desktop-environment", help=argparse.SUPPRESS)  # the host's copy records it (direction 2)
     ap.add_argument("--remove-host", metavar="HOST",
@@ -5325,36 +5552,36 @@ def main(argv=None) -> int:
                     help="change nothing; exit 1 when setup has something left to do here (with a host: every "
                          "prerequisite of project-setup <repo> <host>, from ssh to the gateway key there)")
     ap.add_argument("--no-desktop-lanes", action="store_true",
-                    help=rare("with a host: do not pair the host with this desktop's Orca (no lanes from the host here)"))
+                    help=boxed("with a host: do not pair the host with this desktop's Orca (no lanes from the host here)"))
     ap.add_argument("--pair-by-hand", action="store_true",
-                    help=rare("with a host: ask for the share link you make in Orca here (Settings > Servers > \"Share this "
+                    help=boxed("with a host: ask for the share link you make in Orca here (Settings > Servers > \"Share this "
                               "computer\", 127.0.0.1) instead of making the link with orca pair, which makes this desktop's "
                               "Orca listen on every interface; the hand link keeps it on loopback"))
-    ap.add_argument("--no-machine-setup", action="store_true", help=rare("with a host: do not run machine-setup there"))
+    ap.add_argument("--no-machine-setup", action="store_true", help=boxed("with a host: do not run machine-setup there"))
     ap.add_argument("--no-model-check", action="store_true",
                     help=rare("write a model even when the gateway does not list it (core/modelenv.py)"))
     ap.add_argument("--orca-from", metavar="DIR",
-                    help=rare("with a host: install Orca's server there from this slot folder or folder of slots instead of "
+                    help=boxed("with a host: install Orca's server there from this slot folder or folder of slots instead of "
                               "this desktop's own (orca-host-install --from); pins a box to a known-good server"))
     ap.add_argument("--orca-bundle", metavar="TAR",
-                    help=rare("with a host: the same from a tar (orca-host-install --bundle)"))
+                    help=boxed("with a host: the same from a tar (orca-host-install --bundle)"))
     ap.add_argument("--orca-version", metavar="V",
-                    help=rare("with a host: install exactly this server version (a slot's name or the Orca app version it records, "
+                    help=boxed("with a host: install exactly this server version (a slot's name or the Orca app version it records, "
                               "such as 1.4.251), or fail (orca-host-install --version)"))
     ap.add_argument("--tunnel-auth-sock", metavar="PATH",
-                    help=rare("with a host: the ssh agent socket the tunnel to it uses (lane-tunnel start --auth-sock), for "
+                    help=boxed("with a host: the ssh agent socket the tunnel to it uses (lane-tunnel start --auth-sock), for "
                               "a host that takes only a smartcard: unlock the card in that agent first"))
     ap.add_argument("--tunnel-ssh", metavar="PATH",
-                    help=rare("with a host: an executable the tunnel runs in place of ssh (lane-tunnel start --ssh)"))
+                    help=boxed("with a host: an executable the tunnel runs in place of ssh (lane-tunnel start --ssh)"))
     ap.add_argument("--tunnel-no-enable", action="store_true",
-                    help=rare("with a host: start the tunnel without enabling it, so it does not come back at login "
+                    help=boxed("with a host: start the tunnel without enabling it, so it does not come back at login "
                               "(lane-tunnel start --no-enable)"))
     ap.add_argument("--tunnel-remote-port", type=int, metavar="N",
-                    help=rare("with a host: the port on the host its end of the tunnel opens and its Orca dials (default: "
+                    help=boxed("with a host: the port on the host its end of the tunnel opens and its Orca dials (default: "
                               "the share link's port); the link is rewritten for it before it is sent "
                               "(lane-tunnel start --remote-port)"))
     ap.add_argument("--orca-port", type=int, metavar="N",
-                    help=rare("with a host: the port of Orca's server there and its tunnel here (default: the first free "
+                    help=boxed("with a host: the port of Orca's server there and its tunnel here (default: the first free "
                               "one from 6769)"))
     ap.add_argument("--name", help="the project's name (default: the repo's folder name)")
     ap.add_argument("--dest", default=str(Path.home() / "code"),
@@ -5413,9 +5640,16 @@ def main(argv=None) -> int:
     again.add_argument("--skip-adapt", action="store_true", help=rare("only the Orca setup: no adapting agent, no commit"))
     ap.add_argument("--advanced", action="store_true",
                     help="with --help: every option")
+    return ap
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    ap = parser("--advanced" in argv, "--box" in argv)
     if argv[:1] == ["--box-pairing"]:  # on a box, from this machine's host run (direction 2)
         return box_pairing(argv[1:])
     a = ap.parse_args(argv)
+    ARGV[:] = [x for x in argv if x not in ("--advanced", "--box")]
     argv = [x for x in argv if x != "--advanced"]  # only the help reads it; a box's older copy never gets it
     value_flags = {s for act in ap._actions if act.option_strings and act.nargs is None for s in act.option_strings}
 
@@ -5452,6 +5686,13 @@ def main(argv=None) -> int:
         print(f"project-setup: two hosts given ({a.host_pos} and --host {a.host}); give one", file=sys.stderr)
         return 2
     host = a.host or a.host_pos
+    if a.box and not host:
+        print("project-setup: a box form takes the repo and the host: lane-control box setup <repo> <host> (a "
+              "project on this machine: lane-control project setup [<repo>])", file=sys.stderr)
+        return 2
+    if not a.box and not a.via_host and not HINTED and not (a.refresh or a.show or a.suggest_tiers is not None) and \
+            FD.for_a_box(argv):  # the old box form: works, and says the new one (lc-a0jb.10)
+        print(FD.box_note(argv), file=sys.stderr, flush=True)
     if (a.gateway or a.gateway_key_env) and a.suggest_tiers is None:
         print("project-setup: --gateway and --gateway-key-env go with --suggest-tiers", file=sys.stderr)
         return 2
@@ -5550,7 +5791,7 @@ if __name__ == "__main__":
         _fd = _iu.spec_from_file_location("lc_frontdoor", Path(__file__).resolve().parents[1] / "frontdoor.py")
         _m = _iu.module_from_spec(_fd)
         _fd.loader.exec_module(_m)
-        _m.hint("project-setup", sys.argv[1:])
+        HINTED = bool(_m.hint("project-setup", sys.argv[1:]))
     except Exception:  # never fails the command
         pass
     sys.exit(main())

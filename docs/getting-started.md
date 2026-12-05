@@ -247,7 +247,9 @@ beads, what to build first.
 
 The rest of this step is the manual way, and the reference for what the onboarding runs. `lane-control project setup`
 with no repo sets up the git repo of the folder you are in: native Orca, Claude, the default tiers. Its rare options (a
-box, a gateway, the adapting agents) are listed by `lane-control project setup --help --advanced`.
+gateway, the adapting agents) are listed by `lane-control project setup --help --advanced`. A project on an SSH host (a
+box) is `lane-control box setup <repo> <host>`; its options (the tunnel, the pairing, Orca's server there) are listed by
+`lane-control box setup --help`.
 
 `lane-control project setup` onboards one repo in one run. A repo with no remote is offered a private GitHub repo as
 origin. A project with no beads is offered new ones in a private `<project>-beads` repo. Never run `bd init` in the project
@@ -338,6 +340,13 @@ machine with only OpenCode can do today:
 
 In order, roughly:
 
+0. Before it changes anything, a preflight reads everything the run needs and lists it, one `preflight <item>:` line
+   each: `engine` (Orca ready, the coordinator's harness and claude on PATH), `checkout`, `remote`, `beads`, `.beads`
+   (beads files tracked in the project, as `bd init` leaves them), `files` (uncommitted `.gitignore` or `AGENTS.md`,
+   git's user), `trust` (Claude's folder question) and `commit`. Each says `ok`, `asks` (it asks you below), `note`
+   (it goes on without it; the line says what to do) or `stop`. Any `stop` ends the run there, with every stop in one
+   list and nothing changed, so one more run does it. `lane-control project check` prints the same list and changes
+   nothing. Run without a terminal (from an agent), it ends with `commands only you run`: the line to paste in yours.
 1. With no origin remote (a repo Orca has just made), it offers `This project has no remote ... Create the private
    GitHub repo <account>/<project> and add it as origin? [y/N]`. The onboarding commit is pushed there later in the
    same run. Then it reads the integration branch's protection (reads only). Turn on branch protection if it says
@@ -520,18 +529,22 @@ removes the clean, merged worktree by hand or asks you ([docs/orca-cleanup.md](o
 ## Commands only you run
 
 Some commands refuse an agent session or ask you yes or no, so they need your own terminal (in Orca, a terminal tab).
-Agents print them for you to paste; the onboarding session gives you its ones in one block.
+Agents print them for you to paste. `lane-control person-only` prints this list (its one source is `PERSON_ONLY` in
+core/frontdoor.py), and when a setup run needs one of them it prints them together at its end, under `commands only
+you run`, ready to paste; the onboarding session gives you its ones in one block.
 
 | Command | Why it is yours |
 |---|---|
 | `lane-control project setup [<repo>]` | asks you: the remote, beads, Claude's folder question, the commit of the adapted files, the push. It does not refuse an agent session, so agents print it for you and never run it |
+| `lane-control box setup <repo> <host>` | asks you what project setup asks, and whether this machine's Orca may pair with the box; like project setup, agents print it for you |
 | `lane-control machine setup` | asks you for the machine coordinator's model and Claude's folder question; like project setup, agents print it for you |
-| `lane-control project extras add\|remove ...`, `lane-control machine extras add\|remove ...` | refuses an agent; then restart each coordinator (below), since a coordinator reads its extras when it starts |
+| `lane-control project extras add\|remove ...`, `lane-control machine extras add\|remove ...` | refuses an agent; then restart each coordinator, since a coordinator reads its extras when it starts |
 | `lane-control coordinator restart <project>` | refuses an agent, in one line naming this command; asks the coordinator to stop, then starts it again. A changed persona needs none: `lane-control coordinator reread <project>` |
 | `lane-control coordinator start <project> --force` | refuses an agent; only when the live check cannot tell, and asks you once |
 | `lane-control lane new <project> <issue>` | refuses an agent; the coordinator confirms with you |
 | `lane-control lane approve-ci <lane> <sha>` | lets a sandboxed lane's CI change through |
 | `lane-control project gate\|hook ... --skip-hook <name> --reason <why>` | refuses an agent; skips one failing hook once, recorded with the reason |
+| `lane-control sandbox off`, `lane-control sandbox mcp allow <name>` | refuses an agent (it is typed in your terminal): the opt-out from srt, an MCP server for sandboxed agents |
 | `lane-control budget ceiling <pct>` | only on your word |
 | `lane-control ratchet on` | only on your word |
 
@@ -724,11 +737,11 @@ lane-control project start ~/code/<project>
 A box has two connections, both tunnels started on the desktop ([how the parts fit](how-it-fits.md#a-box-two-directions)):
 `orca-tunnel-<host>` (`ssh -L`, direction 1: the desktop controls the box, made by `orca-host-install --pair`) and
 `lane-tunnel@<host>` (`ssh -R`, direction 2: the box's coordinator starts lanes on the desktop, made by
-`lane-control project setup` before it sends the box its link to the desktop).
+`lane-control box setup` before it sends the box its link to the desktop).
 
-A box set up with `lane-control project setup <repo> <host>` has no lane-control checkout of its own. It gets the
+A box set up with `lane-control box setup <repo> <host>` has no lane-control checkout of its own. It gets the
 desktop's installed tree, whole and at the same sha, in its own `~/.local/share/lane-control/<sha>/` with its own
-`current` link, on every `lane-control project setup <repo> <host>` run (sent over ssh; kept when the box has that sha
+`current` link, on every `lane-control box setup <repo> <host>` run (sent over ssh; kept when the box has that sha
 already; [the remote doc](../orchestrators/native-orca/remote.md)). So update it from the desktop:
 
 ```bash

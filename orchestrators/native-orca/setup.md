@@ -139,15 +139,15 @@ update that machine first). It is for installs and fetches only, each held to on
 names the slot holders and marks one `NO-CPU` when no CPU is seen in its tree.
 
 ## An SSH host
-`core/scripts/lane-control project setup <repo> <host>` sets a project up on an SSH box in two directions, each with its
+`core/scripts/lane-control box setup <repo> <host>` sets a project up on an SSH box in two directions, each with its
 own tunnel, both started on this machine (`remote.md`; the picture: [how the parts
 fit](../../docs/how-it-fits.md#a-box-two-directions)):
 - direction 1, this machine controls the box: `orca-tunnel-<host>` (`ssh -L`), made by `orca-host-install --pair`,
   with no click and no pairing code from the owner;
-- direction 2, the box's coordinator starts lanes here: `lane-tunnel@<host>` (`ssh -R`), made by `lane-control project
+- direction 2, the box's coordinator starts lanes here: `lane-tunnel@<host>` (`ssh -R`), made by `lane-control box
   setup` before it sends the box its link to this machine's Orca: made with `orca pair` after the owner's yes, or the
-  share link the owner makes by hand (`--pair-by-hand`, which keeps this machine on loopback). `lane-control project
-  remove-host <host>` undoes this direction only.
+  share link the owner makes by hand (`--pair-by-hand`, which keeps this machine on loopback). `lane-control box
+  remove <host>` undoes this direction only.
 
 ## OpenCode on a self-hosted LiteLLM gateway
 A self-hosted gateway with any models behind it is first class, and nothing is refused by model or harness (owner

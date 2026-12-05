@@ -6,20 +6,22 @@ desktop), so only outbound ssh from here is needed. The picture, and what the ow
 - **Direction 1**, the desktop controls the box (the box's Orca is the server): `orca-tunnel-<host>` (`ssh -L`), made
   by `orca-host-install --pair`. The box's server makes the pairing code and the script uses it: nothing for the owner.
 - **Direction 2**, the box's coordinator starts lanes on the desktop (the desktop's Orca is the server):
-  `lane-tunnel@<host>` (`ssh -R`), made by `lane-control project setup`, which also gives the box its link to this
+  `lane-tunnel@<host>` (`ssh -R`), made by `lane-control box setup`, which also gives the box its link to this
   desktop: made with `orca pair` after the owner's yes, or the share link the owner makes by hand (`--pair-by-hand`).
 
-`lane-control project setup <repo> <host>` sets a project up on an SSH host (a box) and keeps it driven from this machine's Orca
+`lane-control box setup <repo> <host>` sets a project up on an SSH host (a box) and keeps it driven from this machine's Orca
 window (design: `docs/superpowers/specs/2026-11-19-native-orca-setup-design.md`, section 7). `<repo>` is a git URL or
 an absolute (or `~/`) path on the host; `<host>` is what ssh calls it (`LANE_SSH_CONFIG` names a separate ssh config,
-passed as `ssh -F`, for trial hosts). `--host <host>` means the same. A host that is not a plain name (an option, a
+passed as `ssh -F`, for trial hosts). `--host <host>` means the same. The box's options (`--tunnel-*`, the pairing's,
+`--orca-*`) are listed by `lane-control box setup --help`. The older form, `lane-control project setup <repo> <host>`
+(and `project check`, `project remove-host`), keeps working and says the box form. A host that is not a plain name (an option, a
 space, a newline) is refused before anything runs. Setup's own ssh calls never wait for a password (`BatchMode`,
 `ConnectTimeout`, keepalives); only the host's own run keeps a terminal, to ask the owner. So run `ssh <host>` once
 by hand first: with `BatchMode` an unknown host key is refused ("Host key verification failed"), not asked about. With `--show` or
 `--refresh`, only the copy and the host's own `--show` or `--refresh` run. Every step says `exists` on a re-run.
 
 ## Check first
-`lane-control project check <repo> <host>` lists every prerequisite at once and changes nothing, here or on the box (no
+`lane-control box check <repo> <host>` lists every prerequisite at once and changes nothing, here or on the box (no
 copy, no install, no pairing, no tunnel, no file); with a flag that acts (`--remove-host`, `--refresh`,
 `--suggest-tiers`, ...) it is refused. Rows: Orca here and whether this desktop's Orca already listens beyond loopback
 (`desktop listener`), ssh without a prompt, direction 1 (the box's server saved here and answering) and the Orca
@@ -34,7 +36,7 @@ or the desktop's link (made after your yes, or by hand with `--pair-by-hand`); i
 under the name an earlier run recorded, while this machine's name changed, is `missing`, with the remove-then-add steps
 (one name per desktop, below). `could not check (<why>)` is a row it could not read (ssh down, Python or Orca's CLI on
 the box failing, a version Orca did not say); it never counts as a yes or a no. It exits 1 when a row is missing or
-could not be checked. Then `lane-control project setup <repo> <host>` says, for a native-Orca box project, before the
+could not be checked. Then `lane-control box setup <repo> <host>` says, for a native-Orca box project, before the
 box's server and its own run, what pairing each direction has (`pairing: direction 1 saved|to do|unknown`, `pairing:
 direction 2 to do|recorded|skipped`) and, with `--pair-by-hand`, the steps to make the desktop's link now (direction 2,
 step 2), so it is ready when the prompt comes.
@@ -85,7 +87,7 @@ step 2), so it is ready when the prompt comes.
    That needs git and the network on the box; without them it says `design-skills missing`, and a frontend lane there
    reports `skills missing`, which the coordinator acts on as anywhere. Shots need Playwright and a browser on the box,
    which setup never installs; a skill that runs Node needs Node there. A box set up before the kit gets it on its next
-   `lane-control project setup <repo> <host>` or `lane-control project refresh <repo> <host>` (both install the lane
+   `lane-control box setup <repo> <host>` or `lane-control project refresh <repo> <host>` (both install the lane
    tools, `design-shots` among them, and the skills).
 4. machine-setup for the box, as `lane-control machine setup --host <host>` runs it (skipped with `--no-machine-setup`):
    the box's own machine coordinator, night manager, lane sweep and machine check. No model is built in: on a box's
@@ -169,7 +171,7 @@ hand-off (The fallback, below).
 For what the box lacks (graphics, a browser, a GPU), its coordinator starts a lane in this desktop's Orca with
 `--on <this machine>`; the lane works in its own clone here, pushes to GitHub, and it reports by Orca (Reports across
 hosts, below).
-1. By default `lane-control project setup <repo> <host>` makes the link, in a terminal and after one yes (Enter is no),
+1. By default `lane-control box setup <repo> <host>` makes the link, in a terminal and after one yes (Enter is no),
    with the field report's recipe plus `--rotate` (lc-l78.23; measured there on two servers at the same version, run
    here with stubs only): `orca pair --address 127.0.0.1:<box port> --rotate --json` on this desktop, after the tunnel
    is up and checked, so a failed check leaves the listener as it was. Before it asks it says, in plain words, what the
@@ -180,7 +182,7 @@ hosts, below).
    1.4.274 every offer the CLI asks for does that, whatever the address, because the CLI's `pairing.createOffer` has no
    way to ask for the window's "this computer" reach (read from the source; a scratch `serve` pinned to 127.0.0.1
    refused it with "refusing to widen to all interfaces", PAIR-1, `docs/research/2026-11-25-orca-pairing.md`). To undo
-   it: `lane-control project remove-host <host>`, then Settings > Servers > revoke, then restart Orca (Pairing facts).
+   it: `lane-control box remove <host>`, then Settings > Servers > revoke, then restart Orca (Pairing facts).
    This desktop's Orca port is `LANE_DESKTOP_ORCA_PORT` (default 6768); Orca's CLI does not say its own port, so setup
    checks that the listener there is the running Orca app's (the pid `orca status` gives). When nothing listens there,
    or something else does, setup goes straight to the hand link, which names its own port.
@@ -246,7 +248,7 @@ not re-run those. Marked "source" where they are read from Orca 1.4.274's source
   out of `ps`. Typed without the preload, the code is not read from stdin.
 - **One name per desktop on a box.** Saving the same desktop under a second name is refused ("This server is already
   paired as ..."), so a rename is a remove, then an add (field). Setup reads the name an earlier run recorded: a box
-  that still answers under it is kept; a stale one is reported, with `lane-control project remove-host <host>` first and
+  that still answers under it is kept; a stale one is reported, with `lane-control box remove <host>` first and
   then setup again (remove-then-add), and nothing is sent.
 - **An offer is a credential with a scope.** The link is a credential: a paired client can open terminals here, so
   the box can run any command as you on this computer. Without `--grant-desktop-control` (setup never gives it) Orca
@@ -268,18 +270,18 @@ not re-run those. Marked "source" where they are read from Orca 1.4.274's source
 - **A paired box whose tunnel is down** (a reboot, a locked card) gets the tunnel started again from the record
   first, and no question when that brings it back. Otherwise a new link replaces that pairing, and setup says that
   the earlier entry stays valid here until it is revoked too.
-- **Revoking** (source): `lane-control project remove-host <host>`, then Settings > Servers > revoke on the entry Orca
+- **Revoking** (source): `lane-control box remove <host>`, then Settings > Servers > revoke on the entry Orca
   made for the link. Orca names every access link "Runtime" and the date it was made, not after the box; with two of
   one date, it is the one added at the time setup ran (setup prints it, and keeps it in the host's record) and last
   used after that. Only the window revokes a link the box has used.
 - **Revoking ends the box's access at once but does not narrow the listener** (source): Orca keeps listening on
   every interface until it restarts, and after a restart too while any other network pairing that was used remains
-  (`resolveInitialWebSocketBindHost`). To narrow it: revoke, then quit Orca and start it again; `lane-control project
+  (`resolveInitialWebSocketBindHost`). To narrow it: revoke, then quit Orca and start it again; `lane-control box
   check <repo> <host>` shows the desktop listener.
 
 ### Two ports
 The box's Orca dials what the link says: 127.0.0.1 and the link's port. When that port is taken on the box (its own Orca
-server on 6768, say), `lane-control project setup <repo> <host> --tunnel-remote-port <box port>` opens the box's end
+server on 6768, say), `lane-control box setup <repo> <host> --tunnel-remote-port <box port>` opens the box's end
 there (`lane-tunnel start --remote-port`) and rewrites the port of the link's endpoint before the link goes to the box,
 in memory, changing nothing else in it. That is safe because the endpoint is only where the box dials: Orca pins this
 desktop by the public key in the link and seals the token to it, and this desktop's Orca server does not check which
@@ -317,11 +319,11 @@ smartcard therefore needs the unit to use an agent that has the card unlocked. T
   bring up a tunnel whose card is locked, and a start that enabled it earlier is undone. An estate can start it from
   its own "unlock the card, then bring things up" command. `lane-tunnel stop` always leaves the unit stopped and
   disabled.
-- `lane-control project setup <repo> <host>` passes these on: `--tunnel-auth-sock <socket>`, `--tunnel-ssh <path>` and
+- `lane-control box setup <repo> <host>` passes these on: `--tunnel-auth-sock <socket>`, `--tunnel-ssh <path>` and
   `--tunnel-no-enable`. They are read here only; the box's own run never sees them. They apply while the box is being
   paired. Bringing the tunnel up again later (after a reboot, or when the card was locked) is `lane-tunnel start` with
   the same options and the ports in `~/.config/lane-control/hosts/<host>.json` (`lane-tunnel start <options>
-  --remote-port <tunnel_remote_port> <host> <tunnel_port>`). A re-run of `lane-control project setup <repo> <host>`
+  --remote-port <tunnel_remote_port> <host> <tunnel_port>`). A re-run of `lane-control box setup <repo> <host>`
   prints that line from the record: when the box cannot reach this machine (the tunnel is down), before it asks for a
   link, and while it runs, when a `--tunnel-` option was given. A new share link is not needed while the box still has
   this machine's environment: answer no to the question and press Enter at the prompt, and run that line instead.
@@ -346,7 +348,7 @@ whose start failed. While the unit is retrying, `lane-tunnel status` exits non-z
 a line break, a backslash, a leading quote or leading or trailing spaces (systemd reads them differently from sh).
 
 ## Removing a box
-`lane-control project remove-host <host>`: the box forgets this machine's environment (`environment rm`, and
+`lane-control box remove <host>`: the box forgets this machine's environment (`environment rm`, and
 `paired_environment` leaves its stores), `lane-tunnel@<host>` stops and its env file goes, and the owner is told to
 revoke the link in Orca here: Settings > Servers, the "Runtime" entry of the date it was made (step 1, Revoke), and,
 for a link setup made, to restart Orca to narrow the listener. An unreachable box still has its

@@ -25,6 +25,9 @@
         line names them). --dry-run installs and writes nothing: it says per project what would change.
   lane-control status
         the current sha, the checkout's sha, and whether they differ.
+  lane-control person-only
+        the commands only a person runs, never an agent (core/frontdoor.py PERSON_ONLY: the one list; setup prints
+        the ones a run needs together, and docs/getting-started.md holds it as "Commands only you run").
   lane-control onboard [--json]
         the one prompt that onboards a project (ONBOARDING.md: install, a few questions, the project's setup, its
         coordinator started): "Read <path> and follow it.", to paste into a Claude Code or OpenCode session opened in
@@ -561,6 +564,11 @@ def cmd_doctor(a) -> int:
     return 1 if d["todo"] else 0
 
 
+def cmd_person_only(a) -> int:
+    print(F.person_only_text())
+    return 0
+
+
 def cmd_prune(a) -> int:
     root = I.data_root()
     if not root.is_dir():
@@ -586,13 +594,14 @@ INSTALL_HELP = (("install|update [--version <sha>] [--dry-run]", "as current; up
                 ("status", "the current sha and the checkout's"),
                 ("doctor [--json] [--no-ssh]", "what to fix here and on each box"),
                 ("prune [--apply]", "remove unused trees (a dry run)"))
-INSTALL_CMDS = ("install", "update", "status", "doctor", "prune", "onboard")
+INSTALL_CMDS = ("install", "update", "status", "doctor", "prune", "onboard", "person-only")
 
 
 def help_screen() -> str:
     """Everything on one screen, grouped, within 100 columns."""
     out = ["lane-control: one front door for lane-control on this machine",
-           f"  {'lane-control onboard':<{F.WIDTH}} one prompt that sets a project up"]
+           f"  {'lane-control onboard':<{F.WIDTH}} one prompt that sets a project up",
+           f"  {'lane-control person-only':<{F.WIDTH}} commands only you run"]
     for g, what in F.GROUPS.items():
         out.append(what[0].upper() + what[1:])
         out += [f"  {u:<{F.WIDTH}} {line}" for u, line in F.screen_rows(g)]
@@ -618,6 +627,10 @@ def front_door(argv: list) -> int:
     if argv[0] != group and F.for_a_person():  # the alias: works, and says the new name
         print(f"lane-control: note: `{argv[0]}` is now `{group}`: lane-control {' '.join([group, *argv[1:]])} "
               f"({argv[0]} keeps working)", file=sys.stderr, flush=True)
+    new = F.form_alias(argv)
+    if new:  # an old form (lc-a0jb.10): works, and says the new one, to whoever runs it
+        print(f"lane-control: note: `lane-control {' '.join(argv[:2])}` is now `{new}` (the old form keeps working)",
+              file=sys.stderr, flush=True)
     if group == "budget" and (argv[1:2] == [] or (argv[1].startswith("-") and argv[1] not in ("-h", "--help"))):
         r = ("budget-state", argv[1:])  # `lane-control budget [--project <name>]` is what budget-state prints
     elif argv[1:2] in ([], ["-h"], ["--help"], ["help"]):
@@ -677,11 +690,12 @@ def main(argv=None) -> int:
     p.add_argument("--no-ssh", action="store_true", help="do not ask the boxes")
     p = sub.add_parser("prune", help="remove trees nothing uses or names (dry run without --apply)")
     p.add_argument("--apply", action="store_true")
+    p = sub.add_parser("person-only", help="the commands only a person runs, never an agent")
     p = sub.add_parser("onboard", help="the one prompt that onboards a project, and its file")
     p.add_argument("--json", action="store_true", help="{\"prompt\": ..., \"path\": ...}")
     a = ap.parse_args(argv)
     return {"install": cmd_install, "update": cmd_update, "status": cmd_status, "doctor": cmd_doctor,
-            "prune": cmd_prune, "onboard": cmd_onboard}[a.cmd](a)
+            "prune": cmd_prune, "onboard": cmd_onboard, "person-only": cmd_person_only}[a.cmd](a)
 
 
 if __name__ == "__main__":

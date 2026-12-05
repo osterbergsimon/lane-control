@@ -1438,7 +1438,7 @@ class OrcaCanaryTests(unittest.TestCase):
     def test_remote_doc_says_what_orca_pair_does_to_the_desktop(self):
         # PAIN-1 (lc-bmk): setup mints the link with `orca pair` by default; the step says it widens the desktop
         t = flat(self.REMOTE)
-        step = t[t.index("1. By default `lane-control project setup <repo> <host>` makes the link"):t.index("2. By hand")]
+        step = t[t.index("1. By default `lane-control box setup <repo> <host>` makes the link"):t.index("2. By hand")]
         for needle in ("`orca pair`", "refusing to widen to all interfaces", "Settings > Servers", "every interface"):
             self.assertIn(needle, step, needle)
 
@@ -1878,7 +1878,7 @@ class DesignKitOnABoxTests(unittest.TestCase):
         for needle in ("~/.agents/bin/design-shots", "`component-gallery` skill", "`design-skills missing`",
                        "git and the network on the box",
                        "Playwright and a browser on the box, which setup never installs",
-                       "next `lane-control project setup <repo> <host>` or `lane-control project refresh <repo> <host>` "
+                       "next `lane-control box setup <repo> <host>` or `lane-control project refresh <repo> <host>` "
                        "(both install the lane tools, `design-shots` "
                        "among them, and the skills)"):
             self.assertIn(needle, t, needle)
@@ -3645,12 +3645,13 @@ class FrontDoorDocsTests(unittest.TestCase):
                 "docs/how-it-fits.md": ("lane-control machine setup", "lane-control project setup",
                                         "lane-control project refresh <project>", "lane-control project check",
                                         "lane-control ratchet on"),
-                "orchestrators/native-orca/setup.md": ("lane-control project setup <repo> <host>",
+                "orchestrators/native-orca/setup.md": ("lane-control box setup <repo> <host>",
                                                        "lane-control machine setup", "lane-control machine setup --check",
-                                                       "lane-control project remove-host"),
-                "orchestrators/native-orca/remote.md": ("lane-control project setup <repo> <host>",
-                                                        "lane-control project check <repo> <host>",
-                                                        "lane-control project remove-host <host>"),
+                                                       "lane-control box remove"),
+                "orchestrators/native-orca/remote.md": ("lane-control box setup <repo> <host>",
+                                                        "lane-control box check <repo> <host>",
+                                                        "lane-control box remove <host>",
+                                                        "lane-control box setup --help"),
                 "docs/away-improve.md": ("lane-control ratchet on", "lane-control ratchet off",
                                          "lane-control ratchet status", "lane-control ratchet drained",
                                          "lane-control ratchet pr <project>", "lane-control ratchet cycle <project>"),
@@ -3923,7 +3924,8 @@ class PersonOnlyCommandsTests(unittest.TestCase):
                   "coordinator restart": ("test_spawn.py", "restart is for a person at a terminal"),
                   "lane new": ("test_spawn.py", "is for a person at a terminal"),
                   "--force": ("test_spawn.py", "def test_force_is_refused_when_an_agent_may_run_it"),
-                  "--skip-hook": ("test_hooks.py", "def test_an_agent_cannot_skip")}
+                  "--skip-hook": ("test_hooks.py", "def test_an_agent_cannot_skip"),
+                  "sandbox off": ("test_lane_srt.py", "def test_off_is_a_persons_only_and_shown")}
         rows = [ln for ln in s.splitlines() if ln.startswith("| `") and "refuses an agent" in ln]
         self.assertGreaterEqual(len(rows), 4)
         for row in rows:
@@ -3949,6 +3951,21 @@ class PersonOnlyCommandsTests(unittest.TestCase):
         self.assertIn("They do not refuse an agent session", t)
         self.assertIn("`--name <project>`", t)
         self.assertIn("Setup names the remote and the beads repo after `<project>`", t)
+
+    def test_the_table_is_the_one_list(self):
+        # EASE-1r (lc-a0jb.10): core/frontdoor.py PERSON_ONLY is the one list; the table is it, word for word
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lc_frontdoor_pc", ROOT / "core" / "frontdoor.py")
+        fd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fd)
+        gs = (ROOT / "docs" / "getting-started.md").read_text()
+        s = gs.split("\n## Commands only you run")[1].split("\n## ")[0]
+        table = "\n".join(ln for ln in s.splitlines() if ln.startswith("|"))
+        self.assertEqual(table, fd.person_only_markdown())
+        self.assertIn("lane-control person-only", s)
+        t = " ".join((ROOT / "ONBOARDING.md").read_text().split())
+        self.assertIn("`lane-control person-only` prints that list", t)
+        self.assertIn("It ends with `commands only you run`", t)
 
     def test_the_onboarding_prompt_points_at_the_list(self):
         self.assertIn("docs/getting-started.md", (ROOT / "ONBOARDING.md").read_text())

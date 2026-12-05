@@ -2453,7 +2453,7 @@ class RunTests(unittest.TestCase):
         for verb in ("repo add", "terminal create", "worktree create"):
             self.assertFalse(any(verb in c for c in new), f"rerun called {verb}: {new}")
         for line in r.stdout.splitlines():
-            if ":" in line and not line.startswith(("summary", "  ")):
+            if ":" in line and not line.startswith(("summary", "  ", "preflight")):  # the preflight only reads
                 self.assertRegex(line, r": (exists|skipped|updated|none|unknown)\b", line)
 
     def test_machine_tools_installed_next_to_each_other(self):
