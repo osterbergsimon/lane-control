@@ -10,7 +10,9 @@
         `not ready` with its name). Then whether agents run under srt (SRT-3): the policy file, Orca's custom command
         per agent (read only: setting it is the owner's step, printed as a todo line) and the relay. Prints each
         step and exactly what to do for each one that is not ready, and the log. Exit 0 ready (srt works here), 1
-        not ready. It never edits Orca's settings and, without --install, writes nothing outside its temp dir.
+        not ready. It never edits Orca's settings and, without --install, writes nothing outside its temp dir (removed
+        when it ends) but its log: one file, `~/.local/state/lane-control/srt-check.log` (or --log), rewritten by
+        each check.
   sandbox-probe escapes [--bwrap PATH] [--srt PATH] [--log FILE] [--json FILE] [--keep]
         the escape probes alone: one line per probe, pass or fail, and the log. Exit 0 when every probe holds.
   sandbox-probe run [--claude] [--only a,b,c,d,e] [--bwrap PATH] [--srt PATH] [--log FILE] [--json FILE] [--keep]
@@ -19,12 +21,14 @@
         Claude's part of d: short `claude -p` runs on the owner's own login, in scratch project dirs, never with the
         owner's settings files (docs/sandbox.md says what each group asks). Exit 0 when the run finished.
 
-The verbose output of every launch goes to --log (default: probe.log in the temp dir, kept with --keep or on a
-failed check). srt is pinned in core/srt.py (VERSION)."""
+The verbose output of every launch goes to --log (default: for check, the one file above; else probe.log in the temp
+dir, kept with --keep or for escapes). TERM or HUP ends a check or an escape run as an error would: the relay and the
+start it runs are stopped and its scratch world removed. srt is pinned in core/srt.py (VERSION)."""
 import argparse
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -212,9 +216,25 @@ def print_agents(part: dict) -> None:
         print(f"todo: {todo}")
 
 
+def check_log() -> Path:
+    """The check's one log file (machine setup passes the same as --log): rewritten by each check, never a temp dir
+    left per run (SRT-4 r1 n1)."""
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "lane-control" / "srt-check.log"
+
+
 def cmd_check(a) -> int:
     work = Path(tempfile.mkdtemp(prefix="lc-srt-check-"))
-    log = Log(a.log, fresh=True) if a.log else Log(work / "probe.log")  # --log: one file, rewritten each check
+    try:
+        return check_in(a, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def check_in(a, work: Path) -> int:
+    try:
+        log = Log(a.log or check_log(), fresh=True)
+    except OSError:  # no state folder to write (inside a sandbox, say): one file beside the temp dir
+        log = Log(Path(tempfile.gettempdir()) / f"{work.name}.log", fresh=True)
     try:
         r = readiness(work, log, keep=a.install)
     except Exception as e:  # the check reports; it never leaves a traceback for the owner to read
@@ -223,8 +243,7 @@ def cmd_check(a) -> int:
     ran = any(e["result"] in ("pass", "fail") for e in r.get("escapes") or [])
     if not r["ready"] or a.log or ran:
         r["log"] = str(log.path)
-    # with --log nothing in the temp dir is needed: no dir is left behind; else the log stays when it says something
-    keep = (not r["ready"] or ran) and not a.log
+    shown = "log" in r
     try:
         part = agents_part()
     except Exception as e:  # never a traceback: the srt part above is the verdict
@@ -247,11 +266,7 @@ def cmd_check(a) -> int:
             print_agents(part)
         else:
             print(f"agents under srt: cannot tell ({why})")
-    for d in ("srt-prefix", "world", "no-bwrap", "runs", "escapes"):
-        shutil.rmtree(work / d, ignore_errors=True)
-    if not keep:
-        shutil.rmtree(work, ignore_errors=True)
-    if not a.json and (keep or (a.log and ran)):
+    if not a.json and shown:
         print(f"log: {log.path}")
     return 0 if r["ready"] else 1
 
@@ -279,15 +294,16 @@ def cmd_escapes(a) -> int:
     except (S.SrtError, OSError) as e:
         print(f"escape probes: not run: {e}")
         rows = []
+    finally:  # TERM or HUP too (main): the scratch world never stays
+        if not a.keep:
+            for d in ("srt-prefix", "escapes"):
+                shutil.rmtree(work / d, ignore_errors=True)
     if a.json:
         Path(a.json).write_text(json.dumps(rows, indent=1) + "\n")
     print_escapes(rows)
     step = escapes_step(rows, log.path)
     print(f"escape probes: {step['state']} ({step['detail']})")
     print(f"log: {log.path}")
-    if not a.keep:
-        for d in ("srt-prefix", "escapes"):
-            shutil.rmtree(work / d, ignore_errors=True)
     return 0 if step["state"] == "ok" else 1
 
 
@@ -340,11 +356,23 @@ def cmd_run(a) -> int:
     return 0
 
 
+def stop_on_signals() -> None:
+    """TERM and HUP (a closed terminal, a tool's timeout) end the run as an exception would: every `finally` runs, so
+    the escape suite stops its relay and the start it runs, and the scratch world is removed (SRT-4 r1 m3). A second
+    signal during that cleanup is ignored."""
+    def stop(signum, _frame):
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, stop)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="sandbox-probe", description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("check", help="readiness, read only")
+    p = sub.add_parser("check", help="readiness, read only (but its one log file)")
     p.add_argument("--json", action="store_true")
     p.add_argument("--install", action="store_true",
                    help="install the pinned srt into lane-control's data dir when it is missing (machine setup)")
@@ -368,6 +396,8 @@ def main(argv=None) -> int:
     if os.geteuid() == 0:
         print("sandbox-probe: refusing to run as root", file=sys.stderr)
         return 2
+    if a.cmd in ("check", "escapes"):
+        stop_on_signals()
     return {"check": cmd_check, "run": cmd_run, "escapes": cmd_escapes}[a.cmd](a)
 
 

@@ -128,7 +128,9 @@ class ReadinessTests(ReadinessCase):
         self.assertIn("bwrap must be on PATH", r.stdout)
         self.assertIn("sandbox launch: skipped", r.stdout)
         self.assertIn("sandbox: not ready (nothing was changed)", r.stdout)
-        self.assertEqual(list(self.home.iterdir()), [])  # read only: nothing under HOME
+        # read only: nothing under HOME but the check's one log (SRT-4 r1 n1: the state dir's, rewritten each check)
+        self.assertEqual([str(f.relative_to(self.home)) for f in self.home.rglob("*") if not f.is_dir()],
+                         [".local/state/lane-control/srt-check.log"])
 
     def test_each_distro_gets_its_own_line_for_every_missing_tool(self):
         self.tools("node", "npm")
@@ -254,8 +256,9 @@ class ReadinessTests(ReadinessCase):
         write_exec(self.tmp / "srt", OPEN_SRT)
         r = self.check("--json", env={"LANE_SRT": str(self.tmp / "srt")})
         got = json.loads(r.stdout)
-        self.assertTrue(got["log"].endswith("probe.log"), got)
+        self.assertTrue(got["log"].endswith("/lane-control/srt-check.log"), got)  # SRT-4 r1 n1: one file, the state dir's
         self.assertTrue(Path(got["log"]).exists())
+        self.assertEqual(list(self.tmp.glob("lc-srt-check-*")), [])
         self.assertTrue(Path(got["log"]).is_relative_to(self.tmp))
         self.assertIn(got["log"], {s["step"]: s["fix"] for s in got["steps"]}["launch"])
 
