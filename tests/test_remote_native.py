@@ -2320,6 +2320,53 @@ class InstallOnBoxTests(Case):
         self.assertIn(f"lane-control: exists {sha} on box", r.stdout)
 
 
+class ReviewRound2BoxTests(Case):
+    """EASE-1r review r2: M2 (a box run with no terminal whose box asked something ends with the box form, paired or
+    not, with or without the desktop's lanes; one that asked nothing ends with no command), m4 (a failed refresh is
+    no command only the owner runs)."""
+
+    def owner_tail(self, out):
+        self.assertEqual(out.count("commands only you run"), 1, out)
+        return out[out.index("commands only you run"):]
+
+    def test_no_desktop_lanes_with_no_terminal_ends_with_the_box_form(self):
+        self.e.saved("box")
+        r = self.e.setup(str(self.repo), "box", "--no-start", "--no-desktop-lanes")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("preflight beads: asks", r.stdout)
+        self.assertIn(f"  lane-control box setup {self.repo} box --no-start --no-desktop-lanes --skip-adapt",
+                      self.owner_tail(r.stdout))
+
+    def test_a_paired_box_with_no_terminal_ends_with_the_box_form(self):
+        self.e.saved("box")
+        link, _, _ = make_link(free_port())
+        rc, out = self.e.pty_setup(str(self.repo), "box", "--no-start", answer=link)
+        self.assertEqual(rc, 0, out)
+        r = self.e.setup(str(self.repo), "box", "--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("preflight beads: asks", r.stdout)
+        tail = self.owner_tail(r.stdout)
+        self.assertIn(f"  lane-control box setup {self.repo} box --no-start --skip-adapt", tail)
+        self.assertNotIn("--desktop-environment", tail)
+
+    def test_a_box_that_asks_nothing_ends_with_no_command(self):
+        (self.e.bin / "bd").unlink()  # beads: a note without bd, so the box's list asks nothing
+        self.e.saved("box")
+        r = self.e.setup(str(self.repo), "box", "--no-start", "--no-desktop-lanes")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(re.findall(r"^preflight \S+: (?:asks|stop)", r.stdout, re.M), [], r.stdout)
+        self.assertNotIn("commands only you run", r.stdout)
+
+    def test_a_failed_refresh_with_no_terminal_is_no_command_only_the_owner_runs(self):
+        ssh = self.e.bin / "ssh"
+        ssh.write_text("#!/bin/sh\nexit 255\n")
+        r = subprocess.run([sys.executable, str(SETUP), "--refresh", str(self.repo), "box"], env=self.e.env,
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 1, r.stderr + r.stdout)
+        self.assertIn("copying lane-control to box failed", r.stderr)
+        self.assertNotIn("commands only you run", r.stdout)
+
+
 class RemoveHostOldBoxTests(RemoveHostTests):
     """INST-1 review M2: --remove-host on a box set up before the install (a flat copy, no `current`)."""
 

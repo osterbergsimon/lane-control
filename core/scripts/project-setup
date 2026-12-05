@@ -121,6 +121,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -528,13 +529,29 @@ def reexec_ssh_args():
     return ssh_base() + (["-t"] if sys.stdin.isatty() else [])
 
 
-def reexec(place: "Place", args: list) -> int:
+ASKED = re.compile(r"^preflight [^:]+: (?:asks|stop)\b")
+
+
+def reexec(place: "Place", args: list, asked: "list | None" = None) -> int:
     """Run project-setup on the host with these arguments (reexec_ssh_args). --via-host tells the host's copy it was
-    started from here."""
+    started from here. asked: with no terminal here, its output passes through line by line and a True is appended
+    when a preflight row of the host's run asks the owner or stops (ASKED): the owner's own run, the box form, is
+    then needed (EASE-1r review r2 M2). With a terminal its output is the terminal's, untouched."""
     tty = sys.stdin.isatty()
     cmd = remote_cmd("scripts/project-setup", [*args, "--via-host"])
-    return subprocess.run([*reexec_ssh_args(), "--", place.host, cmd],
-                          stdin=None if tty else subprocess.DEVNULL).returncode
+    argv = [*reexec_ssh_args(), "--", place.host, cmd]
+    if asked is None or has_terminal():
+        return subprocess.run(argv, stdin=None if tty else subprocess.DEVNULL).returncode
+    sys.stdout.flush()
+    p = subprocess.Popen(argv, stdin=None if tty else subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+                         errors="replace", bufsize=1)
+    for ln in p.stdout:
+        sys.stdout.write(ln)
+        sys.stdout.flush()
+        if ASKED.match(ln) and not asked:
+            asked.append(True)
+    p.stdout.close()
+    return p.wait()
 
 
 def env_name(host: str) -> str:
@@ -2391,13 +2408,14 @@ def stale_checkout(repo: Path, quick: bool = False, fetch: bool = True):
         try:
             fetched = (run(["git", "fetch", "-q", "origin"], cwd=repo, check=False, timeout=wait).returncode == 0
                        if fetch else True)
-            r = run(["git", "ls-remote", "--symref", "origin", "HEAD"], cwd=repo, check=False, timeout=wait)
+            r = (run(["git", "ls-remote", "--symref", "origin", "HEAD"], cwd=repo, check=False, timeout=wait)
+                 if fetch else ask_origin(repo, ["ls-remote", "--symref", "origin", "HEAD"], wait))
             fetched = fetched and r.returncode == 0
         except Fail:
             fetched, r = False, None
         if not fetched:
-            print("project-setup: note: could not reach origin, so the checkout check used what was fetched last "
-                  "and may be out of date", file=sys.stderr)
+            print(f"project-setup: note: could not reach origin of {repo}, so its checkout check used what was fetched "
+                  "last and may be out of date", file=sys.stderr)
         m = re.search(r"^ref: refs/heads/(\S+)\s+HEAD", r.stdout, re.M) if r is not None else None
         if m:
             lanes = m.group(1)
@@ -2628,11 +2646,10 @@ def cotal_leftovers(repo: Path, a) -> "str | None":
     return None
 
 
-def resolve_settings(repo: Path, a) -> dict:
-    """What this run uses, flag over the store over the default, and the store updated with it: models per role, whether
-    the permission mode and the --private globs (which add to the stored ones, so no run
-    drops a private path by leaving a flag out)."""
-    st = settings(repo)
+def settings_values(repo: Path, a, st: dict) -> tuple:
+    """(pins, mode, private) this run would use, flag over the store over the default, read only: a value setup would
+    refuse is a Fail (a pin the native path will not run, Refused), so the preflight's settings row stops on it before
+    anything is installed, offered or written (EASE-1r review r2 m5), and resolve_settings refuses it the same way."""
     stored = st.get("models") if isinstance(st.get("models"), dict) else {}
     pins = {}
     for role, flag in (("coordinator", a.coordinator), ("reviewer", a.reviewer)):
@@ -2649,13 +2666,23 @@ def resolve_settings(repo: Path, a) -> dict:
     for g in private:
         if bad_glob(g):
             raise Fail(f"{store_dir(repo) / 'settings.json'}: private glob {g!r} is not a glob relative to the repo root")
+    why = native_pin_refusal(pins, mode)  # before anything is written: a refused run leaves the store as it was
+    if why:
+        raise Refused(why)
+    return pins, mode, private
+
+
+def resolve_settings(repo: Path, a) -> dict:
+    """What this run uses, flag over the store over the default, and the store updated with it: models per role, whether
+    the permission mode and the --private globs (which add to the stored ones, so no run
+    drops a private path by leaving a flag out)."""
+    st = settings(repo)
+    stored = st.get("models") if isinstance(st.get("models"), dict) else {}
+    pins, mode, private = settings_values(repo, a, st)
     changes = {"root": str(repo), "models": {r: f"{h}/{m}" for r, (h, m) in pins.items()},
                "private": private, "orchestrator": "native-orca", "permission_mode": mode}
     if a.name:
         changes["name"] = a.name
-    why = native_pin_refusal(pins, mode)  # before anything is written: a refused run leaves the store as it was
-    if why:
-        raise Refused(why)
     check_written_models([(f"the {r}", h, m) for r, (h, m) in pins.items() if f"{h}/{m}" != stored.get(r)], a,
                          "The settings store was not changed")
     settings(repo, **changes)
@@ -3987,19 +4014,51 @@ def adapt_runs(repo: Path, a) -> bool:
 URL_RE = r"^(https?|ssh|git|file)://|^[\w.-]+@[\w.-]+:"
 
 
+def no_prompt_env() -> dict:
+    """What every git call of a read-only run is given, and every program it starts (EASE-1r review r2 m2, m3): no
+    optional lock, so `git status` refreshes no index; no lazy fetch, so a partial clone fetches no missing object into
+    .git; and nothing that asks for a credential: no terminal prompt, an askpass that answers no (GIT_ASKPASS; ssh's
+    askpass never), Git Credential Manager never interactive."""
+    false = shutil.which("false") or "/bin/false"
+    return {"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": false,
+            "SSH_ASKPASS": false, "SSH_ASKPASS_REQUIRE": "never", "GCM_INTERACTIVE": "never"}
+
+
 @contextlib.contextmanager
 def reads_only():
-    """While the preflight reads: git takes no optional lock, so `git status` refreshes no index (GIT_OPTIONAL_LOCKS)
-    and nothing under .git is written (EASE-1r review M2, M3)."""
-    was = os.environ.get("GIT_OPTIONAL_LOCKS")
-    os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+    """While the preflight or a check reads: no_prompt_env() in the environment, and the caller's own back after."""
+    env = no_prompt_env()
+    was = {k: os.environ.get(k) for k in env}
+    os.environ.update(env)
     try:
         yield
     finally:
-        if was is None:
-            os.environ.pop("GIT_OPTIONAL_LOCKS", None)
-        else:
-            os.environ["GIT_OPTIONAL_LOCKS"] = was
+        for k, v in was.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def ask_origin(repo: Path, args: list, timeout: int):
+    """git <args> against origin in repo, read only (reads_only), with no terminal at all: its own session, so neither
+    git nor ssh can open /dev/tty to ask for a login or a passphrase, ssh in batch mode unless the owner set the ssh
+    command (GIT_SSH_COMMAND, GIT_SSH, core.sshCommand), and on timeout the whole group is killed, ssh included (EASE-1r
+    review r2 m2). A Fail on timeout, as run()."""
+    env = dict(os.environ)
+    if not (env.get("GIT_SSH_COMMAND") or env.get("GIT_SSH") or
+            run(["git", "config", "--get", "core.sshCommand"], cwd=repo, check=False).stdout.strip()):
+        env["GIT_SSH_COMMAND"] = "ssh -o BatchMode=yes"
+    p = subprocess.Popen(["git", *args], cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, errors="surrogateescape", env=env, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
+        raise Fail(f"git {' '.join(args[:2])} timed out after {timeout}s") from None
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
 
 
 def planned_repo(target: str, dest: Path, name: str) -> tuple:
@@ -4036,7 +4095,9 @@ def remote_row(url: str, named: str, a) -> tuple:
                               "as origin")
 
 
-def trust_row(repo: Path, a, harness: str, terminal: bool) -> "tuple | None":
+def trust_row(repo: Path, a, harness: str, terminal: bool, clone: str = "") -> "tuple | None":
+    """clone: the URL of a repo setup has still to clone into repo, which is not there yet: the stop says how to make
+    it first, so every command it names runs (EASE-1r review r2 M1)."""
     if harness != "claude" or a.no_start:
         return None
     if claude_trusts(repo):
@@ -4046,9 +4107,12 @@ def trust_row(repo: Path, a, harness: str, terminal: bool) -> "tuple | None":
     if terminal:
         return ("trust", "asks", f"Claude Code has not been told to trust {repo}: setup opens Claude for you to answer "
                                  "(or pass --trust-folder)")
-    return ("trust", "stop", f"Claude Code has not been told to trust {repo} yet. Run `cd {repo} && claude` once, "
-                             "answer 'Yes, I trust this folder', exit, and run project-setup again (or rerun with "
-                             "--trust-folder to answer yes without asking).")
+    first = (f"{repo} is not there yet: run `git clone {shlex.quote(clone)} {shlex.quote(str(repo))}` first, then "
+             if clone else "")
+    return ("trust", "stop", f"Claude Code has not been told to trust {repo} yet. {first}"
+                             f"{'r' if first else 'R'}un `cd {shlex.quote(str(repo))} && claude` once, answer 'Yes, I "
+                             "trust this folder', exit, and run project-setup again (or rerun with --trust-folder to "
+                             "answer yes without asking).")
 
 
 def identity_missing(cwd: "Path | None") -> list:
@@ -4071,12 +4135,21 @@ def commit_files(repo: Path) -> list:
     return out
 
 
-def settings_row(repo: Path) -> tuple:
-    """The settings store as setup reads it: a value of the wrong type stops the run here (validate_settings), before
-    a remote or a beads repo is offered (EASE-1r review M5)."""
+REFUSALS = []  # the preflight's stops that are a Refused (settings_row): such a run exits 2, as resolve_settings'
+
+
+def settings_row(repo: Path, a) -> tuple:
+    """The settings store as setup reads it: a value of the wrong type (validate_settings, EASE-1r review M5) or one
+    setup would refuse (settings_values, review r2 m5) stops the run here, before anything is installed and before a
+    remote or a beads repo is offered."""
     f = store_dir(repo) / "settings.json"
     try:
-        validate_settings(repo, settings(repo))
+        st = settings(repo)
+        validate_settings(repo, st)
+        settings_values(repo, a, st)
+    except Refused as e:  # pins the native path will not run: a usage refusal, exit 2 once the list is printed
+        REFUSALS.append(str(e))
+        return ("settings", "stop", str(e))
     except Fail as e:
         return ("settings", "stop", str(e))
     return ("settings", "ok", f"{f}" if f.is_file() else "none yet: setup writes them")
@@ -4118,7 +4191,7 @@ def attached_rows(repo: "Path | None", a, dest: Path, stored: list) -> list:
             if bad:
                 rows.append((item, "stop", bad))
                 continue
-        why = stale_checkout(d, quick=a.skip_adapt, fetch=False)
+        why = stale_checkout(d, quick=a.skip_adapt or getattr(a, "check", False), fetch=False)
         stops = [] if a.skip_adapt or not why else [why]
         if not a.skip_adapt and adapt_runs(d, a):
             stops += identity_missing(d) + commit_files(d)
@@ -4144,12 +4217,12 @@ def _preflight(repo: Path, a, place: Place, terminal: bool, engine: "tuple | Non
     adapting = adapt_runs(repo, a)
     harness = coordinator_harness(repo, a)
     rows.append(engine or engine_row(a, place, harness, adapting))
-    why = stale_checkout(repo, quick=a.skip_adapt, fetch=False)
+    why = stale_checkout(repo, quick=a.skip_adapt or getattr(a, "check", False), fetch=False)
     if why and a.skip_adapt:
         print(f"project-setup: warning: {why}", file=sys.stderr)
     branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=repo, check=False).stdout.strip()
     rows.append(("checkout", ("note" if a.skip_adapt else "stop") if why else "ok", why or f"on {branch}"))
-    srow = settings_row(repo)
+    srow = settings_row(repo, a)
     st = settings(repo) if srow[1] == "ok" else {}
     named = a.name or (st.get("name") if isinstance(st.get("name"), str) else None) or repo.name
     url = run(["git", "config", "--get", "remote.origin.url"], cwd=repo, check=False).stdout.strip()
@@ -4218,7 +4291,7 @@ def preflight_before(path: Path, how: str, a, place: Place, terminal: bool, url:
                      "; ".join(files) or ("nothing in the way of the commit" if not url else
                                           "read once it is cloned")))
         rows += attached_rows(None, a, Path(a.dest).expanduser(), [])
-        trust = trust_row(path, a, harness, terminal)
+        trust = trust_row(path, a, harness, terminal, strip_auth(url) if url and not path.exists() else "")
         if trust:
             rows.append(trust)
         if adapting:
@@ -4258,6 +4331,24 @@ def refuse_here(repo: Path, a) -> None:
                    "lanes from that project's coordinator. Nothing was changed")
 
 
+def kept_first(argv: list) -> None:
+    """A run whose install would keep the installed tree is that tree's run from the start: it re-execs it before the
+    preflight, so the list is read and printed once, by the script that does the run (EASE-1r review r2 n1). Nothing
+    is written: a kept tree is used as it is. With a terminal the owner is asked here whether to switch instead; a yes
+    installs after the preflight (LANE_CONTROL_SWITCH for this run). Returns when the run goes on in this script."""
+    state, _ = INSTALL.plan_use(HERE)
+    if state != "would be kept":
+        return
+    head = INSTALL.resolve(HERE)
+    cur = INSTALL.installed(INSTALL.data_root())
+    why = INSTALL.switch_refusal(HERE, head, cur)
+    if has_terminal() and owner_says_yes(f"{why}. Switch this machine's lane-control from {INSTALL.short(cur)} to "
+                                         f"{INSTALL.short(head)}? [y/N] ", step="lane-control"):
+        os.environ["LANE_CONTROL_SWITCH"] = "1"  # use_install installs it after the preflight, without asking again
+        return
+    use_install("core/scripts/project-setup", argv)  # kept: re-execs the kept tree's own script
+
+
 def native_main(a, tiers: Path, argv: "list | None" = None) -> int:
     """Set up a project on this machine's Orca (the steps in the module's docstring)."""
     global ORCA
@@ -4292,25 +4383,38 @@ def native_main(a, tiers: Path, argv: "list | None" = None) -> int:
         dest = Path(a.dest).expanduser()
         # The preflight first, reading only (EASE-1r review M2): nothing installed, chmod'ed, cloned or made before
         # its list, so a stop there has changed nothing
+        if argv is not None:
+            kept_first(argv)
         planned, how, made = planned_repo(a.target, dest, slug(base))
+        url = a.target if re.match(URL_RE, a.target) else ""
+        if planned.is_dir():  # what stops a run before its list, read before a git init too (EASE-1r review r2 m1)
+            refuse_here(planned, a)
         if how is None:
             repo = planned
-            refuse_here(repo, a)
             rows = preflight(repo, a, place, terminal)
         else:
-            rows = preflight_before(planned, how, a, place, terminal, a.target if re.match(URL_RE, a.target) else "")
+            rows = preflight_before(planned, how, a, place, terminal, url)
         say_preflight(rows)
         # the owner's command: what it would ask, or a stop a terminal run answers. Not in a box's own run, whose
-        # line would name its own path and flags: the desktop's run prints the box form (EASE-1r review M1)
-        line = None if a.via_host else setup_line(planned, ARGV)
+        # line would name its own path and flags: the desktop's run prints the box form (EASE-1r review M1). A URL
+        # stays the URL: the folder of its clone may not be there (review r2 M1), and the URL finds it once it is
+        line = None if a.via_host else setup_line(strip_auth(url) if url else planned, ARGV)
         if line and not terminal and any(state in ("asks", "stop") for _, state, _ in rows):
             owner_needs(line)
         why = preflight_stop(rows)
+        if why and REFUSALS:
+            print(f"project-setup: {why}", file=sys.stderr)
+            return 2
         if why:
             raise Fail(why)
+        os.umask(0o022)  # before the clone or git init, as for every file setup writes (host_hygiene; review r2 m1)
         repo = resolve_repo(a.target, dest, slug(base))
         if how is not None:  # made now: read the rest of the list, which needed the checkout
-            refuse_here(repo, a)
+            try:
+                refuse_here(repo, a)
+            except Fail as e:
+                raise Fail(str(e).replace("Nothing was changed", f"Made before this could be read: {made}; nothing "
+                                          "else was changed")) from None
             rows = preflight(repo, a, place, terminal)
             say("preflight", "read", "(again, now that the checkout is there)")
             for item, state, detail in rows:
@@ -4318,10 +4422,19 @@ def native_main(a, tiers: Path, argv: "list | None" = None) -> int:
             if line and not terminal and any(state in ("asks", "stop") for _, state, _ in rows):
                 owner_needs(line)
             why = preflight_stop(rows, made=made)
+            if why and REFUSALS:
+                print(f"project-setup: {why}", file=sys.stderr)
+                return 2
             if why:
                 raise Fail(why)
         if argv is not None:  # this run's own install, after the preflight (in main before it, for a box or refresh)
-            use_install("core/scripts/project-setup", argv)
+            try:
+                use_install("core/scripts/project-setup", argv)
+            except Fail as e:
+                if made:  # say what this run made before it (review r2 m1)
+                    raise Fail(str(e).replace("; nothing was changed",
+                                              f". Made before it: {made}; nothing else was changed")) from None
+                raise
         host_hygiene()
         if how is None and run(["git", "remote", "get-url", "origin"], cwd=repo, check=False).returncode == 0:
             try:  # the preflight fetched nothing; the steps after it read origin's branches as fetched
@@ -5501,7 +5614,9 @@ def native_on_host(a, argv: list, host: str, value_flags: set) -> int:
         else:
             paired = desktop_lanes(place, tunnel_options(a), a.tunnel_remote_port, a.pair_by_hand)
             owner = paired is None and not has_terminal()  # the link is made or asked for only in a terminal
-        rc = reexec(place, [*rest, *(["--desktop-environment", paired] if paired else [])])
+        asked = []
+        rc = reexec(place, [*rest, *(["--desktop-environment", paired] if paired else [])], asked)
+        owner = owner or bool(asked)  # its own list asked the owner, or stopped: the owner's run answers it
         if rc != 0:
             owner = owner or not has_terminal()  # its stops are listed above; then the owner's run
             return rc
@@ -5524,8 +5639,8 @@ def native_on_host(a, argv: list, host: str, value_flags: set) -> int:
             seen_here(place, base)
         return 0
     except Fail as e:
-        owner = not has_terminal()
-        print(f"project-setup: {e}", file=sys.stderr)
+        owner = not has_terminal() and not (a.show or a.refresh)  # refresh is an agent's too: no owner's command
+        print(f"project-setup: {e}", file=sys.stderr)  # (review r2 m4)
         return 1
     finally:
         if owner:

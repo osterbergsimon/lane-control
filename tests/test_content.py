@@ -3970,17 +3970,41 @@ class PersonOnlyCommandsTests(unittest.TestCase):
         # EASE-1r review m2: a box is lane-control box setup|check|remove; the old forms work but no doc teaches them
         # (history, research and the one line that says the old form keeps working aside)
         files = subprocess.run(["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True, text=True).stdout.split()
-        old = re.compile(r"lane-control project (?:setup|check)\b[^`#]{0,60}?(?:<host>|example-host|trial-vps)"
-                         r"|lane-control project remove-host|project-setup --remove-host|project-setup (?:--check )?"
-                         r"<repo> <host>")
         for f in files:
             if f.startswith(("docs/research/", "docs/superpowers/")) or f.endswith("record.md"):
                 continue
             text = " ".join((ROOT / f).read_text().split())
-            for m in old.finditer(text):
-                around = text[max(0, m.start() - 200):m.end() + 200]
-                self.assertTrue("keeps working" in around or "old name" in around or "older form" in around,
-                                f"{f}: {m.group(0)}")
+            for hit in self.old_box_forms(text):
+                self.fail(f"{f}: {hit}")
+
+    @staticmethod
+    def old_box_forms(text: str) -> list:
+        """Each old box form in text that its own sentence does not call the old form (EASE-1r review r2 n1: a host
+        as user@host or --host, project-setup <url> <host>; and an "old name" anywhere within 200 characters no
+        longer excuses a hit)."""
+        host = r"(?:<host>|example-host|trial-vps|--host\b|(?<![\w.:/-])[\w.-]+@[\w.-]+(?![\w.:/@-]))"
+        old = re.compile(rf"lane-control project (?:setup|check)\b[^`#]{{0,60}}?{host}"
+                         r"|lane-control project remove-host|project-setup --remove-host"
+                         rf"|project-setup (?:--check )?(?!--)\S+ {host}")
+        hits = []
+        for m in old.finditer(text):
+            start = max(text.rfind(". ", 0, m.start()), text.rfind("\n", 0, m.start())) + 1
+            end = text.find(". ", m.end())
+            sentence = text[start:end if end >= 0 else len(text)]
+            if not ("keeps working" in sentence or "old name" in sentence or "older form" in sentence):
+                hits.append(m.group(0))
+        return hits
+
+    def test_the_old_box_form_guard_catches_every_spelling(self):
+        for s in ("Run `project-setup git@github.com:o/a.git trial-vps` to set it up.",
+                  "Run `lane-control project setup <repo> --host box` there.",
+                  "Run `lane-control project setup ~/code/app me@box.example` there.",
+                  "Run `lane-control project setup <repo> <host>`. Its old name was project-setup."):
+            self.assertTrue(self.old_box_forms(s), s)
+        for s in ("Run `lane-control project setup git@github.com:o/a.git` here.",
+                  "Run `lane-control project setup ~/code/app --name app` here.",
+                  "The older form, `lane-control project setup <repo> <host>`, keeps working."):
+            self.assertEqual(self.old_box_forms(s), [], s)
 
     def test_the_lessons_store_and_the_machine_coordinator_say_terminal_then_restart(self):
         gs = " ".join((ROOT / "docs" / "getting-started.md").read_text().split())
