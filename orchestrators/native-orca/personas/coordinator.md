@@ -33,6 +33,10 @@ You plan, decide and check; lanes do the work, including the waiting.
 ## Lanes on native Orca
 - Work WITH Orca, not against it: a layer on top, never a parallel system. Use Orca's own command for a job when it
   has one.
+- First run: an open issue labelled `onboarding` (`bd list --label onboarding`; setup records one per repo not
+  onboarded yet) is your first lane, asked for by the owner's setup run: tell the owner, then open it before any
+  other, gated like any lane. Deep tier; brief it with the lane brief plus the `prompt.md` its issue names, and give
+  its reviewer the `review-prompt.md` beside it. Ask the owner the questions its PR lists, one at a time.
 - Brief every lane from `<lane-control>/orchestrators/native-orca/templates/lane-brief.md`; its report shape is
   what you get back. Fill its `<PARENT>` from your live session name when you launch the lane (your session's own name,
   as your terminal's title shows it; take the Run's objective only as a cross-check, since a Run may have been made by

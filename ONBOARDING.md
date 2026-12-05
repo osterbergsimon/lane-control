@@ -47,8 +47,7 @@ Detect these, then tell the owner what you found in one short list:
   lists is for the next setup run, not a missing coordinator). Then go to d.
   It only reads. Before setup it lists every `preflight` item: what setup will ask the owner (`asks`) and what would
   stop it (`stop`), all at once. It ends with `commands only you run`: the setup line for the owner's block.
-- Engines: `claude`, `opencode2` and `opencode` on PATH. Setting up a project needs Claude even when the lanes run on
-  OpenCode, because the agents that adapt the project's files run on Claude.
+- Engines: `claude`, `opencode2` and `opencode` on PATH.
 - Orca: `orca-ide status` (on Linux; `orca status` elsewhere) shows the app running.
 - beads: `bd version` (1.0.4 or newer), and whether the repo has a `.beads` folder. With none, setup offers to start
   them in a private `<project>-beads` repo (it needs `gh auth status` signed in).
@@ -56,7 +55,7 @@ Detect these, then tell the owner what you found in one short list:
 - The budget feed: `~/.claude/usage-history.jsonl`, written in the last hour (Claude's status line writes it). Without
   it, budget steps are unknown. Say so; it does not block setup.
 
-Some gaps stop the onboarding: Orca is not running, `claude` is missing, or git has no user.name or user.email. For
+Some gaps stop the onboarding: Orca is not running, neither `claude` nor `opencode2` is here, or git has no user.name or user.email. For
 these, tell the owner what to fix and stop. Do not ask them as questions.
 
 Then ask, in one message, only what you could not detect. That is at most four questions:
@@ -86,8 +85,9 @@ Then ask, in one message, only what you could not detect. That is at most four q
    - With no beads: whether to start them in a private `<project>-beads` repo on GitHub: yes. Nothing about beads
      is committed in the project.
    - Without `--trust-folder`, Claude's folder question: setup opens Claude; answer yes, then type /exit.
-   - Some minutes of agents adapting the project's files, then whether to commit them: yes.
    - Whether to commit orca.yaml and push to origin: yes.
+   No agent runs during setup. It records the project's onboarding in its beads, and the coordinator opens that as
+   its first lane: it adapts lane-control's files to the project, and the coordinator asks the owner its questions.
    One run gets to the coordinator: answer yes and nothing needs a second run. Any `stop` that
    `lane-control project check <folder>` listed is fixed first (tell the owner each one, together).
    The setup starts the coordinator at its end. Print the block with only the lines and flags that apply and the real

@@ -132,11 +132,10 @@ More: [machine caps](../core/machine.md#machine-caps), [the limits example](../c
 - **`lane-control machine setup`** (once per machine; `--host <host>` runs it on a box): writes `machine.conf` (you fill
   in the projects), checks the usage feed, starts the machine coordinator, creates the four automations, reports Orca's
   cleanup rules and installs the `ci-presence` timer.
-- **`lane-control project setup <project>`** (once per project): onboards the repo (an adapting agent and a reviewer write the lane
-  files; committed only on your yes), installs the main checkout's newer last commit as the machine's tree (as `lane-control
+- **`lane-control project setup <project>`** (once per project): records the repo's onboarding in its beads (the
+  coordinator's first lane adapts the lane files, reviewed like any lane), installs the main checkout's newer last commit as the machine's tree (as `lane-control
   install` does; elsewhere it keeps the installed one and runs its setup), links the lane tools and the skills, writes settings.md (the personas are read in place), writes the tier table
-  and starts the coordinator. Today onboarding a new project needs Claude. Onboarding on OpenCode is parked, so do not
-  expect it soon: PR #66 was parked after review round 7, with findings still open.
+  and starts the coordinator.
 - **`lane-control project refresh <project>`**: after lane-control changed. Updates the tools, skills and personas,
   keeps the tier table and engines and starts nothing. It commits nothing, with one exception, only on your yes: moving
   a retired design lead's additions into `DESIGN.md`. Restart the coordinator (`lane-control project stop`, then
@@ -233,7 +232,6 @@ OpenCode      the main checkout's .opencode/opencode.json    .opencode/opencode.
   check and doctor flag it until then. After setup, and after an OpenCode upgrade, run `opencode mcp list` in the
   checkout or worktree and see each server connected (right after OpenCode's server starts, the first run may say
   "No MCP servers configured": run it again).
-- Setup's onboarding agents run with no MCP server and no settings files, so they get no extras.
 - **A lessons store** (optional): where `machine.conf` sets `LESSONS_STORE`, coordinators keep a private log of lessons
   in Basic Memory through `lane-control lessons search|read|add`, with its MCP server, pinned to that store, added as a
   coordinator-only extra ([getting started](getting-started.md#a-lessons-store-optional)).

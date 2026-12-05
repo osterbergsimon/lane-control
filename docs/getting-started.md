@@ -36,12 +36,9 @@ If not: on Linux, Orca's CLI is `orca-ide`; plain `orca` may be another program.
 start the Orca app first. For bd, `lane-control machine setup` (step 3) says how to fix it and never installs it. The
 full list is in [the native Orca setup](../orchestrators/native-orca/setup.md).
 
-**Claude is needed to onboard a new project, even when every role runs on OpenCode.** The agents that adapt a project's
-files and review them always run on Claude (`claude -p`), because they read the whole project. So the machine where you
-first run `lane-control project setup` on a project needs `claude` installed and signed in. Once a project is onboarded
-(its `.lane-control/` files and `AGENTS.lane-control.md` committed and pushed), any machine can set it up again without
-Claude. A machine with only OpenCode does that: onboard the project once on a machine with Claude, push it, and clone it
-on the OpenCode machine. Step 4B has the details.
+**Onboarding a new project is the coordinator's first lane.** Setup records it in the project's beads; the coordinator
+opens it on the tier table's deep tier, Claude or OpenCode, and a reviewer checks it like any lane. Step 4B has the
+details.
 
 ## 2. Get lane-control, its tools and your engine config
 
@@ -238,8 +235,8 @@ session:
 
 1. installs what is missing,
 2. asks you at most four questions,
-3. gives you one block to paste into a terminal: the steps that ask you yes or no, such as the commit of the adapted
-   files and Claude's folder question,
+3. gives you one block to paste into a terminal: the steps that ask you yes or no, such as the commit of orca.yaml,
+   the push and Claude's folder question,
 4. ends once the project's coordinator runs.
 
 The coordinator then brings you the project's own decisions, starting from the session's suggestions: a remote repo,
@@ -247,7 +244,7 @@ beads, what to build first.
 
 The rest of this step is the manual way, and the reference for what the onboarding runs. `lane-control project setup`
 with no repo sets up the git repo of the folder you are in: native Orca, Claude, the default tiers. Its rare options (a
-gateway, the adapting agents) are listed by `lane-control project setup --help --advanced`. A project on an SSH host (a
+gateway, the onboarding item) are listed by `lane-control project setup --help --advanced`. A project on an SSH host (a
 box) is `lane-control box setup <repo> <host>`; its options (the tunnel, the pairing, Orca's server there) are listed by
 `lane-control box setup --help`.
 
@@ -318,37 +315,25 @@ harness, and the table is yours to edit.
      --coordinator opencode/litellm/chat --reviewer opencode/litellm/code
    ```
 
-   A later run keeps the table you accepted. Do not pass `--adapter` or `--adapt-reviewer`: they must be Claude models
-   (the defaults, `claude/sonnet` and `claude/opus`), and setup refuses anything else with exit 2: `--adapter
-   and --adapt-reviewer must be claude/<model>`.
+   A later run keeps the table you accepted. `--adapter` and `--adapt-reviewer` are retired: setup says so and
+   ignores them.
 
-**Onboarding a new project needs Claude on that machine.** The adapting agent and its reviewer are always Claude, so the
-first `lane-control project setup` of a project fails with `claude not on PATH, but the onboarding agents use it` on a
-machine without it. (Making onboarding run on OpenCode is planned work; this step will change when it lands.) What a
-machine with only OpenCode can do today:
-
-- **The project is already onboarded** (its `.lane-control/` files and `AGENTS.lane-control.md` are committed on the
-  default branch). Clone or pull it and run the command above. You should see `adapt: exists .lane-control/ is
-  committed`, and no Claude is needed.
-- **The project is new.** Onboard it once on a machine with Claude: `lane-control project setup ~/code/<project>
-  --no-start`, answer `y` to the commit and the push. Then pull it on the OpenCode machine and run the command above.
-- **No machine with Claude at all.** `--skip-adapt` runs the rest of the setup without Claude, but it writes none of
-  the project's lane-control files (no path map, no `AGENTS.lane-control.md`), and the coordinator is told to read
-  them. That is a stopgap, not a setup. (Read from the source; not run.)
+**Onboarding runs as the coordinator's first lane**, routed by your tier table like any lane, so a machine with only
+OpenCode onboards a project too. Setup records it in the project's beads and starts no agent for it.
 
 ### What the setup does, and what you should see
 
 In order, roughly:
 
 0. Before it changes anything, a preflight reads everything the run needs and lists it, one `preflight <item>:` line
-   each: `engine` (Orca ready, the coordinator's harness and claude on PATH), `checkout`, `remote`, `beads`, `.beads`
-   (beads files tracked in the project, as `bd init` leaves them), `files` (uncommitted `.gitignore` or `AGENTS.md`,
-   git's user), `trust` (Claude's folder question) and `commit`. Each says `ok`, `asks` (it asks you below), `note`
+   each: `engine` (Orca ready, the coordinator's harness on PATH), `checkout`, `remote`, `beads`, `.beads`
+   (beads files tracked in the project, as `bd init` leaves them), `files` (a committed persona in the way), `trust`
+   (Claude's folder question) and `onboarding`. Each says `ok`, `asks` (it asks you below), `note`
    (it goes on without it; the line says what to do) or `stop`. Any `stop` ends the run there, with every stop in one
    list and nothing changed, so one more run does it. `lane-control project check` prints the same list and changes
    nothing. Run without a terminal (from an agent), it ends with `commands only you run`: the line to paste in yours.
 1. With no origin remote (a repo Orca has just made), it offers `This project has no remote ... Create the private
-   GitHub repo <account>/<project> and add it as origin? [y/N]`. The onboarding commit is pushed there later in the
+   GitHub repo <account>/<project> and add it as origin? [y/N]`. The default branch is pushed there later in the
    same run. Then it reads the integration branch's protection (reads only). Turn on branch protection if it says
    none.
 2. It looks at the repo's beads, and may ask to change them. A plain `.beads` folder (what `bd init` makes) is offered
@@ -361,9 +346,8 @@ In order, roughly:
    repo (`<origin owner>/<project>-beads`, or your gh account's when there is no GitHub origin) and runs `bd init` in a
    new checkout of it at `~/code/<project>-beads`. Both are pushed, and the project's `.beads` is a git-ignored link to
    it, so nothing about beads is committed in the project.
-3. On a project not onboarded yet, an adapting agent (Claude) writes the project's lane files, and a reviewer checks
-   them. Then it asks `Commit these files and run the Orca setup? [y/N]`. Answer `y`; on no, or without a terminal,
-   nothing more runs and it exits 3. An onboarded project says `adapt: exists` and skips this.
+3. An onboarded project says `adapt: exists`. When its committed `AGENTS.lane-control.md` sections are out of date,
+   it asks `Commit these files and run the Orca setup? [y/N]`; on no, nothing more runs and it exits 3.
 4. It may ask to commit a drafted `orca.yaml` and to push the default branch. Say yes to the push: Orca cuts lane
    worktrees from `origin/<branch>`.
 5. `orca-repo: created ...`, `lane-tools: created ...` and the skills (`native-orca-lanes`, `component-gallery`,
@@ -535,7 +519,7 @@ you run`, ready to paste; the onboarding session gives you its ones in one block
 
 | Command | Why it is yours |
 |---|---|
-| `lane-control project setup [<repo>]` | asks you: the remote, beads, Claude's folder question, the commit of the adapted files, the push. It does not refuse an agent session, so agents print it for you and never run it |
+| `lane-control project setup [<repo>]` | asks you: the remote, beads, Claude's folder question, the commit of orca.yaml, the push. It does not refuse an agent session, so agents print it for you and never run it |
 | `lane-control box setup <repo> <host>` | asks you what project setup asks, and whether this machine's Orca may pair with the box; like project setup, agents print it for you |
 | `lane-control machine setup` | asks you for the machine coordinator's model and Claude's folder question; like project setup, agents print it for you |
 | `lane-control project extras add\|remove ...`, `lane-control machine extras add\|remove ...` | refuses an agent; then restart each coordinator, since a coordinator reads its extras when it starts |

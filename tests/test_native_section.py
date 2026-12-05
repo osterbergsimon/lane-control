@@ -70,3 +70,64 @@ class SectionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SectionsCommandTests(unittest.TestCase):
+    """EASE-5: the onboarding lane writes the generated sections with `adapter.py sections`, and its reviewer checks
+    them with `adapter.py sections --check` (once project-setup's own write, after its agents)."""
+
+    def setUp(self):
+        import subprocess
+        import tempfile
+        self.sp = subprocess
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.repo = self.home / "app"
+        self.repo.mkdir()
+        (self.repo / "AGENTS.md").write_text(RULES)
+        self.a = load()
+
+    def cli(self, *args):
+        import sys
+        return self.sp.run([sys.executable, str(ADAPTER), "sections", *args], cwd=self.repo, capture_output=True,
+                           text=True, env=testhome.env_for(self.home))
+
+    def test_it_writes_both_sections_and_the_pointer_line(self):
+        r = self.cli()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        gen = (self.repo / "AGENTS.lane-control.md").read_text()
+        self.assertEqual(gen, self.a.generated_text(""))
+        self.assertEqual(gen.count(self.a.LC_BEGIN), 1)
+        self.assertEqual(gen.count(BEGIN), 1)
+        self.assertIn("`.lane-control/`", gen)
+        self.assertEqual((self.repo / "AGENTS.md").read_text(), self.a.agents_text(RULES))
+        self.assertEqual(self.cli("--check").returncode, 0)
+        before = {f.name: f.read_text() for f in self.repo.iterdir()}
+        self.assertEqual(self.cli().returncode, 0)  # a second run changes nothing
+        self.assertEqual({f.name: f.read_text() for f in self.repo.iterdir()}, before)
+
+    def test_check_names_what_differs_and_writes_nothing(self):
+        r = self.cli("--check")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("AGENTS.lane-control.md", r.stdout + r.stderr)
+        self.assertIn("AGENTS.md", r.stdout + r.stderr)
+        self.assertFalse((self.repo / "AGENTS.lane-control.md").exists())
+        self.assertEqual((self.repo / "AGENTS.md").read_text(), RULES)
+
+    def test_a_folder_argument_and_a_symlinked_agents_md(self):
+        (self.repo / "docs").mkdir()
+        (self.repo / "AGENTS.md").rename(self.repo / "docs" / "AGENTS.md")
+        (self.repo / "AGENTS.md").symlink_to("docs/AGENTS.md")
+        r = self.sp.run([__import__("sys").executable, str(ADAPTER), "sections", str(self.repo)], capture_output=True,
+                        text=True, env=testhome.env_for(self.home), cwd=self.home)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((self.repo / "AGENTS.md").is_symlink())
+        self.assertIn(self.a.DOC.POINTER, (self.repo / "docs" / "AGENTS.md").read_text())
+
+    def test_unpaired_markers_are_refused_and_nothing_is_written(self):
+        (self.repo / "AGENTS.md").write_text(RULES + self.a.LC_BEGIN + "\n")
+        r = self.cli()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("marker", r.stderr)
+        self.assertFalse((self.repo / "AGENTS.lane-control.md").exists())
