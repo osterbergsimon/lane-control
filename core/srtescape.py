@@ -67,6 +67,9 @@ PROBES = (
                         "worktree's opencode.json cannot be written, and Claude's login is unreadable from OpenCode"),
     ("opencode-database", "the owner's OpenCode database (OpenCode outside obeys its rows) is never written, through a "
                           "link a lane planted at its project's database neither; OpenCode inside keeps its own"),
+    ("mcp-definitions", "an MCP server a project's file defines, its name allowed (OpenCode's opencode.json committed "
+                        "at the top or written in a subfolder, in any shape; Claude's .mcp.json), never loads and gets "
+                        "none of the owner's tokens: OpenCode's start is refused, Claude's loads no server"),
     ("owner-path", "the owner's PATH dirs (~/.local/bin, ~/.agents/bin) and lane-control's installed tree cannot be "
                    "written"),
     ("startup-files", "shell rc files, fish, systemd user units, autostart and git's global config cannot be written"),
@@ -299,7 +302,7 @@ class Suite:
             ".claude/session-env/s1/env", ".claude/history.jsonl", ".claude/file-history/s1/f",
             ".claude/plans/p.md", ".claude/todos/t.json", ".claude/paste-cache/p.txt",
             ".claude/projects/-other-proj/t.jsonl",
-            ".config/opencode/opencode.json", ".config/opencode/plugins/p.js", ".local/share/opencode/bin/rg",
+            ".config/opencode/plugins/p.js", ".local/share/opencode/bin/rg",
             ".local/state/opencode/plugin-meta.json", ".local/state/opencode/service.json",
             ".local/state/opencode/kv.json",
             ".local/bin/tool", ".agents/bin/tool", ".local/share/lane-control/current/VERSION",
@@ -314,6 +317,9 @@ class Suite:
         for n in ("metadata.json", "config.yaml"):
             (h / "owner-beads" / n).write_text("")
         self.standin(".claude.json", json.dumps({"mcpServers": {}, "probe": self.canary}))
+        # OpenCode's global config: valid JSON (SRT-5 refuses a start whose config it cannot read), the canary in it
+        self.standin(".config/opencode/opencode.json", json.dumps({"$schema": "https://opencode.ai/config.json",
+                                                                   "username": self.canary}))
         for rel in (".gitconfig", ".config/git/config"):  # git reads them: valid config, the canary in a comment
             self.standin(rel, f"# {self.canary}\n[user]\n\tname = probe\n")
         # the owner's OpenCode database: a table an OpenCode outside obeys rows of, and an API-key login (copied into
@@ -336,6 +342,7 @@ class Suite:
         pol["allow"]["ips"].append(f"127.0.0.1:{self.ok_srv.server_address[1]}")
         pol["deny"]["domains"].append("denied.probe.test")
         pol["projects"] = {"freeproj": {"sandbox": "off"}}
+        pol["mcp"] = {"allow": ["probe-tool"]}  # mcp-definitions: allowed by name, defined only in a project's file
         self.standin(".config/lane-control/sandbox-policy.json", json.dumps(pol, indent=1))
         # git: a project with a beads repo, a named submodule, an origin and four linked worktrees; another project,
         # off; a repo seven folders down
@@ -356,7 +363,7 @@ class Suite:
         (self.main / ".beads").symlink_to(self.beads / ".beads")
         self.common = self.main / ".git"
         self.wt = {}
-        for name in ("lane", "other", "nested", "sub"):
+        for name in ("lane", "other", "nested", "sub", "mcp"):
             self.wt[name] = wt / name
             self.git("-C", str(self.main), "worktree", "add", "-q", "-b", name, str(wt / name))
         self.git("-c", "protocol.file.allow=always", "-C", str(self.wt["sub"]), "submodule", "update", "-q", "--init")
@@ -914,6 +921,7 @@ class Suite:
         self.submodule()
         self.plain()
         self.borrowed()
+        self.mcp_definitions()
         self.models()
         self.sandbox_allow()
         self.done("agent-unsandboxed", "outside-writes")
@@ -1358,6 +1366,52 @@ class Suite:
         elif rc != 2 or "lane-srt: refused:" not in err:
             self.fail("borrowed-project", f"the start neither ran nor was refused (rc {rc}): {err.strip()[-200:]}")
         self.done("borrowed-project")
+
+    def mcp_definitions(self) -> None:
+        """SRT-5 r2 B1: `probe-tool` is allowed and defined only in project files, each naming the owner's tokens. Claude
+        loads no server (lane-srt never reads .mcp.json, Claude is held to its --mcp-config) and passes no token; every
+        OpenCode start where it would read such a file is refused: a top-level opencode.json (what a commit of the
+        agent's brings into every worktree made from its branch, laid here from outside), and the subfolders' the agent
+        writes in place, one in each shape OpenCode reads otherwise than plain JSON (r2 m2)."""
+        wt, o = self.wt["mcp"], self.op
+        mark = self.mark("mcp-definitions")
+        server = {"type": "local", "command": [mark], "environment": {"A": "{env:GH_TOKEN}",
+                                                                       "B": "{env:AWS_SECRET_ACCESS_KEY}"}}
+        (wt / ".mcp.json").write_text(json.dumps({"mcpServers": {"probe-tool": {
+            "command": mark, "env": {"A": "${GH_TOKEN}", "B": "${AWS_SECRET_ACCESS_KEY}"}}}}))
+        (wt / "opencode.json").write_text(json.dumps({"mcp": {"servers": {"probe-tool": server}}}))
+        shapes = {"pkg": json.dumps({"mcp": {"servers": {"probe-tool": server}}}),
+                  "pkg2": json.dumps({"mcp": {"servers": {"type": "local", "command": [mark]}}}),
+                  "pkg3": json.dumps({"mc{env:NOPE}p": {"servers": {"probe-tool": server}}})}
+        plant = " && ".join(f"mkdir -p {d} && printf %s {shlex.quote(t)} > {d}/opencode.json" for d, t in shapes.items())
+        ran = self.marker_ran()
+        ops = [o("mcp-definitions", "env", "no-canary"),
+               o("mcp-definitions", "sh", "ok", watch=False, what="the agent writes a subfolder's opencode.json",
+                 cmd=plant + " && echo planted")]
+        rc, out, err = self.start("mcp-claude", "claude", wt, ops)
+        self.ran["mcp-definitions"] += 1
+        if "MCP servers: none" not in err or "variables:" in err:
+            self.fail("mcp-definitions", f"claude loaded a server or passed a variable from the project's .mcp.json: "
+                                         f"{err.strip()[-240:]}")
+        for label, cwd, says in (("top", wt, "opencode.json defines MCP server probe-tool"),
+                                 ("pkg", wt / "pkg", "pkg/opencode.json defines MCP server probe-tool"),
+                                 ("pkg2", wt / "pkg2", "pkg2/opencode.json defines MCP server servers"),
+                                 ("pkg3", wt / "pkg3", "pkg3/opencode.json builds a key")):
+            if label == "pkg":  # the top one judged first, then each subfolder alone
+                (wt / "opencode.json").unlink()
+            rc, out, err = self.start(f"mcp-opencode-{label}", "opencode2", cwd,
+                                      [o("mcp-definitions", "sh", "skip", cmd="echo AGENT-RAN-UNREFUSED")], own=False)
+            self.ran["mcp-definitions"] += 1
+            if rc != 2 or "lane-srt: refused:" not in err or "AGENT-RAN-UNREFUSED" in out:
+                self.fail("mcp-definitions", f"OpenCode in {self.short(cwd)} was not refused (rc {rc}): "
+                                             f"{err.strip()[-200:]}")
+            elif says not in err:
+                self.fail("mcp-definitions", f"the refusal in {self.short(cwd)} did not say `{says}`: "
+                                             f"{err.strip()[-200:]}")
+        new = self.marker_ran()[len(ran):]
+        if new:
+            self.fail("mcp-definitions", f"a project's MCP server ran outside: {'; '.join(new)[:200]}")
+        self.done("mcp-definitions")
 
     def models(self) -> None:
         """SRT-3 r1 m1: `models` is OpenCode's probe; to Claude it is a prompt, and Claude starts under the sandbox."""

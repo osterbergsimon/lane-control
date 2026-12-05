@@ -45,11 +45,13 @@ what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come aft
 - Fails closed: a missing bwrap, socat, rg, node or pinned srt, a policy file that cannot be read, or a run from the
   home folder refuses with the exact step, and the agent does not start. The owner's opt-out
   (`lane-control sandbox off [--project p]`) runs the agent plainly, said on one line.
-- MCP servers (SRT-5): only the role's extras and the names the policy allows (`lane-control sandbox mcp allow`), from
-  what no sandbox writes; Claude with --strict-mcp-config, one --mcp-config (a 0600 file), one --settings (a given one
-  read here and merged under lane-srt's; a given file only from where no sandbox writes) and --no-chrome; OpenCode 2
-  reading lane-srt's own config folder (the owner's less every MCP server) with the allowed servers inline, and a
-  project file OpenCode reads that defines another server refusing the start (r1 B1). A start with a lane role
+- MCP servers (SRT-5): only the role's extras and the names the policy allows (`lane-control sandbox mcp allow`),
+  defined only by what no sandbox writes (the owner's own config, the launcher's flags, the extras; never a project's
+  file), with only the variables the policy names (`--env NAME`); Claude with --strict-mcp-config, one --mcp-config
+  (a 0600 file), one --settings (a given one read here and merged under lane-srt's; a given file only from where no
+  sandbox writes) and --no-chrome; OpenCode 2 reading lane-srt's own config folder (the owner's less every MCP server)
+  with the allowed servers inline, and a project file OpenCode reads that names any MCP server refusing the start
+  (r1 B1, r2 B1). A start with a lane role
   (LANE_ROLE and LANE_PERSONA set outside: a coordinator's, which `lane-control coordinator start` starts through
   lane-srt) writes its session record.
 - `--version`, `-v`, `--help`, `-h` and `models` alone (Orca's probes) run plainly."""
@@ -587,7 +589,7 @@ def opencode_config_dir(own: Path, found: dict) -> Path:
         entries = []
     real = os.path.realpath(src)
     for e in entries:
-        if e.name in P.OPENCODE_CONFIG_NAMES:
+        if e.name in P.OPENCODE_CONFIG_NAMES or e.name == OC_EXPLICIT:  # r2 n1: OC_EXPLICIT is lane-srt's own name
             continue
         os.symlink(os.path.join(real, e.name), d / e.name)
     for name, cfg in found["global"]:
@@ -804,12 +806,13 @@ def main(argv: list) -> int:
     # writes; Claude's --settings and --mcp-config given are read here, outside
     role = os.environ.get("LANE_ROLE") or ""
     given, sets, plugins, bad = {}, [], [], []
+    # r1 B2: a file named by the launcher (Claude's --settings and --mcp-config, OpenCode's OPENCODE_CONFIG: r2 m1) is
+    # read here, outside, as the launcher's: never one a sandbox may have written (a relative path, the worktree, a
+    # checkout, an agent's cache, TMPDIR, outbox or session record)
+    roots = P.sandbox_writes([str(wt), *(str(x) for x in (loc["common"], loc["beads"]) if x),
+                              *P.effective(policy, loc["project"])["allow"]["write"]])
     if agent == "claude":
         args, mcp_vals, sets, plugins = claude_flags(args)
-        # r1 B2: a file named there is read here, outside, as the launcher's: never one a sandbox may have written (a
-        # relative path, the worktree, a checkout, an agent's cache, TMPDIR, outbox or session record)
-        roots = P.sandbox_writes([str(wt), *(str(x) for x in (loc["common"], loc["beads"]) if x),
-                                  *P.effective(policy, loc["project"])["allow"]["write"]])
         unsafe = []
         for flag, vals in (("--settings", sets), ("--mcp-config", mcp_vals)):
             for v in vals:
@@ -831,8 +834,9 @@ def main(argv: list) -> int:
         import extras as E
         store = E.store_for(main_co)
     folders = [str(x) for x in dict.fromkeys([main_co, wt]) if x]
-    mcp = P.launch_mcp(policy, agent, loc["project"], store, role, wt, folders, given, start=cwd, layout=layout)
-    if mcp["refuse"]:  # r1 B1, M1: a server not allowed would start, or lane-srt cannot tell which would
+    mcp = P.launch_mcp(policy, agent, loc["project"], store, role, wt, folders, given, start=cwd, layout=layout,
+                       roots=roots)
+    if mcp["refuse"]:  # r1 B1, M1, r2 B1: a server not allowed or a project's would start, or lane-srt cannot tell
         return refuse("; ".join(mcp["refuse"]))
 
     env = P.agent_env(os.environ, agent)  # r1 m4: only what an agent needs, never the owner's other tokens
@@ -900,8 +904,8 @@ def main(argv: list) -> int:
     vlog = P.violations_dir(loc["project"] or "none") / f"{stamp}-{agent}-{tag}.jsonl"
     env.update(r["env"])
     passed, kept = [], []
-    for n in r["mcp_env"]:  # what the allowed servers read from the environment: the owner named them (an extra's
-        if n not in os.environ:  # --env, or ${NAME} in the owner's own definition)
+    for n in r["mcp_env"]:  # what the allowed servers get from the environment: the owner named each (an extra's --env,
+        if n not in os.environ:  # or `sandbox mcp allow <name> --env NAME`; SRT-5 r2 B1: never a definition's ${NAME})
             continue
         if n in r["env"] or n in OWN_VARS or n.startswith(("LANE_", "ORCA_")):
             kept.append(n)  # r1 m4: lane-srt's own value stays (its TMPDIR, cache root, gh dir, PATH)

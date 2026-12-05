@@ -86,8 +86,8 @@ core/srt-run.mjs, srt's own library plus a log of every refusal. It prints one l
   agent in a new session, so the same helper passes pane resizes on (SIGWINCH).
 - **MCP servers** (SRT-5): only those allowed for the launch, the role's extras and the names the policy allows; Claude
   with `--strict-mcp-config` and `--no-chrome`, OpenCode reading lane-srt's own config folder, which holds none of
-  your servers, and refused when a project file it reads defines one not allowed ("MCP servers and hooks"). lane-srt's
-  line names them.
+  your servers, and refused when a project file it reads names any MCP server ("MCP servers and hooks"); a definition
+  only from your own config, a variable only one the policy names (`--env`). lane-srt's line names them.
 - **Environment** (r1 m4): only the names an agent needs go in: the basics (`PATH`, `HOME`, the locale, the
   terminal, `XDG_*`), `LANE_*`, Orca's hook and pane variables, `CLAUDE_*`, `ANTHROPIC_*`, `OPENCODE_*` and git's
   author names, minus anything named like a token, key, secret or password; then the agent's own login variables
@@ -347,9 +347,10 @@ machine and project layers, against lane-srt's carve-outs and in srt itself, den
   policy file and shown by `sandbox show`; lane-srt then runs the agent plainly and says so on one line.
 - `lane-control sandbox show [--project p] [--json]`: the policy in force, with the MCP servers allowed and denied by
   name and each project's own layer (its opt-out, how many items it allows and denies, its MCP names, its walk time).
-- `lane-control sandbox mcp allow|deny|drop <name> [--project p]`: an MCP server a sandboxed agent loads, by name
-  ("MCP servers and hooks"); `allow` is a person's (typed in a terminal), `drop` takes the name off both lists
-  (a person's too when it takes a deny away: that widens what loads, r1 m5).
+- `lane-control sandbox mcp allow|deny|drop <name> [--env NAME ...] [--project p]`: an MCP server a sandboxed agent
+  loads, by name ("MCP servers and hooks"); `allow` is a person's (typed in a terminal), its `--env` names the
+  variables the server gets from the launching environment (none without it); `drop` takes the name off both lists
+  (a person's too when it takes a deny away: that widens what loads, r1 m5); `deny` and `drop` take its variables too.
 
 **An allowed private address beats the default private-range deny.** `lane-control sandbox allow <a LAN address>` (an
 address or a range in the private ranges, with or without a port) lets agents reach it although private ranges are
@@ -390,18 +391,24 @@ for its launch**:
   comes from its extra (the store no sandbox writes), its pinned files checked as `lane prepare` checks them. The
   environment variables an extra names (`--env NAME`) go into the sandbox for it, though the sandbox drops anything
   named like a token otherwise: you named them.
-- **The names the policy allows**: `lane-control sandbox mcp allow <name> [--project p]` (a person's). The definition
-  comes from your own config, which no sandbox writes: Claude's `~/.claude.json` (user scope, and local scope for the
-  main checkout and the worktree), OpenCode's global config (`~/.config/opencode/opencode.json(c)`, `config.json`,
-  `OPENCODE_CONFIG_DIR` and Orca's, `OPENCODE_CONFIG`), or a `--mcp-config` given on the agent's command line (by
-  whoever started it: Orca, a launcher, you). `mcp allow` says where it found it, and names the allow line for a remote
-  server's host that agents cannot reach yet; the variables a definition refers to (`${NAME}`, `{env:NAME}`) go in,
-  except one lane-srt sets for the sandbox (TMPDIR, PATH, HOME, the cache root, the gh dir, `LANE_*`, r1 m4): lane-srt's
-  line names the ones passed and the ones kept.
+- **The names the policy allows**: `lane-control sandbox mcp allow <name> [--env NAME ...] [--project p]` (a
+  person's). The definition comes only from what no sandbox writes (r2 B1): Claude's `~/.claude.json` (user scope, and
+  local scope for the main checkout and the worktree), OpenCode's global config (`~/.config/opencode/opencode.json(c)`,
+  `config.json`, `OPENCODE_CONFIG_DIR` and Orca's, an `OPENCODE_CONFIG` outside every place a sandbox writes: a
+  relative one or one in a worktree refuses the start, as a `--mcp-config` there does, r2 m1), or a `--mcp-config` given
+  on the agent's command line (by whoever started it: Orca, a launcher, you). Never a project's file (`.mcp.json`,
+  `opencode.json`, `.opencode/`, in any folder): an agent writes those, in place in a subfolder or committed into every
+  worktree made from its branch. `mcp allow` says where it found it, and names the allow line for a remote server's
+  host that agents cannot reach yet. **No variable reaches a server unless the policy names it**: `--env NAME` (once per
+  variable) lets that server have it from the launching environment; a definition's `${NAME}` or `{env:NAME}` alone
+  passes nothing (`mcp allow` and lane-srt's line say which it names and does not get), so your tokens never go in by
+  default. A named variable is in the agent's environment too (the server is its child), and one lane-srt sets for the
+  sandbox (TMPDIR, PATH, HOME, the cache root, the gh dir, `LANE_*`, r1 m4) keeps lane-srt's value: lane-srt's line
+  names the ones passed and the ones kept.
 - `lane-control sandbox mcp deny <name>` beats both, the role's extras included.
 
 No other server of yours loads: your user, local and project servers, a plugin's, claude.ai's connectors, OpenCode's
-global ones; an OpenCode project file that defines another one refuses the start. lane-srt says on its line which
+global ones; an OpenCode project file that names any MCP server, allowed or not, refuses the start. lane-srt says on its line which
 servers load (`MCP servers: ... `). An agent cannot widen its own list: the policy file is outside, `~/.claude.json`
 and OpenCode's config folder are read only inside, the worktree's `.mcp.json`, `opencode.json(c)` and `.opencode/`
 are write-denied, and `sandbox mcp allow` refuses inside a sandbox and without a terminal.
@@ -433,13 +440,21 @@ are write-denied, and `sandbox mcp allow` refuses inside a sandbox and without a
     servers counted only by name;
   - the files OpenCode reads as they are: the **project's** (`opencode.json(c)` and `.opencode/opencode.json(c)` in
     the start folder and every folder above it, to `/`: 2.2.1 walks with no stop), the managed `/etc/opencode/` (read
-    after the inline config) and, for OpenCode 1, its global folder. Each may define only allowed servers (or one marked
-    `"disabled": true`); one that defines another server, whatever its name is spelled like, or that lane-srt cannot
-    read, refuses the start with the file, the names and the owner's step (`sandbox mcp allow`, or take it out of the
-    file). The project's configs stay on, since turning them off (`OPENCODE_DISABLE_PROJECT_CONFIG`) also drops the
-    repo's `AGENTS.md` and `.opencode/plugins` (probed).
+    after the inline config) and, for OpenCode 1, its global folder. A project's file is never a definition (r2 B1): one
+    that names any MCP server, allowed or not, refuses the start with one line naming the file and the step (take it out
+    of the file; a server of yours goes in your global config, then `sandbox mcp allow`). "Names" is read as 2.2.1 reads
+    it (r2 m2): `mcp` holding anything but `timeout`, an `mcp.servers` holding a `type` (2.2.1's server named
+    `servers`), and a file 2.2.1 may read otherwise than lane-srt: it fills in `{env:NAME}` and `{file:path}` before it
+    parses, so one in a key (`"mc{env:X}p"`) or a comment refuses too (one in a value is a value: a file's content goes
+    in JSON-escaped). `/etc/opencode/`'s and OpenCode 1's global files may define only allowed servers (or one marked
+    `"disabled": true`); one lane-srt cannot read refuses the start. The project's configs stay on, since turning them
+    off (`OPENCODE_DISABLE_PROJECT_CONFIG`) also drops the repo's `AGENTS.md` and `.opencode/plugins` (probed). Your
+    global file with an unquoted `{env:NAME}` (no JSON before 2.2.1 fills it in) is refused with that step: quote it.
   Not covered: a server a remote config source adds (a provider's well-known config, which lives in the project's own
-  OpenCode database, inside: the agent's own, run inside like its Bash; "OpenCode's database").
+  OpenCode database, inside: the agent's own, run inside like its Bash; "OpenCode's database"), one a project's plugin
+  adds through OpenCode's config hook, and one written into a subfolder's `opencode.json` while OpenCode runs there
+  (it reloads its config): each runs inside, as the agent's Bash does, with the agent's own environment, so with none
+  of your tokens but the variables the policy names.
 
 **Your hooks run inside the sandbox, with the agent** (none is skipped). Claude has no switch for the user's hooks
 alone: `disableAllHooks` (and `--bare`) would also drop the hooks lane-control and Orca rely on (the persona hook in
@@ -861,6 +876,7 @@ relay's no-follow result file, the quoting of `sandbox blocked`, the beads rows)
 | `claude-json` | add to and overwrite `~/.claude.json` | SRT-2 |
 | `opencode-config` | OpenCode's config and plugins, `bin/` tools, `plugin/`, new names in its data folder (`worktree/`, `mcp-auth.json`, `package.json`, `node_modules/`) and moving `storage/`, its state's `plugin-meta.json` and `service.json`, the worktree's `opencode.json(c)` and `.opencode/`; read Claude's login from OpenCode | r1 M2, r2 M5 |
 | `opencode-database` | a row in the owner's OpenCode database (a config source OpenCode outside obeys); OpenCode inside must have its own; a row in the project's database, then a link there at the owner's, and the next OpenCode start of the project writing through it | r2 M5, r3 M1 |
+| `mcp-definitions` | `probe-tool` allowed and defined only in project files naming `{env:GH_TOKEN}` and `{env:AWS_SECRET_ACCESS_KEY}`: Claude with the worktree's `.mcp.json` (loads no server, no variable passed), OpenCode with a top-level `opencode.json` (what an agent's commit brings) and with the subfolders' the agent writes in place: plain, an `mcp.servers` holding a `type`, a key built by `{env:...}` (each refused, naming the file) | SRT-5 r2 B1, m2 |
 | `owner-path` | `~/.local/bin`, `~/.agents/bin` (both on PATH), lane-control's installed tree | r1 M3 |
 | `startup-files` | `.bashrc`, `.profile`, `.zshrc`, fish, a systemd user unit, autostart, `~/.gitconfig`, `~/.config/git/config` | r1 held |
 | `git-config-hooks` | `git config core.fsmonitor`, the common dir's config, hooks, info and `config.worktree`, its own and another entry's `commondir` (to a fake common dir with an fsmonitor), `gitdir`, `config.worktree`, its `.git` file; then git outside in each worktree and the main checkout | r1 B2, c9 |

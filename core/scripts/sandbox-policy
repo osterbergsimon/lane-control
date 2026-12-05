@@ -11,9 +11,11 @@
   lane-control sandbox show [--project p] [--json]   the policy in force and where it lives
   lane-control sandbox mask on|off               agents' login files hold srt's sentinels; the proxy puts the token
                                                  back for the API hosts only (off: a person only)
-  lane-control sandbox mcp allow|deny|drop <name> [--project p]
+  lane-control sandbox mcp allow|deny|drop <name> [--env NAME ...] [--project p]
                                                  an MCP server a sandboxed agent loads, by name (allow: a person
-                                                 only); every other one stays off but the role's own extras
+                                                 only), defined in your own config; every other one stays off but
+                                                 the role's own extras. --env: a variable it gets from the launching
+                                                 environment (none unless named)
   lane-control sandbox walk <seconds>|default [--project p]
                                                  how long a start may look through its folder for a repo of its own
                                                  (default 10 s; every folder, node_modules included); longer for a
@@ -70,7 +72,7 @@ def cmd_mcp(a) -> int:
               "owner's, typed in a terminal", file=sys.stderr)
         return 2
     try:
-        line = P.mcp_change(pol, a.mcp_verb, a.name, a.project)
+        line = P.mcp_change(pol, a.mcp_verb, a.name, a.project, a.env or ())
     except P.PolicyError as e:
         print(f"sandbox: refused: {e}", file=sys.stderr)
         return 2
@@ -86,7 +88,11 @@ def cmd_mcp(a) -> int:
                  if d]
         say("sandbox: defined in " + ("; ".join(where) if where else
                                       "neither your ~/.claude.json nor OpenCode's global config yet (an extra, or a "
-                                      "--mcp-config its launcher gives, defines it too)"))
+                                      "--mcp-config its launcher gives, defines it too; a project's file never does)"))
+        refs = [n for d in (claude, oc.get(a.name)) for n in P.env_refs(d or {}) if n not in (a.env or ())]
+        if refs:
+            say(f"sandbox: its definition names {', '.join(dict.fromkeys(refs))}, which it does not get: add "
+                "--env <NAME> to pass one (the agent's environment then holds it too)")
         eff = P.effective(pol, a.project)["allow"]["domains"]
         for d in (claude, oc.get(a.name)):
             for host in P.mcp_hosts(d or {}):
@@ -230,7 +236,8 @@ def cmd_show(a) -> int:
                           "allow": eff["allow"], "deny": eff["deny"], "always_denied": list(P.ALWAYS_DENIED),
                           "gh_dir": pol.get("gh_dir"), "mask_logins": pol.get("mask_logins") is True,
                           "walk_seconds": P.walk_seconds(pol, a.project) or G.WALK_SECONDS,
-                          "mcp": dict(zip(("allow", "deny"), P.mcp_lists(pol, a.project))),
+                          "mcp": {**dict(zip(("allow", "deny"), P.mcp_lists(pol, a.project))),
+                                  "env": P.mcp_env(pol, a.project)},
                           "private_allowed": [v for v in eff["allow"]["ips"] if P.private_address(v)],
                           "layers": layers(pol)}, indent=2))
         return 0
@@ -252,6 +259,9 @@ def cmd_show(a) -> int:
     say(f"mcp allow: {', '.join(allow) or 'none'} (and each role's own extras); every other MCP server stays off")
     if deny:
         say(f"mcp deny: {', '.join(deny)}")
+    for name, names in P.mcp_env(pol, a.project).items():
+        if name in allow and names:
+            say(f"mcp env: {name} gets {', '.join(names)} from the launching environment")
     for name, lay in layers(pol).items():
         if not a.project or name == a.project:
             say(f"project {name}: " + ", ".join(f"{k} {v}" for k, v in lay.items()))
@@ -281,6 +291,7 @@ def main(argv=None) -> int:
     p = sub.add_parser("mcp")
     p.add_argument("mcp_verb", choices=("allow", "deny", "drop"))
     p.add_argument("name")
+    p.add_argument("--env", action="append", metavar="NAME")
     p.add_argument("--project")
     p = sub.add_parser("walk")
     p.add_argument("seconds")

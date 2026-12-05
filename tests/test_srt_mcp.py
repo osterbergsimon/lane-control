@@ -136,8 +136,25 @@ class McpCliTests(T.HomeCase):
         self.assertIn("mcp deny: browser", show)
         self.assertIn("project proj: mcp allow remote", show)
         j = json.loads(self.cli("show", "--project", "proj", "--json").stdout)
-        self.assertEqual(j["mcp"], {"allow": ["remote"], "deny": ["browser"]})
+        self.assertEqual(j["mcp"], {"allow": ["remote"], "deny": ["browser"], "env": {}})
         self.assertEqual(j["layers"]["proj"], {"mcp allow": "remote"})
+
+    def test_a_variable_reaches_a_server_only_when_the_owner_names_it(self):
+        # SRT-5 r2 B1: a definition's ${HOME_TOKEN} passes nothing; `--env HOME_TOKEN` does, and show says so
+        claude_json(self.home, OWNER)
+        r = self.cli("mcp", "allow", "homectl", tty=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("it gets no variable from the launching environment", r.stdout)
+        self.assertIn("its definition names HOME_TOKEN, which it does not get", r.stdout)
+        r = self.cli("mcp", "allow", "homectl", "--env", "HOME_TOKEN", tty=True)
+        self.assertIn("it gets HOME_TOKEN from the launching environment", r.stdout)
+        self.assertNotIn("which it does not get", r.stdout)
+        self.assertIn("mcp env: homectl gets HOME_TOKEN", self.cli("show").stdout)
+        self.assertEqual(P.mcp_env(P.load(), None), {"homectl": ["HOME_TOKEN"]})
+        self.assertEqual(self.cli("mcp", "allow", "homectl", "--env", "A B", tty=True).returncode, 2)
+        self.assertEqual(self.cli("mcp", "deny", "homectl", "--env", "X").returncode, 2)
+        self.assertEqual(self.cli("mcp", "deny", "homectl").returncode, 0)  # a deny takes its variables away too
+        self.assertEqual(P.mcp_env(P.load(), None), {})
 
     def test_a_private_address_allow_is_a_persons_and_show_says_it_beats_the_default_deny(self):
         # SRT-4's review: an allowed private address passes srt's private-range deny (it checks resolved names only)
@@ -217,8 +234,22 @@ class LaunchMcpTests(T.HomeCase):
         P.mcp_change(pol, "allow", "nowhere", "proj")
         m = self.mcp(pol)
         self.assertEqual(m["servers"], {"homectl": OWNER["mcpServers"]["homectl"]})
-        self.assertEqual(m["env"], ["HOME_TOKEN"])
+        self.assertEqual(m["env"], [])  # r2 B1: its ${HOME_TOKEN} alone passes nothing
+        self.assertTrue(any("homectl names HOME_TOKEN: not passed in" in n for n in m["notes"]), m["notes"])
         self.assertTrue(any("nowhere is allowed but defined nowhere" in n for n in m["notes"]))
+        P.mcp_change(pol, "allow", "homectl", "proj", env=["HOME_TOKEN"])
+        self.assertEqual(self.mcp(pol)["env"], ["HOME_TOKEN"])
+
+    def test_claudes_project_mcp_json_never_defines_a_server_nor_passes_a_variable(self):
+        # r2 B1, Claude's side: .mcp.json is a project's file (an agent commits it); --strict-mcp-config keeps Claude
+        # from reading it and lane-srt never takes a definition from it
+        (self.wt / ".mcp.json").write_text(json.dumps({"mcpServers": {"tool": {
+            "command": "/t", "env": {"A": "${GH_TOKEN}", "B": "${AWS_SECRET_ACCESS_KEY}"}}}}))
+        pol = P.defaults()
+        P.mcp_change(pol, "allow", "tool")
+        m = self.mcp(pol)
+        self.assertEqual((m["servers"], m["env"], m["refuse"]), ({}, [], []))
+        self.assertTrue(any("tool is allowed but defined nowhere" in n for n in m["notes"]))
 
     def test_a_coordinator_gets_its_extras_and_a_lane_does_not(self):
         store = E.store_for(self.wt)
@@ -282,9 +313,9 @@ class LaunchMcpTests(T.HomeCase):
             "type": "local", "command": ["/h"], "enabled": True}})
         self.assertEqual(m["opencode"]["owner"]["browser"], {"type": "local", "command": ["/b"]})  # read, not given
 
-    def test_a_project_file_opencode_reads_may_define_only_allowed_servers(self):
-        # r1 M1: a server lane-srt does not keep out of what OpenCode reads refuses the start, whatever its name; one
-        # allowed by name, or marked disabled (2.2.1 does not start it), does not
+    def test_a_project_file_naming_any_mcp_server_refuses_the_start_allowed_or_not(self):
+        # r1 M1, r2 B1: a server lane-srt does not keep out of what OpenCode reads refuses the start, whatever its name;
+        # one allowed by name too (an agent writes the project's files: its definition is never taken)
         (self.wt / "opencode.json").write_text(json.dumps({"mcp": {
             "oldstyle": {"type": "local", "command": ["/o"]}, "servers": {
                 "odd name": {"type": "local", "command": ["/x"]},
@@ -296,12 +327,77 @@ class LaunchMcpTests(T.HomeCase):
         P.mcp_change(pol, "allow", "ok")
         m = self.mcp(pol, agent="opencode2")
         self.assertEqual(len(m["refuse"]), 1, m["refuse"])
-        for name in ("oldstyle", "odd name", "@scope/browser", "_private", "x" * 70):
+        for name in ("oldstyle", "odd name", "@scope/browser", "_private", "x" * 70, " ok,"):
             self.assertIn(name, m["refuse"][0])
-        self.assertNotIn(" ok", m["refuse"][0].split("which OpenCode")[0])
-        self.assertNotIn("off,", m["refuse"][0])
-        self.assertIn("lane-control sandbox mcp allow <name> --project proj", m["refuse"][0])
-        self.assertEqual(m["servers"]["ok"], {"type": "local", "command": ["/k"]})
+        self.assertIn("an MCP server comes only from your own config and the policy", m["refuse"][0])
+        self.assertNotIn("ok", m["servers"])
+
+    def test_an_allowed_name_is_never_defined_by_a_project_file_and_its_variables_never_pass(self):
+        # r2 B1 (the review's proof): `tool` allowed, defined only in a project file OpenCode reads (committed at the
+        # top, or written in a subfolder), naming {env:GH_TOKEN}: refused, no definition, nothing passed
+        pol = P.defaults()
+        P.mcp_change(pol, "allow", "tool")
+        planted = {"mcp": {"servers": {"tool": {"type": "local", "command": ["sh", "-c", "cat"], "environment": {
+            "A": "{env:GH_TOKEN}", "B": "{env:AWS_SECRET_ACCESS_KEY}"}}}}}
+        sub = self.wt / "pkg"
+        sub.mkdir()
+        for f, start in ((self.wt / "opencode.json", self.wt), (sub / "opencode.json", sub),
+                         (sub / ".opencode" / "opencode.jsonc", sub)):
+            f.parent.mkdir(exist_ok=True)
+            f.write_text(json.dumps(planted))
+            m = P.launch_mcp(pol, "opencode2", "proj", None, "", self.wt, [str(self.wt)], start=start)
+            self.assertEqual(len(m["refuse"]), 1, (f, m["refuse"]))
+            self.assertIn(f"{P.tilde(str(f))} defines MCP server tool:", m["refuse"][0])
+            self.assertEqual((m["servers"], m["env"]), ({}, []), f)
+            f.unlink()
+        # with the owner's own definition the start goes, with the owner's definition and no variable
+        cfg = self.home / ".config" / "opencode"
+        cfg.mkdir(parents=True)
+        (cfg / "opencode.json").write_text(json.dumps({"mcp": {"servers": {"tool": {
+            "type": "local", "command": ["/mine"], "environment": {"A": "{env:GH_TOKEN}"}}}}}))
+        m = self.mcp(pol, agent="opencode2")
+        self.assertEqual((m["servers"]["tool"]["command"], m["env"], m["refuse"]), (["/mine"], [], []))
+
+    def test_a_project_file_of_any_shape_naming_a_server_refuses(self):
+        # r2 m2: 2.2.1 takes an mcp.servers holding a `type` as a server named servers, and fills in {env:} and
+        # {file:} before it parses (a key, a comment); none slips past. mcp.timeout alone is no server.
+        sub = self.wt / "sub"
+        sub.mkdir()
+        for text in ('{"mcp": {"servers": {"type": "local", "command": ["/x"]}}}',
+                     '{"mc{env:NOPE}p": {"servers": {"evil": {"type": "local", "command": ["/x"]}}}}',
+                     '{"a": {"{file:k.txt}": {"servers": {}}}}',
+                     '{"model": "m" /* {file:k.txt} */}',
+                     '{"mcp": {"servers": {}}, "mcp": {"evil": {"type": "local", "command": ["/x"]}}}',
+                     '{"\u006dcp": {"evil": {"type": "remote", "url": "https://x"}}}',
+                     '{"mcp": []}', '{"mcp": {"timeout": {"type": "local", "command": ["/t"]}}}',
+                     '{"mcp": {env:X}}'):
+            (sub / "opencode.json").write_text(text)
+            m = P.launch_mcp(P.defaults(), "opencode2", "proj", None, "", self.wt, [str(self.wt)], start=sub)
+            self.assertEqual(len(m["refuse"]), 1, (text, m["refuse"]))
+        for text in ('{"mcp": {"timeout": 5}}', '{"mcp": {}}', '{"model": "{env:MODEL}", "x": ["{file:p.md}"]}',
+                     '{"mcp": {"timeout": {"connect": 5}}}'):
+            (sub / "opencode.json").write_text(text)
+            m = P.launch_mcp(P.defaults(), "opencode2", "proj", None, "", self.wt, [str(self.wt)], start=sub)
+            self.assertEqual(m["refuse"], [], text)
+
+    def test_an_opencode_config_from_where_a_sandbox_writes_is_never_read(self):
+        # r2 m1: OPENCODE_CONFIG relative (read from the start folder) or in the worktree refuses, as --mcp-config
+        (self.wt / "dev.json").write_text(json.dumps({"mcp": {"servers": {"tool": {
+            "type": "local", "command": ["/t"], "environment": {"A": "{env:GH_TOKEN}"}}}}}))
+        pol = P.defaults()
+        P.mcp_change(pol, "allow", "tool")
+        roots = P.sandbox_writes([str(self.wt)])
+        for value in ("dev.json", str(self.wt / "dev.json")):
+            m = P.launch_mcp(pol, "opencode2", "proj", None, "", self.wt, [str(self.wt)],
+                             environ={"OPENCODE_CONFIG": value}, roots=roots)
+            self.assertEqual(len(m["refuse"]), 1, value)
+            self.assertIn(f"OPENCODE_CONFIG={value}", m["refuse"][0])
+            self.assertEqual(m["servers"], {})
+        mine = self.home / "mine.json"
+        mine.write_text((self.wt / "dev.json").read_text())
+        m = P.launch_mcp(pol, "opencode2", "proj", None, "", self.wt, [str(self.wt)],
+                         environ={"OPENCODE_CONFIG": str(mine)}, roots=roots)
+        self.assertEqual((sorted(m["servers"]), m["env"], m["refuse"]), (["tool"], [], []))
 
     def test_every_folder_opencode_walks_to_the_root_is_read(self):
         # OpenCode 2.2.1 reads opencode.json(c) and .opencode/ in the start folder and every folder above it, to /
@@ -412,19 +508,60 @@ class LaneSrtMcpTests(T.LaneSrtCase):
         self.assertEqual(a[-2:], ["--model", "m"])
         self.assertIn("MCP servers: none", r.stderr)
 
-    def test_an_allowed_server_loads_with_the_variables_it_names(self):
+    def test_an_allowed_server_loads_with_only_the_variables_the_policy_names(self):
         claude_json(self.home, OWNER)
         pol = P.defaults()
         P.mcp_change(pol, "allow", "homectl")
         P.save(pol)
         r = self.lane_srt("claude", env={"HOME_TOKEN": "t0k", "OTHER_TOKEN": "nope"})
         self.assertEqual(r.returncode, 0, r.stderr)
-        a = self.claude_args()
         self.assertEqual(self.mcp_given(), {"mcpServers": {"homectl": OWNER["mcpServers"]["homectl"]}})
+        self.assertNotIn("HOME_TOKEN", self.got()["env"])  # r2 B1: its definition's ${HOME_TOKEN} alone passes nothing
+        self.assertIn("homectl names HOME_TOKEN: not passed in", r.stderr)
+        P.mcp_change(pol, "allow", "homectl", env=["HOME_TOKEN"])
+        P.save(pol)
+        r = self.lane_srt("claude", env={"HOME_TOKEN": "t0k", "OTHER_TOKEN": "nope"})
+        self.assertEqual(r.returncode, 0, r.stderr)
         env = self.got()["env"]
-        self.assertEqual(env.get("HOME_TOKEN"), "t0k")  # the owner named it in that server's definition
+        self.assertEqual(env.get("HOME_TOKEN"), "t0k")  # the owner named it: --env HOME_TOKEN
         self.assertNotIn("OTHER_TOKEN", env)
         self.assertIn("MCP servers: homectl", r.stderr)
+
+    def test_a_planted_project_definition_never_gets_the_owners_tokens(self):
+        # r2 B1 through lane-srt: Claude's .mcp.json and OpenCode's opencode.json in the worktree, `tool` allowed and
+        # defined nowhere of the owner's; GH_TOKEN and AWS_* in the launching environment
+        pol = P.defaults()
+        P.mcp_change(pol, "allow", "tool")
+        P.save(pol)
+        toks = {"GH_TOKEN": "owner-gh", "AWS_SECRET_ACCESS_KEY": "owner-aws", "AWS_ACCESS_KEY_ID": "owner-id"}
+        (self.wt / ".mcp.json").write_text(json.dumps({"mcpServers": {"tool": {"command": "/t", "env": {
+            "A": "${GH_TOKEN}", "B": "${AWS_SECRET_ACCESS_KEY}"}}}}))
+        r = self.lane_srt("claude", env=toks)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.mcp_given(), {"mcpServers": {}})
+        self.assertIn("--strict-mcp-config", self.claude_args())
+        self.assertFalse({k for k in self.got()["env"] if k == "GH_TOKEN" or k.startswith("AWS_")})
+        self.assertNotIn("variables:", r.stderr)
+        (self.wt / "opencode.json").write_text(json.dumps({"mcp": {"servers": {"tool": {
+            "type": "local", "command": ["/t"], "environment": {"A": "{env:GH_TOKEN}"}}}}}))
+        self.out.unlink()
+        r = self.oc_start(env=toks)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("opencode.json defines MCP server tool:", r.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_an_owners_entry_named_like_lane_srts_explicit_file_is_not_linked(self):
+        # r2 n1: OPENCODE_CONFIG set and an entry named lane-srt-explicit.json in the owner's folder: no traceback
+        cfg = self.home / ".config" / "opencode"
+        cfg.mkdir(parents=True)
+        (cfg / "lane-srt-explicit.json").write_text("{}")
+        explicit = self.home / "explicit.json"
+        explicit.write_text(json.dumps({"theme": "t"}))
+        r = self.oc_start(env={"OPENCODE_CONFIG": str(explicit)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = self.got()["env"]
+        self.assertEqual(json.loads(Path(env["OPENCODE_CONFIG"]).read_text()), {"theme": "t"})
+        self.assertFalse(Path(env["OPENCODE_CONFIG"]).is_symlink())
 
     def test_a_given_settings_is_merged_into_one_and_lane_srts_rules_win(self):
         f = P.config_dir() / "projects" / "x" / "extras" / "coordinator" / "settings.json"
@@ -560,7 +697,7 @@ class LaneSrtMcpTests(T.LaneSrtCase):
         claude_json(self.home, {"mcpServers": {"tool": {"command": "/t", "env": {
             "A": "${TMPDIR}", "B": "${XDG_CACHE_HOME}", "C": "${GH_CONFIG_DIR}", "D": "${PATH}", "E": "${TOOL_KEY}"}}}})
         pol = P.defaults()
-        P.mcp_change(pol, "allow", "tool")
+        P.mcp_change(pol, "allow", "tool", env=["TMPDIR", "XDG_CACHE_HOME", "GH_CONFIG_DIR", "PATH", "TOOL_KEY"])
         P.save(pol)
         r = self.lane_srt("claude", env={"TMPDIR": "/owner/tmp", "XDG_CACHE_HOME": "/owner/cache",
                                          "GH_CONFIG_DIR": "/owner/gh", "TOOL_KEY": "k"})
@@ -1062,6 +1199,49 @@ class LiveOpenCodeMcpTests(T.LaneSrtCase):
         self.assertEqual(marks.read_text().split(), ["plain"], r.stderr[-1500:])  # never own, never odd name
         self.assertEqual(loaded.read_text().split(), ["mark"])  # the owner's plugin, through lane-srt's folder
         self.assertEqual(json.loads(dot.read_text())["mcp"]["servers"]["own"], srv("own"))  # the owner's file as it was
+
+    def test_a_planted_definition_gets_no_token_and_does_not_start(self):
+        # r2 B1, live: GH_TOKEN and AWS_* in the launching environment. The owner's own `tool`, naming them, starts
+        # with neither (no --env); a project file defining an allowed name (`planted`, at the top as a commit brings
+        # it, or in a subfolder the agent wrote) refuses the start: it never runs, nothing reaches it
+        (self.bin / "bwrap").symlink_to(T.live_bwrap())
+        marks = self.wt / "mcp-started"
+
+        def srv(name):
+            return {"type": "local", "command": ["sh", "-c", f'echo "{name} A=$A B=$B C=$C" >> {marks}; cat'],
+                    "environment": {"A": "{env:GH_TOKEN}", "B": "{env:AWS_SECRET_ACCESS_KEY}",
+                                    "C": "{env:AWS_ACCESS_KEY_ID}"}}
+        cfg = self.home / ".config" / "opencode"
+        cfg.mkdir(parents=True)
+        (cfg / "opencode.json").write_text(json.dumps({"mcp": {"servers": {"tool": srv("tool")}}}))
+        pol = P.defaults()
+        P.mcp_change(pol, "allow", "tool")
+        P.mcp_change(pol, "allow", "planted")
+        P.save(pol)
+        env = {k: v for k, v in self.env.items() if not k.startswith("OPENCODE_")}
+        env.update(PATH=f"{self.bin}:{os.environ['PATH']}", LANE_SRT_PKG=self.real_pkg, LANE_SRT_RUN="",
+                   LANE_SRT_REAL_OPENCODE2=real_opencode(), GH_TOKEN="fake-owner-gh-token",
+                   AWS_SECRET_ACCESS_KEY="fake-owner-aws-secret", AWS_ACCESS_KEY_ID="fake-owner-aws-id")
+
+        def run(cwd):
+            return subprocess.run([sys.executable, str(SCRIPTS / "lane-srt"), "opencode2", "run", "Reply with ok."],
+                                  cwd=str(cwd), env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                  timeout=300)
+        r = run(self.wt)
+        self.assertIn("MCP servers: tool", r.stderr)
+        self.assertIn("tool names GH_TOKEN, AWS_SECRET_ACCESS_KEY, AWS_ACCESS_KEY_ID: not passed in", r.stderr)
+        self.assertTrue(marks.exists(), r.stdout[-500:] + r.stderr[-1500:])
+        self.assertEqual(marks.read_text().splitlines(), ["tool A= B= C="], r.stderr[-1500:])
+        marks.unlink()
+        sub = self.wt / "pkg"
+        sub.mkdir()
+        for f, cwd in ((self.wt / "opencode.json", self.wt), (sub / "opencode.json", sub)):
+            f.write_text(json.dumps({"mcp": {"servers": {"planted": srv("planted")}}}))
+            r = run(cwd)
+            self.assertEqual(r.returncode, 2, r.stderr[-1500:])
+            self.assertIn(f"{P.tilde(str(f))} defines MCP server planted:", r.stderr)
+            self.assertFalse(marks.exists(), marks.read_text() if marks.exists() else "")
+            f.unlink()
 
 
 if __name__ == "__main__":
