@@ -730,6 +730,28 @@ def bd_workspace(repo):
         return False
 
 
+def load_srtpolicy():
+    """core/srtpolicy.py: the sandbox policy, and how a coordinator starts through lane-srt (SRT-5)."""
+    core = str(HERE / "core")
+    if core not in sys.path:
+        sys.path.insert(0, core)
+    import srtpolicy
+    return srtpolicy
+
+
+def sandboxed(cmd: list, checkout: Path, role: str) -> list:
+    """A session's start command through lane-srt (SRT-5, lc-a0jb.18; docs/sandbox.md, 'Coordinators under
+    lane-srt'), LANE_ROLE set outside as the relay expects; as it was under the owner's opt-out (`lane-control sandbox
+    off`). Fail, before anything starts, when lane-srt cannot start an agent here: the step, and the opt-out."""
+    P = load_srtpolicy()
+    try:
+        out, line = P.sandboxed_start(cmd, checkout)
+    except P.PolicyError as e:
+        raise Fail(f"session {role}: {e}") from None
+    say(f"session {role}", "sandbox", line)
+    return out
+
+
 def load_beads():
     """core/beads.py: where beads lives, its checks, the layout move and the restore."""
     core = str(HERE / "core")
@@ -3400,10 +3422,14 @@ def launcher(repo: Path, role: str, pin: tuple, mode: str, checkout: Path, title
     if harness == "claude" and role == "coordinator":  # its own extras, given at launch: no lane reads them (lc-7c6)
         at = cmd.index("claude") + 3  # after `claude --model <model>`: every flag here takes its own value
         cmd[at:at] = EXTRAS.launch_args(store_dir(repo))
+    # SRT-5 r1 B2: the resume id comes from a record a sandboxed session writes: only an id of the harness's own
+    # form, as one word, so it can never be a flag nor take the next word as its value
+    resume_args = harness_records().resume_flag(harness, resume)
     if harness == "claude":  # --name: SendMessage addresses the session by it
-        cmd += ["--name", title] + (["--resume", resume] if resume else []) + [kickoff]
+        cmd += ["--name", title] + resume_args + [kickoff]
     else:
-        cmd += (["--session", resume] if resume else []) + ["--prompt", kickoff]
+        cmd += resume_args + ["--prompt", kickoff]
+    cmd = sandboxed(cmd, checkout, role)
     rec, q = run_record(repo, role), shlex.quote
     script = (f"#!/bin/sh\n# {title}: written by project-setup at each start. The session's own Run, then the agent.\n"
               f"cd {q(str(checkout))} || exit 1\n"
@@ -3526,7 +3552,8 @@ def recorded_session(checkout: Path, role: str, harness: str):
     adapter = load_harness(harness)
     import harnesses
     try:
-        sid = harnesses.read_session(checkout, role, harness)
+        # SRT-5 r1 B2: only an id of the harness's own form (a sandboxed session writes the record)
+        sid = harnesses.resume_id(harness, harnesses.read_session(checkout, role, harness))
         # resumable only while the harness still has it: its idle signal reads that session's own writes
         return sid if sid and adapter.idle_minutes(checkout, time.time(), role) is not None else None
     except Exception:  # an unreadable record or store (OSError, sqlite3.Error): start fresh

@@ -11,6 +11,11 @@
   lane-control sandbox show [--project p] [--json]   the policy in force and where it lives
   lane-control sandbox mask on|off               agents' login files hold srt's sentinels; the proxy puts the token
                                                  back for the API hosts only (off: a person only)
+  lane-control sandbox mcp allow|deny|drop <name> [--env NAME ...] [--project p]
+                                                 an MCP server a sandboxed agent loads, by name (allow: a person
+                                                 only), defined in your own config; every other one stays off but
+                                                 the role's own extras. --env: a variable it gets from the launching
+                                                 environment (none unless named)
   lane-control sandbox walk <seconds>|default [--project p]
                                                  how long a start may look through its folder for a repo of its own
                                                  (default 10 s; every folder, node_modules included); longer for a
@@ -40,7 +45,76 @@ def person() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def inside(what: str) -> bool:
+    """Inside a sandbox the policy file is not there to write (SRT-5): a change made there would vanish with the
+    sandbox, so it is refused, saying whose step it is."""
+    if os.environ.get("LANE_SRT_INSIDE"):
+        print(f"sandbox: refused: inside the sandbox `{what}` changes nothing (the policy is outside, where no agent "
+              "writes); the owner runs it in a terminal", file=sys.stderr)
+        return True
+    return False
+
+
+def cmd_mcp(a) -> int:
+    if inside(f"sandbox mcp {a.mcp_verb}"):
+        return 2
+    if a.mcp_verb == "allow" and not person():
+        print("sandbox: refused: `sandbox mcp allow` is the owner's, typed in a terminal (no agent widens its own MCP "
+              "list)", file=sys.stderr)
+        return 2
+    P.render_file()
+    pol = P.load()
+    lay = (pol.get("projects") or {}).get(a.project) if a.project else pol
+    denied = ((lay or {}).get(P.MCP_LAYER) or {}).get("deny") if isinstance(lay, dict) else None
+    if a.mcp_verb == "drop" and isinstance(denied, list) and a.name in denied and not person():
+        # r1 m5: taking a deny away widens what loads (a denied extra comes back), so it is a person's, like allow
+        print(f"sandbox: refused: `sandbox mcp drop {a.name}` takes away a deny, which widens what agents load: the "
+              "owner's, typed in a terminal", file=sys.stderr)
+        return 2
+    try:
+        line = P.mcp_change(pol, a.mcp_verb, a.name, a.project, a.env or ())
+    except P.PolicyError as e:
+        print(f"sandbox: refused: {e}", file=sys.stderr)
+        return 2
+    P.save(pol)
+    say(line)
+    if a.mcp_verb == "allow":
+        claude = P.claude_owner_servers().get(a.name)
+        oc = {}
+        for f in P.opencode_config_files(os.environ, ()):
+            cfg, _ = P.read_config(f)  # through a link, as OpenCode reads the owner's files (r1 M1)
+            oc.update(P.opencode_servers(cfg) if cfg else {})
+        where = [w for w, d in (("Claude: your ~/.claude.json", claude), ("OpenCode: its global config", oc.get(a.name)))
+                 if d]
+        say("sandbox: defined in " + ("; ".join(where) if where else
+                                      "neither your ~/.claude.json nor OpenCode's global config yet (an extra, or a "
+                                      "--mcp-config its launcher gives, defines it too; a project's file never does)"))
+        refs = [n for d in (claude, oc.get(a.name)) for n in P.env_refs(d or {}) if n not in (a.env or ())]
+        if refs:
+            say(f"sandbox: its definition names {', '.join(dict.fromkeys(refs))}, which it does not get: add "
+                "--env <NAME> to pass one (the agent's environment then holds it too)")
+        eff = P.effective(pol, a.project)["allow"]["domains"]
+        for d in (claude, oc.get(a.name)):
+            for host in P.mcp_hosts(d or {}):
+                if not any(host == x or (x.startswith("*.") and host.endswith(x[1:])) for x in eff):
+                    say(f"sandbox: it talks to {host}, which agents cannot reach: lane-control sandbox allow {host}"
+                        + (f" --project {a.project}" if a.project else ""))
+    say("sandbox: agents get it at their next start (OpenCode too: restart it)")
+    return 0
+
+
 def cmd_change(a) -> int:
+    if inside(f"sandbox {a.verb}"):
+        return 2
+    try:
+        kind, value = P.classify(a.item)
+    except P.PolicyError as e:
+        print(f"sandbox: refused: {e}", file=sys.stderr)
+        return 2
+    if a.verb == "allow" and kind == "ips" and P.private_address(value) and not person():
+        print(f"sandbox: refused: {value} is a private address: allowed, it beats the default private-range deny, so "
+              "it is the owner's, typed in a terminal (no agent allows one)", file=sys.stderr)
+        return 2
     P.render_file()
     pol = P.load()
     try:
@@ -55,6 +129,8 @@ def cmd_change(a) -> int:
 
 
 def cmd_onoff(a) -> int:
+    if inside(f"sandbox {a.verb}"):
+        return 2
     if a.verb == "off" and not person():
         print("sandbox: refused: `sandbox off` is the owner's, typed in a terminal (no agent turns it off)",
               file=sys.stderr)
@@ -74,6 +150,8 @@ def cmd_onoff(a) -> int:
 
 
 def cmd_mask(a) -> int:
+    if inside(f"sandbox mask {a.state}"):
+        return 2
     if a.state == "off" and not person():
         print("sandbox: refused: `sandbox mask off` is the owner's, typed in a terminal", file=sys.stderr)
         return 2
@@ -93,6 +171,8 @@ def cmd_mask(a) -> int:
 
 
 def cmd_walk(a) -> int:
+    if inside("sandbox walk"):
+        return 2
     P.render_file()
     pol = P.load()
     try:
@@ -122,6 +202,30 @@ def cmd_blocked(a) -> int:
     return 0
 
 
+def layers(pol: dict) -> dict:
+    """{project: what its layer sets}, for `show`: the owner's opt-out and the counts of its own lists."""
+    out = {}
+    for name, lay in sorted((pol.get("projects") or {}).items()):
+        if not isinstance(lay, dict):
+            continue
+        said = {}
+        if lay.get("sandbox") in ("on", "off"):
+            said["sandbox"] = lay["sandbox"]
+        for side in ("allow", "deny"):
+            n = sum(len(v) for v in P.lists(lay, side).values())
+            mm = lay.get("mcp") if isinstance(lay.get("mcp"), dict) else {}
+            names = [x for x in mm.get(side, []) if isinstance(x, str)]
+            if n:
+                said[side] = f"{n} item{'s' if n != 1 else ''}"
+            if names:
+                said[f"mcp {side}"] = ", ".join(names)
+        if isinstance(lay.get("walk_seconds"), (int, float)):
+            said["walk"] = f"{lay['walk_seconds']:g} s"
+        if said:
+            out[name] = said
+    return out
+
+
 def cmd_show(a) -> int:
     pol = P.load()
     st, who = P.state(pol, a.project)
@@ -131,7 +235,11 @@ def cmd_show(a) -> int:
         print(json.dumps({"file": str(path), "exists": path.exists(), "sandbox": st, "off_by": who,
                           "allow": eff["allow"], "deny": eff["deny"], "always_denied": list(P.ALWAYS_DENIED),
                           "gh_dir": pol.get("gh_dir"), "mask_logins": pol.get("mask_logins") is True,
-                          "walk_seconds": P.walk_seconds(pol, a.project) or G.WALK_SECONDS}, indent=2))
+                          "walk_seconds": P.walk_seconds(pol, a.project) or G.WALK_SECONDS,
+                          "mcp": {**dict(zip(("allow", "deny"), P.mcp_lists(pol, a.project))),
+                                  "env": P.mcp_env(pol, a.project)},
+                          "private_allowed": [v for v in eff["allow"]["ips"] if P.private_address(v)],
+                          "layers": layers(pol)}, indent=2))
         return 0
     say(f"sandbox: {st}" + (f" (off: {who})" if who else ""))
     say(f"policy: {P.tilde(str(path))}" + ("" if path.exists() else " (not written yet: the repo's defaults)"))
@@ -142,6 +250,21 @@ def cmd_show(a) -> int:
             v = eff[side][k]
             if v:
                 say(f"{side} {k}: {', '.join(v)}")
+    private = [v for v in eff["allow"]["ips"] if P.private_address(v)]
+    if private:  # SRT-4's review: said plainly, since it overrides a default
+        say(f"private addresses allowed: {', '.join(private)}: your allow beats the default private-range deny for "
+            "them (agents reach them); only a person's `lane-control sandbox allow` adds one, `sandbox deny` takes it "
+            "back")
+    allow, deny = P.mcp_lists(pol, a.project)
+    say(f"mcp allow: {', '.join(allow) or 'none'} (and each role's own extras); every other MCP server stays off")
+    if deny:
+        say(f"mcp deny: {', '.join(deny)}")
+    for name, names in P.mcp_env(pol, a.project).items():
+        if name in allow and names:
+            say(f"mcp env: {name} gets {', '.join(names)} from the launching environment")
+    for name, lay in layers(pol).items():
+        if not a.project or name == a.project:
+            say(f"project {name}: " + ", ".join(f"{k} {v}" for k, v in lay.items()))
     say(f"always denied: {', '.join(P.ALWAYS_DENIED)}")
     w = P.walk_seconds(pol, a.project)
     say(f"walk: up to {w or G.WALK_SECONDS:g} s looking for a repo of its own at a start" + ("" if w else " (default)"))
@@ -165,6 +288,11 @@ def main(argv=None) -> int:
     for verb in ("off", "on", "blocked"):
         sub.add_parser(verb).add_argument("--project")
     sub.add_parser("mask").add_argument("state", choices=("on", "off"))
+    p = sub.add_parser("mcp")
+    p.add_argument("mcp_verb", choices=("allow", "deny", "drop"))
+    p.add_argument("name")
+    p.add_argument("--env", action="append", metavar="NAME")
+    p.add_argument("--project")
     p = sub.add_parser("walk")
     p.add_argument("seconds")
     p.add_argument("--project")
@@ -177,7 +305,7 @@ def main(argv=None) -> int:
         return 2
     try:
         return {"allow": cmd_change, "deny": cmd_change, "off": cmd_onoff, "on": cmd_onoff, "blocked": cmd_blocked,
-                "mask": cmd_mask, "walk": cmd_walk,
+                "mask": cmd_mask, "walk": cmd_walk, "mcp": cmd_mcp,
                 "show": cmd_show}[a.verb](a)
     except P.PolicyError as e:
         print(f"sandbox: {e}", file=sys.stderr)

@@ -884,7 +884,11 @@ class LaneSrtTests(LaneSrtCase):
         self.assertEqual(inner[6:8], ["--setting-sources", "user,project"])  # no local settings file here (r2)
         self.assertEqual(inner[8], "--settings")
         self.assertEqual(json.loads(inner[9])["sandbox"], {"enabled": False})
-        self.assertEqual(inner[10:], ["--plugin-dir", str(ud / "plugin"), "--model", "m"])
+        # SRT-5: only the allowed MCP servers (none here), Claude in Chrome off; then Orca's own arguments
+        self.assertEqual(inner[10:12], ["--strict-mcp-config", "--mcp-config"])
+        self.assertEqual(json.loads(Path(inner[12]).read_text()), {"mcpServers": {}})  # a file (SRT-5 r1 m7)
+        self.assertEqual(inner[13], "--no-chrome")
+        self.assertEqual(inner[14:], ["--plugin-dir", str(ud / "plugin"), "--model", "m"])
         pol = json.loads(Path(settings).read_text())
         fs = pol["filesystem"]
         self.assertIn("127.0.0.1:5151", pol["network"]["allowedDomains"])  # the endpoint file's port wins

@@ -6,4 +6,5 @@
 7ebab0d47da9dac235ac4326b2f6fb2f265b1b492430d9b89314e9d152ca3d32  # the first release (NO-1)
 dc64d89dc505e63c6a8a8a7bd83158fad2e65c8b80bb1b502cb88c8a9ec27497  # UP-6: project-level install, persona added once
 24a691b971e372829e7f7b2db8b16c3c4729267f724e19037dcab42e7f2f5c28  # EASE-2: LANE_PERSONA may list several files, read in place
-current df4a3747a6e01a5e28b231de8a926b6f7d7a7b577919786c64c8bd86c93ea343  # the plugin in this tree (EASE-2 r1: a persona that cannot be read is said)
+df4a3747a6e01a5e28b231de8a926b6f7d7a7b577919786c64c8bd86c93ea343  # EASE-2 r1: a persona that cannot be read is said
+current 3ee23c226780073a48a1f13a56ae6a9d98b0b85f87a8151c02db884f653d3c24  # the plugin in this tree (SRT-5: its session record never written through a link)

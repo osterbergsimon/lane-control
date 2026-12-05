@@ -29,8 +29,21 @@ record_session() {
     case "${XDG_STATE_HOME:-}" in /*) state=$XDG_STATE_HOME ;; *) state=$HOME/.local/state ;; esac
     folder=$state/lane-control/sessions/$(printf '%s' "$dir" | LC_ALL=C tr -c 'A-Za-z0-9' '-')
     mkdir -p "$folder" 2>/dev/null || return 0
-    printf '%s\n' "$sid" >"$folder/.$LANE_ROLE.claude.$$" 2>/dev/null &&
-        mv -f "$folder/.$LANE_ROLE.claude.$$" "$folder/$LANE_ROLE.claude" 2>/dev/null
+    # a sandboxed session writes this folder (SRT-5): nothing is written through a name already there (a link, a
+    # FIFO): noclobber refuses a file that is there, and a name that is anything at all is left alone
+    { [ -e "$folder/.$LANE_ROLE.claude.$$" ] || [ -L "$folder/.$LANE_ROLE.claude.$$" ]; } && return 0
+    (set -C && printf '%s\n' "$sid" >"$folder/.$LANE_ROLE.claude.$$") 2>/dev/null || return 0
+    # r1 m3: the final name may be a link to a folder (planted inside): mv would move the file into that folder. -T
+    # renames onto the name itself (a link there is replaced, a folder refuses); without -T (not GNU mv) a link or a
+    # folder at the name is left alone and nothing is recorded
+    if ! mv -fT "$folder/.$LANE_ROLE.claude.$$" "$folder/$LANE_ROLE.claude" 2>/dev/null; then
+        if [ -L "$folder/$LANE_ROLE.claude" ] || [ -d "$folder/$LANE_ROLE.claude" ]; then
+            rm -f "$folder/.$LANE_ROLE.claude.$$"
+        else
+            mv -f "$folder/.$LANE_ROLE.claude.$$" "$folder/$LANE_ROLE.claude" 2>/dev/null
+        fi
+    fi
+    rm -f "$folder/.$LANE_ROLE.claude.$$" 2>/dev/null
     return 0
 }
 record_session

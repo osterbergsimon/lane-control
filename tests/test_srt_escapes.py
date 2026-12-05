@@ -402,6 +402,10 @@ class LiveEscapeTests(unittest.TestCase):
              "nested-repo", "did not name node_modules/pkg (a repo in node_modules)"),
             ("core/srt.py", '                ) + ("fc00::/7",)', '                )[1:] + ("fc00::/7",)',
              "private-range", "do not deny resolved names in"),
+            # SRT-5 r2 B1: a project file OpenCode reads that names an MCP server refuses the start
+            ("core/srtpolicy.py", '"`lane-control sandbox mcp allow <name>`, in a terminal)" for f, why in found["project"]]',
+             '"`lane-control sandbox mcp allow <name>`, in a terminal)" for f, why in []]',
+             "mcp-definitions", "was not refused (rc 0)"),
         ]
         runs = {}
         for name, edits in (("home", home), ("defenses", defenses), ("rounds", rounds)):

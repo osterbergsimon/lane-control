@@ -45,6 +45,15 @@ what srt refuses (`lane-control sandbox blocked`). Orca's own arguments come aft
 - Fails closed: a missing bwrap, socat, rg, node or pinned srt, a policy file that cannot be read, or a run from the
   home folder refuses with the exact step, and the agent does not start. The owner's opt-out
   (`lane-control sandbox off [--project p]`) runs the agent plainly, said on one line.
+- MCP servers (SRT-5): only the role's extras and the names the policy allows (`lane-control sandbox mcp allow`),
+  defined only by what no sandbox writes (the owner's own config, the launcher's flags, the extras; never a project's
+  file), with only the variables the policy names (`--env NAME`); Claude with --strict-mcp-config, one --mcp-config
+  (a 0600 file), one --settings (a given one read here and merged under lane-srt's; a given file only from where no
+  sandbox writes) and --no-chrome; OpenCode 2 reading lane-srt's own config folder (the owner's less every MCP server)
+  with the allowed servers inline, and a project file OpenCode reads that names any MCP server refusing the start
+  (r1 B1, r2 B1). A start with a lane role
+  (LANE_ROLE and LANE_PERSONA set outside: a coordinator's, which `lane-control coordinator start` starts through
+  lane-srt) writes its session record.
 - `--version`, `-v`, `--help`, `-h` and `models` alone (Orca's probes) run plainly."""
 import fcntl
 import hashlib
@@ -61,6 +70,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT / "core"))
 import gitrecords as G  # noqa: E402
+import harnesses as H  # noqa: E402
 import srt as S  # noqa: E402
 import srtpolicy as P  # noqa: E402
 
@@ -146,7 +156,7 @@ def where(cwd: Path) -> dict:
     if not found:
         return out
     out.update(worktree=found["worktree"], gitdir=found["gitdir"], common=found["common"], project=found["project"],
-               untrusted=found["untrusted"])
+               untrusted=found["untrusted"], main=found["main"])
     if out["untrusted"]:
         return out
     main = found["main"]
@@ -207,17 +217,8 @@ def orca_reads(env: dict, args: list) -> list:
 
 
 def srt_package() -> "tuple[str | None, str]":
-    """The pinned srt package dir, or (None, the step)."""
-    given = os.environ.get("LANE_SRT_PKG")
-    pkg = Path(given) if given else S.pinned_prefix() / "node_modules" / "@anthropic-ai" / "sandbox-runtime"
-    try:
-        v = json.loads((pkg / "package.json").read_text()).get("version")
-    except (OSError, ValueError):
-        return None, (f"srt {S.VERSION} is not installed in {P.tilde(str(S.pinned_prefix()))}: run "
-                      "`lane-control machine setup` (it installs the pinned srt)")
-    if v != S.VERSION:
-        return None, f"{P.tilde(str(pkg))} is srt {v}, the pin is {S.VERSION}: run `lane-control machine setup`"
-    return str(pkg), ""
+    """The pinned srt package dir, or (None, the step) (core/srtpolicy.py, which a coordinator's start asks too)."""
+    return P.srt_package()
 
 
 # What srt leaves in the worktree while it runs (its placeholders for the files it denies there, and lane-srt's own
@@ -458,6 +459,165 @@ def local_settings_off(args: list) -> list:
     return out if given else ["--setting-sources", "user,project", *out]
 
 
+CLAUDE_MCP_FLAGS = ("--mcp-config",)  # takes one or more values (Claude Code's <configs...>)
+
+
+def claude_flags(args: list) -> "tuple[list, list, list, list]":
+    """(args without them, --mcp-config values, --settings values, --plugin-dir values) of Claude's command line
+    (SRT-5). lane-srt gives Claude one --settings (its own over what was given, read outside: a file named there may lie
+    where no sandbox reads, the coordinator's extras in its settings store) and one --mcp-config with
+    --strict-mcp-config; --chrome (Claude in Chrome, a browser driver) is dropped, --no-chrome added. Values are not
+    told from flags (r1 n1): `--append-system-prompt --chrome` loses its value; only what Orca or a launcher gives is
+    parsed, and a launcher's resume id is one word (`--resume=<id>`, r1 B2)."""
+    out, mcp, sets, plugins = [], [], [], []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        flag, eq, val = a.partition("=")
+        if a in ("--strict-mcp-config", "--chrome", "--no-chrome"):
+            i += 1
+            continue
+        if flag == "--mcp-config":
+            if eq:
+                mcp.append(val)
+                i += 1
+                continue
+            i += 1
+            while i < len(args) and not args[i].startswith("-"):
+                mcp.append(args[i])
+                i += 1
+            continue
+        if flag == "--settings":
+            if eq:
+                sets.append(val)
+            elif i + 1 < len(args):
+                sets.append(args[i + 1])
+                i += 1
+            i += 1
+            continue
+        if flag == "--plugin-dir":
+            plugins.append(val if eq else (args[i + 1] if i + 1 < len(args) else ""))
+        out.append(a)
+        i += 1
+    return out, mcp, sets, plugins
+
+
+def merged_settings(given: list, ours: dict) -> "tuple[dict, list]":
+    """One --settings for Claude: every given one (a JSON text or a file, read outside), then ours over them; the
+    permission denies of all of them kept. (settings, problems)."""
+    merged, bad = {}, []
+    for v in given:
+        text = v if v.lstrip().startswith("{") else P.read_small(v)
+        try:
+            d = json.loads(text) if text is not None else None
+        except ValueError:
+            d = None
+        if not isinstance(d, dict):
+            bad.append(f"--settings {'<json>' if v.lstrip().startswith('{') else P.tilde(v)} cannot be read")
+            continue
+        merged.update(d)
+    denies = []
+    for d in (merged, ours):
+        perm = d.get("permissions") if isinstance(d.get("permissions"), dict) else {}
+        denies += [x for x in perm.get("deny", []) if isinstance(x, str)]
+    out = {**merged, **ours}
+    perm = {**(merged.get("permissions") if isinstance(merged.get("permissions"), dict) else {}),
+            **ours.get("permissions", {})}
+    perm["deny"] = list(dict.fromkeys(denies))
+    out["permissions"] = perm
+    return out, bad
+
+
+def extras_reads(plugins: list) -> list:
+    """A coordinator's extras folder its launcher names (--plugin-dir <settings store>/extras/coordinator/plugin):
+    read only inside. Lies in a settings store, which no sandbox writes; nothing else there is read."""
+    out = []
+    base = os.path.realpath(P.config_dir() / "projects")
+    for d in plugins:
+        r = os.path.realpath(d) if d else ""
+        parts = Path(r).parts
+        if r.startswith(base + "/") and len(parts) >= 3 and parts[-3:-1] == ("extras", "coordinator"):
+            out.append(r)
+    return out
+
+
+# What lane-srt sets for the agent: an allowed server's definition naming one of these never replaces it (r1 m4).
+OWN_VARS = {"PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "GH_CONFIG_DIR", "XDG_CACHE_HOME", "BEADS_DIR",
+            "OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_DB"}
+OC_EXPLICIT = "lane-srt-explicit.json"  # OPENCODE_CONFIG's file, less its MCP servers (no name OpenCode reads itself)
+
+
+def clear_dir(d: Path) -> None:
+    """Empty a folder lane-srt made (a launch's own): links and files removed, folders emptied the same way; a link is
+    never followed."""
+    for e in os.scandir(d):
+        if e.is_dir(follow_symlinks=False):
+            clear_dir(Path(e.path))
+            os.rmdir(e.path)
+        else:
+            os.unlink(e.path)
+
+
+def launch_dir(run_dir: Path, tag: str, agent: str) -> Path:
+    """This launch's own folder in the run folder (no sandbox writes it; read only inside), emptied: the MCP config
+    file Claude reads (r1 m7), the config folder OpenCode reads (r1 B1)."""
+    d = run_dir / f"{tag}-{agent}.d"
+    if d.is_symlink():
+        d.unlink()
+    d.mkdir(exist_ok=True, mode=0o700)
+    clear_dir(d)
+    return d
+
+
+def write_private(path: Path, text: str) -> None:
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def opencode_config_dir(own: Path, found: dict) -> Path:
+    """OpenCode 2's config folder for this launch (r1 B1): in place of the owner's (OPENCODE_CONFIG_DIR), so OpenCode
+    never reads the owner's MCP servers. Its opencode.json(c) are the owner's less `mcp`; every other entry of the
+    owner's folder (plugins, skills, agents, AGENTS.md, node_modules) is a link to it, so OpenCode loads them as before.
+    OPENCODE_CONFIG's file, less `mcp`, is OC_EXPLICIT. The allowed servers are in the inline config."""
+    d = own / "opencode"
+    d.mkdir(mode=0o700)
+    src = Path(found["source"])
+    try:
+        entries = sorted(os.scandir(src), key=lambda e: e.name)
+    except OSError:
+        entries = []
+    real = os.path.realpath(src)
+    for e in entries:
+        if e.name in P.OPENCODE_CONFIG_NAMES or e.name == OC_EXPLICIT:  # r2 n1: OC_EXPLICIT is lane-srt's own name
+            continue
+        os.symlink(os.path.join(real, e.name), d / e.name)
+    for name, cfg in found["global"]:
+        write_private(d / name, json.dumps(P.without_mcp(cfg), indent=1) + "\n")
+    if found["explicit"] is not None:
+        write_private(d / OC_EXPLICIT, json.dumps(P.without_mcp(found["explicit"]), indent=1) + "\n")
+    return d
+
+
+def session_dir(wt: Path) -> "Path | None":
+    """For a start with a lane role (LANE_ROLE and LANE_PERSONA set outside, as a coordinator's launcher sets them):
+    the folder its persona hook or plugin records its session id in (core/harnesses/__init__.py session_record), made
+    here, outside, so the sandbox can write it: the idle signal and the coordinator's liveness check read it. Its parent
+    no sandbox writes; a link at the name is removed, never followed."""
+    role = os.environ.get("LANE_ROLE") or ""
+    if role not in H.ROLES or not os.environ.get("LANE_PERSONA"):
+        return None
+    d = H.session_record(wt, role, "claude").parent
+    try:
+        d.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if d.is_symlink():
+            d.unlink()
+        d.mkdir(exist_ok=True, mode=0o700)
+    except OSError:
+        return None
+    return d if d.is_dir() and not d.is_symlink() else None
+
+
 def record_terminal(handle: str, folder: Path, agent: str) -> None:
     """For the relay, outside every sandbox: this terminal's Orca (its user data path and CLI), so each send goes to
     the Orca the terminal belongs to, never the first lane's (r2 M3); and what its role is taken from (SRT-6): the start
@@ -632,6 +792,7 @@ def main(argv: list) -> int:
     missing = [t for t in (*S.tools(), "node") if not S.which(t)]
     if missing:
         return refuse(f"{', '.join(missing)} not on PATH; the owner's step: {S.install_line(missing)}")
+    layout = 2
     if agent in ("opencode", "opencode2"):
         # Without --standalone OpenCode 2 hands its work to the machine's background service, whose tools run outside
         # (probed); --server names a server outside. (A --server spelled inside a prompt's text is refused too.)
@@ -640,6 +801,43 @@ def main(argv: list) -> int:
                           "own (--standalone)")
         if "--standalone" not in args and has_standalone(real):
             args = ["--standalone", *args]
+        layout = 2 if agent == "opencode2" or "--standalone" in args else 1  # its MCP layout: mcp.servers.<n> in 2
+    # SRT-5: the MCP servers this launch loads (the role's extras, the names the policy allows), from what no sandbox
+    # writes; Claude's --settings and --mcp-config given are read here, outside
+    role = os.environ.get("LANE_ROLE") or ""
+    given, sets, plugins, bad = {}, [], [], []
+    # r1 B2: a file named by the launcher (Claude's --settings and --mcp-config, OpenCode's OPENCODE_CONFIG: r2 m1) is
+    # read here, outside, as the launcher's: never one a sandbox may have written (a relative path, the worktree, a
+    # checkout, an agent's cache, TMPDIR, outbox or session record)
+    roots = P.sandbox_writes([str(wt), *(str(x) for x in (loc["common"], loc["beads"]) if x),
+                              *P.effective(policy, loc["project"])["allow"]["write"]])
+    if agent == "claude":
+        args, mcp_vals, sets, plugins = claude_flags(args)
+        unsafe = []
+        for flag, vals in (("--settings", sets), ("--mcp-config", mcp_vals)):
+            for v in vals:
+                why = None if v.lstrip().startswith("{") else P.given_file_problem(v, roots)
+                if why:
+                    unsafe.append(f"{flag} {v[:120]}: {why}")
+        if unsafe:
+            return refuse("; ".join(unsafe) + ". Never read: what an agent wrote never becomes its launcher's "
+                          "settings or MCP servers")
+        given, bad = P.given_mcp(mcp_vals)
+    else:
+        try:
+            given = P.opencode_servers(json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT") or "{}"))
+        except ValueError:
+            given = {}
+    main_co = loc.get("main")
+    store = None
+    if main_co:
+        import extras as E
+        store = E.store_for(main_co)
+    folders = [str(x) for x in dict.fromkeys([main_co, wt]) if x]
+    mcp = P.launch_mcp(policy, agent, loc["project"], store, role, wt, folders, given, start=cwd, layout=layout,
+                       roots=roots)
+    if mcp["refuse"]:  # r1 B1, M1, r2 B1: a server not allowed or a project's would start, or lane-srt cannot tell
+        return refuse("; ".join(mcp["refuse"]))
 
     env = P.agent_env(os.environ, agent)  # r1 m4: only what an agent needs, never the owner's other tokens
     handle = os.environ.get("ORCA_TERMINAL_HANDLE") or ""
@@ -665,10 +863,17 @@ def main(argv: list) -> int:
     except (OSError, ValueError, AttributeError):
         names = absent(wt)
     port = endpoint_port(dict(os.environ))
-    read_extra = [str(INSIDE), *install_root(real), *orca_reads(dict(os.environ), args)]
+    read_extra = [str(INSIDE), *install_root(real), *orca_reads(dict(os.environ), args), *extras_reads(plugins)]
     exe = os.path.realpath(sys.executable)
     if (exe + "/").startswith(str(home) + "/"):
         read_extra.append(str(Path(exe).parent.parent))
+    run_dir = P.state_dir() / "run"
+    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    own = launch_dir(run_dir, tag, agent)  # read only inside: no sandbox writes the run folder
+    read_extra.append(str(own))
+    oc_dir = None
+    if agent in ("opencode", "opencode2") and layout == 2:
+        oc_dir = opencode_config_dir(own, mcp["opencode"])
     outbox = None
     if handle:
         outbox = P.outbox_root() / P.safe(handle)
@@ -683,19 +888,30 @@ def main(argv: list) -> int:
            # r4: a folder in no known checkout: its own .git, if it has one, stays read only (no git setup, and the
            # owner's git there obeys it)
            "own_git": str(wt / ".git") if not loc["common"] and os.path.lexists(wt / ".git") else None,
-           "outbox": str(outbox) if outbox else None, "read_extra": read_extra}
+           "outbox": str(outbox) if outbox else None, "read_extra": read_extra, "mcp": mcp,
+           "opencode_layout": layout}
+    sessions = session_dir(wt)
+    if sessions:
+        ctx["sessions"] = str(sessions)
     try:
         r = P.render(policy, agent, ctx)
     except P.PolicyError as e:
         return refuse(str(e))
-    run_dir = P.state_dir() / "run"
-    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     settings = run_dir / f"{tag}-{agent}.json"
     settings.write_text(json.dumps(r["srt"], indent=1) + "\n")
     os.chmod(settings, 0o600)
     stamp = time.strftime("%Y%m%dT%H%M%S")
     vlog = P.violations_dir(loc["project"] or "none") / f"{stamp}-{agent}-{tag}.jsonl"
     env.update(r["env"])
+    passed, kept = [], []
+    for n in r["mcp_env"]:  # what the allowed servers get from the environment: the owner named each (an extra's --env,
+        if n not in os.environ:  # or `sandbox mcp allow <name> --env NAME`; SRT-5 r2 B1: never a definition's ${NAME})
+            continue
+        if n in r["env"] or n in OWN_VARS or n.startswith(("LANE_", "ORCA_")):
+            kept.append(n)  # r1 m4: lane-srt's own value stays (its TMPDIR, cache root, gh dir, PATH)
+            continue
+        env[n] = os.environ[n]
+        passed.append(n)
     # srt keeps its bridge sockets in TMPDIR (a long path breaks them) and sets its own inside: the inner start sets
     # the agent's from this one
     env["LANE_SRT_TMPDIR"] = env.pop("TMPDIR")
@@ -710,12 +926,18 @@ def main(argv: list) -> int:
         env["ORCA_CLI_COMMAND"] = str(INSIDE / "bin" / "orca")
         env["PATH"] = f"{INSIDE / 'bin'}:{env.get('PATH', '')}"
         ensure_relay()
+    if oc_dir is not None:  # r1 B1: OpenCode reads lane-srt's own config folder (the owner's, less every MCP server)
+        env["OPENCODE_CONFIG_DIR"] = str(oc_dir)
+        env.pop("OPENCODE_CONFIG", None)
+        if (oc_dir / OC_EXPLICIT).is_file():
+            env["OPENCODE_CONFIG"] = str(oc_dir / OC_EXPLICIT)
     if r["opencode"] is not None:  # merged over any inline config already given (Orca's or the owner's)
         try:
             given = json.loads(env.get("OPENCODE_CONFIG_CONTENT") or "{}")
         except ValueError:
             given = {}
         given = given if isinstance(given, dict) else {}
+        given.pop("mcp", None)  # r1 B1: its servers count only by name (launch_mcp took the allowed ones)
         perm = given.get("permission") if isinstance(given.get("permission"), dict) else {}
         for k, v in r["opencode"]["permission"].items():
             cur = perm.get(k)
@@ -730,7 +952,15 @@ def main(argv: list) -> int:
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({**given, **extra, "permission": perm}, separators=(",", ":"))
     agent_args = list(args)
     if r["claude"] is not None:
-        agent_args = ["--settings", json.dumps(r["claude"], separators=(",", ":")), *agent_args]
+        settings_json, worse = merged_settings(sets, r["claude"])
+        if bad or worse:  # never a start with less than what its launcher gave, nor more than the policy allows
+            return refuse("; ".join(bad + worse))
+        # r1 m7: the allowed servers' definitions (keys and all) go in a file, 0600, never on the command line, which
+        # every user of the machine can read in the process list
+        mcp_file = own / "mcp.json"
+        write_private(mcp_file, r["claude_mcp"])
+        agent_args = ["--settings", json.dumps(settings_json, separators=(",", ":")), "--strict-mcp-config",
+                      "--mcp-config", str(mcp_file), "--no-chrome", *agent_args]
         if not os.path.lexists(wt / ".claude" / "settings.local.json"):
             agent_args = local_settings_off(agent_args)
     inner = [sys.executable, str(INSIDE / "start"), *(["--hook-port", port] if port else []), "--", real, *agent_args]
@@ -738,6 +968,12 @@ def main(argv: list) -> int:
             f", no project: {wt} is no checkout of a project set up here, so no git setup")
     say(f"{agent} under srt {S.VERSION} (policy {P.tilde(str(P.policy_path()))}{proj}); what it refuses: "
         f"lane-control sandbox blocked")
+    say(f"MCP servers: {', '.join(r['mcp_names']) or 'none'} (the role's extras and `lane-control sandbox mcp "
+        f"allow`; no other one of yours is in what {agent} reads)")
+    if passed or kept:
+        say(f"MCP servers' variables: {', '.join(passed) or 'none'} passed in"
+            + (f"; {', '.join(kept)} not (lane-srt sets {'it' if len(kept) == 1 else 'them'} for the sandbox)"
+               if kept else ""))
     for n in r["notes"]:
         say(n)
     run = os.environ.get("LANE_SRT_RUN")  # tests: a stub in place of node + srt-run.mjs

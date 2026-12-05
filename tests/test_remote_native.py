@@ -23,7 +23,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from setup_fixture import ROOT, git
+from setup_fixture import ROOT, git, sandbox_off
 from test_project_setup_native import NativeEnv, SETUP, load
 
 TUNNEL = ROOT / "core" / "scripts" / "lane-tunnel"
@@ -286,6 +286,7 @@ class RemoteEnv(NativeEnv):
         super().__init__()
         self.box = self.home / "box"
         (self.box / ".config").mkdir(parents=True)
+        sandbox_off(self.box / ".config")  # the host's coordinator starts plainly too (SRT-5: tests/test_srt_mcp.py)
         for name, body in (("ssh", FAKE_SSH), ("node-fake", FAKE_NODE), ("orca-host-install", FAKE_HOST_INSTALL),
                            ("systemctl", FAKE_SYSTEMCTL)):
             p = self.bin / name

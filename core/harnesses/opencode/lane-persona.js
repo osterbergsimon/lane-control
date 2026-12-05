@@ -51,7 +51,7 @@ function record(sessionID) {
     const folder = join(state, "lane-control", "sessions", key);
     mkdirSync(folder, { recursive: true });
     const tmp = join(folder, `.${role}.opencode.${process.pid}`);
-    writeFileSync(tmp, sessionID + "\n");
+    writeFileSync(tmp, sessionID + "\n", { flag: "wx" }); // a sandboxed session writes this folder (SRT-5): never through a name there
     renameSync(tmp, join(folder, `${role}.opencode`));
     recorded = sessionID;
   } catch {

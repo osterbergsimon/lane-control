@@ -5,6 +5,7 @@ Persona: a SessionStart hook (matchers startup|resume|clear|compact) in the chec
 shell), which prints $LANE_PERSONA for the session started with the markers and nothing for any other.
 Idle: the time of the newest turn in the transcripts in ~/.claude/projects/<encoded path>/.
 """
+import errno
 import json
 import os
 import re
@@ -261,10 +262,20 @@ def _read_tail(path: Path) -> "tuple[float | None, float] | None":
     """(time of the newest turn near the end of a transcript, its mtime); None when the file is gone. Reads the last
     TAIL_FIRST bytes and grows that only while they hold no turn, never past TAIL_MAX; the time is None when none of
     the bytes read is a turn. An unreadable file raises OSError."""
+    # r1 m2: the coordinator's project folder is written inside a sandbox (SRT-5): a transcript is opened as the session
+    # record is, never through a link nor from a FIFO (which would hold the owner's restart) or a device
     try:
-        f = path.open("rb")
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:  # a link at the name: no transcript of the session's own
+            return None
+        raise
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None
+    f = os.fdopen(fd, "rb")
     with f:
         st = os.fstat(f.fileno())
         window = TAIL_FIRST
@@ -293,7 +304,7 @@ def idle_minutes(checkout: Path, now: float, role: str = "coordinator") -> "int 
     d = project_dir(Path(checkout).resolve())
     paths = [d / f"{sid}.jsonl"]
     sub = d / sid
-    if sub.is_dir():
+    if sub.is_dir() and not sub.is_symlink():  # r1 m2: a link there is not the session's own folder
         for root, _dirs, files in os.walk(sub, onerror=_raise):
             paths += [Path(root) / f for f in files if f.endswith(".jsonl")]
     tails = [t for t in map(_read_tail, paths) if t is not None]

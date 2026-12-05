@@ -138,6 +138,10 @@ def native(cmd: str, repo: Path, wait: float, ask: bool, force: bool = False, ye
             line = ps.dead_session(repo, role, title, found)
             if line:
                 print(f"  {title}: recorded but dead ({line[len(title) + 2:]}). `project-pause start` starts it again")
+        P = ps.load_srtpolicy()  # SRT-5: the owner's opt-out and the MCP servers allowed by name, as lane-srt reads them
+        running = [(ps.session_title(r, p["project"]), t.get("handle"),  # r1 M2: how the running one was started
+                    f"restart it: lane-control coordinator restart {p['project']}") for r, t in live.items()]
+        print(f"  {P.status_line(P.project_of(repo), running)}")
         return 0
     # stop. A session in doubt is never called stopped: the terminal Orca marks as its agent's is treated as running
     # (the handover it must write first proves it does); with no such terminal nothing is changed.

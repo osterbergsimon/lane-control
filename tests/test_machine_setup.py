@@ -1775,6 +1775,12 @@ class MachineSetupBase(BudgetTest):
 
     MODELS = ("--machine-coordinator", "claude/sonnet", "--automation-model", "sonnet")
 
+    def owner_opted_out(self):
+        """The coordinator starts plainly: `lane-control sandbox off` in this home (SRT-5; a scratch home cannot run
+        lane-srt, whose starts are tested in tests/test_srt_mcp.py)."""
+        policy = json.loads((ROOT / "core" / "templates" / "sandbox-policy.json").read_text())
+        (self.conf_dir / "sandbox-policy.json").write_text(json.dumps({**policy, "sandbox": "off"}) + "\n")
+
     def sandbox_probe(self, answer):
         """LANE_SANDBOX_PROBE: a stub `sandbox-probe` that logs its arguments and prints `answer` (JSON, or text)."""
         (self.tmp / "sandbox.json").write_text(answer if isinstance(answer, str) else json.dumps(answer))
@@ -1982,7 +1988,41 @@ class MachineSetupTests(MachineSetupBase):
         self.assertIn("night check-ins stay off", r.stdout)
         self.assertIn("a machine with no metered budget needs none", r.stdout)
 
+    def sandbox_ready(self):
+        """lane-srt can start an agent here (srtpolicy.ready): a stub of the pinned srt package and stub bwrap, socat,
+        rg and node on PATH. Nothing runs them: the test reads the command the terminal would run."""
+        import srt
+        pkg = self.tmp / "srt-pkg"
+        pkg.mkdir()
+        (pkg / "package.json").write_text(json.dumps({"version": srt.VERSION}))
+        for t in ("bwrap", "socat", "rg", "node"):
+            write_exec(self.bin / t, "#!/bin/sh\nexit 0\n")
+        self.env["LANE_SRT_PKG"] = str(pkg)
+
+    def test_with_the_sandbox_on_the_machine_coordinator_starts_under_lane_srt(self):
+        # r1 m9: no opt-out here: the created terminal's command runs lane-srt before the agent, LANE_ROLE set outside
+        self.sandbox_ready()
+        r = self.setup_machine()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("claude under lane-srt", r.stdout)
+        (create,) = self.creates(["terminal", "create"])
+        import shlex
+        cmd = shlex.split(create[create.index("--command") + 1])
+        i = cmd.index("claude")
+        self.assertEqual(Path(cmd[i - 1]).name, "lane-srt")
+        self.assertEqual(cmd[:2], ["env", "LANE_ROLE=machine-coordinator"])
+        self.assertEqual(cmd[i:i + 3], ["claude", "--model", "sonnet"])
+
+    def test_with_the_sandbox_on_and_lane_srt_unable_to_run_nothing_starts(self):
+        # r1 m9: the refusal: no terminal, and the owner's step and the opt-out are printed
+        r = self.setup_machine()
+        out = r.stdout + r.stderr
+        self.assertIn("lane-srt cannot start an agent here", out)
+        self.assertIn("lane-control sandbox off", out)
+        self.assertEqual(self.creates(["terminal", "create"]), [])
+
     def test_starts_claude_machine_coordinator(self):
+        self.owner_opted_out()
         r = self.setup_machine()
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         settings = self.folder / ".lane-control" / "settings.md"
@@ -2020,6 +2060,7 @@ class MachineSetupTests(MachineSetupBase):
         self.assertFalse((self.folder / ".lane-control" / "machine-coordinator.md").exists())
 
     def test_opencode_machine_coordinator(self):
+        self.owner_opted_out()
         r = self.setup_machine("--machine-coordinator", "opencode/anthropic/claude-sonnet-4-5")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         (create,) = self.creates(["terminal", "create"])
@@ -2051,6 +2092,7 @@ class MachineSetupTests(MachineSetupBase):
         (d / "cwd").symlink_to(self.folder)
 
     def test_a_titled_terminal_with_no_agent_is_not_a_running_coordinator(self):  # lc-l78.32
+        self.owner_opted_out()
         self.shell_terminal()
         r = self.setup_machine()
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
@@ -2260,6 +2302,7 @@ class MachineSetupTests(MachineSetupBase):
         self.assertEqual(r.returncode, 2)
 
     def test_rerun_is_idempotent(self):
+        self.owner_opted_out()
         self.setup_machine()
         self.agent_process(4001, ["claude", "--name", "machine coordinator"],  # the one it started runs
                            {"LANE_ROLE": "machine-coordinator"})
@@ -2819,6 +2862,7 @@ class MachineModelTests(MachineSetupBase):
         self.assertIn("model: m-coord", self.persona())
 
     def test_the_flags_name_both_models(self):
+        self.owner_opted_out()
         r = self.bare_setup("--machine-coordinator", "claude/m-coord", "--automation-model", "m-auto")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("model: m-coord", self.persona())
