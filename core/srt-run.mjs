@@ -6,6 +6,10 @@
 //   node srt-run.mjs <srt package dir> <settings.json> <violations.jsonl> <agent> -- <command> [args...]
 //
 // Exit: the command's status; 2 when srt refuses (bad settings, missing bwrap): the command never runs unsandboxed.
+//
+// LANE_SRT_HELPERS (TCM7, core/srthelpers.py): where to record the helpers srt started for this run (its socat
+// bridges: this process's children once srt is initialized), so that a watcher and the next lane-srt start stop them
+// if this process is killed before it can. Taken out of the environment before the command starts.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,6 +17,8 @@ import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const [pkgDir, settingsPath, logPath, agent, sep, ...cmd] = process.argv.slice(2);
+const helpersPath = process.env.LANE_SRT_HELPERS;
+delete process.env.LANE_SRT_HELPERS;
 if (sep !== '--' || cmd.length === 0) {
   console.error('usage: srt-run.mjs <srt package dir> <settings.json> <violations.jsonl> <agent> -- <command> [args...]');
   process.exit(2);
@@ -52,6 +58,63 @@ function record(store) {
   }
 }
 
+// Linux /proc/<pid>/stat: state, parent, start time (clock ticks since boot) and name; null when gone.
+function procStat(pid) {
+  let s;
+  try {
+    s = fs.readFileSync(`/proc/${pid}/stat`, 'latin1');
+  } catch {
+    return null;
+  }
+  const rp = s.lastIndexOf(')');
+  const f = s.slice(rp + 2).split(' ');
+  return { state: f[0], ppid: Number(f[1]), start: Number(f[19]), comm: s.slice(s.indexOf('(') + 1, rp) };
+}
+
+// The helpers srt has started for this run: this process's children now (its bridges), with what identifies each
+// (pid and start time; core/srthelpers.py stops a process only when both still match), written new and moved into
+// place in lane-srt's state folder, where no sandbox writes. Best effort: a run without a record still runs, and srt
+// stops its bridges itself whenever this process exits rather than being killed.
+function recordHelpers() {
+  if (!helpersPath || process.platform !== 'linux') return;
+  try {
+    const me = procStat(process.pid);
+    const helpers = [];
+    const sockets = [];
+    for (const d of fs.readdirSync('/proc')) {
+      if (!/^[0-9]+$/.test(d)) continue;
+      const st = procStat(d);
+      if (!st || st.ppid !== process.pid || st.state === 'Z') continue;
+      let argv = [];
+      try {
+        argv = fs.readFileSync(`/proc/${d}/cmdline`, 'utf8').split('\0').slice(0, -1);
+      } catch {
+        // gone already: still recorded by its pid and start time
+      }
+      for (const a of argv) {
+        const m = /^UNIX-LISTEN:([^,]+)/.exec(a);
+        if (m) sockets.push(m[1]);
+      }
+      helpers.push({ pid: Number(d), start: st.start, comm: st.comm, argv });
+    }
+    const rec = {
+      v: 1,
+      owner: { pid: process.pid, start: me.start },
+      boot: fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(),
+      uid: process.getuid(),
+      agent,
+      made: new Date().toISOString(),
+      helpers,
+      sockets,
+    };
+    const tmp = `${helpersPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(rec) + '\n', { flag: 'wx', mode: 0o600 });
+    fs.renameSync(tmp, helpersPath);
+  } catch {
+    // no record: the watcher and the next start find nothing to stop for this run
+  }
+}
+
 let child;
 const stopEarly = (sig) => process.exit(sig === 'SIGINT' ? 130 : 143);
 process.once('SIGINT', stopEarly);
@@ -61,6 +124,7 @@ try {
 } catch (e) {
   refuse(e instanceof Error ? e.message : String(e));
 }
+recordHelpers();
 const store = SandboxManager.getSandboxViolationStore();
 store.subscribe(() => record(store));
 let wrapped;

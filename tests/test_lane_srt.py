@@ -28,6 +28,7 @@ SCRIPTS = ROOT / "core" / "scripts"
 INSIDE = ROOT / "core" / "srt-inside"
 sys.path.insert(0, str(ROOT / "core"))
 import srt as S  # noqa: E402
+import srthelpers as Hp  # noqa: E402
 import srtpolicy as P  # noqa: E402
 
 
@@ -3394,6 +3395,120 @@ PY
         self.assertEqual(rows, [])
         self.assertTrue(Path(P.expand(P.opencode_db("proj"))).is_file())
 
+
+    # ---- TCM7: srt's helpers (its socat bridges) never outlive the session ----
+
+    def helper_start(self, agent_sh: str):
+        """lane-srt claude under the real srt in a session of its own, the stub agent running agent_sh; returns the
+        process and its record of srt's helpers (the bridges), once the runner has written it."""
+        if not os.path.lexists(self.bin / "bwrap"):
+            (self.bin / "bwrap").symlink_to(live_bwrap())
+        self.env["PATH"] = f"{self.bin}:{os.environ['PATH']}"
+        write_exec(self.bin / "claude", "#!/bin/sh\n" + agent_sh)
+        env = {**self.env, "LANE_SRT_PKG": self.real_pkg, "LANE_SRT_RUN": ""}
+        proc = subprocess.Popen([sys.executable, str(SCRIPTS / "lane-srt"), "claude"], cwd=str(self.wt), env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                start_new_session=True)
+        self.addCleanup(self.helper_cleanup, proc)
+        for _ in range(600):
+            recs = [r for _, r in Hp.records() if r["owner"]["pid"] == proc.pid]
+            if recs:
+                rec = recs[0]
+                self.helpers_seen.extend((h["pid"], h["start"]) for h in rec["helpers"])
+                self.assertTrue(rec["helpers"], rec)
+                self.assertEqual({h["comm"] for h in rec["helpers"]}, {"socat"})
+                self.assertTrue(all(Hp.running(h["pid"], h["start"]) for h in rec["helpers"]))
+                time.sleep(0.5)  # the agent is up inside
+                return proc, rec
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        self.fail(f"no record of srt's helpers: rc {proc.poll()}")
+
+    def helper_cleanup(self, proc):
+        for pid, start in self.__dict__.setdefault("helpers_seen", []):
+            if Hp.running(pid, start):
+                os.kill(pid, signal.SIGKILL)
+        for pid in self.watchers_of(proc.pid):
+            os.kill(pid, signal.SIGKILL)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+
+    @staticmethod
+    def watchers_of(pid: int) -> list:
+        out = []
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                c = Hp.cmdline(int(d))
+                if len(c) >= 5 and c[-4] == "watch" and c[-2] == str(pid) and c[-5].endswith("srthelpers.py"):
+                    out.append(int(d))
+        return out
+
+    def helpers_left(self, rec, wait: float = 6.0) -> list:
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            left = [h for h in rec["helpers"] if Hp.running(h["pid"], h["start"])]
+            if not left and not Hp.records():
+                return []
+            time.sleep(0.1)
+        return [h for h in rec["helpers"] if Hp.running(h["pid"], h["start"])] or ["record left"]
+
+    def setUp(self):
+        super().setUp()
+        self.helpers_seen = []
+
+    def test_tcm7_kill_9_of_the_agent_leaves_no_bridge(self):
+        proc, rec = self.helper_start("echo agent-up\nexec sleep 60\n")
+        def cwd(d):
+            try:
+                return os.readlink(f"/proc/{d}/cwd")
+            except OSError:
+                return ""
+        agents = [int(d) for d in os.listdir("/proc") if d.isdigit() and Hp.cmdline(int(d))[:2] == ["sleep", "60"]
+                  and cwd(d).startswith(str(self.tmp))]
+        self.assertEqual(len(agents), 1, agents)
+        os.kill(agents[0], signal.SIGKILL)
+        proc.wait(30)
+        self.assertEqual(self.helpers_left(rec), [])
+
+    def test_tcm7_kill_9_of_lane_srt_itself_leaves_no_bridge(self):
+        proc, rec = self.helper_start("exec sleep 60\n")
+        self.assertEqual(len(self.watchers_of(proc.pid)), 1)
+        os.kill(proc.pid, signal.SIGKILL)  # lane-srt is the runner after its exec: srt never gets to stop them
+        proc.wait(30)
+        self.assertEqual(self.helpers_left(rec), [])
+        self.assertEqual(self.watchers_of(proc.pid), [])
+
+    def test_tcm7_term_int_and_hup_leave_no_bridge(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            proc, rec = self.helper_start("exec sleep 60\n")
+            os.kill(proc.pid, sig)
+            proc.wait(30)
+            self.assertEqual(self.helpers_left(rec), [], sig)
+
+    def test_tcm7_killed_with_its_watcher_the_check_reports_and_the_next_start_stops_them(self):
+        proc, rec = self.helper_start("exec sleep 60\n")
+        for pid in self.watchers_of(proc.pid):
+            os.kill(pid, signal.SIGKILL)
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(30)
+        time.sleep(1)
+        left = [h for h in rec["helpers"] if Hp.running(h["pid"], h["start"])]
+        self.assertEqual(len(left), len(rec["helpers"]))  # the leak this lane fixes, when nothing is left to watch
+        lines = [x for x in Hp.report_lines() if "left by an ended session" in x]
+        self.assertEqual(len(lines), 1, Hp.report_lines())
+        self.assertIn(f"(runner pid {proc.pid} is gone): socat pid {left[0]['pid']} (/", lines[0])
+        write_exec(self.bin / "claude", "#!/bin/sh\necho next-start\n")
+        r = self.lane_srt("claude", env={"LANE_SRT_PKG": self.real_pkg, "LANE_SRT_RUN": ""})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("next-start", r.stdout)
+        self.assertIn(f"lane-srt: stopped what an ended session left running (its runner, pid {proc.pid}, is gone): "
+                      f"socat pid {left[0]['pid']}", r.stderr)
+        self.assertEqual(self.helpers_left(rec), [])
+        self.assertEqual(Hp.report_lines()[-1:], ["sandbox helpers: none left running"])
 
     def test_r6_a_planted_fsmonitor_in_a_named_submodule_never_runs_outside(self):
         # r6, probed: inside a lane, a named submodule's git dir (the lane's entry's modules/lib) was writable: the
