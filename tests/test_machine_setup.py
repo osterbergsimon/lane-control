@@ -1913,6 +1913,20 @@ class MachineSetupTests(MachineSetupBase):
         self.assertIn(f"sandbox (srt): todo {fix}", r.stdout)
         self.assertIn("sandbox (srt): log /tmp/lc-srt-check-x/probe.log", r.stdout)  # n1: where to look
 
+    def test_an_escape_probe_that_fails_is_named(self):
+        # SRT-4: the escape probes run in the check machine setup runs; one that escapes is named, with the log
+        self.sandbox_probe({"ready": False, "log": "/tmp/lc-srt-check-x/probe.log", "steps": [
+            {"step": "launch", "state": "ok", "detail": "ran", "fix": ""},
+            {"step": "escapes", "state": "fail", "detail": "34 of 35 escape probes held; escaped: nested-repo",
+             "fix": "an escape probe that fails means the sandbox does not hold that here: do not rely on it for "
+                    "agents on this machine; report it with the log /tmp/lc-srt-check-x/probe.log"}]})
+        r = self.setup_machine("--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("sandbox (srt): not ready (escapes fail: agents cannot run", r.stdout)
+        self.assertIn("sandbox (srt) escape probes: failed (34 of 35 escape probes held; escaped: nested-repo)",
+                      r.stdout)
+        self.assertIn("sandbox (srt): log /tmp/lc-srt-check-x/probe.log", r.stdout)
+
     def test_sandbox_policy_is_written_once_and_orcas_custom_command_is_the_owners_step(self):
         # SRT-3: the policy file from the repo's defaults; the custom command per agent printed, Orca never edited
         lsrt = f"{self.home}/.local/share/lane-control/current/core/scripts/lane-srt"
