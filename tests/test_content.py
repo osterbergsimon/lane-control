@@ -3765,6 +3765,7 @@ class ParallelRunnerTextTests(unittest.TestCase):
         self.assertIn("run: python3 tests/run.py ", wf)
         self.assertNotIn("unittest discover", wf)  # the runner is the CI run; the serial one is the reference
         self.assertIn("python3 tests/test_sandbox_escapes.py --availability", wf)  # the sandbox availability step
+        self.assertIn("python3 tests/test_srt_escapes.py --availability", wf)  # SRT-4: the escape probes' step
         self.assertRegex(wf, r"actions/setup-node@[0-9a-f]{40}")  # node for the OpenCode plugin tests
         self.assertIn("node-version:", wf)
         self.assertEqual(wf.count("persist-credentials: false"), 1)
