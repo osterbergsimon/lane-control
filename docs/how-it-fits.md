@@ -441,7 +441,8 @@ and source; no row was verified by a run. Two of its rows are built since:
 
 - **`STUCK` reports:** the sweep reports a quiet lane only when no live worker runs it. About its own workers Orca tells
   the coordinator, so the sweep and the night manager say nothing (an Orca older than 1.4.272 has no such notices:
-  there they are reported).
+  there they are reported). A clean lane whose HEAD is behind its open pull request's head was carried on by a later
+  worker: the sweep lists it as superseded, in a section of its own, and sends it to nobody.
 - **Removing merged lanes:** Orca's cleanup rule does the everyday removal. `lane-sweep --apply` is your manual bulk
   fallback: it removes a merged lane only when no rule of Orca's cleanup took it, and also a clean, quiet lane whose
   open pull request already holds everything in it; neither when Orca keeps it (a pin, or its preview row). The

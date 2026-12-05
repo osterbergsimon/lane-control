@@ -1144,6 +1144,98 @@ class LaneSweepTests(MachineTest):
         r = self.sweep("--apply")
         self.assertEqual(self.removed(), [], r.stdout)
 
+    # --- lc-s834: a clean lane behind its open PR's head was carried on by a later worker: superseded, not stuck ---
+
+    def behind(self, name="old", hours_ago=9):
+        """A quiet lane whose open PR has moved one commit past its HEAD (pushed from it, then reset): (path, head,
+        the PR's head)."""
+        path, head = self.lane(name, hours_ago=hours_ago, activity_h=hours_ago)
+        newer = self.commit(path, f"{name}-fix", hours_ago=hours_ago)
+        self.git(path, "push", "-q")
+        self.git(path, "reset", "-q", "--hard", head)
+        self.pr(name, "open", newer)
+        return path, head, newer
+
+    def fixed_elsewhere(self, name, push_to):
+        """A quiet lane whose fix was pushed from another clone to origin's `push_to`: this repo has not fetched it."""
+        path, head = self.lane(name, hours_ago=9, activity_h=9)
+        other = self.tmp / f"other-{name}"
+        self.git(self.tmp, "clone", "-q", "-b", name, str(self.origin), str(other))
+        newer = self.commit(other, f"{name}-fix", hours_ago=9)
+        self.git(other, "push", "-q", "origin", f"HEAD:refs/heads/{push_to}")
+        self.pr(name, "open", newer)
+        return path, head, newer
+
+    def has_commit(self, sha) -> bool:
+        return subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=self.main, env=self.env,
+                              capture_output=True).returncode == 0
+
+    def test_a_clean_lane_behind_its_open_pr_head_is_superseded_not_stuck(self):
+        path, head, newer = self.behind()
+        self.terminal(path, out_h=9, connected=True)  # the idle terminal that made it STUCK every night
+        self.machine_conf(f'COORDINATORS="\nproj {self.main} claude proj coordinator\n"\n')
+        r = self.sweep()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # information: nothing found
+        self.assertNotIn("STUCK", r.stdout)
+        self.assertRegex(r.stdout, rf"^Superseded lanes \(not stuck; information only\):\nSUPERSEDED {path} \(#7 open; "
+                         rf"clean, and HEAD {head[:7]} is behind its head {newer[:7]}\) owner=proj\nnothing found\n$")
+        r = self.sweep("--apply")
+        self.assertIn(f"SUPERSEDED {path} ", r.stdout)
+        self.assertEqual(self.removed(), [])
+
+    def test_superseded_lanes_follow_the_findings_and_wake_nobody(self):
+        path, _, _ = self.behind("carried")
+        self.terminal(path, out_h=9, connected=True)
+        quiet, _ = self.lane("quiet", hours_ago=9, activity_h=9)
+        r = self.sweep()
+        self.assertEqual(r.returncode, 10, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual([x.split()[0] for x in lines], ["STUCK", "Superseded", "SUPERSEDED"], r.stdout)
+        r = self.sweep("--precheck")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"STUCK  {quiet}", r.stdout)
+        self.assertNotIn(str(path), r.stdout)
+        self.assertNotIn(str(path), self.sweep("--changes").stdout)
+
+    def test_a_superseded_lane_with_no_terminal_is_listed_too(self):
+        path, _, _ = self.behind()
+        self.assertIn(f"SUPERSEDED {path} ", self.sweep().stdout)
+
+    def test_a_fix_the_sweeps_own_fetch_of_the_lanes_branch_brought_counts_at_once(self):
+        path, _, newer = self.fixed_elsewhere("old", push_to="old")
+        self.terminal(path, out_h=9, connected=True)
+        self.assertFalse(self.has_commit(newer))
+        r = self.sweep()
+        self.assertIn(f"SUPERSEDED {path} ", r.stdout, r.stdout + r.stderr)
+        self.assertNotIn("STUCK", r.stdout)
+
+    def test_a_pr_head_not_fetched_is_never_fetched_for_this(self):
+        path, _, newer = self.fixed_elsewhere("old", push_to="elsewhere")  # not the lane's branch
+        self.terminal(path, out_h=9, connected=True)
+        r = self.sweep()
+        self.assertIn(f"STUCK  {path} ", r.stdout, r.stderr)  # git here cannot tell
+        self.assertNotIn("SUPERSEDED", r.stdout)
+        self.assertFalse(self.has_commit(newer))
+
+    def test_a_dirty_or_diverged_lane_behind_a_pr_is_not_superseded(self):
+        dirty, _, _ = self.behind("dirty")
+        (dirty / "notes.txt").write_text("x")
+        forked, _, _ = self.behind("forked")
+        self.commit(forked, "own-work", hours_ago=9)  # a commit the PR's head lacks
+        for path in (dirty, forked):
+            self.terminal(path, out_h=9, connected=True, handle=f"term_{path.name}")
+        r = self.sweep()
+        for path in (dirty, forked):
+            self.assertIn(f"STUCK  {path} ", r.stdout, r.stderr)
+        self.assertNotIn("SUPERSEDED", r.stdout)
+
+    def test_a_lane_behind_its_pr_with_recent_activity_or_a_live_worker_is_not_listed(self):
+        self.behind("fresh", hours_ago=1)
+        run, _, _ = self.behind("run")
+        self.worker(run)
+        r = self.sweep()
+        self.assertEqual((r.returncode, r.stdout), (0, "nothing found\n"), r.stderr)
+
     # --- lc-cnm: a lane Orca supervises is Orca's to report ---
 
     def stale(self, name="old"):
@@ -1188,9 +1280,9 @@ class LaneSweepTests(MachineTest):
         self.orca(self.state)
         self.assertIn("only the Run bound to this terminal", self.sweep().stderr)
         self.state.update(worker_scope="all", worker_page=1)
-        for _ in range(21):
+        for _ in range(101):
             self.worker(self.tmp / "wt" / "another")
-        self.assertIn("cut at 20 pages", self.sweep().stderr)
+        self.assertIn("cut at 100 pages", self.sweep().stderr)
 
     def test_when_orcas_workers_cannot_be_read_the_lane_is_reported(self):
         path = self.stale()

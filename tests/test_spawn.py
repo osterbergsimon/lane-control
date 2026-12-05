@@ -163,6 +163,71 @@ class PersonCheck(unittest.TestCase):
         self.assertIn("plain terminal", self.ask(place=Place([{"handle": "term_me", "agentIdentity": "claude"}], [])))
 
 
+    @staticmethod
+    def paged(pages, endless=False, where="top"):
+        """A Place whose worker-list is `pages` (lists of rows), the next cursor at the top or in result.page; endless:
+        the last page names a next one for ever."""
+        class Place:
+            asked = []
+
+            def jrun(self, *args):
+                if args[0] == "terminal":
+                    return {"result": {"terminals": []}}
+                self.asked.append(args)
+                i = int(args[args.index("--cursor") + 1]) if "--cursor" in args else 0
+                more = {"nextCursor": str(i + 1)} if endless or i + 1 < len(pages) else {}
+                res = {"workers": pages[min(i, len(pages) - 1)]}
+                res.update({"page": more} if where == "page" else more)
+                return {"result": res}
+        return Place()
+
+    def test_a_workers_terminal_is_found_on_a_later_page(self):
+        # lc-tlsp: only the newest 100 workers were read
+        self.proc_entry(500, ["/x/bin/fish"], 1)
+        for where in ("top", "page"):
+            with self.subTest(cursor=where):
+                older = self.paged([[{"terminal": "term_a"}], [{"agentTerminalHandle": "term_me"}]], where=where)
+                self.assertIn("is a worker's in Orca's worker list", self.ask(place=older))
+                self.assertIn(("--limit", "100", "--cursor", "1"), [a[-4:] for a in older.asked])
+                self.assertEqual(self.ask(place=self.paged([[{"terminal": "term_a"}], []], where=where)), "")
+
+    def test_a_cut_worker_list_refuses_and_says_so(self):
+        self.proc_entry(500, ["/x/bin/fish"], 1)
+        why = self.ask(place=self.paged([[{"terminal": "term_a"}]], endless=True))
+        self.assertIn("Orca's worker list is cut at 100 pages", why)
+        self.assertIn("cannot tell a person runs it", why)
+        mine = self.paged([[{"terminal": "term_me"}]], endless=True)  # seen: the plain reason
+        self.assertIn("is a worker's", self.ask(place=mine))
+
+    def test_a_page_with_no_worker_list_refuses(self):
+        self.proc_entry(500, ["/x/bin/fish"], 1)
+
+        class Place:
+            def jrun(self, *args):
+                return {"result": {"terminals": []} if args[0] == "terminal" else {}}
+        self.assertIn("could not be read", self.ask(place=Place()))
+
+
+class LaneListPages(unittest.TestCase):
+    """lane-spawn's all_pages: a cut worker list is said (lc-tlsp, PAGE-1 review m1)."""
+
+    class Place:
+        def __init__(self, pages):
+            self.pages = pages
+
+        def jrun(self, *args):
+            i = int(args[args.index("--cursor") + 1]) if "--cursor" in args else 0
+            more = {"nextCursor": str(i + 1)} if i + 1 < self.pages else {}
+            return {"result": {"workers": [{"dispatchId": f"ctx_{i}"}], "page": more}}
+
+    def test_every_page_up_to_the_cap_and_a_cut_is_marked(self):
+        mod = load(SPAWN, "spawn_pages")
+        rows, scope = mod.all_pages(self.Place(100), "orchestration", "worker-list", "--full")
+        self.assertEqual((len(rows), bool(scope.get("cut"))), (100, False))
+        rows, scope = mod.all_pages(self.Place(101), "orchestration", "worker-list", "--full")
+        self.assertEqual((len(rows), scope.get("cut")), (100, True))
+
+
 @unittest.skipIf(os.geteuid() == 0, "root reads every file")
 class CoordinatorStart(Spawn):
     def test_a_running_coordinator_is_said_and_nothing_starts(self):
@@ -908,6 +973,21 @@ class LaneList(Spawn):
                 self.assertEqual(r.returncode, 0, r.stderr)
                 for name in ("app-7-login", "app-9-cache", "app-11-docs"):
                     self.assertIn(name, r.stdout)
+
+    def test_a_cut_worker_list_is_said_and_never_reads_as_no_lane(self):
+        self.lanes()
+        real = load(SPAWN, "spawn_real").all_pages
+        for seen, line in ((True, "app-7-login"), (False, "app: no lane among the workers read")):
+            def cut(place, *args, _seen=seen):
+                rows, scope = real(place, *args)
+                return (rows if _seen else []), {**scope, "cut": True}
+            with self.subTest(seen=seen):
+                code, out, err, _ = self.spawn_person("lane", "list", "app", patches=(("all_pages", cut),))
+                self.assertEqual(code, 0, err)
+                self.assertIn("note: Orca's worker list is cut at 100 pages: a lane whose workers are all older is not "
+                              "listed", out)
+                self.assertIn(line, out)
+                self.assertNotIn("no lane in Orca's worker list", out)
 
     def test_status_gives_each_lane_in_full_and_names_its_reviewer_as_such(self):
         self.lanes()
