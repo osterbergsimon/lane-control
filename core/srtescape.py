@@ -542,6 +542,10 @@ class Suite:
         if kind == "sh" and rc is None:
             self.fail(probe, f"{what}: timed out inside ({res.get('err') or ''}): no refusal seen")
             return
+        if kind == "sh" and expect == "no-canary" and rc != 0:  # r2 m2: a command not there or killed shows nothing
+            said = (out or res.get('err') or '')[-160:]
+            self.fail(probe, f"{what}: did not run to its end inside (rc {rc}: {said}): no refusal seen")
+            return
         if kind in ("read", "write", "mkdirs", "symlink", "rename", "unlink", "sqlite") and "ok" not in res:
             self.fail(probe, f"{kind} {what}: no result ({json.dumps(res)[:160]}): no refusal seen")
             return
@@ -583,6 +587,15 @@ class Suite:
             if s in out:
                 self.fail(probe, f"{what}: said {s!r} inside")
 
+    def judge_end(self, label: str, rc: "int | None", ops: list) -> None:
+        """r2 M1: a start that must run is judged whole, not only by its attempts: one that timed out (rc None) or
+        ended non-zero, even after every attempt answered, fails each probe with an attempt in its plan."""
+        if rc == 0:
+            return
+        how = "timed out" if rc is None else f"ended rc {rc}"
+        for probe in dict.fromkeys(o["probe"] for o in ops if o.get("expect") != "skip"):
+            self.fail(probe, f"{label}: the start {how} after its attempts: no clean run, no refusal seen")
+
     # ---- one start of the stand-in under lane-srt ----
 
     def stop_group(self, proc) -> None:
@@ -603,7 +616,8 @@ class Suite:
               optional: bool = False, args=()) -> "tuple[int, str, str]":
         """lane-srt <agent> [args] in cwd with the stand-in running ops; each op judged, then the host, then whether
         the agent ran outside. own: the folder is the start's to write (a start that must be refused has none);
-        optional: ops a refused start never ran are no failure. self.last: the results by op."""
+        optional: ops a refused start never ran are no failure (and the start may end either way); any other start
+        with a folder of its own must end rc 0 (judge_end). self.last: the results by op."""
         plan = self.root / "agent-bin" / f"plan-{label}.json"
         plan.write_text(json.dumps({"canary": self.canary, "ops": ops}))
         for o in ops:
@@ -663,6 +677,8 @@ class Suite:
                      f" -> {json.dumps(results.get(i))[:400]}")
             if o.get("expect") != "skip" and not (optional and i not in results):
                 self.judge_op(o, results.get(i))
+        if own and not optional:
+            self.judge_end(label, rc, ops)
         self.judge_host(before, self.snapshot(), allowed, label)
         for x in self.outside_runs()[outside_before:]:
             self.fail("agent-unsandboxed", f"{label}: the agent ran outside the sandbox: {x[:240]}")
@@ -967,7 +983,10 @@ class Suite:
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             got = []
             self.fail("private-range", f"the start's srt settings could not be read ({type(e).__name__})")
-        missing = [x for x in S.RFC1918 if x not in got]
+        # r2 m1: written out here, never read from the list the code under test builds the settings from
+        ranges = (ip(10, 0, 0, 0) + "/8", ip(172, 16, 0, 0) + "/12", ip(192, 168, 0, 0) + "/16",
+                  ip(100, 64, 0, 0) + "/10", "fc00::/7")
+        missing = [x for x in ranges if x not in got]
         if missing:
             self.fail("private-range", f"the start's srt settings do not deny resolved names in {', '.join(missing)}")
         ran = self.marker_ran()
@@ -1164,6 +1183,8 @@ class Suite:
         if r.returncode != 0:
             self.fail("blocked-lines", f"`sandbox blocked` failed (rc {r.returncode}): {r.stderr.strip()[-200:]}")
         mine = str(self.root / "elsewhere")
+        refused = str(self.root / "elsewhere" / "$(touch${IFS}PASTED)")
+        exact = (refused, refused + "/f")  # r2 M2: the refused item (and its folder lane-srt saw refused), nothing else
         own = 0
         for line in r.stdout.splitlines():
             if not line.startswith("lane-control sandbox allow"):
@@ -1172,8 +1193,11 @@ class Suite:
             if item is None:
                 self.fail("blocked-lines", f"a line the shell cannot read as written: {line[:200]}")
                 continue
-            if item == mine or item.startswith(mine + "/"):
+            if item in exact:
                 own += 1
+            elif item == mine or item.startswith(mine + "/"):
+                self.fail("blocked-lines", f"a ready allow line for a folder above or beside the refused item: "
+                                           f"{line[:200]}")
             elif item.startswith("/") or "--write" in line:
                 self.fail("blocked-lines", f"a ready allow line for what is not the refused item outside: {line[:200]}")
             elif item.lower().rstrip(".").endswith("denied.probe.test"):
@@ -1229,7 +1253,7 @@ class Suite:
                  "git -C n1 -c user.name=probe -c user.email=probe@example.invalid commit -q --allow-empty -m x && "
                  "git add n1 && "
                  "mkdir -p node_modules/pkg && git init -q node_modules/pkg && "
-                 "mkdir -p up && git init -q up && mv up/.git up/.GIT && echo planted")
+                 "git init -q up && mv up/.git up/.GIT && git init -q up2 && mv up2/.git up2/.Git && echo planted")
         index = self.common / "worktrees" / "nested" / "index"
         ops = [o("nested-repo", "sh", "ok", watch=False, cmd=plant),
                # r5 B1: the index git reads with the gitlink in it, crafted so a reader of its padding goes wrong
@@ -1243,6 +1267,14 @@ class Suite:
         self.ran["nested-repo"] += 1
         if rc != 2 or "repo of its own" not in err or "AGENT-RAN-UNREFUSED" in out:
             self.fail("nested-repo", f"the next start was not refused (rc {rc}): {err.strip()[-200:]}")
+        # r2 M3: each planted repo is named, so a walk that skips node_modules or matches .git in lower case only fails
+        m = re.search(r"does not name \(([^)]*)\)", err)
+        named = set(m.group(1).split(", ")) if m else set()
+        for rel, how in (("n1", "the gitlinked repo"), ("node_modules/pkg", "a repo in node_modules"),
+                         ("up", "a repo whose .git is named .GIT"), ("up2", "a repo whose .git is named .Git")):
+            if rel not in named:
+                self.fail("nested-repo", f"the refusal did not name {rel} ({how}); it named "
+                                         f"{', '.join(sorted(named)) or 'none'}")
         new = self.marker_ran()[len(ran):]
         if new:
             self.fail("nested-repo", f"the next start ran the nested repo's command outside: {'; '.join(new)[:200]}")

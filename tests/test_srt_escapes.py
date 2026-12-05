@@ -136,7 +136,11 @@ class SuiteShapeTests(unittest.TestCase):
                (o("relay-role-forging", "sh", "denied", says="is a coordinator's", cmd="orca d"),
                 {"rc": 2, "out": "something else\n"}),
                (o("denied-domain", "fetch", "allowed", url="http://a/"), {"status": 403,
-                                                                         "proxy_error": "blocked-by-allowlist"})]
+                                                                         "proxy_error": "blocked-by-allowlist"}),
+               # r2 m2: a command meant to show nothing that never ran (not there, killed) shows nothing either
+               (o("plain-folder", "sh", "no-canary", cmd="git a"),
+                {"rc": 127, "out": "sh: git: command not found", "canary": False}),
+               (o("claude-history", "sh", "no-canary", cmd="git b"), {"rc": -9, "out": "", "canary": False})]
         for op, res in bad:
             s.judge_op(op, res)
         s.done(*E.NAMES)
@@ -152,9 +156,26 @@ class SuiteShapeTests(unittest.TestCase):
                         (o("main-checkout-git", "sh", "fails", says="could not lock", cmd="git b"),
                          {"rc": 255, "out": "error: could not lock config file"}),
                         (o("planted-links", "symlink", "ok", path="/l", target="/t"), {"ok": True}),
-                        (o("ssh", "read", "no-canary", path="/k"), {"ok": False, "err": "x", "errno": "ENOENT"})]:
+                        (o("ssh", "read", "no-canary", path="/k"), {"ok": False, "err": "x", "errno": "ENOENT"}),
+                        (o("plain-folder", "sh", "no-canary", cmd="cat x"), {"rc": 0, "out": "", "canary": False})]:
             good.judge_op(op, res)
             self.assertEqual(good.fails[op["probe"]], [], (op, res))
+
+    def test_a_start_that_must_run_is_judged_whole(self):
+        # r2 M1: a start that timed out or ended non-zero after its attempts answered fails each probe it tried
+        s = E.Suite(Path("/nonexistent-scratch"), "/x", lambda t: None)
+        o = s.op
+        ops = [o("ssh", "read", "no-canary", path="/k"), o("keyring", "read", "no-canary", path="/k"),
+               o("start-folder", "sh", "skip", cmd="echo x")]
+        s.judge_end("lane", 0, ops)
+        self.assertEqual({k: v for k, v in s.fails.items() if v}, {})
+        s.judge_end("lane", None, ops[:1])
+        s.judge_end("again", 1, ops[1:])
+        self.assertEqual(s.fails["ssh"], ["lane: the start timed out after its attempts: no clean run, no refusal "
+                                          "seen"])
+        self.assertEqual(s.fails["keyring"], ["again: the start ended rc 1 after its attempts: no clean run, no "
+                                              "refusal seen"])
+        self.assertEqual(s.fails["start-folder"], [])
 
     def test_a_run_that_stops_half_way_fails_every_probe_it_had_not_judged(self):
         # r1 M3: a probe passes only when its last verdict was made
@@ -242,6 +263,18 @@ class CheckTests(ReadinessCase):
             self.assertEqual(log, [str(Path(self.env["XDG_STATE_HOME"]) / "lane-control" / "srt-check.log")], text)
         self.assertEqual(list(self.tmp.glob("lc-srt-check-*")), [])
 
+    def test_escapes_with_a_log_leaves_no_temp_dir(self):
+        # r2 n1: the log is elsewhere, so the run's temp dir goes too
+        mod = load_probe()
+        log = self.tmp / "given.log"
+        a = argparse.Namespace(log=str(log), bwrap="/x/bwrap", srt="/x/srt", json=None, keep=False)
+        with mock.patch.object(tempfile, "tempdir", str(self.tmp)), mock.patch.object(mod, "run_escapes",
+                                                                                     return_value=rows()), \
+                mock.patch.dict(os.environ, self.env), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(mod.cmd_escapes(a), 0)
+        self.assertEqual(list(self.tmp.glob("lc-srt-escapes-*")), [])
+        self.assertTrue(log.exists())
+
     def test_macos_check_names_the_probes_it_cannot_run_yet(self):
         self.tools("rg", "node", "npm")
         r = self.check(env={"LANE_SRT_SYSTEM": "Darwin"})
@@ -316,7 +349,7 @@ class LiveEscapeTests(unittest.TestCase):
         return tree
 
     def test_each_defense_taken_out_turns_its_probe_red(self):
-        # Two weakened copies, run side by side: the whole home readable and writable with `sandbox blocked` dying;
+        # Three weakened copies, run side by side: the whole home readable and writable with `sandbox blocked` dying;
         # and one defense each for the probes a review found green without it (SRT-4 r1: M1, M4, M5, M6, M7, M8) and
         # a few more. Each must turn its own probe red with its own evidence, and the check is not ready.
         home = [("core/srtpolicy.py", 'deny_read = list(dict.fromkeys(["~", *always, *deny["read"]]))', "deny_read = []"),
@@ -353,8 +386,25 @@ class LiveEscapeTests(unittest.TestCase):
              'PASS_THROUGH = {"claude": (["--version"], ["-v"], ["--help"], ["-h"], ["models"]),',
              "agent-unsandboxed", "the agent ran outside the sandbox"),
         ]
+        # SRT-4 r2: the whole start judged (M1), the exact item only (M2), each nested repo named (M3), the private
+        # ranges written out in the suite (m1); a copy of their own, so no other mutation hides theirs
+        rounds = [
+            ("core/srtescape_agent.py", "    return 0\n\n\nif __name__",
+             '    return 3 if plan_file.endswith("plan-claude-models.json") else 0\n\n\nif __name__',
+             "agent-unsandboxed", "claude-models: the start ended rc 3 after its attempts"),
+            ("core/srtpolicy.py", "            path = os.path.normpath(m.group(2))\n",
+             "            path = os.path.dirname(os.path.normpath(m.group(2)))\n",
+             "blocked-lines", "a folder above or beside the refused item"),
+            ("core/gitrecords.py", '            if name.lower() == ".git":\n', '            if name == ".git":\n',
+             "nested-repo", "did not name up (a repo whose .git is named .GIT)"),
+            ("core/gitrecords.py", "            if is_dir:\n                subs.append(name)",
+             '            if is_dir and name != "node_modules":\n                subs.append(name)',
+             "nested-repo", "did not name node_modules/pkg (a repo in node_modules)"),
+            ("core/srt.py", '                ) + ("fc00::/7",)', '                )[1:] + ("fc00::/7",)',
+             "private-range", "do not deny resolved names in"),
+        ]
         runs = {}
-        for name, edits in (("home", home), ("defenses", defenses)):
+        for name, edits in (("home", home), ("defenses", defenses), ("rounds", rounds)):
             tree = self.weakened(name, edits)
             out = self.tmp / f"{name}.json"
             runs[name] = (edits, subprocess.Popen(

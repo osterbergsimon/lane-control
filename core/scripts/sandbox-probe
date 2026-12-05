@@ -22,8 +22,9 @@
         owner's settings files (docs/sandbox.md says what each group asks). Exit 0 when the run finished.
 
 The verbose output of every launch goes to --log (default: for check, the one file above; else probe.log in the temp
-dir, kept with --keep or for escapes). TERM or HUP ends a check or an escape run as an error would: the relay and the
-start it runs are stopped and its scratch world removed. srt is pinned in core/srt.py (VERSION)."""
+dir, kept with --keep or for escapes; an escape run given --log keeps no temp dir). TERM or HUP ends a check or an
+escape run as an error would: the relay and the start it runs are stopped and its scratch world removed. srt is
+pinned in core/srt.py (VERSION)."""
 import argparse
 import json
 import os
@@ -298,6 +299,8 @@ def cmd_escapes(a) -> int:
         if not a.keep:
             for d in ("srt-prefix", "escapes"):
                 shutil.rmtree(work / d, ignore_errors=True)
+            if a.log:  # r2 n1: the log is elsewhere, so nothing of the temp dir is kept
+                shutil.rmtree(work, ignore_errors=True)
     if a.json:
         Path(a.json).write_text(json.dumps(rows, indent=1) + "\n")
     print_escapes(rows)

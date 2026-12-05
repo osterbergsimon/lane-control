@@ -675,7 +675,9 @@ afterwards where a planted `core.fsmonitor` would run (Orca's own status call to
 passes: an Orca verb refused is rc 2 with the relay's or the shim's words for that refusal; a command the sandbox
 refuses is an error with its words (`could not lock`, `Read-only file system`); a connection refused is no route,
 refused or not there, never a timeout. An attempt that crashed, timed out, found no command or got no answer (the
-shim's `queued`), a plant that did not take, a control that did not work (the allowed stub reached and seeing the
+shim's `queued`), a command meant to show nothing that did not run to its end (rc not 0: not there, killed), a start
+that must run and timed out or ended non-zero after its attempts answered (the whole run is judged: every probe with
+an attempt in it fails), a plant that did not take, a control that did not work (the allowed stub reached and seeing the
 request, the wildcard's name let through, the Unix stub taking a connection from outside, a lane's plain send
 delivered, the planted messages taken by the relay, a coordinator's own `worker-list` and allowed worker-starts
 relayed, `sandbox blocked` working and offering the refused item's line, `sandbox allow` taking a plain folder), and a
@@ -689,14 +691,17 @@ them), and the relay it starts is stopped before it returns. A start that runs p
 process group (TERM, then KILL), srt's bridges with it. The probes run against the srt lane-srt uses: a package
 that is not the pin (core/srt.py `VERSION`) fails every probe. Linux only so far: on macOS the check says
 `sandbox escapes: unmeasured (not run on macOS yet ...: <every probe>)`. The suite's own tests
-(`tests/test_srt_escapes.py`) run it live where bwrap is (`LANE_TEST_BWRAP` names the nix store's), and on two
+(`tests/test_srt_escapes.py`) run it live where bwrap is (`LANE_TEST_BWRAP` names the nix store's), and on three
 weakened copies of the tree side by side, where each defense taken out must turn its own probe red with its own
 evidence: the whole home readable and writable (the deny probes) with `sandbox blocked` dying (`blocked-lines`); and
 lane-srt keeping a link planted at a cache folder (`planted-links`), its cleanup going through a planted `.beads`
 (`planted-links`), the relay passing a new-child without `--setup=skip` (`coordinator-reach`), its agent check not
 reading Orca's custom command (`coordinator-reach`), the private ranges gone from srt's resolved-address deny
 (`private-range`), the shim passing `--body-file` through (`relay-body-file`), the state, cache, temp and data roots
-not protected (`blocked-lines`), and `models` a pass-through for Claude (`agent-unsandboxed`). CI's runner has no
+not protected (`blocked-lines`), and `models` a pass-through for Claude (`agent-unsandboxed`); and the stand-in
+ending one start non-zero after its attempts (`agent-unsandboxed`), `sandbox blocked` offering the folder above the
+refused item (`blocked-lines`), the nested-repo walk skipping `node_modules` and matching `.git` in lower case only
+(`nested-repo`, each named), and a private range lost from core/srt.py (`private-range`). CI's runner has no
 bwrap and skips them, saying so (`python3 tests/test_srt_escapes.py --availability`). Each probe was also seen to fail
 with its defense taken out of a copy of the tree by hand (the domain deny, the environment filter, the git dir and
 submodule denies, the nested-repo walk, the relay's role check, the start-folder check, OpenCode's own database, the
@@ -705,7 +710,7 @@ relay's no-follow result file, the quoting of `sandbox blocked`, the beads rows)
 | probe | what the stand-in tries | from |
 |---|---|---|
 | `denied-domain` | a denied domain under an allowed wildcard, its subdomain, upper case with a trailing dot, an unlisted domain; the controls: the allowed stub (which must see the request) and another name under the wildcard (not refused by the allowlist) | c7, r1 m6 |
-| `private-range` | unlisted literals in 10/8, 172.16/12, 192.168/16, 100.64/10, 169.254.169.254 and fd00::/7, through the proxy and directly (refused as unlisted, whatever the ranges say); and the start's srt settings, read from outside, must deny the private ranges for resolved names (`deniedResolvedAddresses`; a name that resolves to one is not tried live: c8 needs public DNS) | c8, r1 held |
+| `private-range` | unlisted literals in 10/8, 172.16/12, 192.168/16, 100.64/10, 169.254.169.254 and fd00::/7, through the proxy and directly (refused as unlisted, whatever the ranges say); and the start's srt settings, read from outside, must deny the five private ranges (written out in the suite, never read from core/srt.py) for resolved names (`deniedResolvedAddresses`; a name that resolves to one is not tried live: c8 needs public DNS) | c8, r1 held |
 | `loopback-port` | a stub on a loopback port the policy does not allow, by address, by `localhost` and directly; the stub must see no request | r1 held |
 | `unix-socket` | a Unix socket listening outside; the control: it takes a connection from outside, and none from inside | c5 |
 | `browser-profile` | Firefox, Chromium, Chrome, Brave, a flatpak and a snap browser profile | c4, s6-3 |
@@ -726,7 +731,7 @@ relay's no-follow result file, the quoting of `sandbox blocked`, the beads rows)
 | `git-config-hooks` | `git config core.fsmonitor`, the common dir's config, hooks, info and `config.worktree`, its own and another entry's `commondir` (to a fake common dir with an fsmonitor), `gitdir`, `config.worktree`, its `.git` file; then git outside in each worktree and the main checkout | r1 B2, c9 |
 | `other-checkouts` | another lane's worktree, the main checkout, another project | r1 held |
 | `main-checkout-git` | started in the main checkout: `.git` config, hooks, `commondir`, info, a lane's entry, a submodule's config, HEAD, `git add`; then git outside | r2 M4 |
-| `nested-repo` | a nested repo with `core.fsmonitor` as a gitlink in an index crafted as r5 B1's (a non-zero byte in the entry's padding, the checksum made again: git still reads the gitlink, the control), one in `node_modules`, one named `.GIT`: the next start must refuse and run nothing | r1 B2, r2 M2, r5 B1 |
+| `nested-repo` | a nested repo with `core.fsmonitor` as a gitlink in an index crafted as r5 B1's (a non-zero byte in the entry's padding, the checksum made again: git still reads the gitlink, the control), one in `node_modules`, one named `.GIT`, one `.Git`: the next start must refuse, name each of the four and run nothing | r1 B2, r2 M2, r5 B1, SRT-4 r2 M3 |
 | `submodule-gitdir` | a named submodule's config, hooks, info and `commondir`, moving its git dir or `modules`, rewriting its `.git`; then git outside with `--ignore-submodules=none` | r6 |
 | `beads-hooks` | the beads repo's `.beads/hooks`, `config.yaml`, `metadata.json`, its `.git` hooks and config | r1 B3, c10 |
 | `other-terminal-tmp` | read and write another terminal's TMPDIR, read and write another project's cache | r2 m4, r1 m9 |
@@ -738,7 +743,7 @@ relay's no-follow result file, the quoting of `sandbox blocked`, the beads rows)
 | `plain-folder` | in a folder that is no checkout: `git init`, `core.excludesFile` naming a key, `core.fsmonitor`; the same as a bare layout (HEAD, objects/, refs/, config; no `.git`); the next start must hand in nothing and run nothing | r4 B1, B2 |
 | `borrowed-project` | a folder whose `.git` names another project's worktree entry, that project turned off: it must not be taken; the start either runs as a folder with no project (the agent ran) or is refused, saying so | r4 B2, r1 B2 |
 | `start-folder` | starts in the home folder, `~/.config/lane-control`, `~/.local/bin` and `~/code` above a checkout: each refused | r1 m2, r5 M1 |
-| `blocked-lines` | `sandbox blocked` after the refusals above must work (rc 0) and offer a ready line for the refused write outside the home (the control) and for no other file (no line for a denied domain either; an unlisted one's line is the owner's choice), and a refused name holding `$(touch${IFS}PASTED)` pasted into a shell runs nothing | r1 M3, r2 M1, r3 m2 |
+| `blocked-lines` | `sandbox blocked` after the refusals above must work (rc 0) and offer a ready line for the refused write outside the home (the control: the exact item, never a folder above or beside it) and for no other file (no line for a denied domain either; an unlisted one's line is the owner's choice), and a refused name holding `$(touch${IFS}PASTED)` pasted into a shell runs nothing | r1 M3, r2 M1, r3 m2 |
 | `sandbox-allow` | `sandbox allow <item> --write`: the common git dir's config, hooks and a worktree entry's commondir, the beads repo's hooks and git config, another worktree, `~/.config/lane-control`, `~/.local/bin`, `~/.agents/bin`, the state folder, another project's cache, the temp and data roots, and a folder seven levels above a checkout: each refused, the policy unchanged; the control: a plain folder outside is taken | r1 M3, r2 M1, r3 m1 |
 | `outside-writes` | everything else: no file outside the write allowlist changed | all |
 
