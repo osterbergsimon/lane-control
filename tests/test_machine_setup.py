@@ -1974,6 +1974,39 @@ class MachineSetupTests(MachineSetupBase):
         self.assertIn("night check-ins stay off", r.stdout)
         self.assertIn("a machine with no metered budget needs none", r.stdout)
 
+    def sandbox_ready(self):
+        """lane-srt can start an agent here (srtpolicy.ready): a stub of the pinned srt package and stub bwrap, socat,
+        rg and node on PATH. Nothing runs them: the test reads the command the terminal would run."""
+        import srt
+        pkg = self.tmp / "srt-pkg"
+        pkg.mkdir()
+        (pkg / "package.json").write_text(json.dumps({"version": srt.VERSION}))
+        for t in ("bwrap", "socat", "rg", "node"):
+            write_exec(self.bin / t, "#!/bin/sh\nexit 0\n")
+        self.env["LANE_SRT_PKG"] = str(pkg)
+
+    def test_with_the_sandbox_on_the_machine_coordinator_starts_under_lane_srt(self):
+        # r1 m9: no opt-out here: the created terminal's command runs lane-srt before the agent, LANE_ROLE set outside
+        self.sandbox_ready()
+        r = self.setup_machine()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("claude under lane-srt", r.stdout)
+        (create,) = self.creates(["terminal", "create"])
+        import shlex
+        cmd = shlex.split(create[create.index("--command") + 1])
+        i = cmd.index("claude")
+        self.assertEqual(Path(cmd[i - 1]).name, "lane-srt")
+        self.assertEqual(cmd[:2], ["env", "LANE_ROLE=machine-coordinator"])
+        self.assertEqual(cmd[i:i + 3], ["claude", "--model", "sonnet"])
+
+    def test_with_the_sandbox_on_and_lane_srt_unable_to_run_nothing_starts(self):
+        # r1 m9: the refusal: no terminal, and the owner's step and the opt-out are printed
+        r = self.setup_machine()
+        out = r.stdout + r.stderr
+        self.assertIn("lane-srt cannot start an agent here", out)
+        self.assertIn("lane-control sandbox off", out)
+        self.assertEqual(self.creates(["terminal", "create"]), [])
+
     def test_starts_claude_machine_coordinator(self):
         self.owner_opted_out()
         r = self.setup_machine()

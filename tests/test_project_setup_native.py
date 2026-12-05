@@ -111,7 +111,10 @@ class NativeEnv(Env):
 
 
 def opt(argv, name):
-    return argv[argv.index(name) + 1] if name in argv else None
+    """A flag's value, given as `--flag value` or as one word `--flag=value` (a resume id, SRT-5 r1 B2)."""
+    if name in argv:
+        return argv[argv.index(name) + 1]
+    return next((a.split("=", 1)[1] for a in argv if a.startswith(name + "=")), None)
 
 
 class Case(unittest.TestCase):
@@ -1316,16 +1319,17 @@ class PauseTests(Case):
     def test_start_resumes_the_recorded_session(self):
         rec = session_record(self.e, self.repo, "coordinator", "claude")
         rec.parent.mkdir(parents=True, exist_ok=True)
-        rec.write_text("abc-123\n")
+        sid = "0b6d9d6e-1111-4222-8333-444455556666"  # a Claude session id (SRT-5 r1 B2: nothing else resumes)
+        rec.write_text(sid + "\n")
         transcripts = self.e.home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(self.repo.resolve()))
         transcripts.mkdir(parents=True)
-        (transcripts / "abc-123.jsonl").write_text("{}\n")
+        (transcripts / f"{sid}.jsonl").write_text("{}\n")
         self.e.pause("stop", str(self.repo), "--no-handover")
         r = self.e.pause("start", str(self.repo))
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         coord = [x for x in self.e.sessions() if x["role"] == "coordinator"]
         self.assertEqual(len(coord), 2)
-        self.assertEqual(opt(coord[-1]["argv"], "--resume"), "abc-123")
+        self.assertIn(f"--resume={sid}", coord[-1]["argv"])  # one word
         self.assertIn("You are back after a pause", coord[-1]["argv"][-1])
         self.assertFalse([x for x in self.e.sessions() if x["role"] == "design-lead"])
         self.assertFalse(self.e.settings(self.repo)["paused"])
@@ -1351,6 +1355,7 @@ class PauseTests(Case):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         coord = [x for x in self.e.sessions() if x["role"] == "coordinator"][-1]
         self.assertEqual((coord["bin"], opt(coord["argv"], "--session")), ("opencode2", "ses_42"))
+        self.assertIn("--session=ses_42", coord["argv"])  # one word (SRT-5 r1 B2)
 
     def test_start_of_a_store_without_a_mode_beside_cotal_personas_is_not_widened_to_auto(self):
         # review round 2, M1: project-pause start refuses as a plain setup run does, and starts nothing
@@ -1739,11 +1744,11 @@ class MinorTests(Case):
         # m7: --resume of a session Claude no longer has would fail at once.
         rec = session_record(self.e, self.repo, "coordinator", "claude")
         rec.parent.mkdir(parents=True, exist_ok=True)
-        rec.write_text("gone-1\n")
+        rec.write_text("1b6d9d6e-1111-4222-8333-444455556666\n")  # a Claude id, its transcript gone
         self.e.run(str(self.repo), "--no-design-lead", "--no-start")
         r = self.e.pause("start", str(self.repo))
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertNotIn("--resume", self.started()[-1]["argv"])
+        self.assertFalse([a for a in self.started()[-1]["argv"] if a.startswith("--resume")])
 
     def test_run_id_reads_orcas_own_shape(self):
         # m10: run-create --json prints runId at the top of its result.

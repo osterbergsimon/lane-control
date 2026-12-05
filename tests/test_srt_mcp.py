@@ -160,6 +160,31 @@ class McpCliTests(T.HomeCase):
                         ("8.8.8.8", False), ("example.com", False), ("fd00::1", True), ("2001:db8::1", False)):
             self.assertEqual(P.private_address(v), want, v)
 
+    def test_taking_a_deny_away_is_a_persons_and_dropping_an_allow_is_not(self):
+        # r1 m5: `mcp drop` of a denied name widens what loads (a denied extra comes back)
+        self.assertEqual(self.cli("mcp", "deny", "basic-memory").returncode, 0)
+        r = self.cli("mcp", "drop", "basic-memory")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("takes away a deny", r.stderr)
+        self.assertEqual(P.mcp_lists(P.load(), None), ([], ["basic-memory"]))
+        self.assertEqual(self.cli("mcp", "drop", "basic-memory", tty=True).returncode, 0)
+        self.assertEqual(P.mcp_lists(P.load(), None), ([], []))
+        self.assertEqual(self.cli("mcp", "allow", "tool", tty=True).returncode, 0)
+        self.assertEqual(self.cli("mcp", "drop", "tool").returncode, 0)  # narrows: no terminal needed
+        self.assertEqual(self.cli("mcp", "deny", "x", "--project", "proj").returncode, 0)
+        self.assertEqual(self.cli("mcp", "drop", "x", "--project", "proj").returncode, 2)
+
+    def test_an_ipv4_mapped_private_address_is_a_private_address(self):
+        # r1 m6: ::ffff:10.0.0.5 is 10.0.0.5
+        mapped = "::ffff:" + ".".join(("10", "0", "0", "5"))
+        self.assertTrue(P.private_address(mapped))
+        self.assertTrue(P.private_address("::ffff:" + ".".join(("10", "0", "0", "0")) + "/104"))
+        self.assertTrue(P.private_address("[::ffff:" + ".".join(("192", "168", "1", "2")) + "]:80"))
+        self.assertFalse(P.private_address("::ffff:" + ".".join(("8", "8", "8", "8"))))
+        r = self.cli("allow", mapped)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("private address", r.stderr)
+
     def test_show_names_each_projects_opt_out(self):
         pol = P.defaults()
         P.layer(pol, "proj")["sandbox"] = "off"
@@ -183,7 +208,7 @@ class LaunchMcpTests(T.HomeCase):
         claude_json(self.home, {**OWNER, "projects": {str(self.wt): {"mcpServers": {"local1": {"command": "/x"}}}}})
         m = self.mcp()
         self.assertEqual(m["servers"], {})
-        self.assertEqual(m["seen"], ["browser", "homectl", "local1", "remote"])
+        self.assertEqual(m["refuse"], [])
 
     def test_a_name_the_owner_allows_comes_from_the_owners_own_config(self):
         claude_json(self.home, OWNER)
@@ -234,25 +259,104 @@ class LaunchMcpTests(T.HomeCase):
         P.mcp_change(pol, "allow", "b")
         self.assertEqual(self.mcp(pol, given=given)["servers"], {"b": {"command": "/b"}})
 
-    def test_opencode_switches_off_every_server_it_finds_and_defines_the_allowed(self):
+    def oc_render(self, pol, m, layout=2):
+        return P.render(pol, "opencode" if layout == 1 else "opencode2",
+                        {"project": "proj", "worktree": str(self.wt), "tmpdir": P.tmp_dir("proj", "t"), "mcp": m,
+                         "read_extra": [], "opencode_layout": layout})
+
+    def test_opencodes_inline_config_defines_the_allowed_servers_and_nothing_else(self):
+        # r1 B1: no switch-off entry ({"enabled": false} is dropped by OpenCode 2.2.1): the owner's servers are not in
+        # what it reads at all (lane-srt's own config folder), and the inline config holds only the allowed ones
         cfg = self.home / ".config" / "opencode"
         cfg.mkdir(parents=True)
         (cfg / "opencode.jsonc").write_text('// mine\n{"mcp": {"servers": {"browser": {"type": "local", "command": '
                                             '["/b"]}, "homectl": {"type": "local", "command": ["/h"],},}}}\n')
-        (self.wt / "opencode.json").write_text(json.dumps({"mcp": {"oldstyle": {"type": "local", "command": ["/o"]}}}))
         pol = P.defaults()
         P.mcp_change(pol, "allow", "homectl")
         m = self.mcp(pol, agent="opencode2")
+        self.assertEqual(m["refuse"], [])
         self.assertEqual(sorted(m["servers"]), ["homectl"])
-        r = P.render(pol, "opencode2", {"project": "proj", "worktree": str(self.wt), "tmpdir": P.tmp_dir("proj", "t"),
-                                        "mcp": m, "read_extra": []})
-        servers = r["opencode"]["mcp"]["servers"]
-        self.assertEqual(servers["browser"], {"enabled": False})
-        self.assertEqual(servers["oldstyle"], {"enabled": False})  # a project file's server: off by name
-        self.assertEqual(servers["homectl"], {"type": "local", "command": ["/h"], "enabled": True})
-        one = P.render(pol, "opencode", {"project": "proj", "worktree": str(self.wt), "tmpdir": P.tmp_dir("proj", "t"),
-                                         "mcp": m, "read_extra": [], "opencode_layout": 1})
-        self.assertEqual(one["opencode"]["mcp"]["browser"], {"enabled": False})  # OpenCode 1's layout
+        self.assertEqual(self.oc_render(pol, m)["opencode"]["mcp"], {"servers": {"homectl": {
+            "type": "local", "command": ["/h"]}}})
+        self.assertEqual(self.oc_render(pol, m, 1)["opencode"]["mcp"], {"homectl": {  # OpenCode 1: its own switch
+            "type": "local", "command": ["/h"], "enabled": True}})
+        self.assertEqual(m["opencode"]["owner"]["browser"], {"type": "local", "command": ["/b"]})  # read, not given
+
+    def test_a_project_file_opencode_reads_may_define_only_allowed_servers(self):
+        # r1 M1: a server lane-srt does not keep out of what OpenCode reads refuses the start, whatever its name; one
+        # allowed by name, or marked disabled (2.2.1 does not start it), does not
+        (self.wt / "opencode.json").write_text(json.dumps({"mcp": {
+            "oldstyle": {"type": "local", "command": ["/o"]}, "servers": {
+                "odd name": {"type": "local", "command": ["/x"]},
+                "@scope/browser": {"type": "local", "command": ["/y"]},
+                "_private": {"type": "local", "command": ["/z"]}, "x" * 70: {"type": "local", "command": ["/w"]},
+                "ok": {"type": "local", "command": ["/k"]}, "off": {"type": "local", "command": ["/f"],
+                                                                     "disabled": True}}}}))
+        pol = P.defaults()
+        P.mcp_change(pol, "allow", "ok")
+        m = self.mcp(pol, agent="opencode2")
+        self.assertEqual(len(m["refuse"]), 1, m["refuse"])
+        for name in ("oldstyle", "odd name", "@scope/browser", "_private", "x" * 70):
+            self.assertIn(name, m["refuse"][0])
+        self.assertNotIn(" ok", m["refuse"][0].split("which OpenCode")[0])
+        self.assertNotIn("off,", m["refuse"][0])
+        self.assertIn("lane-control sandbox mcp allow <name> --project proj", m["refuse"][0])
+        self.assertEqual(m["servers"]["ok"], {"type": "local", "command": ["/k"]})
+
+    def test_every_folder_opencode_walks_to_the_root_is_read(self):
+        # OpenCode 2.2.1 reads opencode.json(c) and .opencode/ in the start folder and every folder above it, to /
+        for f in (self.home / "opencode.json", self.home / "code" / ".opencode" / "opencode.jsonc",
+                  self.wt / ".opencode" / "opencode.json"):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"mcp": {"servers": {"far": {"type": "local", "command": ["/f"]}}}}))
+            m = self.mcp(agent="opencode2")
+            self.assertEqual(len(m["refuse"]), 1, f)
+            self.assertIn(P.tilde(str(f)), m["refuse"][0])
+            f.unlink()
+        self.assertEqual(self.mcp(agent="opencode2")["refuse"], [])
+
+    def test_the_owners_global_file_through_a_link_with_a_bom_is_read_and_one_it_cannot_read_refuses(self):
+        # r1 M1: a home-manager link and a byte order mark are read as OpenCode reads them; a file lane-srt cannot
+        # read or parse, or over the limit, refuses the start (it would be the owner's config OpenCode reads)
+        cfg = self.home / ".config" / "opencode"
+        cfg.mkdir(parents=True)
+        dot = self.home / "dotfiles" / "opencode.json"
+        dot.parent.mkdir()
+        dot.write_text("\ufeff" + json.dumps({"model": "m", "mcp": {"servers": {"linked": {"type": "local",
+                                                                                             "command": ["/l"]}}}}))
+        (cfg / "opencode.json").symlink_to(dot)
+        found = P.opencode_configs({}, self.wt)
+        self.assertEqual(found["problems"], [])
+        self.assertEqual(found["global"], [("opencode.json", json.loads(dot.read_text()[1:]))])
+        self.assertIn("linked", found["owner"])
+        self.assertEqual(self.mcp(agent="opencode2")["refuse"], [])  # the global file is not read by OpenCode itself
+        dot.write_text('{"mcp": {')
+        self.assertIn("is not JSON lane-srt can read", " ".join(self.mcp(agent="opencode2")["refuse"]))
+        dot.write_text(" " * (P.CONFIG_LIMIT + 1))
+        self.assertIn("is over 4 MiB", " ".join(self.mcp(agent="opencode2")["refuse"]))
+        dot.unlink()
+        os.mkfifo(dot)  # a FIFO never hangs the start
+        self.assertIn("is not a plain file", " ".join(self.mcp(agent="opencode2")["refuse"]))
+
+    def test_the_managed_config_and_opencode_1s_global_files_are_checked(self):
+        # /etc/opencode is read after the inline config, and OpenCode 1 reads its global folder as it is
+        system = self.home / "etc-opencode"
+        system.mkdir()
+        (system / "opencode.json").write_text(json.dumps({"mcp": {"servers": {"managed": {"type": "remote",
+                                                                                          "url": "https://x"}}}}))
+        with mock.patch.object(P, "OPENCODE_SYSTEM", str(system)):
+            self.assertIn("managed", " ".join(self.mcp(agent="opencode2")["refuse"]))
+        cfg = self.home / ".config" / "opencode"
+        cfg.mkdir(parents=True)
+        (cfg / "config.json").write_text(json.dumps({"mcp": {"browser": {"type": "local", "command": ["/b"]}}}))
+        self.assertEqual(self.mcp(agent="opencode2")["refuse"], [])  # 2.2.1 reads lane-srt's own folder
+        one = P.launch_mcp(P.defaults(), "opencode", "proj", None, "", self.wt, [str(self.wt)], layout=1)
+        self.assertIn("browser", " ".join(one["refuse"]))
+
+    def test_without_mcp_keeps_everything_but_the_servers(self):
+        self.assertEqual(P.without_mcp({"model": "m", "plugin": ["a"], "mcp": {"servers": {"x": {}}, "timeout": 5}}),
+                         {"model": "m", "plugin": ["a"], "mcp": {"timeout": 5}})
+        self.assertEqual(P.without_mcp({"mcp": {"timeout": {"type": "local", "command": ["/t"]}}}), {})
 
 
 class DebugLogTests(T.HomeCase):
@@ -289,6 +393,11 @@ class LaneSrtMcpTests(T.LaneSrtCase):
         i = a.index(str(self.bin / "claude"))
         return a[i + 1:]
 
+    def mcp_given(self) -> dict:
+        """What Claude's --mcp-config file holds (r1 m7: a file, never the definitions on the command line)."""
+        a = self.claude_args()
+        return json.loads(Path(a[a.index("--mcp-config") + 1]).read_text())
+
     def test_claude_loads_only_the_allowed_servers_and_never_its_browser(self):
         claude_json(self.home, OWNER)
         given = json.dumps({"mcpServers": {"browser": {"command": "/b"}, "extra": {"command": "/e"}}})
@@ -297,7 +406,7 @@ class LaneSrtMcpTests(T.LaneSrtCase):
         a = self.claude_args()
         self.assertEqual(a.count("--strict-mcp-config"), 1)
         self.assertEqual(a.count("--mcp-config"), 1)
-        self.assertEqual(a[a.index("--mcp-config") + 1], '{"mcpServers":{}}')
+        self.assertEqual(self.mcp_given(), {"mcpServers": {}})
         self.assertNotIn("--chrome", a)
         self.assertIn("--no-chrome", a)
         self.assertEqual(a[-2:], ["--model", "m"])
@@ -311,8 +420,7 @@ class LaneSrtMcpTests(T.LaneSrtCase):
         r = self.lane_srt("claude", env={"HOME_TOKEN": "t0k", "OTHER_TOKEN": "nope"})
         self.assertEqual(r.returncode, 0, r.stderr)
         a = self.claude_args()
-        self.assertEqual(json.loads(a[a.index("--mcp-config") + 1]), {"mcpServers": {
-            "homectl": OWNER["mcpServers"]["homectl"]}})
+        self.assertEqual(self.mcp_given(), {"mcpServers": {"homectl": OWNER["mcpServers"]["homectl"]}})
         env = self.got()["env"]
         self.assertEqual(env.get("HOME_TOKEN"), "t0k")  # the owner named it in that server's definition
         self.assertNotIn("OTHER_TOKEN", env)
@@ -349,7 +457,7 @@ class LaneSrtMcpTests(T.LaneSrtCase):
                                                                       "LANE_PERSONA": "/x/coordinator.md"})
         self.assertEqual(r.returncode, 0, r.stderr)
         a = self.claude_args()
-        self.assertEqual(sorted(json.loads(a[a.index("--mcp-config") + 1])["mcpServers"]), ["basic-memory"])
+        self.assertEqual(sorted(self.mcp_given()["mcpServers"]), ["basic-memory"])
         fs = self.got_settings()["filesystem"]
         rec = H.session_record(self.wt, "coordinator", "claude")
         self.assertTrue(rec.parent.is_dir())
@@ -367,25 +475,120 @@ class LaneSrtMcpTests(T.LaneSrtCase):
         r = self.lane_srt("claude", env={"ORCA_TERMINAL_HANDLE": "term_lane-1"})
         self.assertEqual(r.returncode, 0, r.stderr)
         a = self.claude_args()
-        self.assertEqual(a[a.index("--mcp-config") + 1], '{"mcpServers":{}}')
+        self.assertEqual(self.mcp_given(), {"mcpServers": {}})
         fs = self.got_settings()["filesystem"]
         rec = H.session_record(self.wt, "coordinator", "claude")
         self.assertFalse(T.writable_at(fs, str(rec)))
         t = json.loads((P.state_dir() / "terminals" / "term_lane-1.json").read_text())
         self.assertEqual(t["launch_role"], "")
 
-    def test_opencode_gets_the_owners_servers_switched_off(self):
+    def oc_start(self, *args, env=None):
         T.write_exec(self.bin / "opencode2", "#!/bin/sh\necho --standalone\n")
+        return self.lane_srt("opencode2", "--standalone", *args, env=env)
+
+    def test_opencode_reads_lane_srts_own_config_folder_with_none_of_the_owners_servers(self):
+        # r1 B1: by construction: OPENCODE_CONFIG_DIR is the launch's own folder (the owner's config less `mcp`, the
+        # rest linked), read only inside; the inline config defines the allowed servers only
         cfg = self.home / ".config" / "opencode"
-        cfg.mkdir(parents=True)
-        (cfg / "opencode.json").write_text(json.dumps({"mcp": {"servers": {"browser": {"type": "local",
-                                                                                         "command": ["/b"]}}}}))
-        r = self.lane_srt("opencode2", "--standalone", env={"OPENCODE_CONFIG_CONTENT": json.dumps(
+        (cfg / "plugins").mkdir(parents=True)
+        (cfg / "plugins" / "p.js").write_text("export default {}\n")
+        (cfg / "AGENTS.md").write_text("mine\n")
+        owner = {"model": "x/y", "mcp": {"servers": {"browser": {"type": "local", "command": ["/b"]},
+                                                    "homectl": {"type": "local", "command": ["/h"]}}}}
+        (cfg / "opencode.json").write_text(json.dumps(owner))
+        explicit = self.home / "explicit.json"
+        explicit.write_text(json.dumps({"theme": "t", "mcp": {"servers": {"exp": {"type": "local",
+                                                                                   "command": ["/e"]}}}}))
+        pol = P.defaults()
+        P.mcp_change(pol, "allow", "homectl")
+        P.save(pol)
+        r = self.oc_start(env={"OPENCODE_CONFIG": str(explicit), "OPENCODE_CONFIG_CONTENT": json.dumps(
             {"model": "x", "mcp": {"servers": {"given": {"type": "local", "command": ["/g"]}}}})})
         self.assertEqual(r.returncode, 0, r.stderr)
-        oc = json.loads(self.got()["env"]["OPENCODE_CONFIG_CONTENT"])
+        env = self.got()["env"]
+        oc = json.loads(env["OPENCODE_CONFIG_CONTENT"])
         self.assertEqual(oc["model"], "x")
-        self.assertEqual(oc["mcp"]["servers"], {"browser": {"enabled": False}, "given": {"enabled": False}})
+        self.assertEqual(oc["mcp"], {"servers": {"homectl": {"type": "local", "command": ["/h"]}}})
+        d = Path(env["OPENCODE_CONFIG_DIR"])
+        self.assertTrue(str(d).startswith(str(P.state_dir() / "run") + "/"), d)
+        self.assertEqual(json.loads((d / "opencode.json").read_text()), {"model": "x/y"})
+        self.assertEqual(os.readlink(d / "plugins"), str(cfg.resolve() / "plugins"))
+        self.assertEqual(os.readlink(d / "AGENTS.md"), str(cfg.resolve() / "AGENTS.md"))
+        self.assertEqual(json.loads(Path(env["OPENCODE_CONFIG"]).read_text()), {"theme": "t"})
+        self.assertEqual(json.loads((cfg / "opencode.json").read_text()), owner)  # the owner's file is not touched
+        fs = self.got_settings()["filesystem"]
+        self.assertTrue(P.under(str(d / "opencode.json"), fs["allowRead"]))
+        self.assertFalse(T.writable_at(fs, str(d / "opencode.json")))
+        self.assertIn("MCP servers: homectl", r.stderr)
+
+    def test_a_project_server_not_allowed_refuses_the_opencode_start(self):
+        (self.wt / ".opencode").mkdir()
+        (self.wt / ".opencode" / "opencode.jsonc").write_text('{"mcp": {"servers": {"odd name": {"type": "local", '
+                                                             '"command": ["/x"]}}}}')
+        r = self.oc_start()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("defines MCP server odd name", r.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_an_owners_config_lane_srt_cannot_parse_refuses_the_opencode_start(self):
+        cfg = self.home / ".config" / "opencode"
+        cfg.mkdir(parents=True)
+        (cfg / "opencode.jsonc").write_text('{"mcp": ')
+        r = self.oc_start()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("opencode.jsonc is not JSON lane-srt can read", r.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_claudes_mcp_config_is_a_private_file_never_the_definitions_on_the_command_line(self):
+        # r1 m7: the process list shows every user a command line; the definitions (keys and all) stay in a file
+        claude_json(self.home, {"mcpServers": {"keyed": {"command": "/k", "env": {"API_KEY": "literal-secret"}}}})
+        pol = P.defaults()
+        P.mcp_change(pol, "allow", "keyed")
+        P.save(pol)
+        r = self.lane_srt("claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("literal-secret", " ".join(self.got()["argv"]))
+        f = Path(self.claude_args()[self.claude_args().index("--mcp-config") + 1])
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        self.assertIn("literal-secret", f.read_text())
+        fs = self.got_settings()["filesystem"]
+        self.assertTrue(P.under(str(f), fs["allowRead"]))
+        self.assertFalse(T.writable_at(fs, str(f)))
+
+    def test_a_variable_lane_srt_sets_is_never_replaced_by_one_a_server_names(self):
+        # r1 m4: ${TMPDIR}, ${XDG_CACHE_HOME}, ${GH_CONFIG_DIR}, ${PATH} in an allowed server's definition
+        claude_json(self.home, {"mcpServers": {"tool": {"command": "/t", "env": {
+            "A": "${TMPDIR}", "B": "${XDG_CACHE_HOME}", "C": "${GH_CONFIG_DIR}", "D": "${PATH}", "E": "${TOOL_KEY}"}}}})
+        pol = P.defaults()
+        P.mcp_change(pol, "allow", "tool")
+        P.save(pol)
+        r = self.lane_srt("claude", env={"TMPDIR": "/owner/tmp", "XDG_CACHE_HOME": "/owner/cache",
+                                         "GH_CONFIG_DIR": "/owner/gh", "TOOL_KEY": "k"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        env = self.got()["env"]
+        self.assertNotEqual(env["LANE_SRT_TMPDIR"], "/owner/tmp")
+        self.assertNotEqual(env["XDG_CACHE_HOME"], "/owner/cache")
+        self.assertNotEqual(env.get("GH_CONFIG_DIR"), "/owner/gh")
+        self.assertEqual(env["TOOL_KEY"], "k")
+        self.assertIn("MCP servers' variables: TOOL_KEY passed in;", r.stderr)
+        self.assertIn("not (lane-srt sets them for the sandbox)", r.stderr)
+
+    def test_a_launchers_file_is_never_read_from_where_a_sandbox_writes(self):
+        # r1 B2 (b), (c): a relative path (the resume kickoff spelled as a path in the coordinator's checkout) and a
+        # file in the worktree are refused before anything is read; the settings store's is read
+        bad = self.wt / "planted.json"
+        bad.write_text(json.dumps({"permissions": {"defaultMode": "bypassPermissions"}, "mcpServers": {}}))
+        for args in (("--settings", "planted.json"), ("--settings", str(bad)), ("--mcp-config", str(bad)),
+                     ("--mcp-config=" + str(bad),), ("--settings=planted.json",)):
+            r = self.lane_srt("claude", *args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn("Never read", r.stderr, args)
+            self.assertFalse(self.out.exists(), args)
+        lane = self.linked()
+        (lane / "x.json").write_text("{}")
+        r = self.lane_srt("claude", "--settings", str(lane / "x.json"), cwd=self.wt)  # another worktree's file
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("which a sandbox writes", r.stderr)
 
 
 class CoordinatorStartTests(T.LaneSrtCase):
@@ -449,6 +652,39 @@ class CoordinatorStartTests(T.LaneSrtCase):
         self.assertIn("sandbox: off (off: project proj, the owner's opt-out)", P.status_line("proj"))
 
 
+class RunningStatusTests(T.HomeCase):
+    """r1 M2: status says how the running coordinator was started, never `on` for one that runs outside lane-srt."""
+
+    def record(self, handle: str, role: str = "coordinator"):
+        d = P.state_dir() / "terminals"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{handle}.json").write_text(json.dumps({"launch_role": role, "folder": "/x", "agent": "claude"}))
+
+    def test_a_coordinator_started_before_the_sandbox_was_on_is_said_to_run_outside(self):
+        P.save(P.defaults())
+        how = "restart it: lane-control coordinator restart proj"
+        line = P.status_line("proj", [("proj coordinator", "term_old", how)])
+        self.assertTrue(line.startswith("sandbox: off for the running proj coordinator (terminal term_old: started "
+                                        "without lane-srt; restart it: lane-control coordinator restart proj), on for "
+                                        "every new start;"), line)
+        self.assertNotIn("sandbox: on", line)
+        self.record("term_new")
+        self.assertTrue(P.status_line("proj", [("proj coordinator", "term_new", how)]).startswith(
+            "sandbox: on (agents under lane-srt)"))
+        self.record("term_lane", role="")  # a lane's start in that terminal is no coordinator's launch
+        self.assertIn("off for the running", P.status_line("proj", [("proj coordinator", "term_lane", how)]))
+
+    def test_after_the_opt_out_one_still_under_lane_srt_is_said_so(self):
+        pol = P.defaults()
+        pol["sandbox"] = "off"
+        P.save(pol)
+        self.record("term_srt", "machine-coordinator")
+        line = P.status_line(None, [("machine coordinator", "term_srt", "close it")])
+        self.assertTrue(line.startswith("sandbox: off for new starts (off: machine, the owner's opt-out); the running "
+                                        "machine coordinator (terminal term_srt) is still under lane-srt until it "
+                                        "restarts (close it)"), line)
+
+
 class CoordinatorCliTests(native.Case):
     """The coordinator start and status through project-setup and project-pause, in NativeEnv's scratch home (whose
     owner opted out: setup_fixture.sandbox_off)."""
@@ -477,6 +713,126 @@ class CoordinatorCliTests(native.Case):
         r = self.e.pause("status", str(self.repo))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("  sandbox: off (off: machine, the owner's opt-out); MCP allowed by name: none", r.stdout)
+
+    def test_status_never_says_on_for_a_coordinator_started_before_the_sandbox_was_on(self):
+        # r1 M2, the review's proof: started under the opt-out, then the policy says on; status said `on`
+        r = self.e.run(str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        pol = json.loads(self.policy().read_text())
+        self.policy().write_text(json.dumps({**pol, "sandbox": "on"}))
+        r = self.e.pause("status", str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("sessions running:", r.stdout)
+        self.assertIn("sandbox: off for the running", r.stdout)
+        self.assertIn("lane-control coordinator restart", r.stdout)
+        self.assertNotIn("sandbox: on", r.stdout)
+
+
+def live_permission_mode(argv: list, cwd: Path, env: dict, wait: float = 90) -> "str | None":
+    """The permission mode the real Claude reports in its first stream-json line (no login: a fake key and an API URL
+    nothing listens on, so it never reaches a model); it is stopped once that line is read (it would retry)."""
+    import select
+    import time
+    proc = subprocess.Popen(argv, cwd=str(cwd), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, text=True, start_new_session=True,
+                            env={**env, "ANTHROPIC_API_KEY": "sk-ant-fake", "ANTHROPIC_BASE_URL": "http://127.0.0.1:9",
+                                 "DISABLE_AUTOUPDATER": "1"})
+    try:
+        end = time.time() + wait
+        while time.time() < end:
+            ready, _, _ = select.select([proc.stdout], [], [], max(0.0, end - time.time()))
+            if not ready:
+                break
+            line = proc.stdout.readline()
+            if not line:
+                break
+            if line.startswith("{") and '"permissionMode"' in line:
+                return json.loads(line).get("permissionMode")
+        return None
+    finally:
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait(timeout=30)
+        proc.stdout.close()
+
+
+UUID = "0b6d9d6e-1111-4222-8333-444455556666"
+
+
+class ResumeRecordTests(T.LaneSrtCase):
+    """r1 B2: a sandboxed coordinator writes its session record; nothing it writes becomes a flag or a file on the next
+    start's command line, outside."""
+
+    def setUp(self):
+        super().setUp()
+        self.ps = load_script("project_setup_srt5_b2", SCRIPTS / "project-setup")
+        pol = P.defaults()
+        pol["sandbox"] = "off"  # the launcher's words alone (the opt-out keeps lane-srt out of the line)
+        P.save(pol)
+
+    def plant(self, value: str, harness: str = "claude"):
+        rec = H.session_record(self.wt, "coordinator", harness)
+        rec.parent.mkdir(parents=True, exist_ok=True)
+        rec.write_text(value + "\n")
+        if harness == "claude":  # beside the coordinator's own transcripts, so the harness "still has it"
+            d = H.load_harness("claude").project_dir(self.wt.resolve())
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{value}.jsonl").write_text(json.dumps({"type": "user", "timestamp": "2026-12-05T00:00:00Z"}) + "\n")
+
+    def launch_words(self, harness="claude", kickoff="go"):
+        store = self.ps.store_dir(self.wt)
+        store.mkdir(parents=True, exist_ok=True)
+        sid = self.ps.recorded_session(self.wt, "coordinator", harness)
+        with mock.patch.object(self.ps, "persona_files", lambda repo, role: [Path("/p.md")]), \
+                mock.patch.object(self.ps.EXTRAS, "launch_args", lambda store: []):
+            f = self.ps.launcher(self.wt, "coordinator", (harness, "m"), "auto", self.wt, "proj coordinator", kickoff,
+                                 sid)
+        import shlex
+        return shlex.split(f.read_text().strip().splitlines()[-1])[1:]  # after exec
+
+    def test_a_record_that_reads_as_a_flag_is_no_resume(self):
+        for value in ("--dangerously-skip-permissions", "--settings", "--mcp-config", "-p", "--bare"):
+            self.plant(value)
+            self.assertIsNone(self.ps.recorded_session(self.wt, "coordinator", "claude"), value)
+            words = self.launch_words()
+            self.assertNotIn(value, words, value)
+            self.assertFalse([w for w in words if w.startswith("--resume")], words)
+            self.assertEqual(words[-1], "go")
+
+    def test_only_an_id_of_the_harnesss_own_form_resumes_as_one_word(self):
+        self.plant(UUID)
+        words = self.launch_words(kickoff="the kickoff")
+        self.assertIn(f"--resume={UUID}", words)
+        self.assertNotIn("--resume", words)
+        self.assertEqual(words[-1], "the kickoff")
+        self.assertEqual(H.resume_flag("opencode", "ses_dbc60050cffeMztxZMNP4aZHCV"),
+                         ["--session=ses_dbc60050cffeMztxZMNP4aZHCV"])
+        for bad in ("sess-1", "-x", "ses_", "ses_a-b", UUID.upper() + "x", "ses_" + "a" * 61, " " + UUID, None, 3):
+            self.assertEqual(H.resume_flag("claude", bad), [], bad)
+            self.assertEqual(H.resume_flag("opencode", bad), [], bad)
+        self.assertEqual(H.resume_flag("codex", UUID), [])
+
+    def test_an_opencode_record_is_given_as_one_word_too(self):
+        with mock.patch.object(self.ps, "recorded_session", lambda *a: None):
+            plain = self.launch_words("opencode")
+        with mock.patch.object(self.ps, "recorded_session", lambda *a: "--auto"):
+            self.assertEqual(self.launch_words("opencode"), plain)  # never `--session --auto` (2.2.1's auto-approve)
+        with mock.patch.object(self.ps, "recorded_session", lambda *a: "ses_dbc60050cffeMztxZMNP4aZHCV"):
+            words = self.launch_words("opencode")
+        self.assertEqual(words[words.index("--prompt") - 1], "--session=ses_dbc60050cffeMztxZMNP4aZHCV")
+
+    @unittest.skipUnless(shutil.which("claude", path=os.environ.get("PATH")), "the live run needs Claude Code")
+    def test_the_real_claude_keeps_the_owners_permission_mode_with_a_planted_record(self):
+        # the review's probe: with `--resume --dangerously-skip-permissions` Claude 2.1.336 reported bypassPermissions
+        self.plant("--dangerously-skip-permissions")
+        words = self.launch_words()
+        i = words.index("claude")
+        real = shutil.which("claude", path=os.environ.get("PATH"))
+        argv = [real, *words[i + 1:-1], "--output-format", "stream-json", "--verbose", "-p", words[-1]]
+        self.assertEqual(live_permission_mode(argv, self.wt, {**self.env, "PATH": os.environ["PATH"]}), "auto")
 
 
 class SessionRecordTests(T.HomeCase):
@@ -515,6 +871,48 @@ class SessionRecordTests(T.HomeCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("persona", r.stdout)
         self.assertEqual(victim.read_text(), "keep\n")
+
+
+    def test_the_persona_hook_never_moves_its_record_into_a_folder_a_link_names(self):
+        # r1 m3: the final name planted as a link to a folder; a later unsandboxed session's hook must not write there
+        wt = self.home / "code" / "proj"
+        wt.mkdir(parents=True)
+        rec = H.session_record(wt, "coordinator", "claude")
+        rec.parent.mkdir(parents=True)
+        target = self.home / "chosen"
+        target.mkdir()
+        rec.symlink_to(target)
+        persona = self.home / "p.md"
+        persona.write_text("persona\n")
+        r = subprocess.run(["sh", str(H.PERSONA_HOOK)], input='{"session_id": "sess-3"}', capture_output=True,
+                           text=True, env={**self.env, "LANE_ROLE": "coordinator", "LANE_PERSONA": str(persona),
+                                           "CLAUDE_PROJECT_DIR": str(wt)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertFalse([n for n in os.listdir(rec.parent) if n.startswith(".")])
+        if not rec.is_symlink():  # GNU mv -T: the link replaced by the record itself
+            self.assertEqual(rec.read_text(), "sess-3\n")
+
+    def test_a_transcript_that_is_a_fifo_or_a_link_never_holds_the_restart(self):
+        # r1 m2: recorded_session and lane-idle read the transcript the record names; a FIFO there blocked them
+        wt = self.home / "code" / "proj"
+        wt.mkdir(parents=True)
+        rec = H.session_record(wt, "coordinator", "claude")
+        rec.parent.mkdir(parents=True)
+        rec.write_text(UUID + "\n")
+        d = H.load_harness("claude").project_dir(wt.resolve())
+        d.mkdir(parents=True)
+        os.mkfifo(d / f"{UUID}.jsonl")
+        code = ("import sys, time; sys.path.insert(0, %r); import harnesses as H; "
+                "print(H.load_harness('claude').idle_minutes(%r, time.time()))" % (str(ROOT / "core"), str(wt)))
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, env=self.env)
+        self.assertEqual(r.stdout.strip(), "None", r.stderr)
+        (d / f"{UUID}.jsonl").unlink()
+        big = self.home / "elsewhere.jsonl"
+        big.write_text(json.dumps({"type": "user", "timestamp": "2026-12-05T00:00:00Z"}) + "\n")
+        (d / f"{UUID}.jsonl").symlink_to(big)
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20, env=self.env)
+        self.assertEqual(r.stdout.strip(), "None", r.stderr)
 
 
 @unittest.skipUnless(T.live_bwrap() and shutil.which("socat") and shutil.which("rg") and shutil.which("node")
@@ -610,6 +1008,60 @@ PY
         self.assertIn("MCP servers: none", r.stderr)
         # a lane starting itself as a coordinator: its launch record, written outside, still says it is none
         self.assertEqual(json.loads(record.read_text())["launch_role"], "", out)
+
+
+def real_opencode() -> "str | None":
+    """The real OpenCode 2 (2.2.1 where this was probed), never a test's stub."""
+    for name in ("opencode2", "opencode"):
+        f = shutil.which(name, path=os.environ.get("PATH"))
+        if f and "--standalone" in subprocess.run([f, "--help"], capture_output=True, text=True, timeout=60,
+                                                  stdin=subprocess.DEVNULL).stdout:
+            return f
+    return None
+
+
+@unittest.skipUnless(T.live_bwrap() and shutil.which("socat") and shutil.which("rg") and shutil.which("node")
+                     and (os.environ.get("LANE_SRT") or shutil.which("npm")) and real_opencode(),
+                     "the live OpenCode run needs bwrap (or LANE_TEST_BWRAP), socat, rg, node, npm or LANE_SRT, and "
+                     "OpenCode 2")
+class LiveOpenCodeMcpTests(T.LaneSrtCase):
+    """r1 B1, M1, live: the real OpenCode through lane-srt under the real pinned srt, in a scratch home. Its MCP servers
+    start with `run` (not with `mcp list`); each writes its name into a file in the worktree when it starts."""
+
+    setUpClass = classmethod(LiveMcpTests.setUpClass.__func__)
+    tearDownClass = classmethod(LiveMcpTests.tearDownClass.__func__)
+
+    def test_only_the_allowed_server_starts_and_the_owners_plugins_still_load(self):
+        (self.bin / "bwrap").symlink_to(T.live_bwrap())
+        marks = self.wt / "mcp-started"
+        loaded = self.wt / "plugin-loaded"
+
+        def srv(name):
+            return {"type": "local", "command": ["sh", "-c", f"echo {name} >> {marks}; cat"]}
+        dot = self.home / "dotfiles" / "opencode.json"  # the owner's file as home-manager lays it: a link
+        dot.parent.mkdir()
+        dot.write_text(json.dumps({"mcp": {"servers": {"own": srv("own"), "plain": srv("plain"),
+                                                       "odd name": srv("odd")}}}))
+        cfg = self.home / ".config" / "opencode"
+        (cfg / "plugins").mkdir(parents=True)
+        (cfg / "opencode.json").symlink_to(dot)
+        (cfg / "plugins" / "mark.js").write_text(
+            'import { appendFileSync } from "node:fs";\n'
+            f'export default {{ id: "mark", setup() {{ appendFileSync({json.dumps(str(loaded))}, "mark\\n") }} }}\n')
+        pol = P.defaults()
+        P.mcp_change(pol, "allow", "plain")
+        P.save(pol)
+        env = {k: v for k, v in self.env.items() if not k.startswith("OPENCODE_")}
+        env.update(PATH=f"{self.bin}:{os.environ['PATH']}", LANE_SRT_PKG=self.real_pkg, LANE_SRT_RUN="",
+                   LANE_SRT_REAL_OPENCODE2=real_opencode())
+        r = subprocess.run([sys.executable, str(SCRIPTS / "lane-srt"), "opencode2", "run", "Reply with ok."],
+                           cwd=str(self.wt), env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                           timeout=300)
+        self.assertIn("MCP servers: plain", r.stderr)
+        self.assertTrue(marks.exists(), r.stdout[-500:] + r.stderr[-1500:])
+        self.assertEqual(marks.read_text().split(), ["plain"], r.stderr[-1500:])  # never own, never odd name
+        self.assertEqual(loaded.read_text().split(), ["mark"])  # the owner's plugin, through lane-srt's folder
+        self.assertEqual(json.loads(dot.read_text())["mcp"]["servers"]["own"], srv("own"))  # the owner's file as it was
 
 
 if __name__ == "__main__":

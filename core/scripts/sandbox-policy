@@ -62,6 +62,13 @@ def cmd_mcp(a) -> int:
         return 2
     P.render_file()
     pol = P.load()
+    lay = (pol.get("projects") or {}).get(a.project) if a.project else pol
+    denied = ((lay or {}).get(P.MCP_LAYER) or {}).get("deny") if isinstance(lay, dict) else None
+    if a.mcp_verb == "drop" and isinstance(denied, list) and a.name in denied and not person():
+        # r1 m5: taking a deny away widens what loads (a denied extra comes back), so it is a person's, like allow
+        print(f"sandbox: refused: `sandbox mcp drop {a.name}` takes away a deny, which widens what agents load: the "
+              "owner's, typed in a terminal", file=sys.stderr)
+        return 2
     try:
         line = P.mcp_change(pol, a.mcp_verb, a.name, a.project)
     except P.PolicyError as e:
@@ -73,11 +80,8 @@ def cmd_mcp(a) -> int:
         claude = P.claude_owner_servers().get(a.name)
         oc = {}
         for f in P.opencode_config_files(os.environ, ()):
-            text = P.read_small(f)
-            try:
-                oc.update(P.opencode_servers(P.jsonc(text)) if text else {})
-            except ValueError:
-                pass
+            cfg, _ = P.read_config(f)  # through a link, as OpenCode reads the owner's files (r1 M1)
+            oc.update(P.opencode_servers(cfg) if cfg else {})
         where = [w for w, d in (("Claude: your ~/.claude.json", claude), ("OpenCode: its global config", oc.get(a.name)))
                  if d]
         say("sandbox: defined in " + ("; ".join(where) if where else

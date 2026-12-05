@@ -426,6 +426,11 @@ def machine_state(ms, folder: Path):
     return mps, mps.session_state(mps.Place(), ms.TITLE, None, ms.ROLE, folder)
 
 
+# r1 M2: the machine coordinator has no restart verb (restart is a project coordinator's handover through its Run)
+MACHINE_RESTART = ("to restart it: ask it in its terminal to write its handover and stop, close that terminal, then "
+                   "lane-control coordinator start machine")
+
+
 def machine_status(folder: "str | None") -> int:
     ms, f = machine(folder)
     mps, s = machine_state(ms, f)
@@ -439,7 +444,8 @@ def machine_status(folder: "str | None") -> int:
     else:
         say(ms.TITLE, "not running", f"({f}): lane-control coordinator start machine starts it")
     P = mps.load_srtpolicy()  # SRT-5: the machine's opt-out and MCP allows, as lane-srt reads them for this folder
-    say(ms.TITLE, "sandbox", P.status_line(P.project_of(f)))
+    running = [(ms.TITLE, s.live.get("handle"), MACHINE_RESTART)] if s.live else []  # r1 M2
+    say(ms.TITLE, "sandbox", P.status_line(P.project_of(f), running))
     return 0
 
 
@@ -466,6 +472,15 @@ def machine_start(folder: "str | None", force: bool, yes: bool, mode: str) -> in
         if force:
             raise ps.Fail(f"{ms.TITLE} runs (terminal {s.live.get('handle')}): --force never starts a second one. "
                           "Nothing was started")
+        P = mps.load_srtpolicy()
+        try:
+            st, _ = P.state(P.load(), P.project_of(f))
+        except P.PolicyError:
+            st = ""
+        if st == "on" and P.started_under_lane_srt(s.live.get("handle")) is False:  # r1 M2: say it, never "on"
+            say(ms.TITLE, "running outside lane-srt", f"(terminal {s.live.get('handle')}, started before the sandbox "
+                f"was on): nothing was started; {MACHINE_RESTART}")
+            return 0
         say(ms.TITLE, "running", f"(terminal {s.live.get('handle')}): nothing was started")
         return 0
     if s.doubt and not force:
@@ -813,7 +828,7 @@ def main(argv=None) -> int:
                 return on_host(a.on, on_words(argv)[1])
             if a.project == "machine":
                 if a.verb == "restart":
-                    raise Usage("restart is for a project's coordinator; the machine coordinator: start or status")
+                    raise Usage(f"restart is for a project's coordinator; the machine coordinator: {MACHINE_RESTART}")
                 if a.verb == "reread":
                     return machine_reread(a.folder)
                 return machine_status(a.folder) if a.verb == "status" else machine_start(

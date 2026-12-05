@@ -885,7 +885,9 @@ class LaneSrtTests(LaneSrtCase):
         self.assertEqual(inner[8], "--settings")
         self.assertEqual(json.loads(inner[9])["sandbox"], {"enabled": False})
         # SRT-5: only the allowed MCP servers (none here), Claude in Chrome off; then Orca's own arguments
-        self.assertEqual(inner[10:14], ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--no-chrome"])
+        self.assertEqual(inner[10:12], ["--strict-mcp-config", "--mcp-config"])
+        self.assertEqual(json.loads(Path(inner[12]).read_text()), {"mcpServers": {}})  # a file (SRT-5 r1 m7)
+        self.assertEqual(inner[13], "--no-chrome")
         self.assertEqual(inner[14:], ["--plugin-dir", str(ud / "plugin"), "--model", "m"])
         pol = json.loads(Path(settings).read_text())
         fs = pol["filesystem"]

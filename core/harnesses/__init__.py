@@ -15,6 +15,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PERSONA_HOOK = HERE / "persona-hook.sh"
 SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
+# The id a resume flag gets (SRT-5 r1 B2): the record is written inside a sandbox, and a value that reads as a flag
+# (--dangerously-skip-permissions, --settings) would pick the next start's permission mode or a settings file. Only the
+# harness's own form passes: Claude's session id is a UUID, OpenCode 2's `ses_` and letters and digits. Never a dash
+# first, and given as one word (--resume=<id>, --session=<id>), so nothing after it is taken as its value.
+RESUME_ID = {"claude": re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"),
+             "opencode": re.compile(r"ses_[A-Za-z0-9]{1,60}")}
 # design-lead: retired 2026-11-21 (the design kit), kept so a design lead still running keeps its session record
 ROLES = frozenset({"coordinator", "design-lead", "reviewer", "debugger", "machine-coordinator"})
 _cache: dict = {}
@@ -117,3 +123,19 @@ def read_session(checkout: Path, role: str, harness: str) -> "str | None":
     finally:
         os.close(fd)
     return text if SESSION_ID.fullmatch(text) else None
+
+
+def resume_id(harness: str, sid) -> "str | None":
+    """sid when it is a session id of that harness's own form (RESUME_ID), else None: the only value a start's resume
+    flag takes from a record."""
+    rx = RESUME_ID.get(harness)
+    return sid if rx and isinstance(sid, str) and rx.fullmatch(sid) else None
+
+
+def resume_flag(harness: str, sid) -> list:
+    """The resume flag of a start, as one word ([] when sid is no id of that harness's form): Claude --resume=<id>,
+    OpenCode --session=<id>."""
+    sid = resume_id(harness, sid)
+    if not sid:
+        return []
+    return [f"--resume={sid}"] if harness == "claude" else [f"--session={sid}"]

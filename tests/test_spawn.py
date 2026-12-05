@@ -1025,6 +1025,23 @@ class Machine(Spawn):
         self.assertIn("never starts a second one", err)
         self.assertEqual(len(self.machine()), 1)
 
+    def test_one_started_before_the_sandbox_was_on_is_said_to_run_outside_with_the_restart(self):
+        # SRT-5 r1 M2: started under the opt-out, then the owner switches the sandbox on: status never says `on` for
+        # it, and a start names the steps that restart it (the machine coordinator has no restart verb)
+        self.assertEqual(self.spawn("coordinator", "start", "machine").returncode, 0)
+        policy = Path(self.e.env["XDG_CONFIG_HOME"]) / "lane-control" / "sandbox-policy.json"
+        policy.write_text(json.dumps({**json.loads(policy.read_text()), "sandbox": "on"}))
+        status = self.spawn("coordinator", "status", "machine").stdout
+        self.assertIn("machine coordinator: sandbox sandbox: off for the running machine coordinator", status)
+        self.assertNotIn("sandbox: on", status)
+        r = self.spawn("coordinator", "start", "machine")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("running outside lane-srt", r.stdout)
+        self.assertIn("then lane-control coordinator start machine", r.stdout)
+        self.assertEqual(len(self.machine()), 1)
+        r = self.spawn("coordinator", "restart", "machine")
+        self.assertIn("close that terminal, then lane-control coordinator start machine", r.stderr + r.stdout)
+
     def test_a_folder_with_only_an_older_render_is_refused_with_the_refresh_that_moves_it(self):
         own = self.folder / ".lane-control"
         (own / "settings.md").unlink()

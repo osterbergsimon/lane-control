@@ -568,11 +568,17 @@ def private_address(value: str) -> bool:
     """An ips entry (an address or range, maybe with a port) inside the private ranges (core/srt.py RFC1918): an
     allow of one beats the default private-range deny, since srt checks deniedResolvedAddresses for names, not for an
     address given as it is (SRT-4's review). Such an allow is a person's (`sandbox allow`, typed in a terminal)."""
-    host = value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+    if value.startswith("[") and "]" in value:  # [v6]:port
+        host = value[1:value.index("]")]
+    else:
+        host = value.rsplit(":", 1)[0] if value.count(":") == 1 else value
     try:
         net = ipaddress.ip_network(host.strip("[]"), strict=False)
     except ValueError:
         return False
+    mapped = net.network_address.ipv4_mapped if net.version == 6 else None
+    if mapped is not None and net.prefixlen >= 96:  # r1 m6: ::ffff:10.0.0.5 is 10.0.0.5
+        net = ipaddress.ip_network(f"{mapped}/{net.prefixlen - 96}", strict=False)
     for r in S.RFC1918:
         rng = ipaddress.ip_network(r)
         if rng.version == net.version and rng.overlaps(net):
@@ -762,7 +768,7 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
         deny_rules += [f"WebFetch(domain:{d.split(':')[0]})" for d in denied if not d[:1].isdigit()]
         claude = {"sandbox": {"enabled": False},  # under srt already; Claude's own sandbox cannot nest (e3c)
                   "permissions": {"deny": deny_rules}}
-    mcp = ctx.get("mcp") or {"servers": {}, "seen": [], "env": [], "notes": []}
+    mcp = ctx.get("mcp") or {"servers": {}, "env": [], "notes": []}
     notes += mcp.get("notes", [])
     claude_mcp = None
     if agent == "claude":  # SRT-5: only these load (--strict-mcp-config: no user, local, project, plugin or claude.ai
@@ -781,11 +787,14 @@ def render(policy: dict, agent: str, ctx: dict) -> dict:
             perm["websearch"] = "deny"  # it runs on a search service's side: no sandbox filters what it fetches
             notes.append("OpenCode's websearch is off: you deny domains")
         oc = {"permission": perm, **OPENCODE_INLINE}
-        # SRT-5: every server lane-srt found is switched off by name, the allowed ones defined here (inline config
-        # beats the global and project files)
-        on = {k: {**v, "enabled": True} for k, v in mcp["servers"].items()}
-        off = {k: {"enabled": False} for k in mcp["seen"] if k not in on}
-        oc["mcp"] = {"servers": {**off, **on}} if ctx.get("opencode_layout", 2) == 2 else {**off, **on}
+        # SRT-5 r1 B1: the allowed servers are defined here (the inline config beats the global and project files),
+        # and nothing else is: OpenCode reads lane-srt's own config folder in place of the owner's (no MCP server in
+        # it), and a project file naming another server refused the start (launch_mcp). No switch-off entries: 2.2.1
+        # drops `{"enabled": false}` and ignores `enabled` in a whole definition (probed by the review).
+        if ctx.get("opencode_layout", 2) == 2:
+            oc["mcp"] = {"servers": dict(mcp["servers"])}
+        else:  # OpenCode 1's layout, where `enabled` is its own switch
+            oc["mcp"] = {k: {**v, "enabled": True} for k, v in mcp["servers"].items()}
     if not gh_ok:
         notes.append(f"no dedicated gh dir at {gh}: gh and git push inside are not logged in "
                      "(docs/sandbox.md, 'The gh token')")
@@ -1182,7 +1191,8 @@ def claude_owner_servers(folders=()) -> dict:
 
 
 def opencode_servers(cfg) -> dict:
-    """{name: definition} of one OpenCode config: OpenCode 2's mcp.servers.<name>, and OpenCode 1's mcp.<name>."""
+    """{name: definition} of one OpenCode config: OpenCode 2's mcp.servers.<name>, and OpenCode 1's mcp.<name>. Only
+    names the policy can allow (MCP_NAME): the definitions an allow takes. opencode_server_names has every name."""
     m = cfg.get("mcp") if isinstance(cfg, dict) else None
     if not isinstance(m, dict):
         return {}
@@ -1193,13 +1203,135 @@ def opencode_servers(cfg) -> dict:
     return {k: v for k, v in out.items() if MCP_NAME.fullmatch(k)}
 
 
-OPENCODE_CONFIG_NAMES = ("opencode.json", "opencode.jsonc", "config.json")
+def opencode_server_names(cfg) -> list:
+    """Every MCP server one OpenCode config defines, whatever its name is spelled like (r1 M1: a name the policy could
+    never allow still starts): mcp.servers.<name>, and each other mcp.<name> holding an object (OpenCode 2.2.1 takes
+    those as OpenCode 1's layout). Left out: one marked `"disabled": true` (2.2.1 does not start it, probed by the
+    review), an enabled-only entry (2.2.1 omits it), and `timeout` when it is no server."""
+    m = cfg.get("mcp") if isinstance(cfg, dict) else None
+    if not isinstance(m, dict):
+        return []
+    found = dict(m["servers"]) if isinstance(m.get("servers"), dict) else {}
+    for k, v in m.items():
+        if k == "servers" or not isinstance(v, dict):
+            continue
+        if k == "timeout" and v.get("type") not in ("local", "remote"):
+            continue
+        found[k] = v
+    return sorted(k for k, v in found.items() if isinstance(v, dict) and v.get("disabled") is not True
+                  and not ("type" not in v and isinstance(v.get("enabled"), bool) and len(v) == 1))
+
+
+OPENCODE_CONFIG_NAMES = ("opencode.json", "opencode.jsonc", "config.json")  # config.json: OpenCode 1's alone
+OPENCODE_FILES = ("opencode.json", "opencode.jsonc")  # what OpenCode 2.2.1 reads in a config folder, in that order
+OPENCODE_SYSTEM = "/etc/opencode"  # 2.2.1's managed folder on Linux: read after the inline config, so it beats it
+CONFIG_LIMIT = 4 * 1024 * 1024
+
+
+def read_config(path) -> "tuple[dict | None, str | None]":
+    """(config, None) for a config file OpenCode reads; (None, None) when there is none; (None, why) when lane-srt
+    cannot read or parse it (r1 M1: then it cannot tell which servers it starts, and the start is refused). Read
+    through a link, as OpenCode reads it (a home-manager or stow link is the usual form of the owner's file), never
+    from a FIFO or a device, at most CONFIG_LIMIT; a byte order mark and JSONC's comments and trailing commas taken."""
+    shown = tilde(str(path))
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK)
+    except (FileNotFoundError, NotADirectoryError):
+        return None, None
+    except OSError as e:
+        return None, f"{shown} cannot be read ({e.strerror})"
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            return None, f"{shown} is a folder, not a file"
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"{shown} is not a plain file"
+        if st.st_size > CONFIG_LIMIT:
+            return None, f"{shown} is over {CONFIG_LIMIT >> 20} MiB"
+        chunks, left = [], st.st_size + 1
+        while left > 0:
+            b = os.read(fd, min(left, 1 << 20))
+            if not b:
+                break
+            chunks.append(b)
+            left -= len(b)
+    except OSError as e:
+        return None, f"{shown} cannot be read ({e.strerror})"
+    finally:
+        os.close(fd)
+    try:
+        text = b"".join(chunks).decode("utf-8")
+        cfg = jsonc(text[1:] if text.startswith("\ufeff") else text)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, f"{shown} is not JSON lane-srt can read"
+    return (cfg if isinstance(cfg, dict) else None), None
+
+
+def opencode_project_files(start) -> list:
+    """The project config files OpenCode 2.2.1 reads for a start in this folder: in the folder and every folder above
+    it, to /, its opencode.json(c) and .opencode/opencode.json(c) (read from its own code: `up` with no stop)."""
+    out, d = [], Path(os.path.abspath(start))
+    while True:
+        out += [d / "opencode.json", d / "opencode.jsonc", d / ".opencode" / "opencode.json",
+                d / ".opencode" / "opencode.jsonc"]
+        if d.parent == d:
+            return out
+        d = d.parent
+
+
+def opencode_source(env: dict) -> Path:
+    """The config folder an OpenCode started with this environment reads as its global one: OPENCODE_CONFIG_DIR (Orca
+    names its overlay there), else $XDG_CONFIG_HOME/opencode."""
+    given = env.get("OPENCODE_CONFIG_DIR")
+    if given and os.path.isabs(given):
+        return Path(given)
+    return Path(env.get("XDG_CONFIG_HOME") or home() / ".config") / "opencode"
+
+
+def opencode_configs(env: dict, start, layout: int = 2) -> dict:
+    """What an OpenCode started here reads, for lane-srt (r1 B1): {source, global: [(name, config)], explicit: config or
+    None, owner: {name: definition} (the owner's own: the global files and OPENCODE_CONFIG, which define what an allow
+    takes), read: [(file, [server names], {name: definition})] (the files OpenCode reads as they are: the project's,
+    the managed /etc/opencode's, and in OpenCode 1 the global ones), problems: [...] (a file lane-srt cannot read or
+    parse)}. In OpenCode 2 lane-srt gives OpenCode its own config folder in place of the global one (made from it,
+    less every MCP server), so the owner's servers are never in what it reads."""
+    source = opencode_source(env)
+    out = {"source": str(source), "global": [], "explicit": None, "owner": {}, "read": [], "problems": []}
+    names = OPENCODE_CONFIG_NAMES if layout == 1 else OPENCODE_FILES
+    for n in names:
+        cfg, why = read_config(source / n)
+        if why:
+            out["problems"].append(why)
+        elif cfg is not None:
+            out["global"].append((n, cfg))
+            out["owner"].update(opencode_servers(cfg))
+    explicit = env.get("OPENCODE_CONFIG")
+    xf = None
+    if explicit:
+        xf = Path(explicit) if os.path.isabs(explicit) else Path(os.path.abspath(start)) / explicit
+        cfg, why = read_config(xf)
+        if why:
+            out["problems"].append(why)
+        elif cfg is not None:
+            out["explicit"] = cfg
+            out["owner"].update(opencode_servers(cfg))
+    files = [*opencode_project_files(start), *(Path(OPENCODE_SYSTEM) / n for n in OPENCODE_FILES)]
+    if layout == 1:  # OpenCode 1 reads its global folder whatever OPENCODE_CONFIG_DIR says: nothing to put in its place
+        files = [*(source / n for n in names), *([xf] if xf else []), *files]
+    for f in dict.fromkeys(files):
+        cfg, why = read_config(f)
+        if why:
+            if why not in out["problems"]:
+                out["problems"].append(why)
+            continue
+        if cfg is not None and opencode_server_names(cfg):
+            out["read"].append((str(f), opencode_server_names(cfg), opencode_servers(cfg)))
+    return out
 
 
 def opencode_config_files(env: dict, folders=()) -> list:
-    """Every OpenCode config file an OpenCode started here reads that lane-srt can name: the global ones (its config
-    folder, OPENCODE_CONFIG_DIR and Orca's, OPENCODE_CONFIG) and each folder's project files (opencode.json(c), and
-    .opencode/'s)."""
+    """The owner's OpenCode config files `sandbox mcp allow` looks in for a definition: the global ones (its config
+    folder, OPENCODE_CONFIG_DIR and Orca's, OPENCODE_CONFIG) and each folder's project files."""
     base = Path(env.get("XDG_CONFIG_HOME") or home() / ".config") / "opencode"
     dirs = [base, *[Path(env[k]) for k in ("OPENCODE_CONFIG_DIR", "ORCA_OPENCODE_CONFIG_DIR") if env.get(k)]]
     out = [d / n for d in dirs for n in OPENCODE_CONFIG_NAMES]
@@ -1210,6 +1342,17 @@ def opencode_config_files(env: dict, folders=()) -> list:
             out += [Path(f) / n for n in ("opencode.json", "opencode.jsonc")]
             out += [Path(f) / ".opencode" / n for n in ("opencode.json", "opencode.jsonc")]
     return list(dict.fromkeys(out))
+
+
+def without_mcp(cfg: dict) -> dict:
+    """An OpenCode config less its MCP servers: what lane-srt's own config folder holds of the owner's (r1 B1). The
+    timeouts (mcp.timeout, when it is no server) stay."""
+    out = {k: v for k, v in cfg.items() if k != "mcp"}
+    m = cfg.get("mcp")
+    if isinstance(m, dict) and "timeout" in m and not (isinstance(m["timeout"], dict)
+                                                       and m["timeout"].get("type") in ("local", "remote")):
+        out["mcp"] = {"timeout": m["timeout"]}
+    return out
 
 
 def given_mcp(values: list) -> "tuple[dict, list]":
@@ -1228,6 +1371,33 @@ def given_mcp(values: list) -> "tuple[dict, list]":
         out.update({k: s for k, s in (d.get("mcpServers") or {}).items() if isinstance(s, dict)
                     and MCP_NAME.fullmatch(k)})
     return out, bad
+
+
+def sandbox_writes(extra=()) -> list:
+    """Real paths some sandbox here may write (r1 B2): every agent's cache, TMPDIR and data roots, the outboxes, the
+    session records, Claude's transcripts, OpenCode's writable data and state, every known checkout and its linked
+    worktrees (their .git included), and extra (this launch's worktree, beads repo, the policy's write allows). A file
+    lane-srt reads outside as a launcher's (--settings, --mcp-config) never comes from one of them."""
+    v = os.environ.get("XDG_STATE_HOME")
+    sessions = (Path(v) if v and os.path.isabs(v) else home() / ".local" / "state") / "lane-control" / "sessions"
+    roots = [expand(x) for x in (CACHE_ROOT, TMP_ROOT, DATA_ROOT, "~/.claude/projects", "~/.local/share/opencode",
+                                 "~/.local/state/opencode")]
+    roots += [str(outbox_root()), str(sessions)]
+    for main, _ in G.known_checkouts(config_dir()):
+        roots.append(str(main))
+        roots += [str(w[0]) for w in G.linked_worktrees(Path(main) / ".git")]
+    roots += [expand(x) for x in extra if x]
+    return list(dict.fromkeys(os.path.realpath(r) for r in roots))
+
+
+def given_file_problem(value: str, roots: list) -> "str | None":
+    """Why a file named on an agent's command line (--settings, --mcp-config) is not read outside, or None: a relative
+    path (it would be read from the start folder, which the agent writes) or one in a path some sandbox writes."""
+    if not os.path.isabs(value):
+        return "not a full path (read from the start folder, which the agent writes)"
+    real = os.path.realpath(value)
+    hit = next((r for r in roots if real == r or real.startswith(r.rstrip("/") + "/")), None)
+    return f"in {tilde(hit)}, which a sandbox writes" if hit else None
 
 
 ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}|\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -1259,16 +1429,19 @@ def extras_scopes(role: str, wt: Path) -> "list | None":
 
 
 def launch_mcp(policy: dict, agent: str, project: "str | None", store: "Path | None", role: str, wt: Path,
-               folders=(), given: "dict | None" = None, environ=None) -> dict:
+               folders=(), given: "dict | None" = None, environ=None, start=None, layout: int = 2) -> dict:
     """The MCP servers this launch gets: {servers: {name: definition in the agent's own form}, env: [names the
-    definitions read from the environment], seen: [every server name lane-srt found anywhere, to switch off],
-    notes: [...]}. Allowed: the role's extras (not denied) and the names the policy allows; the definition from the
-    extra, a --mcp-config given, then the owner's own config (Claude's ~/.claude.json, OpenCode's global config)."""
+    definitions read from the environment], notes: [...], refuse: [why the start is refused], opencode: what
+    opencode_configs found (OpenCode only)}. Allowed: the role's extras (not denied) and the names the policy allows;
+    the definition from the extra, a --mcp-config or inline config given, then the owner's own config (Claude's
+    ~/.claude.json; OpenCode's global config and OPENCODE_CONFIG, then a project file OpenCode reads). OpenCode
+    (r1 B1, M1): every file it reads as it is (the project's, /etc/opencode's) may define only allowed servers, and one
+    lane-srt cannot read refuses the start: what is not allowed never starts."""
     import extras as E
     environ = os.environ if environ is None else environ
     allow, deny = mcp_lists(policy, project)
     oc = agent in ("opencode", "opencode2")
-    servers, env, notes, seen = {}, [], [], set(given or {})
+    servers, env, notes, refuse = {}, [], [], []
     scopes = extras_scopes(role, wt)
     try:
         entries = E.effective(store) if scopes else []
@@ -1278,7 +1451,6 @@ def launch_mcp(policy: dict, agent: str, project: "str | None", store: "Path | N
         if e.get("kind") != "mcp" or not any(s in E.roles(e) for s in scopes):
             continue
         name = e.get("name")
-        seen.add(name)
         if name in deny:
             notes.append(f"MCP server {name} (an extra) is off: the policy denies it")
             continue
@@ -1288,25 +1460,17 @@ def launch_mcp(policy: dict, agent: str, project: "str | None", store: "Path | N
             continue
         servers[name] = E.opencode_mcp(e) if oc else E.claude_mcp(e)
         env += list(e.get("env") or [])
-    owner = {}
-    if oc:  # the global files define what the owner may allow; a project's files only name what is switched off
-        glob = set(opencode_config_files(environ, ()))
-        for f in opencode_config_files(environ, folders):
-            text = read_small(f)
-            if text is None:
-                continue
-            try:
-                found = opencode_servers(jsonc(text))
-            except ValueError:
-                notes.append(f"{tilde(str(f))} is not JSON OpenCode can read: its MCP servers are not switched off by "
-                             "name")
-                continue
-            if f in glob:
-                owner.update(found)
-            seen |= set(found)
+    found = None
+    if oc:
+        found = opencode_configs(environ, start or wt, layout)
+        refuse += [f"{p}: lane-srt cannot tell which MCP servers OpenCode would start from it; the owner repairs it"
+                   for p in found["problems"]]
+        owner = dict(found["owner"])
+        for _f, _names, defs in found["read"]:
+            for k, v in defs.items():
+                owner.setdefault(k, v)
     else:
         owner = claude_owner_servers(folders)
-    seen |= set(owner)
     for name in allow:
         if name in servers:
             continue
@@ -1316,8 +1480,18 @@ def launch_mcp(policy: dict, agent: str, project: "str | None", store: "Path | N
             continue
         servers[name] = d
         env += env_refs(d)
-    return {"servers": servers, "env": list(dict.fromkeys(env)), "seen": sorted(x for x in seen if x),
-            "notes": notes}
+    if found:
+        ok = set(servers) | set(allow)
+        flag = f" --project {project}" if project else ""
+        for f, names, _defs in found["read"]:
+            bad = [n for n in names if n not in ok]
+            if bad:
+                refuse.append(f"{tilde(f)} defines MCP server{'s' if len(bad) > 1 else ''} {', '.join(bad)}, which "
+                              f"OpenCode would start and the policy does not allow: the owner allows one by name "
+                              f"(`lane-control sandbox mcp allow <name>{flag}`, in a terminal) or takes it out of "
+                              "that file")
+    return {"servers": servers, "env": list(dict.fromkeys(env)), "notes": notes, "refuse": refuse,
+            "opencode": found}
 
 
 def mcp_hosts(definition: dict) -> list:
@@ -1400,15 +1574,41 @@ def sandboxed_start(cmd: list, folder) -> "tuple[list, str]":
     return [*cmd[:i], lane_srt_path(), *cmd[i:]], f"{cmd[i]} under lane-srt ({tilde(lane_srt_path())})"
 
 
-def status_line(project: "str | None") -> str:
-    """One line for a coordinator's status: the sandbox on or off (and who turned it off) and the MCP servers allowed
-    by name for this project."""
+def started_under_lane_srt(handle: "str | None") -> "bool | None":
+    """Whether the coordinator in this Orca terminal was started through lane-srt (r1 M2): lane-srt's own record of the
+    terminal, written outside at the start (record_terminal), names a coordinator's launch. None for no handle."""
+    if not handle:
+        return None
+    text = read_small(state_dir() / "terminals" / f"{safe(handle)}.json")
+    try:
+        rec = json.loads(text) if text else None
+    except ValueError:
+        rec = None
+    return isinstance(rec, dict) and rec.get("launch_role") in COORD_ROLES
+
+
+def status_line(project: "str | None", running=()) -> str:
+    """One line for a coordinator's status: the sandbox on or off (and who turned it off), the MCP servers allowed by
+    name for this project, and (r1 M2) how each running coordinator was started, when that differs from the policy:
+    running is [(title, Orca terminal handle, the step that restarts it)]. Never `on` for a coordinator that runs
+    outside lane-srt."""
     try:
         pol = load()
     except PolicyError as e:
         return f"sandbox: cannot tell ({e})"
     st, who = state(pol, project)
     allow, deny = mcp_lists(pol, project)
-    return (f"sandbox: {st}" + (f" (off: {who}, the owner's opt-out)" if who else " (agents under lane-srt)")
-            + f"; MCP allowed by name: {', '.join(allow) or 'none'}" + (f"; denied: {', '.join(deny)}" if deny else "")
+    outside = [(t, h, how) for t, h, how in running if st == "on" and started_under_lane_srt(h) is False]
+    inside = [(t, h, how) for t, h, how in running if st == "off" and started_under_lane_srt(h)]
+    if outside:
+        head = "; ".join(f"sandbox: off for the running {t} (terminal {h}: started without lane-srt; {how})"
+                         for t, h, how in outside) + ", on for every new start"
+    elif inside:
+        head = (f"sandbox: off for new starts (off: {who}, the owner's opt-out); "
+                + "; ".join(f"the running {t} (terminal {h}) is still under lane-srt until it restarts ({how})"
+                            for t, h, how in inside))
+    else:
+        head = f"sandbox: {st}" + (f" (off: {who}, the owner's opt-out)" if who else " (agents under lane-srt)")
+    return (head + f"; MCP allowed by name: {', '.join(allow) or 'none'}" + (f"; denied: {', '.join(deny)}" if deny else
+                                                                             "")
             + f"; policy {tilde(str(policy_path()))}")
