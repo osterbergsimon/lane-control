@@ -439,6 +439,18 @@ class DirectionOneTests(Case):
         self.assertEqual(self.e.jlines(".install"), [])
         self.assertIn("orca server: exists", r.stdout)
 
+    def test_a_run_with_no_terminal_ends_with_the_box_form_never_the_boxs_own_line(self):
+        # EASE-1r review M1: the box's own run built the line from its argv: lane-control project setup <path on the
+        # box> --no-start --skip-adapt --via-host (with a pairing also --desktop-environment)
+        self.e.saved("box")
+        r = self.e.setup(str(self.repo), "box", "--no-start")  # no terminal: the desktop's link is skipped
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(r.stdout.count("commands only you run"), 1, r.stdout)
+        tail = r.stdout[r.stdout.index("commands only you run"):]
+        self.assertIn(f"  lane-control box setup {self.repo} box --no-start --skip-adapt", tail)
+        for word in ("--via-host", "--desktop-environment", "project setup"):
+            self.assertNotIn(word, tail)
+
     def test_host_positional_and_host_flag_are_the_same(self):
         self.e.saved("box")
         for args in ((str(self.repo), "box"), (str(self.repo), "--host", "box"), ("--host=box", str(self.repo))):
@@ -955,6 +967,13 @@ class CheckTests(Case):
         self.assertEqual(self.e.lines(".systemctl"), ["--user show-environment"])
         self.assertFalse(any("tar" in c[-1] or "--box-pairing" in c[-1] for c in self.e.jlines(".ssh")))
 
+    def test_a_fresh_box_check_ends_with_the_owners_box_setup_line(self):
+        # EASE-1r review M1: box check printed no owner line
+        r = self.check("--no-machine-setup")
+        tail = r.stdout[r.stdout.index("commands only you run"):]
+        self.assertIn(f"lane-control box setup {self.repo} box --no-machine-setup", tail)
+        self.assertNotIn("--check", tail)
+
     def test_a_paired_box_has_nothing_missing_and_nothing_changes(self):
         self.pair()
         self.versions("1.4.274", "1.4.274")
@@ -989,7 +1008,7 @@ class CheckTests(Case):
         for name in ("direction 2", "agent on box", "lane-control on box"):  # every row is kept, none is a guess
             self.assertIn(f"check {name}: could not check (ssh box did not answer)", r.stdout)
         self.assertNotIn("no link", r.stdout)
-        self.assertIn("could not check", r.stdout.splitlines()[-1])
+        self.assertIn("could not check", next(ln for ln in r.stdout.splitlines() if ln.startswith("check: ")))
 
     def test_a_box_whose_orca_cannot_answer_is_not_ok(self):
         self.pair()
@@ -1817,13 +1836,13 @@ class MintTests(Case):
                   "every access link of this Orca that nobody has used yet stops working", "Links in use",
                   f"listens on 127.0.0.1:{self.port} only", "every interface", "revoke", '"Runtime"',
                   "not after the box", "does not narrow the listener", "quit Orca here and start it again",
-                  "project-setup --remove-host box", "Settings > Servers", "--pair-by-hand", "loopback",
+                  "lane-control box remove box", "Settings > Servers", "--pair-by-hand", "loopback",
                   "never shown, logged or written"):
             self.assertIn(s, ask, s)
         self.assertNotIn("screen and input (no", ask)  # review M3: no claim that the box cannot reach the screen
         after = " ".join(out[out.index("desktop lanes: created"):].split())
         self.assertIn(f"listens on 127.0.0.1:{self.port}", after)  # the resulting bind, read again after the mint
-        self.assertIn("project-setup --remove-host box", after)
+        self.assertIn("lane-control box remove box", after)
         self.assertIn("revoke", after)
 
     def test_a_desktop_that_already_listens_everywhere_is_told_so(self):
@@ -1899,7 +1918,7 @@ class MintTests(Case):
         self.assertIn("--rotate", calls[1])
         flat_out = " ".join(out.split())
         for s in ("listen on every interface", f"listens on 127.0.0.1:{self.port} now", "orca pair --rotate",
-                  "project-setup --remove-host box", '"Runtime"', "does not narrow the listener"):
+                  "lane-control box remove box", '"Runtime"', "does not narrow the listener"):
             self.assertIn(s, flat_out, s)
         self.assertNotIn("Traceback", out)
         self.assert_nowhere(out)
@@ -1946,7 +1965,7 @@ class MintTests(Case):
         rec = json.loads((self.e.home / ".config" / "lane-control" / "hosts" / "box.json").read_text())
         self.assertEqual((rec["desktop_environment"], rec["link"]), ("deskbox", "orca pair"))
         flat_out = " ".join(out.split())
-        for s in (f"listens on 127.0.0.1:{self.port}", "project-setup --remove-host box", "does not narrow"):
+        for s in (f"listens on 127.0.0.1:{self.port}", "lane-control box remove box", "does not narrow"):
             self.assertIn(s, flat_out, s)
         self.assert_nowhere(out)
 
@@ -2072,7 +2091,7 @@ class StaleNameTests(Case):
         self.assertEqual(rc, 0, out)
         flat_out = " ".join(out.split())
         for s in ("desktop lanes: stale", "oldname", "deskbox", "one name per desktop",
-                  "project-setup --remove-host box"):
+                  "lane-control box remove box"):
             self.assertIn(s, flat_out, s)
         self.assertEqual([a for a in self.e.jlines(".argv") if a[:2] == ["orca", "pair"]], [])
         self.assertEqual([x for x in self.e.jlines(".node", self.e.box) if "stdin_sha256" in x], [])
@@ -2092,7 +2111,7 @@ class StaleNameTests(Case):
         flat_out = " ".join(r.stdout.split())
         self.assertIn("check direction 2: missing", flat_out)
         self.assertIn("oldname", flat_out)
-        self.assertIn("project-setup --remove-host box", flat_out)
+        self.assertIn("lane-control box remove box", flat_out)
         self.assertEqual(r.returncode, 1, r.stdout)
 
     def test_check_keeps_a_working_old_name(self):
@@ -2239,8 +2258,8 @@ class DocTests(unittest.TestCase):
             self.assertIn(s, remote, s)
         self.assertLess(remote.index("## Check first"), remote.index("## Direction 1"))
         guide = " ".join((ROOT / "docs" / "getting-started.md").read_text().split())
-        self.assertLess(guide.index("lane-control project check ~/code/<project> example-host"),
-                        guide.index("Then `lane-control project setup ~/code/<project> example-host`"))
+        self.assertLess(guide.index("lane-control box check ~/code/<project> example-host"),
+                        guide.index("Then `lane-control box setup ~/code/<project> example-host`"))
         self.assertIn('"Share this computer", choosing 127.0.0.1', guide)
         research = ROOT / "docs" / "research" / "2026-11-25-orca-pairing.md"
         text = research.read_text()

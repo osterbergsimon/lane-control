@@ -43,7 +43,8 @@ then goes to setup as `--name <project>`. Setup names the remote and the beads r
 Detect these, then tell the owner what you found in one short list:
 - git: `git -C <folder> rev-parse --show-toplevel` (a repo or not), `git remote -v` (a remote or none), and
   `git config user.name` and `user.email` (setup refuses without them).
-- Already set up: `lane-control project check <folder>` exits 0 when this project has its coordinator. Then go to d.
+- Already set up: `lane-control project check <folder>` exits 0 when this project has its coordinator (a `stop` it
+  lists is for the next setup run, not a missing coordinator). Then go to d.
   It only reads. Before setup it lists every `preflight` item: what setup will ask the owner (`asks`) and what would
   stop it (`stop`), all at once. It ends with `commands only you run`: the setup line for the owner's block.
 - Engines: `claude`, `opencode2` and `opencode` on PATH. Setting up a project needs Claude even when the lanes run on

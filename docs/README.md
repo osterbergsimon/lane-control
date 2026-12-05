@@ -23,7 +23,7 @@ with the first one.
 
 - [Machine notes](../core/machine.md): what is specific to a machine, and a checklist for a new box. Read it when you add a machine.
 - [native Orca: setup](../orchestrators/native-orca/setup.md): installing and running native Orca, machine and project setup, and OpenCode on a self-hosted gateway. Read it when the guide says "see the setup".
-- [native Orca on an SSH host](../orchestrators/native-orca/remote.md): setting up a project on a box and letting it run lanes on your desktop. Read it before you use `lane-control project setup <repo> <host>`.
+- [native Orca on an SSH host](../orchestrators/native-orca/remote.md): setting up a project on a box and letting it run lanes on your desktop. Read it before you use `lane-control box setup <repo> <host>`.
 - [The night manager](../orchestrators/native-orca/night-manager.md): what the hourly night automation does and what it will not do. Read it when you leave a machine on overnight.
 - [Sandboxing agents with srt](sandbox.md): turning it on (`lane-srt` as Orca's custom command per agent), what an agent may read, write and reach, the policy and `lane-control sandbox allow|deny|blocked|off|on|show`, the relay that carries a sandboxed agent's report, the srt pin, `lane-control sandbox check` and the probe results. Read it before you turn the srt sandbox on, or when the check says not ready.
 

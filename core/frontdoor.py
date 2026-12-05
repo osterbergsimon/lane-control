@@ -192,7 +192,7 @@ Exit 0 when something changed, 1 when nothing did.
 # The top help screen stays one screen (62 lines): these verbs share a line there; `lane-control <group> --help`
 # lists each one (SRT-3 r1 n1).
 SCREEN = {"project": ((("rest", "wake"), "<project>", "leave it alone; wake: undo"),
-                      (("start", "status"), "<project>", "start its missing agents; or say"),),
+                      (("start", "status"), "<project>", "start missing agents; status: say"),),
           "box": ((("setup", "check"), "<repo> <host> [options]", "set one up there; check: read only"),),
           "lessons": ((("search", "read"), "<words...>|<path>", "notes in the store; one note"),),
           "budget": ((("state", "steps"), "[--project <name>]", "each step now; the thresholds"),),
@@ -315,12 +315,13 @@ def new_form(old: str, argv: list) -> str:
 
 
 def for_a_box(argv: list) -> bool:
-    """project-setup's arguments name a box: a host after the repo, or a box option (BOX_FLAGS)."""
+    """project-setup's arguments name a box: a host, after the repo or as --host. A box option (BOX_FLAGS) alone names
+    none: without a host project-setup sets the project up here (review m5), and says the option does nothing."""
     positionals, i = 0, 0
     while i < len(argv):
         x = argv[i]
         name = x.split("=", 1)[0]
-        if name in BOX_FLAGS:
+        if name == "--host":
             return True
         if x.startswith("-"):
             i += 2 if name in SETUP_VALUE_FLAGS and "=" not in x else 1
@@ -331,9 +332,8 @@ def for_a_box(argv: list) -> bool:
 
 
 def box_note(argv: list) -> str:
-    """The one line an old box form says (lane-control project setup|check with a host or a box option)."""
-    return (f"project-setup: note: a box is set up with `{new_form('project-setup', argv)}` now; this form keeps "
-            "working")
+    """The one line an old box form says (lane-control project setup|check with a host, --remove-host without box)."""
+    return f"project-setup: note: this is `{new_form('project-setup', argv)}` now; this form keeps working"
 
 
 def for_a_person(stream=None) -> bool:
@@ -387,8 +387,10 @@ PERSON_ONLY = (
     (("lane-control lane approve-ci <lane> <sha>",), "lets a sandboxed lane's CI change through"),
     (("lane-control project gate|hook ... --skip-hook <name> --reason <why>",),
      "refuses an agent; skips one failing hook once, recorded with the reason"),
-    (("lane-control sandbox off", "lane-control sandbox mcp allow <name>"),
-     "refuses an agent (it is typed in your terminal): the opt-out from srt, an MCP server for sandboxed agents"),
+    (("lane-control sandbox off", "lane-control sandbox mask off", "lane-control sandbox allow <private address>",
+      "lane-control sandbox mcp allow <name>", "lane-control sandbox mcp drop <a denied name>"),
+     "refuses an agent (it is typed in your terminal): each widens what sandboxed agents reach (the opt-out from srt, "
+     "the mask, a private address, an MCP server, a deny taken away)"),
     (("lane-control budget ceiling <pct>",), "only on your word"),
     (("lane-control ratchet on",), "only on your word"),
 )

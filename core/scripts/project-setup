@@ -46,13 +46,17 @@ on ssh's stdin and is saved there as an Orca environment, with a reverse tunnel 
 lane-tunnel, a systemd user service), so the host's coordinator can run lanes here; then machine-setup there, unless
 --no-machine-setup. The link is never in arguments, logs, files or the store: only the environment's name is kept.
 --check <repo> <host> lists every prerequisite of that run, and the box's persona anchors, and changes nothing.
---check <dir>, with no host, prints the preflight (below) and says whether this machine's project has its coordinator persona and anchor as setup writes
-them (exit 1 if not), and changes nothing. --remove-host undoes the desktop lanes and says where to revoke the link.
+--check <dir>, with no host, prints the preflight (below) and says whether this machine's project has its coordinator
+persona and anchor as setup writes them (exit 1 if not; a stop of the next setup run is listed, and is no failure of
+the check), and changes nothing. --remove-host undoes the desktop lanes and says where to revoke the link.
 
 Before it changes anything, a preflight reads all the run needs (Orca and the harnesses, the checkout, the remote,
-beads, beads files tracked in the project, uncommitted .gitignore or AGENTS.md, Claude's folder trust, the commit
-question) and prints it as one list; every stop is in that list and ends the run there, nothing changed. Run without
-a terminal, it ends with the commands only the owner runs (core/frontdoor.py PERSON_ONLY, owner_block).
+beads, beads files tracked in the project, uncommitted .gitignore or AGENTS.md, the settings store, each attached
+repo, Claude's folder trust, the commit question) and prints it as one list; every stop is in that list and ends the
+run there. It only reads: no fetch, no write under .git, no install, no chmod. A repo setup has still to make (a clone,
+or git init of a plain folder) is made after the list, which is then read again; a stop there says that it was made,
+and that nothing else was. Run without a terminal, it ends with the commands only the owner runs (core/frontdoor.py
+PERSON_ONLY, owner_block); on a box, the desktop's run prints that line, as lane-control box setup.
 
 Runs on the execution host as a normal user (never root) and needs a reachable Orca runtime (`orca status`) and the
 harnesses it will launch. Every step is skipped when already done; a
@@ -2371,20 +2375,24 @@ def ask_and_apply_answers(repo: Path, project: str, adapter: tuple, before: dict
     return ["Changed by your answers, not re-checked:\n" + diff]
 
 
-def stale_checkout(repo: Path, quick: bool = False):
+def stale_checkout(repo: Path, quick: bool = False, fetch: bool = True):
     """Why nothing may be adapted or committed here, or None: HEAD is detached, on a branch other than origin's
     default, or behind it (lanes branch from origin's default branch, so a commit anywhere else never reaches them).
-    Fetches first and asks origin for its default branch; if origin cannot be reached it says so on stderr and
-    compares with what was fetched last. With no origin only the detached HEAD can be told. `quick`: short timeouts,
-    for runs that only warn."""
+    Asks origin for its default branch and where it is (git ls-remote), fetching first unless `fetch` is False: the
+    preflight and --check write nothing into .git (EASE-1r review M3), so they compare HEAD with origin's answer, and
+    a commit there not fetched here counts as behind. If origin cannot be reached it says so on stderr and compares
+    with what was fetched last. With no origin only the detached HEAD can be told. `quick`: short timeouts, for runs
+    that only warn."""
     branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=repo, check=False).stdout.strip()
     has_origin = run(["git", "remote", "get-url", "origin"], cwd=repo, check=False).returncode == 0
-    lanes = None
+    lanes, tip = None, None
     if has_origin:
         wait = 10 if quick else 60
         try:
-            fetched = run(["git", "fetch", "-q", "origin"], cwd=repo, check=False, timeout=wait).returncode == 0
+            fetched = (run(["git", "fetch", "-q", "origin"], cwd=repo, check=False, timeout=wait).returncode == 0
+                       if fetch else True)
             r = run(["git", "ls-remote", "--symref", "origin", "HEAD"], cwd=repo, check=False, timeout=wait)
+            fetched = fetched and r.returncode == 0
         except Fail:
             fetched, r = False, None
         if not fetched:
@@ -2393,13 +2401,17 @@ def stale_checkout(repo: Path, quick: bool = False):
         m = re.search(r"^ref: refs/heads/(\S+)\s+HEAD", r.stdout, re.M) if r is not None else None
         if m:
             lanes = m.group(1)
+            sha = re.search(r"^([0-9a-f]{40,64})\s+HEAD$", r.stdout, re.M)
+            tip = sha.group(1) if sha and not fetch else None  # origin's own answer: nothing fetched to compare with
         else:  # origin did not say (empty, or unreachable): the local origin/HEAD
             local = run(["git", "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], cwd=repo,
                         check=False).stdout.strip()
             lanes = local[len("origin/"):] if local.startswith("origin/") else None
-    ref = f"refs/remotes/origin/{lanes}"
+    ref = tip or f"refs/remotes/origin/{lanes}"
     behind = 0
-    if lanes and run(["git", "rev-parse", "-q", "--verify", ref], cwd=repo, check=False).returncode == 0:
+    if tip and run(["git", "cat-file", "-e", f"{tip}^{{commit}}"], cwd=repo, check=False).returncode != 0:
+        behind = "some"  # origin's tip is a commit this checkout has not fetched: behind it, or apart from it
+    elif lanes and run(["git", "rev-parse", "-q", "--verify", ref], cwd=repo, check=False).returncode == 0:
         behind = int(run(["git", "rev-list", "--count", f"HEAD..{ref}"], cwd=repo, check=False).stdout.strip() or 0)
     if not branch:
         return ("the checkout is on a detached HEAD" + (f", {behind} commit(s) behind origin/{lanes}" if behind else "")
@@ -3089,13 +3101,16 @@ def persona_anchor(repo: Path, project: str) -> None:
 
 
 def check_local(a) -> int:
-    """--check <repo> with no host: this machine's coordinator persona and its anchor. Reads only. Exit 0 when both are
-    there and as setup writes them, 1 otherwise, 2 for something that is no project folder."""
+    """--check <repo> with no host: setup's preflight (what a run would ask or stop on), then this machine's
+    coordinator persona and its anchor. Reads only: nothing fetched, written or made. Exit 0 when the persona, its
+    anchor and the extras are there and as setup writes them (the project has its coordinator), whatever the next
+    setup run would stop on, which is listed (EASE-1r review M4); 1 otherwise; 2 for something that is no project
+    folder."""
     d = Path(a.target).expanduser()
     top = run(["git", "rev-parse", "--show-toplevel"], cwd=d, check=False) if d.is_dir() else None
     if top is None or top.returncode != 0:
         print("project-setup: --check without a host takes the folder of a project on this machine (for a box: "
-              "project-setup --check <repo> <host>)", file=sys.stderr)
+              "lane-control box check <repo> <host>)", file=sys.stderr)
         return 2
     repo = Path(top.stdout.strip()).resolve()
     try:
@@ -3118,9 +3133,9 @@ def check_local(a) -> int:
         print(f"project-setup: {e}", file=sys.stderr)
         return 1
     stops = [item for item, s, _ in rows if s == "stop"]
-    ok = has and state == "ok" and extras_ok and not stops
-    say("check", "ok" if ok else "missing", "(nothing was changed)" + (f"; setup would stop on {', '.join(stops)}"
-                                                                       if stops else ""))
+    ok = has and state == "ok" and extras_ok
+    say("check", "ok" if ok else "missing", "(nothing was changed" + (
+        f"; a setup run now would stop on {', '.join(stops)}, listed above" if stops else "") + ")")
     if not has:  # not set up yet: the owner's command, with what the preflight says it asks
         print("\n" + FD.owner_block([line]))
     return 0 if ok else 1
@@ -3922,14 +3937,6 @@ def setup_line(repo: Path, argv: list) -> str:
     return FD.new_form("project-setup", [str(repo), *rest])
 
 
-def repo_exists(target: str, dest: Path, name: str) -> bool:
-    """Whether resolve_repo finds the repo there already (it clones or inits it otherwise)."""
-    if re.match(r"^(https?|ssh|git|file)://|^[\w.-]+@[\w.-]+:", target):
-        return (dest / name / ".git").exists()
-    d = Path(target).expanduser()
-    return d.is_dir() and run(["git", "rev-parse", "--show-toplevel"], cwd=d, check=False).returncode == 0
-
-
 def coordinator_harness(repo: "Path | None", a) -> str:
     """The harness the coordinator will run on: --coordinator, else the store's, else the default (resolve_settings
     decides it for good, and refuses a bad one)."""
@@ -3977,29 +3984,176 @@ def adapt_runs(repo: Path, a) -> bool:
     return a.readapt or not onboarded(repo) or any(p.startswith(ADAPTED + "/") for p, _ in git_changes(repo))
 
 
+URL_RE = r"^(https?|ssh|git|file)://|^[\w.-]+@[\w.-]+:"
+
+
+@contextlib.contextmanager
+def reads_only():
+    """While the preflight reads: git takes no optional lock, so `git status` refreshes no index (GIT_OPTIONAL_LOCKS)
+    and nothing under .git is written (EASE-1r review M2, M3)."""
+    was = os.environ.get("GIT_OPTIONAL_LOCKS")
+    os.environ["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        yield
+    finally:
+        if was is None:
+            os.environ.pop("GIT_OPTIONAL_LOCKS", None)
+        else:
+            os.environ["GIT_OPTIONAL_LOCKS"] = was
+
+
+def planned_repo(target: str, dest: Path, name: str) -> tuple:
+    """(path, how, made) of the repo resolve_repo will use, read only: how and made are None when it is there already,
+    else what making it does, for the preflight's row and for a stop after it. A folder that is no directory, or holds
+    a repository git cannot use, is a Fail, as in resolve_repo."""
+    if re.match(URL_RE, target):
+        path = dest / name
+        if (path / ".git").exists():
+            return path, None, None
+        return path, f"setup clones {strip_auth(target)} into {path}", f"the clone of {strip_auth(target)} in {path}"
+    d = Path(target).expanduser().resolve()
+    if not d.is_dir():
+        raise Fail(f"{d} is not a directory")
+    top = run(["git", "rev-parse", "--show-toplevel"], cwd=d, check=False)
+    if top.returncode == 0:
+        return Path(top.stdout.strip()), None, None
+    if "not a git repository" not in top.stderr:
+        raise Fail(f"{d}: git says: {top.stderr.strip().splitlines()[-1] if top.stderr.strip() else 'unusable'}")
+    return (d, f"{d} is not a git repository yet: setup runs git init there and makes an empty first commit",
+            f"git init and an empty first commit in {d}")
+
+
+def strip_auth(url: str) -> str:
+    return re.sub(r"(?<=://)[^/@]*@", "", url)
+
+
+def remote_row(url: str, named: str, a) -> tuple:
+    if url:
+        return ("remote", "ok", strip_auth(url))
+    if a.skip_adapt:
+        return ("remote", "note", "none: lanes branch from the local branch until there is one")
+    return ("remote", "asks", f"none: setup offers to create the private GitHub repo <your account>/{named} and add it "
+                              "as origin")
+
+
+def trust_row(repo: Path, a, harness: str, terminal: bool) -> "tuple | None":
+    if harness != "claude" or a.no_start:
+        return None
+    if claude_trusts(repo):
+        return ("trust", "ok", f"Claude Code trusts {repo}")
+    if a.trust_folder:
+        return ("trust", "ok", "setup answers Claude Code's folder question with yes (--trust-folder)")
+    if terminal:
+        return ("trust", "asks", f"Claude Code has not been told to trust {repo}: setup opens Claude for you to answer "
+                                 "(or pass --trust-folder)")
+    return ("trust", "stop", f"Claude Code has not been told to trust {repo} yet. Run `cd {repo} && claude` once, "
+                             "answer 'Yes, I trust this folder', exit, and run project-setup again (or rerun with "
+                             "--trust-folder to answer yes without asking).")
+
+
+def identity_missing(cwd: "Path | None") -> list:
+    """What the owner's commit lacks in git's identity there (or globally, with no repo yet)."""
+    return [f"git has no {key} here, so the owner's commit can't be made; set it"
+            for key in ("user.name", "user.email")
+            if not run(["git", "config", "--get", key], cwd=cwd, check=False).stdout.strip()]
+
+
+def commit_files(repo: Path) -> list:
+    """Why the commit of the adapted files would stop (check_agents_md, check_gitignore), each in one clause."""
+    out = []
+    for check in (check_agents_md, check_gitignore):
+        try:
+            check(repo)
+        except Fail as e:
+            out.append(str(e).replace(" and run again. Nothing was committed", "")
+                       .replace("; commit or undo them and run again", "; commit or undo them")
+                       .replace(". Nothing was committed", ""))
+    return out
+
+
+def settings_row(repo: Path) -> tuple:
+    """The settings store as setup reads it: a value of the wrong type stops the run here (validate_settings), before
+    a remote or a beads repo is offered (EASE-1r review M5)."""
+    f = store_dir(repo) / "settings.json"
+    try:
+        validate_settings(repo, settings(repo))
+    except Fail as e:
+        return ("settings", "stop", str(e))
+    return ("settings", "ok", f"{f}" if f.is_file() else "none yet: setup writes them")
+
+
+def attached_rows(repo: "Path | None", a, dest: Path, stored: list) -> list:
+    """One row per attached repo (the stored ones, then --with), read as setup's prepare_attached and the attached
+    onboarding will find it: gone, no repository, not attachable, a stale checkout, files in the way of the commit
+    (EASE-1r review M5: they were checked after the first repo's agents and commit). A URL not cloned yet is cloned
+    by setup, after the preflight."""
+    rows, seen = [], set()
+    for t, is_stored in [(t, True) for t in stored] + [(t, False) for t in a.with_repos]:
+        item = f"attached {t}"
+        if re.match(URL_RE, t):
+            d = dest / slug(re.sub(r"\.git$", "", t.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]))
+            if not (d / ".git").exists():
+                rows.append((item, "makes", f"setup clones it into {d}"))
+                continue
+        else:
+            d = Path(t).expanduser().resolve()
+            if not d.is_dir():
+                if is_stored:
+                    gone = (f"stored attached repo {t} is gone; remove it from {store_dir(repo) / 'settings.json'} "
+                            "(`attached`) if it was moved or deleted for good")
+                    rows.append((item, "note" if a.skip_adapt else "stop", gone + ("; skipped" if a.skip_adapt else "")))
+                else:
+                    rows.append((item, "stop", f"{d} is not a directory"))
+                continue
+            top = run(["git", "rev-parse", "--show-toplevel"], cwd=d, check=False)
+            if top.returncode != 0:
+                rows.append((item, "stop", f"{d} is not a git repository (an attached repo must already be one)"))
+                continue
+            d = Path(top.stdout.strip())
+        if d in seen:
+            continue
+        seen.add(d)
+        if repo is not None:
+            bad = attach_refusal(repo, d)
+            if bad:
+                rows.append((item, "stop", bad))
+                continue
+        why = stale_checkout(d, quick=a.skip_adapt, fetch=False)
+        stops = [] if a.skip_adapt or not why else [why]
+        if not a.skip_adapt and adapt_runs(d, a):
+            stops += identity_missing(d) + commit_files(d)
+        if stops:
+            rows.append((item, "stop", "; ".join(stops)))
+        else:
+            rows.append((item, "note" if why else "ok", why or f"{d}"))
+    return rows
+
+
 def preflight(repo: Path, a, place: Place, terminal: bool, engine: "tuple | None" = None) -> list:
     """(item, state, detail) for everything a setup run of repo needs, read before it changes anything (EASE-1,
     lc-a0jb.10: every stop used to need a full rerun of its own): state is ok; asks (setup asks you, in a terminal);
-    note (setup goes on without it; the detail says what to do); or stop (setup would stop on it, so the run stops
-    now, every stop in one list). terminal: whether the run can ask (--check: as the owner's run would). Reads only."""
+    note (setup goes on without it; the detail says what to do); makes (setup makes it, after this list); or stop
+    (setup would stop on it, so the run stops now, every stop in one list). terminal: whether the run can ask (--check:
+    as the owner's run would). Reads only: nothing is fetched, written or made, here or under .git (reads_only)."""
+    with reads_only():
+        return _preflight(repo, a, place, terminal, engine)
+
+
+def _preflight(repo: Path, a, place: Place, terminal: bool, engine: "tuple | None") -> list:
     rows = []
     adapting = adapt_runs(repo, a)
     harness = coordinator_harness(repo, a)
     rows.append(engine or engine_row(a, place, harness, adapting))
-    why = stale_checkout(repo, quick=a.skip_adapt)
+    why = stale_checkout(repo, quick=a.skip_adapt, fetch=False)
     if why and a.skip_adapt:
         print(f"project-setup: warning: {why}", file=sys.stderr)
     branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=repo, check=False).stdout.strip()
     rows.append(("checkout", ("note" if a.skip_adapt else "stop") if why else "ok", why or f"on {branch}"))
-    named = a.name or settings(repo).get("name") or repo.name
+    srow = settings_row(repo)
+    st = settings(repo) if srow[1] == "ok" else {}
+    named = a.name or (st.get("name") if isinstance(st.get("name"), str) else None) or repo.name
     url = run(["git", "config", "--get", "remote.origin.url"], cwd=repo, check=False).stdout.strip()
-    if url:
-        rows.append(("remote", "ok", re.sub(r"(?<=://)[^/@]*@", "", url)))
-    elif a.skip_adapt:
-        rows.append(("remote", "note", "none: lanes branch from the local branch until there is one"))
-    else:
-        rows.append(("remote", "asks", f"none: setup offers to create the private GitHub repo <your account>/{named} "
-                                       "and add it as origin"))
+    rows.append(remote_row(url, named, a))
     b = load_beads()
     state = b.inspect(repo)
     problems = [d for _, w, d in b.check(repo, state) if w in b.PROBLEMS]
@@ -4027,33 +4181,50 @@ def preflight(repo: Path, a, place: Place, terminal: bool, engine: "tuple | None
         except Fail as e:
             files.append(str(e))
     if adapting:
-        for key in ("user.name", "user.email"):
-            if not run(["git", "config", "--get", key], cwd=repo, check=False).stdout.strip():
-                files.append(f"git has no {key} here, so the owner's commit can't be made; set it")
-        for check in (check_agents_md, check_gitignore):
-            try:
-                check(repo)
-            except Fail as e:
-                files.append(str(e).replace(" and run again. Nothing was committed", "")
-                             .replace("; commit or undo them and run again", "; commit or undo them")
-                             .replace(". Nothing was committed", ""))
+        files += identity_missing(repo) + commit_files(repo)
     rows.append(("files", "stop" if files else "ok", "; ".join(files) or "nothing in the way of the commit"))
-    if harness == "claude" and not a.no_start:
-        how = (f"Run `cd {repo} && claude` once, answer 'Yes, I trust this folder', exit, and run project-setup again "
-               "(or rerun with --trust-folder to answer yes without asking).")
-        if claude_trusts(repo):
-            rows.append(("trust", "ok", f"Claude Code trusts {repo}"))
-        elif a.trust_folder:
-            rows.append(("trust", "ok", "setup answers Claude Code's folder question with yes (--trust-folder)"))
-        elif terminal:
-            rows.append(("trust", "asks", f"Claude Code has not been told to trust {repo}: setup opens Claude for "
-                                          "you to answer (or pass --trust-folder)"))
-        else:
-            rows.append(("trust", "stop", f"Claude Code has not been told to trust {repo} yet. {how}"))
+    rows.append(srow)
+    rows += attached_rows(repo, a, Path(a.dest).expanduser(), attached_of(st))
+    trust = trust_row(repo, a, harness, terminal)
+    if trust:
+        rows.append(trust)
     if adapting:
         rows.append(("commit", "asks", "after its agents adapt the project's files: whether to commit them, then "
                                        "orca.yaml and the push"))
     return rows
+
+
+def preflight_before(path: Path, how: str, a, place: Place, terminal: bool, url: str) -> list:
+    """The preflight of a repo setup has still to make (planned_repo: a clone, or git init): what can be read before
+    it is there, so a stop is found before anything is made (EASE-1r review M2). The rest is read once it is made
+    (native_main reads the whole list again)."""
+    with reads_only():
+        adapting = not a.skip_adapt
+        harness = coordinator_harness(None, a)
+        rows = [engine_row(a, place, harness, adapting), ("checkout", "makes", how)]
+        rows.append(remote_row(url, a.name or path.name, a))
+        rows.append(("beads", "asks", "read once the checkout is made: setup offers to start them, or to restore "
+                                      "them, if it has none"))
+        files = []
+        if adapting:
+            files += identity_missing(path if path.is_dir() else None)
+            if not url:  # git init commits nothing of the folder: a file the adapted commit checks would be uncommitted
+                loose = [n for n in ("AGENTS.md", GENERATED, ".gitignore") if (path / n).exists()]
+                if loose:
+                    files.append(f"{', '.join(loose)} would be uncommitted in the new repository (git init commits "
+                                 f"nothing): make {path} a git repository and commit {'it' if len(loose) == 1 else 'them'}"
+                                 " first (git init, git add, git commit)")
+        rows.append(("files", "stop" if files else ("ok" if not url else "note"),
+                     "; ".join(files) or ("nothing in the way of the commit" if not url else
+                                          "read once it is cloned")))
+        rows += attached_rows(None, a, Path(a.dest).expanduser(), [])
+        trust = trust_row(path, a, harness, terminal)
+        if trust:
+            rows.append(trust)
+        if adapting:
+            rows.append(("commit", "asks", "after its agents adapt the project's files: whether to commit them, then "
+                                           "orca.yaml and the push"))
+        return rows
 
 
 def say_preflight(rows: list) -> None:
@@ -4062,16 +4233,32 @@ def say_preflight(rows: list) -> None:
         say(f"preflight {item}", state, f"({detail})" if detail else "")
 
 
-def preflight_stop(rows: list) -> "str | None":
-    """The one message for every stop the preflight found, or None."""
+def preflight_stop(rows: list, made: "str | None" = None) -> "str | None":
+    """The one message for every stop the preflight found, or None. made: what this run made before it could read the
+    rest (the clone or git init of the repo), said as it is (EASE-1r review M2)."""
     stops = [(item, detail) for item, state, detail in rows if state == "stop"]
     if not stops:
         return None
-    return (f"stopped before changing anything: {len(stops)} thing(s) to fix first, all listed here so one more run "
-            "does it. Nothing was changed\n" + "\n".join(f"  {item}: {detail}" for item, detail in stops))
+    head = (f"stopped: {len(stops)} thing(s) to fix first, all listed here so one more run does it. Made before this "
+            f"list could be read: {made}; nothing else was changed" if made else
+            f"stopped before changing anything: {len(stops)} thing(s) to fix first, all listed here so one more run "
+            "does it. Nothing was changed")
+    return head + "\n" + "\n".join(f"  {item}: {detail}" for item, detail in stops)
 
 
-def native_main(a, tiers: Path) -> int:
+def refuse_here(repo: Path, a) -> None:
+    """What stops a run on repo before its preflight: Orca + Cotal leftovers, a repo attached to another project.
+    Read only, so "Nothing was changed" holds for the settings store too."""
+    why = cotal_leftovers(repo, a)
+    if why:
+        raise Fail(why)
+    root = attached_to(repo)
+    if root is not None:
+        raise Fail(f"{repo} is attached to the project at {root}, so it is not a project of its own: it gets its "
+                   "lanes from that project's coordinator. Nothing was changed")
+
+
+def native_main(a, tiers: Path, argv: "list | None" = None) -> int:
     """Set up a project on this machine's Orca (the steps in the module's docstring)."""
     global ORCA
     add_orca_cli_to_path()
@@ -4103,28 +4290,44 @@ def native_main(a, tiers: Path) -> int:
     try:
         place = Place()
         dest = Path(a.dest).expanduser()
-        engine = None
-        if not repo_exists(a.target, dest, slug(base)):  # nothing to read before it is cloned or made: Orca first
-            engine = engine_row(a, place, coordinator_harness(None, a), not a.skip_adapt)
-            if engine[1] == "stop":
-                say_preflight([engine])
-                raise Fail(preflight_stop([engine]))
-        host_hygiene()
-        repo = resolve_repo(a.target, dest, slug(base))
-        why = cotal_leftovers(repo, a)  # before anything is written
-        if why:
-            raise Fail(why)
-        root = attached_to(repo)  # these refusals too, so "Nothing was changed" holds for the settings store
-        if root is not None:
-            raise Fail(f"{repo} is attached to the project at {root}, so it is not a project of its own: it gets its "
-                       "lanes from that project's coordinator. Nothing was changed")
-        rows = preflight(repo, a, place, terminal, engine if engine else None)
+        # The preflight first, reading only (EASE-1r review M2): nothing installed, chmod'ed, cloned or made before
+        # its list, so a stop there has changed nothing
+        planned, how, made = planned_repo(a.target, dest, slug(base))
+        if how is None:
+            repo = planned
+            refuse_here(repo, a)
+            rows = preflight(repo, a, place, terminal)
+        else:
+            rows = preflight_before(planned, how, a, place, terminal, a.target if re.match(URL_RE, a.target) else "")
         say_preflight(rows)
-        if not terminal and any(state in ("asks", "stop") for _, state, _ in rows):
-            owner_needs(setup_line(repo, ARGV))  # what it would ask, or a stop a terminal run answers: the owner's
+        # the owner's command: what it would ask, or a stop a terminal run answers. Not in a box's own run, whose
+        # line would name its own path and flags: the desktop's run prints the box form (EASE-1r review M1)
+        line = None if a.via_host else setup_line(planned, ARGV)
+        if line and not terminal and any(state in ("asks", "stop") for _, state, _ in rows):
+            owner_needs(line)
         why = preflight_stop(rows)
         if why:
             raise Fail(why)
+        repo = resolve_repo(a.target, dest, slug(base))
+        if how is not None:  # made now: read the rest of the list, which needed the checkout
+            refuse_here(repo, a)
+            rows = preflight(repo, a, place, terminal)
+            say("preflight", "read", "(again, now that the checkout is there)")
+            for item, state, detail in rows:
+                say(f"preflight {item}", state, f"({detail})" if detail else "")
+            if line and not terminal and any(state in ("asks", "stop") for _, state, _ in rows):
+                owner_needs(line)
+            why = preflight_stop(rows, made=made)
+            if why:
+                raise Fail(why)
+        if argv is not None:  # this run's own install, after the preflight (in main before it, for a box or refresh)
+            use_install("core/scripts/project-setup", argv)
+        host_hygiene()
+        if how is None and run(["git", "remote", "get-url", "origin"], cwd=repo, check=False).returncode == 0:
+            try:  # the preflight fetched nothing; the steps after it read origin's branches as fetched
+                run(["git", "fetch", "-q", "origin"], cwd=repo, check=False, timeout=10 if a.skip_adapt else 60)
+            except Fail:
+                pass
         stored_attached = attached_of(settings(repo))
         attached = prepare_attached(repo, stored_attached, a.with_repos, Path(a.dest).expanduser(), a.skip_adapt)
         named = a.name or settings(repo).get("name") or repo.name  # the remote and beads repo follow it
@@ -4237,9 +4440,9 @@ REVOKE_HELP = ("Revoke the link in Orca here: Settings > Servers, " + ENTRY + " 
                "can run commands as you on this computer.")
 NARROW = ("Revoking ends {host}'s access at once but does not narrow the listener: Orca keeps listening on every "
           "interface until it restarts, and after a restart too while any other network pairing that was used "
-          "remains. To narrow it: revoke, then quit Orca here and start it again (project-setup --check <repo> {host} "
+          "remains. To narrow it: revoke, then quit Orca here and start it again (lane-control box check <repo> {host} "
           "shows the desktop listener).")
-MINT_REVOKE = ("project-setup --remove-host {host} (the box forgets this desktop, the tunnel stops), then in Orca here "
+MINT_REVOKE = ("lane-control box remove {host} (the box forgets this desktop, the tunnel stops), then in Orca here "
                "Settings > Servers, " + ENTRY + " > revoke; only the window revokes a link the box has used. " + NARROW)
 MINT_HELP = """\
 Desktop lanes: {host}'s coordinator can run lanes here (for what {host} lacks: graphics, a browser, a GPU), in this
@@ -4618,7 +4821,7 @@ def check_host(a, host: str) -> int:
         unread("direction 1", "this machine's Orca did not list its environments")
     elif place.env not in envs:
         d1_todo = True
-        row("direction 1", "to do", f"(no environment {place.env} here: project-setup <repo> {host} puts Orca's "
+        row("direction 1", "to do", f"(no environment {place.env} here: lane-control box setup <repo> {host} puts Orca's "
             "server there and pairs it, orca-host-install)")
     elif not place.reachable():
         d1u = next((t for t in HEALTH.tunnel_units(config_home()) if t["unit"] == f"orca-tunnel-{place.env}.service"),
@@ -4782,9 +4985,9 @@ def check_host(a, host: str) -> int:
             row("shell on box", "missing", f"({sdetail}. On {host}: systemctl --user restart orcad.service (its "
                 "terminals end; a running agent keeps the environment it started with))")
     for kind, who, skip, writes in (
-            ("project", "the box's coordinator", None, f"project-setup <repo> {host}"),
+            ("project", "the box's coordinator", None, f"lane-control box setup <repo> {host}"),
             ("machine", "the box's machine coordinator", "--no-machine-setup" if a.no_machine_setup else None,
-             f"machine-setup, which project-setup <repo> {host} runs there,")):
+             f"machine-setup, which lane-control box setup <repo> {host} runs there,")):
         name = f"{kind} anchor on box"
         state = (probe or {}).get("anchors", {}).get(kind)
         if probe is None:
@@ -4801,17 +5004,21 @@ def check_host(a, host: str) -> int:
     missing = [n for n, s in rows if s == "missing"]
     unchecked = [n for n, s in rows if s == UNCHECKED]
     todo = [n for n, s in rows if s == "to do"]
+    block = FD.owner_block([box_line(ARGV)]) if todo or missing or unchecked else ""  # the owner's run (review M1)
     if not missing and not unchecked:
-        say("check", "ok", f"(project-setup <repo> {host} has what it needs" +
+        say("check", "ok", f"(lane-control box setup <repo> {host} has what it needs" +
             (f"; to do in that run: {', '.join(todo)}" if todo else "") + "; nothing was changed)")
+        if block:
+            print("\n" + block)
         return 0
     said = [f"{len(missing)} missing" if missing else "", f"{len(unchecked)} {UNCHECKED}" if unchecked else ""]
     say("check", ", ".join(s for s in said if s), "(" + ", ".join(missing + unchecked) + "; nothing was changed)")
+    print("\n" + block)
     return 1
 
 
 PAIR_STEPS_SHORT = ('Make the link in Orca here: Settings > Servers > "Share this computer", choosing 127.0.0.1, then '
-                    "paste it when project-setup <repo> <host> asks, on its hidden prompt")
+                    "paste it when lane-control box setup <repo> <host> asks, on its hidden prompt")
 
 
 def pair_steps_short(by_hand: bool) -> str:
@@ -4834,8 +5041,8 @@ def recorded_desktop_name(host: str) -> "str | None":
 
 def stale_name_steps(host: str, old: str, me: str) -> str:
     return (f"{host} has this desktop saved as {old}, and this machine's name is now {me}. A box keeps one name per "
-            f"desktop and refuses a second one, so a rename is remove-then-add: project-setup --remove-host {host} "
-            f"(removes {old} there and stops the tunnel), then project-setup <repo> {host} again")
+            f"desktop and refuses a second one, so a rename is remove-then-add: lane-control box remove {host} "
+            f"(removes {old} there and stops the tunnel), then lane-control box setup <repo> {host} again")
 
 
 def listeners(port: int) -> list:
@@ -5052,13 +5259,13 @@ def desktop_lanes(place: Place, tunnel_opts: "list | None" = None, remote_port: 
                                 ("--tunnel-no-enable", tunnel_opts and "--no-enable" in tunnel_opts),
                                 ("--tunnel-remote-port", remote_port is not None)) if v]
         unused = (f"; {' '.join(given)} not used: the tunnel is already paired and running. To change its options "
-                  f"run {again}; another port on the box needs pairing again (project-setup --remove-host {host}, "
+                  f"run {again}; another port on the box needs pairing again (lane-control box remove {host}, "
                   "then a new link)") if given else ""
         say("desktop lanes", "exists", f"{host} has this machine's Orca as environment {me}{unused}")
         return me
     if not has_terminal():
         say("desktop lanes", "skipped", f"(the desktop's link is made or asked for only in a terminal: run "
-            f"project-setup <repo> {host} in one to let {host}'s coordinator run lanes here; --no-desktop-lanes "
+            f"lane-control box setup <repo> {host} in one to let {host}'s coordinator run lanes here; --no-desktop-lanes "
             "stops the question)")
         return None
     mint, link = False, ""
@@ -5275,6 +5482,7 @@ def native_on_host(a, argv: list, host: str, value_flags: set) -> int:
     add_orca_cli_to_path()
     ORCA = orca_cli()
     place = Place(host)
+    owner = False  # with no terminal: whether the owner's own run, the box form, is needed (EASE-1r review M1)
     try:
         if not LOCAL.found():
             raise Fail("Orca CLI not found here (orca-ide; or set ORCA_CLI)")
@@ -5292,8 +5500,10 @@ def native_on_host(a, argv: list, host: str, value_flags: set) -> int:
             say("desktop lanes", "skipped", "(--no-desktop-lanes)")
         else:
             paired = desktop_lanes(place, tunnel_options(a), a.tunnel_remote_port, a.pair_by_hand)
+            owner = paired is None and not has_terminal()  # the link is made or asked for only in a terminal
         rc = reexec(place, [*rest, *(["--desktop-environment", paired] if paired else [])])
         if rc != 0:
+            owner = owner or not has_terminal()  # its stops are listed above; then the owner's run
             return rc
         if a.no_machine_setup:
             say("machine setup", "skipped", "(--no-machine-setup)")
@@ -5314,8 +5524,19 @@ def native_on_host(a, argv: list, host: str, value_flags: set) -> int:
             seen_here(place, base)
         return 0
     except Fail as e:
+        owner = not has_terminal()
         print(f"project-setup: {e}", file=sys.stderr)
         return 1
+    finally:
+        if owner:
+            owner_needs(box_line(argv))
+            say_owner_needs()
+
+
+def box_line(argv: list) -> str:
+    """lane-control box setup <repo> <host> <options>: the owner's command for a box, from this run's arguments (the
+    desktop's: the repo as given on the host, the host, the box's options), never --check."""
+    return FD.new_form("project-setup", ["--box", *[x for x in argv if x != "--check"]])
 
 
 def remove_host(host: str) -> int:
@@ -5514,16 +5735,23 @@ ADVANCED_EPILOG = ("Rare options (other models and modes, a tier table, an attac
                    "the folder you are in is set up: native Orca, Claude, the default tiers.")
 
 
-BOX_HELP = ("lane-control box setup <repo> <host>: set a project up on an SSH host (a box) and drive it from this "
-            "machine's Orca (orchestrators/native-orca/remote.md). The repo is a git URL or a path on the host. "
-            "lane-control box check <repo> <host> lists what it needs and changes nothing; lane-control box remove "
-            "<host> undoes its desktop lanes.")
+BOX_HELP = {"setup": ("Set a project up on an SSH host (a box) and drive it from this machine's Orca "
+                     "(orchestrators/native-orca/remote.md). lane-control box check <repo> <host> lists what it needs "
+                     "first and changes nothing; lane-control box remove <host> undoes its desktop lanes."),
+            "check": ("List every prerequisite of lane-control box setup <repo> <host>, from ssh to the gateway key "
+                      "there, and the box's persona anchors. Changes nothing, here or there. Exit 0 when nothing is "
+                      "missing and every row was read, 1 otherwise.")}
+# the options a box form's help shows (review m4): the box's own, and the few that matter for it
+BOX_HELP_KEEP = {"setup": {"--name", "--no-start", "--trust-folder"},
+                 "check": {"--no-desktop-lanes", "--pair-by-hand", "--no-machine-setup", "--orca-version",
+                           "--orca-port", "--name"}}
 ARGV = []  # this run's arguments as given (setup_line)
 
 
-def parser(advanced: bool = False, box: bool = False) -> argparse.ArgumentParser:
-    """project-setup's options. advanced: every option in the help (OB-1, lc-y098); box: the box form's help
-    (lane-control box setup, lc-a0jb.10), with its options. Every option works without either."""
+def parser(advanced: bool = False, box: bool = False, verb: str = "setup") -> argparse.ArgumentParser:
+    """project-setup's options. advanced: every option in the help (OB-1, lc-y098); box: the help of lane-control box
+    <verb> (setup or check, lc-a0jb.10): its usage, the box's options and the few that matter (BOX_HELP_KEEP). Every
+    option works without either."""
     def rare(text: str) -> str:
         """A rare option's help: shown by --help --advanced only."""
         return text if advanced else argparse.SUPPRESS
@@ -5532,8 +5760,8 @@ def parser(advanced: bool = False, box: bool = False) -> argparse.ArgumentParser
         """A box option's help: shown by lane-control box setup --help and --help --advanced."""
         return text if advanced or box else argparse.SUPPRESS
 
-    ap = argparse.ArgumentParser(allow_abbrev=False, prog="lane-control box setup" if box else "project-setup",
-                                 description=BOX_HELP if box else __doc__.split("\n\n")[0],
+    ap = argparse.ArgumentParser(allow_abbrev=False, prog=f"lane-control box {verb}" if box else "project-setup",
+                                 description=BOX_HELP[verb] if box else __doc__.split("\n\n")[0],
                                  epilog=None if advanced or box else ADVANCED_EPILOG)
     ap.add_argument("target", nargs="?", metavar="repo",
                     help="a git URL or a folder (default: the git repo of the folder you are in)")
@@ -5550,7 +5778,7 @@ def parser(advanced: bool = False, box: bool = False) -> argparse.ArgumentParser
                               "to revoke the share link; nothing else is changed"))
     ap.add_argument("--check", action="store_true",
                     help="change nothing; exit 1 when setup has something left to do here (with a host: every "
-                         "prerequisite of project-setup <repo> <host>, from ssh to the gateway key there)")
+                         "prerequisite of lane-control box setup <repo> <host>, from ssh to the gateway key there)")
     ap.add_argument("--no-desktop-lanes", action="store_true",
                     help=boxed("with a host: do not pair the host with this desktop's Orca (no lanes from the host here)"))
     ap.add_argument("--pair-by-hand", action="store_true",
@@ -5640,12 +5868,30 @@ def parser(advanced: bool = False, box: bool = False) -> argparse.ArgumentParser
     again.add_argument("--skip-adapt", action="store_true", help=rare("only the Orca setup: no adapting agent, no commit"))
     ap.add_argument("--advanced", action="store_true",
                     help="with --help: every option")
+    if box and not advanced:  # a short help of its own (review m4): every other option still works
+        keep = (set(FD.BOX_FLAGS) if verb == "setup" else set()) | BOX_HELP_KEEP[verb] | {"-h", "--help"}
+        for act in ap._actions:
+            if act.option_strings and not set(act.option_strings) & keep:
+                act.help = argparse.SUPPRESS
+            elif act.option_strings and act.help:
+                act.help = act.help.removeprefix("with a host: ")
+            elif act.dest == "target":
+                act.help = "a git URL, or an absolute (or ~/) path on the host"
+            elif act.dest == "host_pos":
+                act.help = "the SSH host, as ssh names it"
+        ap.usage = f"lane-control box {verb} <repo> <host> [options]"
+        ap.epilog = ("Every option of lane-control project setup works here too; lane-control project setup --help "
+                     "lists them." if verb == "setup" else None)
     return ap
 
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    ap = parser("--advanced" in argv, "--box" in argv)
+    ap = parser("--advanced" in argv, "--box" in argv, "check" if "--check" in argv else "setup")
+    if argv[-1:] == ["--remove-host"]:  # lane-control box remove with no host (review m4): say the form, not argparse's
+        print(f"project-setup: {'lane-control box remove' if '--box' in argv else '--remove-host'} takes the host: "
+              "lane-control box remove <host>", file=sys.stderr)
+        return 2
     if argv[:1] == ["--box-pairing"]:  # on a box, from this machine's host run (direction 2)
         return box_pairing(argv[1:])
     a = ap.parse_args(argv)
@@ -5673,8 +5919,10 @@ def main(argv=None) -> int:
                 os.environ["PATH"] = f"{os.environ.get('PATH', '')}:{d}"
     if a.remove_host:
         if a.target or a.host or a.host_pos:
-            print("project-setup: --remove-host takes the host alone: project-setup --remove-host <host>", file=sys.stderr)
+            print("project-setup: --remove-host takes the host alone: lane-control box remove <host>", file=sys.stderr)
             return 2
+        if not a.box and not HINTED:  # its old spelling: works, and says the new one (review m3)
+            print(FD.box_note(argv), file=sys.stderr, flush=True)
         return remove_host(a.remove_host)
     if not a.target and (a.host or a.host_pos):
         ap.print_usage(sys.stderr)
@@ -5687,9 +5935,16 @@ def main(argv=None) -> int:
         return 2
     host = a.host or a.host_pos
     if a.box and not host:
-        print("project-setup: a box form takes the repo and the host: lane-control box setup <repo> <host> (a "
-              "project on this machine: lane-control project setup [<repo>])", file=sys.stderr)
+        verb = "check" if a.check else "setup"
+        print(f"project-setup: lane-control box {verb} takes the repo and the host: lane-control box {verb} <repo> "
+              f"<host> (a project on this machine: lane-control project {verb} [<repo>])", file=sys.stderr)
         return 2
+    lone = [f for f in FD.BOX_FLAGS if f != "--host" and any(x == f or x.startswith(f + "=") for x in argv)]
+    if lone and not host:  # a box option with no host does nothing (review m5): set up here, and say so
+        print(f"project-setup: note: {' '.join(lone)} go{'es' if len(lone) == 1 else ''} with a box (lane-control box "
+              f"setup <repo> <host>); with no host {'it does' if len(lone) == 1 else 'they do'} nothing, and the project "
+              "is set up on this machine",
+              file=sys.stderr, flush=True)
     if not a.box and not a.via_host and not HINTED and not (a.refresh or a.show or a.suggest_tiers is not None) and \
             FD.for_a_box(argv):  # the old box form: works, and says the new one (lc-a0jb.10)
         print(FD.box_note(argv), file=sys.stderr, flush=True)
@@ -5771,8 +6026,8 @@ def main(argv=None) -> int:
         return check_host(a, host) if host else check_local(a)
     if a.dry_run:
         return native_main(a, tiers)
-    if not a.show:  # before the host copy and before anything is rendered; --show sends and switches nothing
-        try:
+    if not a.show and (host or a.refresh):  # before the host copy and before anything is rendered; --show sends and
+        try:  # switches nothing, and a setup here installs after its preflight (native_main, EASE-1r review M2)
             use_install("core/scripts/project-setup", argv)
         except Fail as e:
             print(f"project-setup: {e}", file=sys.stderr)
@@ -5782,7 +6037,7 @@ def main(argv=None) -> int:
     if not tiers.is_file():
         print(f"project-setup: tier table {tiers} not found", file=sys.stderr)
         return 2
-    return native_main(a, tiers)
+    return native_main(a, tiers, None if a.show or a.refresh else argv)
 
 
 if __name__ == "__main__":

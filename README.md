@@ -44,7 +44,9 @@ Everything you run on a machine goes through one command, `lane-control` (`core/
 
 ```bash
 lane-control onboard                                            # the one prompt that sets a new project up
-lane-control project setup|check|refresh|show <repo> [<host>]   # a project, here or on a box
+lane-control project setup|check [<repo>]                       # a project on this machine
+lane-control project refresh|show <repo> [<host>]               # its settings, here or on a box
+lane-control box setup|check <repo> <host>                      # a project on an SSH host (box remove <host>)
 lane-control project rest|wake|stop|start|status <project>      # its coordinator
 lane-control machine setup|check|changes                        # this machine (or a box with --host)
 lane-control ratchet on|off|status|...                          # the ratchet (unattended improvement), only on your word

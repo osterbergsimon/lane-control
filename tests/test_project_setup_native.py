@@ -2587,7 +2587,8 @@ class PreflightTests(Case):
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout
         rows = re.findall(r"^preflight (\S+): (\S+)", out, re.M)
-        self.assertEqual([i for i, _ in rows], ["engine", "checkout", "remote", "beads", ".beads", "files"])
+        self.assertEqual([i for i, _ in rows], ["engine", "checkout", "remote", "beads", ".beads", "files",
+                                                "settings"])
         self.assertEqual(dict(rows)["engine"], "ok")
         self.assertLess(out.index("preflight files:"), out.index("orca-repo:"))
         asks = [i for i, s in rows if s == "asks"]  # beads: none here, and bd and gh are on PATH
@@ -2631,6 +2632,132 @@ class PreflightTests(Case):
         self.assertNotIn("--check", tail)
         self.assertFalse(self.e.store(self.repo).exists())
         self.assertEqual(git("status", "--porcelain", cwd=self.repo), "")
+
+    # --- EASE-1r review r1 ---------------------------------------------------------------------------------------
+
+    def tree(self):
+        """Everything under the scratch HOME (the repos, the store, the install, ~/.config's mode), less the stubs' own
+        logs and the HOME folder's mtime (a stub's first log line makes a file there)."""
+        snap = testhome.snapshot({str(self.e.home): None})
+        return {k: v for k, v in snap.items() if k != str(self.e.home) and not os.path.basename(k).startswith("stub.")}
+
+    def assertNothingChanged(self, before):
+        self.assertEqual(testhome.differences(before, self.tree()), [])
+
+    def test_a_folder_that_is_no_repo_yet_stops_before_git_init(self):
+        # review M2: the trust stop of a plain folder came after its git init and an "Initial commit"
+        d = self.e.home / "code" / "plain"
+        d.mkdir(parents=True)
+        (d / "notes.txt").write_text("mine\n")
+        (self.e.home / ".config").chmod(0o775)
+        before = self.tree()
+        r = self.e.run(str(d), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("preflight checkout: makes", r.stdout)
+        self.assertIn("preflight trust: stop", r.stdout)
+        self.assertIn("stopped before changing anything", r.stderr)
+        self.assertIn("Nothing was changed", r.stderr)
+        self.assertNothingChanged(before)  # no .git, no install, no store, ~/.config still 0775
+        self.assertFalse((d / ".git").exists())
+        self.assertIn(f"lane-control project setup {d}", r.stdout[r.stdout.index("commands only you run"):])
+
+    def test_a_folders_loose_files_stop_before_git_init(self):
+        d = self.e.home / "code" / "plain"
+        d.mkdir(parents=True)
+        (d / ".gitignore").write_text("*.log\n")
+        self.e.trust(d)
+        before = self.tree()
+        r = self.e.run(str(d), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("preflight files: stop (.gitignore would be uncommitted in the new repository", r.stdout)
+        self.assertNothingChanged(before)
+
+    def test_a_stopped_run_installs_and_chmods_nothing(self):
+        # review M2: the install was made (or current switched) and ~/.config chmod'ed before the preflight
+        self.e.trust(self.repo, accepted=False)
+        (self.e.home / ".config").chmod(0o775)
+        before = self.tree()
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("lane-control:", r.stdout)
+        self.assertNothingChanged(before)
+        self.assertEqual((self.e.home / ".config").stat().st_mode & 0o777, 0o775)
+
+    def test_a_stop_after_the_clone_says_what_was_made(self):
+        m = load()
+        rows = [("checkout", "ok", "on main"), ("files", "stop", "x")]
+        msg = m.preflight_stop(rows, made="the clone of file:///r/a.git in /c/a")
+        self.assertIn("Made before this list could be read: the clone of file:///r/a.git in /c/a; nothing else was "
+                      "changed", msg)
+        self.assertNotIn("Nothing was changed", msg)
+        self.assertIn("before changing anything", m.preflight_stop(rows))
+
+    def origin_ahead(self):
+        """self.repo with an origin, and origin one commit ahead of it (pushed from another clone)."""
+        bare = self.e.home / "origin.git"
+        git("init", "-q", "--bare", "-b", "main", str(bare), cwd=self.e.home)
+        git("remote", "add", "origin", str(bare), cwd=self.repo)
+        git("push", "-q", "-u", "origin", "main", cwd=self.repo)
+        other = self.e.home / "other"
+        git("clone", "-q", str(bare), str(other), cwd=self.e.home)
+        git("commit", "-q", "--allow-empty", "-m", "ahead", cwd=other)
+        git("push", "-q", "origin", "main", cwd=other)
+        return bare
+
+    def test_check_fetches_nothing_into_git(self):
+        # review M3: the preflight's stale_checkout ran git fetch, which wrote FETCH_HEAD, objects and refs
+        self.origin_ahead()
+        before = self.tree()
+        r = self.e.run("--check", str(self.repo), adapt=True)
+        self.assertIn("preflight checkout: stop", r.stdout)
+        self.assertIn("behind origin/main", r.stdout)
+        self.assertNothingChanged(before)
+        self.assertFalse((self.repo / ".git" / "FETCH_HEAD").exists())
+
+    def test_check_of_a_set_up_project_exits_0_and_lists_the_next_runs_stops(self):
+        # review M4: ONBOARDING.md says check exits 0 when the project has its coordinator
+        self.assertEqual(self.e.run(str(self.repo), "--no-start").returncode, 0)
+        self.origin_ahead()
+        r = self.e.run("--check", str(self.repo), adapt=True)
+        self.assertIn("check persona: ok", r.stdout)
+        self.assertIn("check persona anchor: ok", r.stdout)
+        self.assertIn("preflight checkout: stop", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("check: ok (nothing was changed; a setup run now would stop on checkout", r.stdout)
+
+    def test_an_attached_repos_stop_is_in_the_first_list(self):
+        # review M5: an attached repo was checked after the list, alone: run 1 named only trust, run 2 the attached
+        api = self.e.repo("api")
+        git("checkout", "-q", "--detach", cwd=api)
+        self.e.trust(self.repo, accepted=False)
+        before = self.tree()
+        r = self.e.run(str(self.repo), "--with", str(api), adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("preflight trust: stop", r.stdout)
+        self.assertIn(f"preflight attached {api}: stop (the checkout is on a detached HEAD", r.stdout)
+        msg = r.stderr.split("stopped before changing anything", 1)[1]
+        self.assertIn("2 thing(s) to fix first", msg)
+        self.assertNothingChanged(before)
+
+    def test_an_attached_repos_loose_files_stop_in_the_list(self):
+        api = self.e.repo("api")
+        (api / ".gitignore").write_text("dist\n")
+        r = self.e.run(str(self.repo), "--with", str(api), "--trust-folder", adapt=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"preflight attached {api}: stop (.gitignore has uncommitted changes", r.stdout)
+        self.assertEqual(self.e.agent_runs(), [])  # stopped before the first repo's agents
+
+    def test_a_settings_value_of_the_wrong_type_stops_in_the_list(self):
+        # review M5: validate_settings ran after offer_remote and beads_report, which may make GitHub repos on a yes
+        store = self.e.store(self.repo)
+        store.mkdir(parents=True)
+        (store / "settings.json").write_text(json.dumps({"root": str(self.repo), "private": "oops"}))
+        status, out, asked = OnePassTests.one_run(self, self.repo, "--trust-folder")
+        self.assertEqual(status, 1, out)
+        self.assertIn("preflight settings: stop", out)
+        self.assertIn("private must be a list", out)
+        self.assertEqual(asked, [])  # no remote, no beads question
+        self.assertNotIn("remote: created", out)
 
     def test_the_owners_line_keeps_the_runs_options(self):
         m = load()

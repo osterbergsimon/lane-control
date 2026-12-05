@@ -3145,7 +3145,7 @@ class AttachedRepoTests(unittest.TestCase):
         git("checkout", "-q", "--detach", cwd=self.plugins)
         r = self.setup("--with", str(self.plugins), adapt=True)
         self.assertEqual(r.returncode, 1)
-        self.assertIn(f"attached repo {self.plugins}", r.stderr)
+        self.assertIn(f"attached {self.plugins}: the checkout is on a detached HEAD", r.stderr)
         self.assertIn("detached HEAD", r.stderr)
         self.assertIn("Nothing was changed", r.stderr)
         self.assertEqual(self.calls("orca repo add"), [])

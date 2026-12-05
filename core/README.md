@@ -109,7 +109,7 @@ uses it has been updated.
 | `scripts/stale-claims.sh`, `park-check.sh` | `core/scripts/` | a daily routine (`bash <repo>/scripts/...`) |
 | `scripts/window-guard-install` | `core/scripts/window-guard-install` | the install steps in the docs |
 | `scripts/project-setup`, `project-pause` | `core/scripts/` | settings.md (personas read in place), `project-setup --host` and the docs; `project-setup` also reports the integration branch's protection (read only, `protection.py`) |
-| `scripts/orca-host-install` | `orchestrators/native-orca/scripts/` | `project-setup <repo> <host>`, the repair lines `doctor` prints and the docs |
+| `scripts/orca-host-install` | `orchestrators/native-orca/scripts/` | `lane-control box setup <repo> <host>`, the repair lines `doctor` prints and the docs |
 | `roles.md`, `model-routing.md` | `core/` | a machine coordinator whose persona was rendered before the move reads them there |
 | `model-routing.md`, `reliability.md`, `lane-ledger.tsv` | `core/` | an old quickstart linked them into `~/.config/rove/` |
 
@@ -145,8 +145,8 @@ names. The install's own commands:
   renders nothing. They render `{{LANE_CONTROL}}` and the persona hook as `.../lane-control/current`, link the lane
   tools (a link is never turned back into a copy), and record the sha in the project's settings store (`lane_control`;
   `lane_control_dirty` when the rendered text was not the installed tree's); `--show` says `lane-control <a>
-  installed, project set up with <b>: run project-setup --refresh` when they differ. A box (`project-setup <repo>
-  <host>`, `machine-setup --host`) is sent the same tree at the same sha into its own `.../lane-control/<sha>/`: every
+  installed, project set up with <b>: run project-setup --refresh` when they differ. A box (`lane-control box setup
+  <repo> <host>`, `machine-setup --host`) is sent the same tree at the same sha into its own `.../lane-control/<sha>/`: every
   box command goes as `sh -c '...'` (a fish login shell runs it too), the box counts the entries before it writes the
   mark and switches `current` (a short stream lays nothing), and a box from before the install still runs its old
   copy until then. `--show` sends and switches nothing.

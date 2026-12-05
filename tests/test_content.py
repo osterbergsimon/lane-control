@@ -3934,6 +3934,54 @@ class PersonOnlyCommandsTests(unittest.TestCase):
             f, needle = proofs[key]
             self.assertIn(needle, (ROOT / "tests" / f).read_text(), (row, f))
 
+    def test_every_refusal_of_an_agent_is_in_the_one_list(self):
+        # EASE-1r review M6: from the refusals to the list (the test above goes from the list to the refusals, so it
+        # cannot see a refusal the list lacks). Each "the owner's, typed in a terminal" refusal of sandbox-policy, and
+        # each "for a person at a terminal" one, names a command of core/frontdoor.py PERSON_ONLY.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lc_frontdoor_refusals", ROOT / "core" / "frontdoor.py")
+        fd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fd)
+        listed = " ".join(c for cmds, _ in fd.PERSON_ONLY for c in cmds)
+        # (script, text of one refusal, the command of PERSON_ONLY it is)
+        refusals = (("sandbox-policy", "`sandbox mcp allow` is the owner's", "lane-control sandbox mcp allow <name>"),
+                    ("sandbox-policy", "`sandbox mcp drop {a.name}` takes away a deny",
+                     "lane-control sandbox mcp drop <a denied name>"),
+                    ("sandbox-policy", "is a private address: allowed",
+                     "lane-control sandbox allow <private address>"),
+                    ("sandbox-policy", "`sandbox off` is the owner's", "lane-control sandbox off"),
+                    ("sandbox-policy", "`sandbox mask off` is the owner's", "lane-control sandbox mask off"),
+                    ("lane-extras", "is for a person at a terminal", "lane-control project extras add|remove ..."),
+                    ("lane-spawn", "restart is for a person at a terminal", "lane-control coordinator restart"),
+                    ("lane-spawn", "{what} is for a person at a terminal", "lane-control lane new <project> <issue>"),
+                    ("project-setup", "--force is for a person at a terminal",
+                     "lane-control coordinator start <project> --force"))
+        markers = ("typed in a terminal", "for a person at a terminal")
+        for script in sorted({s for s, _, _ in refusals}):
+            text = (ROOT / "core" / "scripts" / script).read_text()
+            found = sum(text.count(m) for m in markers) - text.count("y typed in a terminal")  # how a yes was given
+            mine = [r for r in refusals if r[0] == script]
+            self.assertEqual(found, len(mine), f"{script}: a refusal of an agent with no row here and in PERSON_ONLY")
+            for _, needle, cmd in mine:
+                self.assertIn(needle, text, (script, needle))
+                self.assertIn(cmd, listed, cmd)
+
+    def test_no_doc_teaches_an_old_box_form(self):
+        # EASE-1r review m2: a box is lane-control box setup|check|remove; the old forms work but no doc teaches them
+        # (history, research and the one line that says the old form keeps working aside)
+        files = subprocess.run(["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True, text=True).stdout.split()
+        old = re.compile(r"lane-control project (?:setup|check)\b[^`#]{0,60}?(?:<host>|example-host|trial-vps)"
+                         r"|lane-control project remove-host|project-setup --remove-host|project-setup (?:--check )?"
+                         r"<repo> <host>")
+        for f in files:
+            if f.startswith(("docs/research/", "docs/superpowers/")) or f.endswith("record.md"):
+                continue
+            text = " ".join((ROOT / f).read_text().split())
+            for m in old.finditer(text):
+                around = text[max(0, m.start() - 200):m.end() + 200]
+                self.assertTrue("keeps working" in around or "old name" in around or "older form" in around,
+                                f"{f}: {m.group(0)}")
+
     def test_the_lessons_store_and_the_machine_coordinator_say_terminal_then_restart(self):
         gs = " ".join((ROOT / "docs" / "getting-started.md").read_text().split())
         lessons = gs.split("## A lessons store")[1].split("## Updating")[0]

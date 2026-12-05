@@ -505,9 +505,9 @@ removes the clean, merged worktree by hand or asks you ([docs/orca-cleanup.md](o
 - **Let it work while you are away:** [docs/away-improve.md](away-improve.md). It is off until you run `lane-control
   improve on`. Presence alone is `lane-away on` (night hours check in on idle coordinators); it never starts improve
   mode.
-- **Put a project on an SSH host:** run `ssh example-host` once by hand, then `lane-control project check
+- **Put a project on an SSH host:** run `ssh example-host` once by hand, then `lane-control box check
   ~/code/<project> example-host`: it lists every prerequisite (ssh, Orca on both sides and their versions, pairing both
-  ways, the tunnel, the agent and the gateway key on the host) and changes nothing. Then `lane-control project setup
+  ways, the tunnel, the agent and the gateway key on the host) and changes nothing. Then `lane-control box setup
   ~/code/<project> example-host`, driven from this machine's Orca
   ([orchestrators/native-orca/remote.md](../orchestrators/native-orca/remote.md)). For the host's coordinator to run
   lanes here it needs a link to this desktop's Orca. Setup makes it for you with `orca pair`, once you say yes: first it
@@ -544,7 +544,7 @@ you run`, ready to paste; the onboarding session gives you its ones in one block
 | `lane-control lane new <project> <issue>` | refuses an agent; the coordinator confirms with you |
 | `lane-control lane approve-ci <lane> <sha>` | lets a sandboxed lane's CI change through |
 | `lane-control project gate\|hook ... --skip-hook <name> --reason <why>` | refuses an agent; skips one failing hook once, recorded with the reason |
-| `lane-control sandbox off`, `lane-control sandbox mcp allow <name>` | refuses an agent (it is typed in your terminal): the opt-out from srt, an MCP server for sandboxed agents |
+| `lane-control sandbox off`, `lane-control sandbox mask off`, `lane-control sandbox allow <private address>`, `lane-control sandbox mcp allow <name>`, `lane-control sandbox mcp drop <a denied name>` | refuses an agent (it is typed in your terminal): each widens what sandboxed agents reach (the opt-out from srt, the mask, a private address, an MCP server, a deny taken away) |
 | `lane-control budget ceiling <pct>` | only on your word |
 | `lane-control ratchet on` | only on your word |
 
@@ -746,7 +746,7 @@ already; [the remote doc](../orchestrators/native-orca/remote.md)). So update it
 
 ```bash
 cd ~/code/lane-control && git pull && scripts/lane-control update   # this machine; each box line says what follows
-lane-control project check <repo on the host> example-host     # what is missing; changes nothing
+lane-control box check <repo on the host> example-host         # what is missing; changes nothing
 lane-control project refresh <repo on the host> example-host
 ```
 
@@ -760,7 +760,7 @@ tools and skills as links into the box's own `current`, where its personas are r
 copy in the same folder; it stays and is no longer used. The box has the whole tree, so `lane-control project stop|start|rest|wake` and
 `--suggest-tiers` are there too, under `~/.local/share/lane-control/current/scripts/`. To restart the box's coordinator,
 tell it in its terminal to write its handover, close its terminal in Orca (it shows in your window), then run
-`lane-control project setup <repo on the host> example-host` again: it starts the missing coordinator, which reads
+`lane-control box setup <repo on the host> example-host` again: it starts the missing coordinator, which reads
 `handover-latest`. (From the source; not run.) A persona change needs no restart, only the reread above. To move a
 box to a gateway, the simpler way is a lane-control checkout on the box itself: clone it there and use the second
 case.
