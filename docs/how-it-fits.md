@@ -132,8 +132,8 @@ More: [machine caps](../core/machine.md#machine-caps), [the limits example](../c
 - **`lane-control machine setup`** (once per machine; `--host <host>` runs it on a box): writes `machine.conf` (you fill
   in the projects), checks the usage feed, starts the machine coordinator, creates the four automations, reports Orca's
   cleanup rules and installs the `ci-presence` timer.
-- **`lane-control project setup <project>`** (once per project): records the repo's onboarding in its beads (the
-  coordinator's first lane adapts the lane files, reviewed like any lane), installs the main checkout's newer last commit as the machine's tree (as `lane-control
+- **`lane-control project setup <project>`** (once per project): records the repo's onboarding in its beads and
+  makes its guarded worktree (the coordinator's first lane adapts the lane files there, reviewed like any lane), installs the main checkout's newer last commit as the machine's tree (as `lane-control
   install` does; elsewhere it keeps the installed one and runs its setup), links the lane tools and the skills, writes settings.md (the personas are read in place), writes the tier table
   and starts the coordinator.
 - **`lane-control project refresh <project>`**: after lane-control changed. Updates the tools, skills and personas,

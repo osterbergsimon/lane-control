@@ -36,9 +36,9 @@ If not: on Linux, Orca's CLI is `orca-ide`; plain `orca` may be another program.
 start the Orca app first. For bd, `lane-control machine setup` (step 3) says how to fix it and never installs it. The
 full list is in [the native Orca setup](../orchestrators/native-orca/setup.md).
 
-**Onboarding a new project is the coordinator's first lane.** Setup records it in the project's beads; the coordinator
-opens it on the tier table's deep tier, Claude or OpenCode, and a reviewer checks it like any lane. Step 4B has the
-details.
+**Onboarding a new project is the coordinator's first lane.** Setup records it in the project's beads and makes the
+lane's own worktree, guarded so that the lane cannot read your private files; the coordinator opens it on a deep
+Claude model, and a reviewer checks it like any lane. Step 4B has the details.
 
 ## 2. Get lane-control, its tools and your engine config
 
@@ -318,8 +318,11 @@ harness, and the table is yours to edit.
    A later run keeps the table you accepted. `--adapter` and `--adapt-reviewer` are retired: setup says so and
    ignores them.
 
-**Onboarding runs as the coordinator's first lane**, routed by your tier table like any lane, so a machine with only
-OpenCode onboards a project too. Setup records it in the project's beads and starts no agent for it.
+**Onboarding runs as the coordinator's first lane**, on a deep Claude model, in a worktree setup makes for it and
+guards: your `--private` globs, git-ignored and `.env` files are denied to its tools and its shell by files there it
+cannot change (Claude's own sandbox when lane-control's sandbox is off: bubblewrap and socat on PATH; srt when it is
+on). Setup records it in the project's beads and starts no agent for it. The guard's details, and what it does not
+cover, are in [the native Orca setup](../orchestrators/native-orca/setup.md#onboarding-a-new-project).
 
 ### What the setup does, and what you should see
 

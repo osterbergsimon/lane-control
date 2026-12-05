@@ -131,3 +131,17 @@ class SectionsCommandTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("marker", r.stderr)
         self.assertFalse((self.repo / "AGENTS.lane-control.md").exists())
+
+    def test_an_ignored_generated_file_is_refused_with_and_without_check(self):
+        # EASE-5 r1 m3: the lane adds its files by explicit path, which git refuses for an ignored one
+        self.sp.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        (self.repo / ".gitignore").write_text("AGENTS.lane-control.md\n")
+        import os
+        import sys
+        for args in ((), ("--check",)):  # with git on PATH (cli() gives none), as the lane's shell has it
+            r = self.sp.run([sys.executable, str(ADAPTER), "sections", *args], cwd=self.repo, capture_output=True,
+                            text=True, env={**testhome.env_for(self.home), "PATH": os.environ["PATH"]})
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("gitignored", r.stderr)
+        self.assertFalse((self.repo / "AGENTS.lane-control.md").exists())
+        self.assertEqual((self.repo / "AGENTS.md").read_text(), RULES)

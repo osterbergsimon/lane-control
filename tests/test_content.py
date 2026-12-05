@@ -45,11 +45,21 @@ class PersonaTests(unittest.TestCase):
     def test_the_coordinator_opens_the_onboarding_as_its_first_lane(self):
         # EASE-5 (lc-a0jb.4): setup records the onboarding in beads; the coordinator runs it as an ordinary lane
         t = flat(PERSONAS / "coordinator.md")
-        for needle in ("First run: an open issue labelled `onboarding` (`bd list --label onboarding`",
-                       "is your first lane, asked for by the owner's setup run", "gated like any lane", "Deep tier",
-                       "the lane brief plus the `prompt.md` its issue names", "the `review-prompt.md` beside it",
-                       "Ask the owner the questions its PR lists, one at a time"):
+        for needle in ("Onboarding: an open issue labelled `onboarding` (`bd list --label onboarding`, in each repo's "
+                       "own beads", "is your next lane, asked for by the owner's setup run", "gated like any lane",
+                       "Deep tier", "the lane brief plus the `prompt.md` its issue names",
+                       "the `review-prompt.md` beside it",
+                       # review r1 M5: a running coordinator learns of one too, at its start, a compaction or a reread
+                       "Look at your start, after a compaction and after a reread message",
+                       "look for an onboarding issue (Onboarding, below)",
+                       # B1: only in the worktree setup guarded, on Claude, the reviewer too
+                       "a Claude model, only in the guarded worktree its issue names (`--worktree path:<it>`)",
+                       "its later workers and its reviewer (another Claude model) too",
+                       # m4: the AGENTS.md edits reach the owner, and an approved one is its own lane
+                       "Ask the owner the questions and AGENTS.md edits its PR lists, one at a time",
+                       "an approved AGENTS.md edit is a lane of its own"):
             self.assertIn(needle, t)
+        self.assertNotIn("First run:", t)
         self.assertIn("ONBOARDING_LABEL = \"onboarding\"", (ROOT / "core" / "scripts" / "project-setup").read_text())
 
 
@@ -182,6 +192,17 @@ class AdaptTemplateTests(unittest.TestCase):
         review = " ".join((ADAPT / "review-prompt.md").read_text().split())
         self.assertIn("without a named harm", review)
         self.assertIn("Never raise a row to C for \"in doubt\"", review)
+
+    def test_the_lane_lists_the_private_names_and_its_reviewer_checks_them(self):
+        # EASE-5 r1 M2: later lanes learn private names only from project.md's Private data
+        prompt = " ".join((ADAPT / "prompt.md").read_text().split())
+        self.assertIn('List the names your issue gives under "Private data" in project.md', prompt)
+        self.assertIn("Your worktree's guard denies them to your tools and your shell", prompt)  # B1
+        review = " ".join((ADAPT / "review-prompt.md").read_text().split())
+        self.assertIn('"Private data" in project.md names every --private glob the issue lists', review)
+        help_text = " ".join((ROOT / "core" / "scripts" / "project-setup").read_text().split())
+        self.assertIn("listed by it under Private data in .lane-control/project.md", help_text)
+        self.assertNotIn("given to the onboarding lane, which writes it into", help_text)
 
     def test_docs_describe_the_onboarding_lane(self):
         setup = (ROOT / "orchestrators" / "native-orca" / "setup.md").read_text()

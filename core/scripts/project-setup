@@ -59,14 +59,18 @@ Runs on the execution host as a normal user (never root) and needs a reachable O
 harnesses it will launch. Every step is skipped when already done; a
 re-run reports `exists` for each.
 
-Onboarding (EASE-5, lc-a0jb.4) is the coordinator's first lane, not a step of setup: setup starts no agent to adapt
-the project. For each repo of the project not onboarded yet (no committed .lane-control/ with lane-control's section)
-it records one plain issue in the project's beads, labelled onboarding (record_onboarding), and tells the coordinator
-its id; the coordinator's persona opens it as its first lane, briefed from templates/adapt/prompt.md and reviewed with
-templates/adapt/review-prompt.md like any lane. That lane writes .lane-control/project.md and routing.md,
+Onboarding (EASE-5, lc-a0jb.4) is a lane of the coordinator, not a step of setup: setup starts no agent to adapt the
+project. For each repo of the project not onboarded yet (no committed .lane-control/ with lane-control's section) it
+records one plain issue in that repo's own beads, labelled onboarding (record_onboarding), makes the lane's own
+worktree and writes the guard into it (onboarding_worktree: the private paths denied to the lane's tools and shell,
+by files the lane cannot change), and tells the coordinator its id (in the first message of one started now, by a
+reread message to one already running); the coordinator's persona opens it as a lane, briefed from
+templates/adapt/prompt.md and reviewed with templates/adapt/review-prompt.md like any lane. That lane writes
+.lane-control/project.md and routing.md,
 .lane-control/additions/coordinator.md and reviewer.md, and the generated sections (orchestrators/native-orca/adapter.py
-sections). An open onboarding issue is never filed twice; a project onboarded before gets nothing new; --readapt records
-it again for an onboarded one; with no beads it is said, and a later run records it. For an onboarded project whose
+sections). An open onboarding issue is never filed twice, and its text follows what setup knows now; a project
+onboarded before gets nothing new; --readapt records it again for an onboarded one; with no beads it is said, and a
+later run records it. For an onboarded project whose
 committed sections are out of date, setup updates them on the owner's yes in a terminal (on no it exits 3). Then it
 asks, in a terminal: to commit a drafted orca.yaml (from the lockfiles; Orca reads its setup script from the worktree)
 and to push the default branch, since Orca makes lane worktrees from origin/<branch>. A no, no terminal or a failed
@@ -75,7 +79,7 @@ push commits and pushes nothing more and the coordinator still starts. Nothing e
 --with attaches a second repo to the project (e.g. an app and its plugins repo): one coordinator, rooted at the
 first repo; the attached one gets lanes from that coordinator and nothing else of its own. It
 gets the per-repo work the first one gets (Orca registration, the stale-checkout refusal, its own onboarding issue in
-the project's beads, orca.yaml, the same commit rules) but no coordinator. --private globs apply to every repo of the project, each relative to its own root. The attached repos are kept in the project's settings store and covered by later runs, --refresh and --show.
+its own beads, else the project's, orca.yaml, the same commit rules) but no coordinator. --private globs apply to every repo of the project, each relative to its own root. The attached repos are kept in the project's settings store and covered by later runs, --refresh and --show.
 A repo that is its own project, or attached to another, is refused. Lanes branch from each repo's own default branch.
 
 --refresh is for a project set up earlier, after lane-control changed: it writes .lane-control/settings.md again (the
@@ -821,7 +825,7 @@ def offer_remote(repo: Path, project: str) -> None:
     """A project with no origin (a repo Orca has just made; OB-1, lc-y098): lanes branch from origin, and the beads
     repo takes its name from it. Offers, on the owner's explicit yes in a terminal ([y/N], like every question that
     makes something on GitHub), the private GitHub repo <gh account>/<project> (the project's name: --name, else the
-    folder's), made and added as origin (gh repo create --source); the onboarding commit is pushed to it later
+    folder's), made and added as origin (gh repo create --source); the default branch is pushed to it later
     (publish_onboarding), and a run that leaves it with no branches stops before the coordinator (empty_origin).
     Without a terminal it says what it would do; nothing is ever made on a guess."""
     if run(["git", "remote", "get-url", "origin"], cwd=repo, check=False).returncode == 0:
@@ -853,7 +857,7 @@ def offer_remote(repo: Path, project: str) -> None:
     if r.returncode != 0 or run(["git", "remote", "get-url", "origin"], cwd=repo, check=False).returncode != 0:
         say("remote", "warning", f"gh repo create {full} failed ({(r.stderr.strip() or r.stdout.strip())[-200:]}); {why}")
         return
-    say("remote", "created", f"private GitHub repo {full}, added as origin (the onboarding commit is pushed later)")
+    say("remote", "created", f"private GitHub repo {full}, added as origin (the default branch is pushed to it later)")
 
 
 def empty_origin(repo: Path) -> "tuple[str, str] | None":
@@ -1673,10 +1677,11 @@ def missing_for_lanes(repo: Path, lanes: str, yaml_pending: bool) -> list:
 
 
 def publish_onboarding(repo: Path) -> None:
-    """After the owner's commit of the adapted files: Orca makes a lane's worktree from origin/<branch> (the local
-    branch when there is no origin), so the files reach lanes only once they are there, and orca.yaml (its setup
-    script) only once it is committed and pushed. Asks the owner once more for that. No answer, a no, or a failed
-    push never stops the run; it says what lanes will miss, and says nothing when nothing is missing."""
+    """Orca makes a lane's worktree from origin/<branch> (the local branch when there is no origin), so orca.yaml (its
+    setup script) reaches lanes only once it is committed and pushed, committed onboarding files only once pushed,
+    and an origin with no branches at all gives lanes nothing until its first push (review M3: whatever is or is not
+    to be committed). Asks the owner for that. No answer, a no, or a failed push never stops the run here; it says
+    what lanes will miss (empty_origin then stops before the coordinator), and says nothing when nothing is missing."""
     yaml = repo / "orca.yaml"
     text = None
     if not orca_yaml_tracked(repo):
@@ -1728,11 +1733,16 @@ def publish_onboarding(repo: Path) -> None:
                 f"not have the current {' and '.join(missing)}: nothing is pushed, so lanes will not get them")
         return
     missing = missing_for_lanes(repo, lanes, text is not None)
-    if not missing:  # lanes lack nothing; whatever else is unpushed is the owner's own business
+    ref = f"refs/remotes/origin/{branch}"
+    first = False  # an origin with no branches at all: its first push, whatever is to be committed (review M3)
+    if run(["git", "rev-parse", "-q", "--verify", ref], cwd=repo, check=False).returncode != 0:
+        empty = empty_origin(repo)
+        first = bool(empty) and empty[1] == "it has no branches"
+    if not missing and not first:  # lanes lack nothing; whatever else is unpushed is the owner's own business
         return
     names = " and ".join(missing)
-    miss = f"lanes will not get the current {names} until pushed to origin/{lanes}"
-    ref = f"refs/remotes/origin/{branch}"
+    miss = (f"lanes will not get the current {names} until pushed to origin/{lanes}" if missing else
+            f"origin has no branches, so Orca has nothing to make lanes from until {branch} is pushed")
     if run(["git", "rev-parse", "-q", "--verify", ref], cwd=repo, check=False).returncode == 0:
         count = int(run(["git", "rev-list", "--count", f"{ref}..HEAD"], cwd=repo, check=False).stdout.strip() or 0)
         shown = run(["git", "log", "--oneline", "-10", f"{ref}..HEAD"], cwd=repo, check=False).stdout.splitlines()
@@ -1746,6 +1756,10 @@ def publish_onboarding(repo: Path) -> None:
               f"from origin/{branch}." + (" The push also carries the onboarding commit." if "onboarding files" in missing
                                           else "") + f"\n{carried}", flush=True)
         question = f"Commit orca.yaml and push {branch} to origin? [y/N] "
+    elif not missing:
+        print(f"\norigin has no branches yet. Orca creates worktrees from origin/{branch}, so no lane, and no "
+              f"coordinator, can start until it is pushed.\n{carried}", flush=True)
+        question = f"Push {branch} to origin? [y/N] "
     else:
         print(f"\norigin/{branch} does not have the current {names}. Orca creates worktrees from it, so lanes get "
               f"the old version, or none, until it is pushed.\n{carried}", flush=True)
@@ -1857,85 +1871,366 @@ def onboard(repo: Path) -> bool:
     return refresh_section(repo)
 
 
+# The onboarding guard (EASE-5 review B1): what keeps the onboarding lane and its reviewer off private data, as the
+# headless agents setup once ran were kept off it (no shell, read denies). It is a file in the lane's worktree that
+# the lane cannot change: setup makes that worktree and writes it before the coordinator starts anyone there.
+GUARD_CLAUDE = ".claude/settings.local.json"  # Claude reads it in its worktree; lane-srt write-denies it in every one
+GUARD_OPENCODE = "opencode.json"  # OpenCode reads it at the worktree's root; lane-srt write-denies it there too
+GUARD_RECORD = "onboarding-guard.json"  # in the settings store: what setup wrote, so a rerun rewrites only its own
+GUARD_TOOLS = ("bwrap", "socat")  # what Claude's own sandbox needs on Linux (docs/sandbox.md, step 1)
+# what prints a committed file's text, or runs git another way: denied to the lane's Bash by Claude's rules
+GIT_READERS = ("git show", "git cat-file", "git grep", "git archive", "git blame", "git annotate", "git log -p",
+               "git log --patch", "git log -L", "git diff", "git format-patch", "git bundle", "git -C", "git -c",
+               "git --no-pager", "git --git-dir", "git --work-tree", "git --exec-path")
+# what the lane reports with: run outside Claude's sandbox (probe b1), never with a file it names (probe b8)
+REPORT_COMMANDS = tuple(f"{cli} orchestration {verb} *" for cli in ("orca", "orca-ide") for verb in ("send", "ask",
+                                                                                                      "check"))
+REPORT_FILE_FLAGS = ("--body-file", "--file", "--spec-file")
+GIT_HOSTS = ("github.com", "api.github.com", "codeload.github.com", "uploads.github.com", "*.githubusercontent.com")
+ENV_TEMPLATE_ENDS = (".example", ".sample", ".template")
+NESTED_DEPTH = 5  # submodules inside submodules
+DENY_LIMIT = 200000  # bytes of deny rules in one settings file
+
+
+def git_z(repo: Path, *args) -> list:
+    out = run(["git", *args, "-z"], cwd=repo).stdout
+    return [n for n in out.split("\0") if n]
+
+
+def env_private(name: str) -> bool:
+    """A .env* file other than a template (.env.example, .env.sample, .env.template) or .envrc."""
+    return name.startswith(".env") and name != ".envrc" and not name.endswith(ENV_TEMPLATE_ENDS)
+
+
+def nested_repos(repo: Path, untracked_dirs: list) -> list:
+    """Submodules and embedded repos below `repo`: git lists neither one's own ignored files from here."""
+    found = []
+    for line in git_z(repo, "ls-files", "-s"):
+        mode, _, rest = line.partition(" ")
+        if mode == "160000":
+            found.append(rest.partition("\t")[2])
+    for d in untracked_dirs:  # an untracked folder is not listed inside, so look for a .git in it
+        for here, dirs, files in os.walk(repo / d):
+            if ".git" in dirs or ".git" in files:
+                found.append(str(Path(here).relative_to(repo)))
+                dirs[:] = []
+            dirs[:] = [x for x in dirs if x != ".git"]
+    return sorted(set(found))
+
+
+def repo_private_names(repo: Path, prefix: str, depth: int = 0) -> list:
+    """Paths (relative to the outer repo) to deny inside `repo`, then inside each repo nested in it: every git-ignored
+    path (data folders, local settings, keys, the .beads link, .direnv) and every .env* file but templates and
+    .envrc."""
+    ignored = git_z(repo, "ls-files", "-o", "-i", "--exclude-standard", "--directory")
+    others = git_z(repo, "ls-files", "-c", "-o", "--exclude-standard")
+    untracked_dirs = [n for n in git_z(repo, "ls-files", "-o", "--exclude-standard", "--directory") if n.endswith("/")]
+    names = [n for n in ignored if (prefix + n).rstrip("/") != ADAPTED]
+    names += [n for n in others if env_private(Path(n).name)]
+    out = [prefix + n for n in names]
+    nested = nested_repos(repo, untracked_dirs)
+    if nested and depth >= NESTED_DEPTH:
+        raise Fail(f"repos nested more than {NESTED_DEPTH} deep: their private files cannot all be denied")
+    for sub in nested:
+        if (repo / sub / ".git").exists():
+            out += repo_private_names(repo / sub, f"{prefix}{sub}/", depth + 1)
+        elif (repo / sub).is_dir() and any((repo / sub).iterdir()):  # a gitlink's files without its .git: all denied
+            out.append(f"{prefix}{sub}/")
+    return out
+
+
+def private_paths(root: Path, globs: list) -> list:
+    """Absolute paths in root (a folder ends with /) that the onboarding lane must never open: repo_private_names,
+    and each tracked file a --private glob matches. The list is never written anywhere but the guard."""
+    names = [n for n in repo_private_names(root, "") if n.rstrip("/") != ".beads"]  # the lane's bd reads its issue
+    if globs:
+        out = run(["git", "ls-files", "-c", "-z", "--", *(f":(glob){g}" for g in globs)], cwd=root).stdout
+        names += [n for n in out.split("\0") if n]
+    for n in names:
+        if RULE_UNSAFE & set(n):
+            raise Fail("a git-ignored, .env or --private name has a character that a deny rule cannot carry (one of "
+                       f"( ) * ? [ ] {{ }} \\ or a newline): {n!r}. Rename it, or move it out of the repo")
+    return sorted({f"{root}/{n}" for n in names})
+
+
+def guard_texts(wt: Path, main: Path, globs: list, hosts: list) -> dict:
+    """The guard's two files, {path in the worktree: text}. Claude: its Read and Edit tools denied every private path
+    (the lane's worktree and the main checkout, where the ignored files and .env live; each --private glob too) and
+    the guard itself; its own sandbox on, with no way out (failIfUnavailable, allowUnsandboxedCommands false), so its
+    Bash cannot read or write them either; the reporting commands outside it, never with a file; git's ways of
+    printing a committed file denied (a tracked private file is in git's objects, which a commit needs). OpenCode: no
+    shell at all, and the same read and edit denies."""
+    roots = list(dict.fromkeys([wt, main]))
+    paths = list(dict.fromkeys(p for r in roots for p in private_paths(r, globs)))
+    pats = paths + [f"{r}/{g}" for r in roots for g in globs]
+    own = [f"{wt}/.claude", f"{wt}/{GUARD_OPENCODE}", f"{wt}/.opencode", f"{wt}/.mcp.json"]
+
+    def rule(p):  # Claude: //<path> is an absolute path; a folder takes everything in it
+        return "/" + (p + "**" if p.endswith("/") else p)
+    deny = [f"{tool}({rule(p)})" for p in pats for tool in ("Read", "Edit")]
+    deny += [f"Edit({rule(p + '/' if not p.endswith('.json') else p)})" for p in own]
+    deny += [f"Bash({c}:*)" for c in GIT_READERS]
+    deny += [f"Bash(orca *{f}*)" for f in REPORT_FILE_FLAGS]
+    if sum(map(len, deny)) > DENY_LIMIT:
+        raise Fail(f"{len(paths)} private paths are too many to deny one by one; ignore a folder instead of its files")
+    fs = [p.rstrip("/") for p in paths]
+    # what a commit, a push and the lane's bd write outside the worktree (lane-srt's WRITES): git's objects, refs and
+    # logs, the worktree's own git dir, and the beads the main checkout links to; never git's config or hooks
+    git = [run(["git", "rev-parse", "--path-format=absolute", flag], cwd=wt).stdout.strip()
+           for flag in ("--git-common-dir", "--git-dir")]
+    writes = [f"{git[0]}/{n}" for n in ("objects", "refs", "logs")] + ([git[1]] if git[1] != git[0] else [])
+    beads = main / ".beads"
+    if beads.is_dir():
+        writes.append(str(beads.resolve()))
+    claude = {"permissions": {"deny": deny},
+              "sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+                          "excludedCommands": list(REPORT_COMMANDS),
+                          "filesystem": {"allowWrite": writes, "denyRead": fs, "denyWrite": [*fs, *own]},
+                          "network": {"allowedDomains": list(dict.fromkeys([*GIT_HOSTS, *hosts]))}}}
+    oc_deny = {(p + "**" if p.endswith("/") else p): "deny" for p in pats}
+    opencode = {"$schema": "https://opencode.ai/config.json",
+                "permission": {"bash": "deny", "read": {"*": "allow", **oc_deny},
+                               "edit": {"*": "allow", **oc_deny, **{p + ("" if p.endswith(".json") else "/**"): "deny"
+                                                                     for p in own}}}}
+    return {GUARD_CLAUDE: json.dumps(claude, indent=2) + "\n", GUARD_OPENCODE: json.dumps(opencode, indent=2) + "\n"}
+
+
+def origin_host(repo: Path) -> list:
+    url = run(["git", "config", "--get", "remote.origin.url"], cwd=repo, check=False).stdout.strip()
+    m = re.match(r"^(?:[a-z+]+://)?(?:[^@/]*@)?([A-Za-z0-9.-]+)", url)
+    return [m.group(1)] if m and "." in m.group(1) else []
+
+
+def guard_record(primary: Path) -> Path:
+    return store_dir(primary) / GUARD_RECORD
+
+
+def write_guard(primary: Path, wt: Path, main: Path, globs: list) -> None:
+    """The guard into the worktree: only a file setup wrote there (as recorded) or none is written over; a committed
+    one, or one of someone else's, is a Fail. Both names go into the repo's git exclude."""
+    texts = guard_texts(wt, main, globs, origin_host(main))
+    f = guard_record(primary)
+    try:
+        rec = json.loads(f.read_text()) if f.is_file() else {}
+    except (OSError, ValueError):
+        rec = {}
+    mine = rec.get(str(wt)) if isinstance(rec.get(str(wt)), dict) else {}
+    for rel in texts:
+        p = wt / rel
+        if tracked(wt, p):
+            raise Fail(f"{rel} is committed in {main.name}, so the onboarding guard cannot be written in its worktree")
+        if p.is_symlink() or (p.exists() and hashlib.sha256(p.read_bytes()).hexdigest() != mine.get(rel)):
+            raise Fail(f"{p} is there and is not the guard setup wrote: move it away and run setup again")
+    rec[str(wt)] = {rel: hashlib.sha256(t.encode()).hexdigest() for rel, t in texts.items()}
+    f.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(f, (json.dumps(rec, indent=2) + "\n").encode(), 0o600)  # the record first
+    for rel, text in texts.items():
+        (wt / rel).parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(wt / rel, text.encode())
+    common = Path(run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=wt).stdout.strip())
+    ex = common / "info" / "exclude"
+    have = read_raw(ex)
+    add = [n for n in (f"/{GUARD_CLAUDE}", f"/{GUARD_OPENCODE}") if n not in have.splitlines()]
+    if add:
+        ex.parent.mkdir(parents=True, exist_ok=True)
+        write_raw(ex, have + ("" if not have or have.endswith("\n") else "\n") + "\n".join(add) + "\n")
+
+
+def onboarding_worktree(place: Place, primary: Path, repo: Path, project: str, globs: list) -> "Path | None":
+    """The onboarding lane's own worktree, made here (Orca, no setup script: the lane runs no project code), with the
+    guard written in it before anyone starts there; a rerun finds it and writes the guard again from what the repo
+    holds now. None, said, when it cannot be made or guarded: the lane then waits for a later run."""
+    name = f"onboard-{slug(repo.name)}"
+    try:
+        rows = place.jrun("worktree", "list")["result"]["worktrees"]
+        found = next((Path(w["path"]) for w in rows if isinstance(w, dict) and w.get("displayName") == name
+                      and isinstance(w.get("path"), str) and Path(w["path"]).is_dir()), None)
+        if found is None:
+            branch = run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=repo, check=False).stdout.strip()
+            has_origin = run(["git", "remote", "get-url", "origin"], cwd=repo, check=False).returncode == 0
+            lanes = default_branch(repo, branch) if has_origin else None
+            base = f"origin/{lanes}" if lanes else (branch or "HEAD")
+            parent = ["--parent-worktree", f"path:{repo}"] if repo == primary else ["--no-parent"]
+            made = place.jrun("worktree", "create", "--repo", f"path:{repo}", "--name", name, "--base-branch", base,
+                              "--setup", "skip", *parent, "--comment",
+                              f"onboarding lane of {project}: guarded by setup (only this worktree)", "--json")
+            found = Path(made["result"]["worktree"]["path"])
+        common = ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]
+        if run(common, cwd=found, check=False).stdout.strip() != run(common, cwd=repo).stdout.strip():
+            raise Fail(f"{found} is not a worktree of {repo}")
+        write_guard(primary, found, repo, globs)
+    except (Fail, KeyError, TypeError, OSError) as e:
+        say("onboarding", "warning", f"{repo.name}: no guarded worktree for its lane ({e}); the lane waits for a run "
+            "of setup that makes one")
+        return None
+    missing = [t for t in GUARD_TOOLS if not shutil.which(t)]
+    say("onboarding", "guarded", f"{found} ({repo.name})" + (
+        f"; {' and '.join(missing)} not on PATH here, so the lane's sandbox refuses to start until they are "
+        "(docs/sandbox.md, step 1)" if missing else ""))
+    return found
+
+
 def onboarding_title(repo: Path) -> str:
-    return f"Onboard {repo.name}: adapt lane-control's files to it"
+    return f"Onboard {repo.name}: adapt lane-control's files to it ({repo})"
 
 
-def onboarding_body(project: str, repo: Path, primary: Path, private: list, again: bool) -> str:
-    """The onboarding item's text: plain words for the coordinator, which briefs the lane from it."""
+def onboarding_body(project: str, repo: Path, private: list, again: bool, wt: "Path | None",
+                    elsewhere: "Path | None" = None) -> str:
+    """The onboarding item's text: plain words for the coordinator, which briefs the lane from it. elsewhere: the
+    project's checkout, when this attached repo has no beads of its own and the item lives in the project's."""
     adapt, lc = LC / TEMPLATES.relative_to(HERE), LC / NATIVE.relative_to(HERE)
-    where = "" if repo == primary else f" It is attached to the project; its lanes work in {repo}."
-    return (f"Adapt lane-control to {repo.name} ({repo}), for the project {project}: recorded by project-setup.{where}\n"
-            "This is the coordinator's first lane (its persona, First run): an ordinary lane, gated, briefed, "
-            "reviewed and merged like any other. Tier deep (the files it writes steer other agents); review B, by a "
-            "reviewer on another model.\n"
-            f"- Brief: lane-brief.md, then {adapt / 'prompt.md'}: what to write (.lane-control/project.md and "
+    return (f"Adapt lane-control to {repo.name} ({repo}), for the project {project}: recorded by project-setup.\n"
+            + (f"- This item lives in {elsewhere}'s beads ({repo.name} has none of its own), where the lane's bd "
+               "cannot see it: the coordinator puts its whole text into the lane's brief, and claims and closes it "
+               "there itself; the lane runs no bd for it.\n" if elsewhere else "")
+            + "The coordinator's onboarding lane (its persona, Onboarding): an ordinary lane, gated, briefed, reviewed "
+            "and merged like any other. Tier deep (the files it writes steer other agents), on a Claude model; "
+            "review B, by a reviewer on another Claude model.\n"
+            + (f"- Worktree: {wt}. Setup made it and guarded it: its own Claude settings deny the private paths to the "
+               "tools and to the shell, and nothing there can change them. Start the lane, every later worker of it "
+               "and its reviewer there (`worker-start --worktree path:<it> --agent claude`), never in another "
+               "worktree and never on OpenCode (the guard gives OpenCode no shell).\n" if wt else
+               "- Worktree: none yet. Hold the lane and ask the owner to run project-setup again: it makes the "
+               "guarded worktree; the lane never starts in another.\n")
+            + f"- Brief: lane-brief.md, then {adapt / 'prompt.md'}: what to write (.lane-control/project.md and "
             ".lane-control/routing.md, .lane-control/additions/coordinator.md and .lane-control/additions/reviewer.md, "
             f"from the templates beside it) and how. It writes AGENTS.lane-control.md and AGENTS.md's pointer line "
             f"with `python3 {lc / 'adapter.py'} sections`.\n"
             f"- Reviewer: {adapt / 'review-prompt.md'} beside its persona.\n"
             f"- Repo visibility, read with gh by setup: {repo_visibility(repo)}.\n"
-            f"- Never open (the owner's --private globs): {', '.join(private) or 'none'}; nor git-ignored or .env "
-            "files.\n"
+            f"- Private data (the owner's --private globs, which project.md lists under Private data): "
+            f"{', '.join(private) or 'none'}; git-ignored and .env files are private too. The guard denies them all.\n"
             + ("- Re-run (--readapt): .lane-control/ is already committed and may hold the owner's edits: change a "
                "line only where the project has moved on or a template changed.\n" if again else ""))
 
 
-def record_onboarding(primary: Path, project: str, repos: list, again: bool, private: list) -> list:
-    """The onboarding item of each repo of the project not onboarded yet (all of them with --readapt): one plain issue
-    in the project's beads, labelled onboarding, which the coordinator opens as its first lane (EASE-5, lc-a0jb.4;
-    once setup ran an adapting agent and its reviewer itself). An open one is kept, never filed twice. A project
-    onboarded before gets nothing new. With no beads, or a bd that fails, it is said and nothing stops: a later run
-    records it. Returns the ids, open ones included."""
-    due = [d for d in repos if again or not onboarded(d)]
-    if not due:
-        return []
-    if not shutil.which("bd") or not (primary / ".beads").is_dir():
-        say("onboarding", "skipped", "no beads in this project to record it in; run setup again once it has beads, "
-            "and the coordinator opens it as its first lane")
-        return []
+ONBOARDING_OPEN = ("open", "in_progress", "blocked", "deferred")  # any of these is the item; closed is done
+
+
+def open_onboarding(repo: Path) -> tuple:
+    """(the open onboarding items in repo's own beads, or None when bd cannot tell; what bd said then)."""
     try:
-        r = run(["bd", "list", "--label", ONBOARDING_LABEL, "--status", "open,in_progress,blocked", "--json"],
-                cwd=primary, check=False, timeout=60, stdin=subprocess.DEVNULL)
+        r = run(["bd", "list", "--label", ONBOARDING_LABEL, "--status", ",".join(ONBOARDING_OPEN), "--json"],
+                cwd=repo, check=False, timeout=60, stdin=subprocess.DEVNULL)
         rows = json.loads(r.stdout) if r.returncode == 0 else None
     except (Fail, ValueError):
         r, rows = None, None
     if not isinstance(rows, list):
-        said = ((r.stderr.strip() or r.stdout.strip()).splitlines() or [""])[-1] if r is not None else ""
-        say("onboarding", "skipped", f"bd could not list this project's issues ({said or 'no answer'}); run setup "
-            "again to record it")
-        return []
-    ids = []
-    for d in due:
+        return None, bd_said(r)
+    return [x for x in rows if isinstance(x, dict) and x.get("id")], ""
+
+
+def has_beads(repo: Path) -> bool:
+    return bool(shutil.which("bd")) and (repo / ".beads").is_dir()
+
+
+def beads_for(primary: Path, repo: Path) -> "Path | None":
+    """Where repo's onboarding item lives: its own beads, which its lanes read (an attached repo's lane runs bd in
+    its own folder: native-orca-lanes, review M4); an attached repo with none falls back to the project's, and its
+    item then says that the coordinator carries its whole text into the brief and claims and closes it there."""
+    return repo if has_beads(repo) else primary if repo != primary and has_beads(primary) else None
+
+
+def bd_said(r) -> str:
+    said = ((r.stderr.strip() or r.stdout.strip()).splitlines() or [""])[-1] if r is not None else ""
+    return said or (str(r.returncode) if r is not None else "no answer")
+
+
+def issue_text(repo: Path, row: dict) -> "str | None":
+    if isinstance(row.get("description"), str):
+        return row["description"]
+    try:
+        r = run(["bd", "show", row["id"], "--json"], cwd=repo, check=False, timeout=60, stdin=subprocess.DEVNULL)
+        got = json.loads(r.stdout) if r.returncode == 0 else None
+    except (Fail, ValueError):
+        return None
+    got = got[0] if isinstance(got, list) and got else got
+    return got.get("description") if isinstance(got, dict) else None
+
+
+def record_onboarding(place: Place, primary: Path, project: str, repos: list, again: bool, private: list) -> list:
+    """The onboarding item of each repo of the project not onboarded yet (all of them with --readapt): one plain issue
+    in that repo's own beads (an attached repo's lanes read their issues there), labelled onboarding, which the
+    coordinator opens as a lane (EASE-5, lc-a0jb.4; once setup ran an adapting agent and its reviewer itself), and
+    the guarded worktree it runs in (onboarding_worktree). An open one is kept, never filed twice, and its text
+    rewritten when what setup would write now differs (a --private added later, the worktree made later). A project
+    onboarded before gets nothing new. With no beads, or a bd that fails, it is said and nothing stops: a later run
+    records it. Returns [(repo, id, new)], open ones included."""
+    out = []
+    for d in [d for d in repos if again or not onboarded(d)]:
+        home = beads_for(primary, d)
+        if home is None:
+            say("onboarding", "skipped", f"{d.name}: no beads to record its onboarding in; run setup again once "
+                "it has beads, and the coordinator opens it as a lane")
+            continue
+        rows, said = open_onboarding(home)
+        if rows is None:
+            say("onboarding", "skipped", f"{d.name}: bd could not list its issues ({said}); run setup again to "
+                "record it")
+            continue
         title = onboarding_title(d)
-        found = next((x for x in rows if isinstance(x, dict) and x.get("title") == title and x.get("id")), None)
+        found = next((x for x in rows if x.get("title") == title), None)
+        wt = onboarding_worktree(place, primary, d, project, private)
+        body = onboarding_body(project, d, private, onboarded(d), wt, None if home == d else home)
         if found:
-            say("onboarding", "exists", f"{found['id']} ({d.name}): the coordinator's first lane")
-            ids.append(found["id"])
+            if issue_text(home, found) not in (None, body):
+                r = run(["bd", "update", found["id"], "--body-file", "-"], cwd=home, check=False, timeout=60,
+                        input=body)
+                if r.returncode != 0:
+                    say("onboarding", "warning", f"{found['id']} ({d.name}): its text is out of date and bd could not "
+                        f"update it ({bd_said(r)}); run setup again")
+                elif found.get("status") == "in_progress":
+                    say("onboarding", "updated", f"{found['id']} ({d.name}): its text changed while its lane runs: "
+                        "tell the coordinator, which gives the lane the new text as a fix round")
+                else:
+                    say("onboarding", "updated", f"{found['id']} ({d.name}): its text, with what setup knows now")
+            else:
+                say("onboarding", "exists", f"{found['id']} ({d.name}): the coordinator's onboarding lane")
+            out.append((home, found["id"], False))
             continue
         try:
             r = run(["bd", "create", "--title", title, "--type", "task", "--labels", ONBOARDING_LABEL, "--silent",
-                     "--stdin"], cwd=primary, check=False, timeout=60,
-                    input=onboarding_body(project, d, primary, private, onboarded(d)))
+                     "--stdin"], cwd=home, check=False, timeout=60, input=body)
         except Fail as e:
             say("onboarding", "skipped", f"{d.name}: {e}; run setup again to record it")
             continue
         new = r.stdout.strip().splitlines()[-1:] if r.returncode == 0 else []
         if not new:
-            said = (r.stderr.strip() or r.stdout.strip()).splitlines()
-            say("onboarding", "skipped", f"{d.name}: bd create failed ({said[-1] if said else r.returncode}); run "
-                "setup again to record it")
+            say("onboarding", "skipped", f"{d.name}: bd create failed ({bd_said(r)}); run setup again to record it")
             continue
-        say("onboarding", "recorded", f"{new[0]} ({d.name}): the coordinator opens it as its first lane")
-        ids.append(new[0])
-    return ids
+        say("onboarding", "recorded", f"{new[0]} ({d.name}): the coordinator opens it as a lane")
+        out.append((home, new[0], True))
+    return out
 
 
-def with_onboarding(kickoff: str, ids: list) -> str:
-    if not ids:
+def onboarding_ids(items: list, primary: Path) -> str:
+    return ", ".join(i if d == primary else f"{i} (in {d}'s own beads)" for d, i, _ in items)
+
+
+def with_onboarding(kickoff: str, items: list, primary: Path) -> str:
+    if not items:
         return kickoff
-    return (kickoff + f"\n\nThis project's onboarding is recorded in beads as {', '.join(ids)} (`bd show <id>`): "
-            "open it as your first lane, as your persona's First run says.")
+    return (kickoff + f"\n\nThis project's onboarding is recorded in beads as {onboarding_ids(items, primary)} "
+            "(`bd show <id>`, run in that repo): open it as your next lane, as your persona's Onboarding says.")
+
+
+def tell_coordinator(repo: Path, project: str, items: list) -> None:
+    """A coordinator that was already running learns of a new onboarding item by Orca message, the route it reads
+    (its persona: a reread message means check for an open onboarding item too), never by typing into its terminal.
+    Orca sends only from its own terminals: elsewhere setup says the owner's command."""
+    new = [x for x in items if x[2]]
+    if not new:
+        return
+    title, ids = session_title("coordinator", project), onboarding_ids(new, repo)
+    if os.environ.get("ORCA_TERMINAL_HANDLE"):
+        r = run([tool_path("LANE_SPAWN", "core/scripts/lane-spawn"), "coordinator", "reread", str(repo)], check=False,
+                timeout=120, stdin=subprocess.DEVNULL)
+        if r.returncode == 0:
+            say("onboarding", "told", f"{title}: a reread message, after which its persona opens {ids}")
+            return
+    say("onboarding", "tell", f"{title} may be running already: it opens {ids} at its next start or compaction; to "
+        f"have it open it now, run `lane-control coordinator reread {project}` in an Orca terminal (a message, never "
+        "typed into its terminal)")
 
 
 # --- attached repos: a second repo run by the project's one coordinator ------------------------------------------------
@@ -3560,7 +3855,7 @@ def settings_row(repo: Path, a) -> tuple:
     return ("settings", "ok", f"{f}" if f.is_file() else "none yet: setup writes them")
 
 
-def attached_rows(repo: "Path | None", a, dest: Path, stored: list) -> list:
+def attached_rows(repo: "Path | None", a, dest: Path, stored: list, found: "list | None" = None) -> list:
     """One row per attached repo (the stored ones, then --with), read as setup's prepare_attached and the attached
     onboarding will find it: gone, no repository, not attachable, a stale checkout, files in the way of the commit
     (EASE-1r review M5: they were checked after the first repo's agents and commit). A URL not cloned yet is cloned
@@ -3596,13 +3891,67 @@ def attached_rows(repo: "Path | None", a, dest: Path, stored: list) -> list:
             if bad:
                 rows.append((item, "stop", bad))
                 continue
+        if found is not None:
+            found.append(d)
         why = stale_checkout(d, quick=a.skip_adapt or getattr(a, "check", False), fetch=False)
-        stops = [] if a.skip_adapt or not why else [why]
+        stops = ([] if a.skip_adapt or not why else [why]) + onboarding_stops(d, a)
         if stops:
             rows.append((item, "stop", "; ".join(stops)))
         else:
             rows.append((item, "note" if why else "ok", why or f"{d}"))
     return rows
+
+
+def onboarding_stops(repo: Path, a) -> list:
+    """What stops a run that records the onboarding of a repo not onboarded yet: a git-ignored AGENTS.lane-control.md,
+    which the onboarding lane could not commit (review m3), and files an unfinished onboarding of setup's old kind left
+    uncommitted (.lane-control/ files, AGENTS.lane-control.md, AGENTS.md's pointer line), over which the pull of the
+    lane's merged PR would be refused (review m6)."""
+    if a.skip_adapt or a.refresh or (onboarded(repo) and not a.readapt):
+        return []
+    out = []
+    where = DOC.ignored(repo)
+    if where:
+        out.append(DOC.ignored_message(where).replace(" and run again. Nothing was changed", ""))
+    if onboarded(repo):  # --readapt: the committed files may carry the owner's uncommitted edits, which stay theirs
+        return out
+    try:
+        path = agents_md(repo)
+    except Fail:  # it links outside the repo: the lane's sections command says so; nothing of ours can be there
+        path = None
+    rows = run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--", ADAPTED,
+                GENERATED, *([path] if path else [])], cwd=repo, check=False).stdout
+    left = [e[3:] for e in filter(None, rows.split("\0"))
+            if e[3:] != path or (GENERATED in read_raw(repo / path) and GENERATED not in head_text(repo, path))]
+    if left:
+        out.append(f"{repo.name} has uncommitted files from an unfinished onboarding ({', '.join(sorted(left))}): "
+                   "the onboarding lane writes them anew, and the pull of its merge would be refused over them; "
+                   "move or remove them (or undo AGENTS.md's pointer line)")
+    return out
+
+
+def onboarding_row(repos: list, a) -> "tuple | None":
+    """The preflight's onboarding row, from every repo of the run (review m5): makes when one gets an issue now,
+    exists when each due one has an open issue, note when none can be recorded (no beads)."""
+    if a.skip_adapt or a.refresh:
+        return None
+    due = [d for d in repos if a.readapt or not onboarded(d)]
+    if not due:
+        return None
+    seen = []
+    for d in due:
+        where = beads_for(repos[0], d)
+        if where is None:
+            seen.append(("makes", f"{d.name}: once the project has beads (setup offers them, see beads above); "
+                                  "without them a later run records it"))
+            continue
+        rows, _ = open_onboarding(where)
+        hit = next((x for x in rows or [] if x.get("title") == onboarding_title(d)), None)
+        seen.append(("exists", f"{d.name}: open as {hit['id']}; setup brings its text and guarded worktree up to "
+                               "date") if hit else
+                    ("makes", f"{d.name}: {ONBOARDING_ROW[2]}"))
+    state = next((s for s in ("makes", "exists") if any(x[0] == s for x in seen)), "note")
+    return ("onboarding", state, "; ".join(x[1] for x in seen))
 
 
 def preflight(repo: Path, a, place: Place, terminal: bool, engine: "tuple | None" = None) -> list:
@@ -3655,14 +4004,17 @@ def _preflight(repo: Path, a, place: Place, terminal: bool, engine: "tuple | Non
             refuse_tracked(repo, NATIVE_ROLES)
         except Fail as e:
             files.append(str(e))
+    files += onboarding_stops(repo, a)
     rows.append(("files", "stop" if files else "ok", "; ".join(files) or "nothing in the way"))
     rows.append(srow)
-    rows += attached_rows(repo, a, Path(a.dest).expanduser(), attached_of(st))
+    found = []
+    rows += attached_rows(repo, a, Path(a.dest).expanduser(), attached_of(st), found)
     trust = trust_row(repo, a, harness, terminal)
     if trust:
         rows.append(trust)
-    if not a.skip_adapt and not a.refresh and (a.readapt or not onboarded(repo)):
-        rows.append(ONBOARDING_ROW)
+    row = onboarding_row([repo, *found], a)
+    if row:
+        rows.append(row)
     return rows
 
 
@@ -3695,8 +4047,9 @@ def identity_missing(cwd: Path) -> list:
             if not run(["git", "config", "--get", key], cwd=cwd if cwd.is_dir() else None, check=False).stdout.strip()]
 
 
-ONBOARDING_ROW = ("onboarding", "makes", "an issue in the project's beads that the coordinator opens as its first lane: "
-                                         "it adapts the project's files and is reviewed like any lane")
+ONBOARDING_ROW = ("onboarding", "makes", "an issue in the repo's own beads that the coordinator opens as a lane, and "
+                                         "the guarded worktree it runs in: it adapts the project's files and is "
+                                         "reviewed like any lane")
 
 
 def say_preflight(rows: list) -> None:
@@ -3894,17 +4247,22 @@ def native_main(a, tiers: Path, argv: "list | None" = None) -> int:
         beads_hooks(repo, {pins["coordinator"][0]} & {"claude", "opencode"})
         setup_script(repo, a.write_orca_yaml)
         lane_cleanup(repo)
-        first = [] if a.skip_adapt else record_onboarding(repo, project, [repo, *attached], a.readapt, cfg["private"])
+        first = [] if a.skip_adapt else record_onboarding(place, repo, project, [repo, *attached], a.readapt,
+                                                          cfg["private"])
         if a.no_start:
             if changed:
                 say("restart", "maybe", "the personas of " + ", ".join(changed) + " changed: a running session "
                     "rereads it at its next compaction, or restart it (project-pause stop, then start)")
             say("start", "skipped", "--no-start")
+            tell_coordinator(repo, project, first)
             return 0 if after_setup(repo, project, "setup") else 1
         persona = {r: repo / SETTINGS_MD for r in STANDING}
         kickoff = NATIVE_KICKOFF["coordinator"].format(persona=persona["coordinator"])
-        kickoffs = {"coordinator": with_handoff(with_onboarding(kickoff, first), handoff_text(repo))}
-        handoff_used(repo, start_standing(place, repo, project, pins, cfg["mode"], repo_id, kickoffs))
+        kickoffs = {"coordinator": with_handoff(with_onboarding(kickoff, first, repo), handoff_text(repo))}
+        started = start_standing(place, repo, project, pins, cfg["mode"], repo_id, kickoffs)
+        handoff_used(repo, started)
+        if started is not True:  # one already running never sees the kickoff: it gets a message
+            tell_coordinator(repo, project, first)
         print(f"summary: {project} · native Orca · orca repo {repo_id} · sessions "
               + ", ".join(session_title(r, project) for r in STANDING))
         return 0 if after_setup(repo, project, "setup") else 1
@@ -5346,10 +5704,12 @@ def parser(advanced: bool = False, box: bool = False, verb: str = "setup") -> ar
                               "coordinator of its own. Kept in the settings store; later runs cover it"))
     ap.add_argument("--private", action="append", default=[], metavar="GLOB",
                     help="a tracked file or folder agents must never open: a glob from the repo root, repeatable "
-                         "(git-ignored files never either); given to the onboarding lane, which writes it into "
-                         ".lane-control/project.md; kept, a later run adds and never drops one")
-    ap.add_argument("--adapter", help=argparse.SUPPRESS)  # retired (EASE-5): the onboarding is a lane; said and ignored
-    ap.add_argument("--adapt-reviewer", help=argparse.SUPPRESS)
+                         "(git-ignored and .env files never either); denied to the onboarding lane by the guard in "
+                         "its worktree, and listed by it under Private data in .lane-control/project.md; kept, a "
+                         "later run adds and never drops one")
+    ap.add_argument("--adapter", help=rare("retired: ignored; the onboarding is the coordinator's lane"))
+    ap.add_argument("--adapt-reviewer", help=rare("retired: ignored; the onboarding lane's reviewer is chosen like "
+                                                  "any lane's"))
     again = ap.add_mutually_exclusive_group()
     again.add_argument("--readapt", action="store_true",
                        help=rare("record the onboarding again although the project was onboarded before"))

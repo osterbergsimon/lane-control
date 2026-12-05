@@ -30,9 +30,9 @@ inflate a level to be heard or drop one to be agreeable.
 7. Path map: each glob matches a file you find with Glob, every file you find matches a row, the last row is
    `**`, and tiers and review letters are valid.
 8. Every path named in the files exists in the repo (use Glob), except names under "Private data" and other
-   gitignored names, which may be absent from a fresh checkout. Each file keeps the `max_lines` (and `max_rows`) of its
-   template's front matter. max_lines counts every line of the file, front matter included. max_rows counts table rows
-   without the header and separator.
+   gitignored names, which may be absent from a fresh checkout. "Private data" in project.md names every --private
+   glob the issue lists. Each file keeps the `max_lines` (and `max_rows`) of its template's front matter. max_lines
+   counts every line of the file, front matter included. max_rows counts table rows without the header and separator.
 
 **Judgment checks.**
 

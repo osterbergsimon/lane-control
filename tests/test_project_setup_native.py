@@ -68,21 +68,33 @@ def opt(name):
 if a[:1] in (["create"], ["list"]) and os.environ.get("STUB_BD_FAIL"):
     print("Error: no beads database found", file=sys.stderr)
     sys.exit(1)
+here = os.path.realpath(os.path.join(os.getcwd(), ".beads"))  # each repo's beads are its own (EASE-5 r1 M4)
 if a[:1] == ["create"]:
     body = sys.stdin.read() if "--stdin" in a or opt("--body-file") == "-" else (opt("--description") or opt("-d") or "")
     issue = {"id": "app-%d" % (len(issues) + 1), "title": opt("--title"), "status": "open", "description": body,
              "labels": [l for l in (opt("--labels") or opt("-l") or "").split(",") if l],
-             "issue_type": opt("--type") or opt("-t") or "task"}
+             "issue_type": opt("--type") or opt("-t") or "task", "beads": here}
     issues.append(issue)
     json.dump(issues, open(store, "w"))
     print(issue["id"] if "--silent" in a else json.dumps(issue))
     sys.exit(0)
 if a[:1] == ["list"]:
     label, status = opt("--label") or opt("-l"), opt("--status") or opt("-s")
-    rows = [i for i in issues if (not label or label in i["labels"]) and
+    rows = [i for i in issues if (not label or label in i["labels"]) and i.get("beads", here) == here and
             (i["status"] in status.split(",") if status else i["status"] != "closed")]
     print(json.dumps(rows) if "--json" in a else "\\n".join(i["id"] + " " + i["title"] for i in rows))
     sys.exit(0)
+if a[:1] == ["update"] and len(a) > 1:
+    for i in issues:
+        if i["id"] == a[1] and i.get("beads", here) == here:
+            if opt("--body-file") == "-":
+                i["description"] = sys.stdin.read()
+            if opt("--status"):
+                i["status"] = opt("--status")
+            json.dump(issues, open(store, "w"))
+            sys.exit(0)
+    print("Error: no issue found matching %s" % a[1], file=sys.stderr)
+    sys.exit(1)
 if a[:1] != ["recall"] or len(a) < 2:
     sys.exit(1)
 f = os.path.join(home, a[1])
@@ -713,15 +725,205 @@ class OnboardingItemTests(Case):
         self.assertEqual(self.issues(), [])
         self.assertRegex(r.stdout, r"onboarding: skipped\s+.*no beads database found")
 
-    def test_an_attached_repo_gets_its_own_issue_in_the_projects_beads(self):
+    def test_an_attached_repo_without_beads_gets_its_issue_in_the_projects_beads_with_how_to_carry_it(self):
         other = self.e.repo("plugins")
         r = self.e.run(str(self.repo), "--with", str(other), adapt=True)
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         titles = [i["title"] for i in self.issues()]
         self.assertEqual(len(titles), 2, titles)
-        self.assertTrue(any("plugins" in x for x in titles), titles)
-        self.assertIn(str(other), next(i for i in self.issues() if "plugins" in i["title"])["description"])
+        body = next(i for i in self.issues() if "plugins" in i["title"])["description"]
+        self.assertIn(str(other), body)
+        # r1 M4: its lane's bd cannot see the project's beads, so the item says who carries it
+        self.assertIn("the coordinator puts its whole text into the lane's brief", body)
         self.assertEqual({c["cwd"] for c in self.creates()}, {str(self.repo)})
+
+    def test_an_attached_repo_with_beads_gets_its_issue_in_its_own_beads(self):
+        # r1 M4: its lane runs `bd show <id>` in its own folder (native-orca-lanes: never moved between repos)
+        other = self.e.repo("plugins")
+        (self.e.home / "plugins-beads" / ".beads").mkdir(parents=True)
+        (other / ".beads").symlink_to(self.e.home / "plugins-beads" / ".beads")
+        (other / ".git" / "info" / "exclude").write_text(".beads\n")
+        r = self.e.run(str(self.repo), "--with", str(other), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        mine = next(i for i in self.issues() if "plugins" in i["title"])
+        self.assertEqual(mine["beads"], str((self.e.home / "plugins-beads" / ".beads").resolve()))
+        self.assertNotIn("whole text into the lane's brief", mine["description"])
+        self.assertEqual({c["cwd"] for c in self.creates()}, {str(self.repo), str(other)})
+        self.assertIn(f"in {other}'s own beads", self.coordinators()[0]["argv"][-1])
+
+    def test_a_same_named_attached_repo_gets_an_issue_of_its_own(self):
+        # r1 m2: the duplicate check is by the repo's path, not its folder name
+        other = self.e.home / "elsewhere" / "app"
+        other.mkdir(parents=True)
+        git("init", "-q", "-b", "main", cwd=other)
+        git("commit", "-q", "--allow-empty", "-m", "init", cwd=other)
+        r = self.e.run(str(self.repo), "--with", str(other), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(len(self.issues()), 2, self.issues())
+        self.assertTrue(any(str(other) in i["title"] for i in self.issues()))
+
+    def test_a_deferred_issue_is_not_filed_again(self):
+        # r1 n1
+        self.assertEqual(self.e.run(str(self.repo), adapt=True).returncode, 0)
+        self.set_issue(status="deferred")
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(len(self.issues()), 1)
+        self.assertRegex(r.stdout, r"onboarding: exists\s+app-1")
+
+    def set_issue(self, **kw):
+        f = self.e.home / "bd-issues.json"
+        rows = json.loads(f.read_text())
+        rows[0].update(kw)
+        f.write_text(json.dumps(rows))
+
+    def test_a_private_glob_added_later_reaches_the_open_issue(self):
+        # r1 M1: an open item's text follows what setup knows now
+        self.assertEqual(self.e.run(str(self.repo), adapt=True).returncode, 0)
+        r = self.e.run(str(self.repo), "--private", "secrets/**", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"onboarding: updated\s+app-1")
+        self.assertEqual(len(self.issues()), 1)
+        self.assertIn("secrets/**", self.issues()[0]["description"])
+        r = self.e.run(str(self.repo), adapt=True)  # nothing new: left as it is
+        self.assertRegex(r.stdout, r"onboarding: exists\s+app-1")
+
+    def test_an_issue_whose_lane_runs_is_updated_and_the_owner_told(self):
+        self.assertEqual(self.e.run(str(self.repo), adapt=True).returncode, 0)
+        self.set_issue(status="in_progress")
+        r = self.e.run(str(self.repo), "--private", "secrets/**", adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"onboarding: updated\s+app-1.*while its lane runs: tell the coordinator")
+        self.assertIn("secrets/**", self.issues()[0]["description"])
+
+    def lane_spawn_stub(self):
+        f = self.e.home / "lane-spawn-stub"
+        f.write_text('#!/bin/sh\necho "$@" >> "$HOME/lane-spawn.log"\n')
+        f.chmod(0o755)
+        return f
+
+    def test_a_running_coordinator_is_told_of_a_new_issue_by_message(self):
+        # r1 M5: the kickoff reaches only a coordinator started now; one already running gets a reread message, which
+        # its persona answers by looking for an onboarding issue. Nothing is typed into its terminal
+        self.assertEqual(self.e.run(str(self.repo)).returncode, 0)  # --skip-adapt: started, nothing recorded
+        r = self.e.run(str(self.repo), adapt=True, env_extra={"ORCA_TERMINAL_HANDLE": "term_9",
+                                                              "LANE_SPAWN": str(self.lane_spawn_stub())})
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"session coordinator: exists")
+        self.assertRegex(r.stdout, r"onboarding: told\s+app coordinator: a reread message.*app-1")
+        self.assertEqual((self.e.home / "lane-spawn.log").read_text(), f"coordinator reread {self.repo}\n")
+        self.assertFalse([c for c in self.e.calls() if c.startswith("orca terminal send")], self.e.calls())
+
+    def test_outside_orca_the_owner_gets_the_command_that_tells_it(self):
+        self.assertEqual(self.e.run(str(self.repo)).returncode, 0)
+        env = {k: v for k, v in self.e.env.items() if k != "ORCA_TERMINAL_HANDLE"}
+        r = subprocess.run([sys.executable, str(SETUP), str(self.repo)], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"onboarding: tell\s+.*app-1.*`lane-control coordinator reread app` in an Orca "
+                                   r"terminal")
+        r = self.e.run(str(self.repo), adapt=True)  # nothing new: nothing said again
+        self.assertNotIn("onboarding: tell", r.stdout)
+
+    def test_the_preflight_row_covers_every_repo_of_the_run(self):
+        # r1 m5: the main repo onboarded, an attached one not: the row is there, and says exists once it is recorded
+        onboard_by_hand(self.repo)
+        other = self.e.repo("plugins")
+        r = self.e.run(str(self.repo), "--with", str(other), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"preflight onboarding: makes \(plugins: ")
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertRegex(r.stdout, r"preflight onboarding: exists \(plugins: open as app-1")
+
+    def test_an_ignored_generated_file_stops_the_run_before_anything(self):
+        # r1 m3: the lane could not commit it
+        (self.repo / ".gitignore").write_text(f"{GENERATED}\n")
+        git("add", ".gitignore", cwd=self.repo)
+        git("commit", "-q", "-m", "ignore", cwd=self.repo)
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"preflight files: stop \(.*gitignored")
+        self.assertEqual(self.issues(), [])
+        self.assertEqual(self.coordinators(), [])
+
+    def test_files_an_unfinished_old_onboarding_left_stop_the_run(self):
+        # r1 m6: the pull of the lane's merge would be refused over them
+        (self.repo / ".lane-control" / "additions").mkdir(parents=True)
+        (self.repo / ".lane-control" / "project.md").write_text("half\n")
+        (self.repo / GENERATED).write_text("half\n")
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"preflight files: stop \(.*unfinished onboarding \(.lane-control/project.md, "
+                                   + re.escape(GENERATED))
+        self.assertEqual(self.issues(), [])
+
+    def guarded(self, *args):
+        self.e.set_state(git_worktrees=True)
+        r = self.e.run(str(self.repo), *args, adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        rows = [w for w in json.loads(self.e.state.read_text())["worktrees"] if w["name"] == "onboard-app"]
+        self.assertEqual(len(rows), 1, rows)
+        return r, Path(rows[0]["path"])
+
+    def test_the_onboarding_lane_gets_a_guarded_worktree_of_its_own(self):
+        # r1 B1: --private, git-ignored and .env paths are denied to the lane and its reviewer by files setup writes
+        # in their worktree before anyone starts there, which nothing in it can change
+        (self.repo / "secrets").mkdir()
+        (self.repo / "secrets" / "key.txt").write_text("k\n")
+        (self.repo / ".env.local").write_text("TOKEN=x\n")
+        (self.repo / ".env.example").write_text("TOKEN=\n")
+        (self.repo / ".gitignore").write_text("data/\n.env\n")
+        git("add", "secrets", ".env.local", ".env.example", ".gitignore", cwd=self.repo)
+        git("commit", "-q", "-m", "files", cwd=self.repo)
+        (self.repo / "data").mkdir()
+        (self.repo / "data" / "rows.csv").write_text("x\n")
+        (self.repo / ".env").write_text("SECRET=1\n")
+        r, wt = self.guarded("--private", "secrets/**")
+        made = next(json.loads(l) for l in Path(str(self.e.log) + ".argv").read_text().splitlines()
+                    if json.loads(l)[1:3] == ["worktree", "create"])
+        self.assertEqual(made[made.index("--setup") + 1], "skip")  # the lane runs no project code
+        self.assertEqual(made[made.index("--parent-worktree") + 1], f"path:{self.repo}")
+        cl = json.loads((wt / ".claude" / "settings.local.json").read_text())
+        deny = cl["permissions"]["deny"]
+        for path in (wt / "secrets" / "key.txt", wt / ".env.local", self.repo / ".env", self.repo / "secrets/key.txt"):
+            self.assertIn(f"Read(/{path})", deny)
+            self.assertIn(f"Edit(/{path})", deny)
+        self.assertIn(f"Read(/{self.repo}/data/**)", deny)
+        self.assertIn(f"Read(/{wt}/secrets/**)", deny)  # the glob itself too
+        self.assertFalse([d for d in deny if ".env.example" in d or ".beads" in d], deny)  # a template; bd needs it
+        self.assertIn(f"Edit(/{wt}/.claude/**)", deny)  # the guard itself
+        self.assertIn("Bash(git show:*)", deny)
+        box = cl["sandbox"]
+        self.assertEqual((box["enabled"], box["failIfUnavailable"], box["allowUnsandboxedCommands"]),
+                         (True, True, False))
+        self.assertIn(str(self.repo / ".env"), box["filesystem"]["denyRead"])
+        self.assertIn(str(wt / "secrets" / "key.txt"), box["filesystem"]["denyRead"])
+        self.assertIn(f"{wt}/.claude", box["filesystem"]["denyWrite"])
+        common = self.repo / ".git"  # a commit and the lane's bd write there; git's config and hooks stay unwritable
+        self.assertIn(f"{common}/objects", box["filesystem"]["allowWrite"])
+        self.assertIn(str((self.e.home / "app-beads" / ".beads").resolve()), box["filesystem"]["allowWrite"])
+        self.assertFalse([w for w in box["filesystem"]["allowWrite"] if w.endswith(("config", "hooks"))])
+        self.assertIn("orca orchestration send *", box["excludedCommands"])
+        oc = json.loads((wt / "opencode.json").read_text())["permission"]
+        self.assertEqual(oc["bash"], "deny")
+        self.assertEqual(oc["read"][str(self.repo / ".env")], "deny")
+        self.assertEqual(git("status", "--porcelain", cwd=wt), "")  # both git-excluded: the lane cannot commit them
+        body = self.issues()[0]["description"]
+        self.assertIn(f"Worktree: {wt}", body)
+        self.assertIn("never on OpenCode", body)
+        self.assertRegex(r.stdout, rf"onboarding: guarded\s+{re.escape(str(wt))}")
+        r = self.e.run(str(self.repo), adapt=True)  # a rerun finds the worktree and writes the guard again
+        self.assertRegex(r.stdout, rf"onboarding: guarded\s+{re.escape(str(wt))}")
+        self.assertEqual(sum(1 for l in Path(str(self.e.log) + ".argv").read_text().splitlines()
+                             if json.loads(l)[1:3] == ["worktree", "create"]), 1)
+
+    def test_a_file_that_is_not_the_guard_is_never_written_over(self):
+        r, wt = self.guarded()
+        (wt / "opencode.json").write_text("{}\n")
+        r = self.e.run(str(self.repo), adapt=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertRegex(r.stdout, r"onboarding: warning\s+app: no guarded worktree for its lane \(.*is not the guard")
+        self.assertEqual((wt / "opencode.json").read_text(), "{}\n")
+        self.assertIn("Worktree: none yet", self.issues()[0]["description"])  # the lane waits; never elsewhere
 
     def test_the_old_agent_flags_are_ignored_with_a_note(self):
         r = self.e.run(str(self.repo), "--adapter", "claude/sonnet", "--adapt-reviewer", "claude/opus", adapt=True)
@@ -2306,8 +2508,11 @@ class OnboardDefaultsTests(Case):
         full = self.help("--advanced")
         for flag in (*self.COMMON, *self.RARE):
             self.assertRegex(full, rf"(?m)^  {re.escape(flag)}\b", flag)
-        for flag in ("--orchestrator", "--port", "--which-orchestrator", "--adapter", "--adapt-reviewer"):  # retired
+        for flag in ("--orchestrator", "--port", "--which-orchestrator"):  # retired
             self.assertNotRegex(full, rf"(?m)^  {re.escape(flag)}\b|\[{re.escape(flag)}\b", flag)
+        for flag in ("--adapter", "--adapt-reviewer"):  # EASE-5 r1 m1: retired, and the advanced help says so
+            self.assertRegex(full, rf"(?m)^  {re.escape(flag)} \S+\s+retired: ignored", flag)
+            self.assertNotRegex(short, rf"(?m)^  {re.escape(flag)}\b|\[{re.escape(flag)}\b", flag)
 
     def test_a_rare_option_still_works_without_advanced(self):
         r = self.e.run(str(self.repo), "--orchestrator", "native-orca", "--no-model-check", "--dest",
@@ -2445,6 +2650,7 @@ class OnePassTests(unittest.TestCase):
                 self.assertIn("orca.yaml", pushed)
                 self.assertNotIn(".lane-control/", pushed)
                 self.assertIn("onboarding: ", out)
+                self.assertIn("the default branch is pushed to it later", out)  # r1 m7: no onboarding commit now
                 # beads started in their own repo, linked, never committed in the project
                 self.assertTrue((repo / ".beads").is_symlink())
                 self.assertEqual(git("ls-files", ".beads", ".gitignore", cwd=repo), "")

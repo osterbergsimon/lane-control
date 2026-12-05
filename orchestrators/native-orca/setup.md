@@ -47,9 +47,31 @@ starts it and records how it was confirmed (`forced_starts` in the settings stor
 ### Onboarding a new project
 Adapting a project to lane-control is the coordinator's first lane (EASE-5), not a step of setup: setup starts no agent
 for it. For each repo of the project not onboarded yet (no committed `.lane-control/` with lane-control's section),
-setup records one plain issue in the project's beads, labelled `onboarding`, and the coordinator's first message names
-it. The coordinator's persona (First run) opens it before any other lane, on the deep tier, gated and merged like any
-lane (`core/scripts/project-setup`, `record_onboarding`):
+setup records one plain issue in that repo's own beads (an attached repo with none: the project's, and the item says the
+coordinator carries its text into the brief), labelled `onboarding`, and makes the lane's own worktree, guarded. A
+coordinator started now has the id in its first message; one already running gets a reread message (from an Orca
+terminal; elsewhere setup prints `lane-control coordinator reread <project>`), and its persona (Onboarding) looks for
+an open onboarding issue at every start, compaction and reread. It opens it before any other lane, on the deep tier,
+gated and merged like any lane (`core/scripts/project-setup`, `record_onboarding`):
+
+- **The guard.** The onboarding lane works only in the worktree setup made for it (`onboard-<repo>`, no setup script)
+  and wrote two git-excluded files into before anyone starts there: `.claude/settings.local.json` and `opencode.json`
+  (`onboarding_worktree`, `guard_texts`). They deny every `--private` glob, every git-ignored path and every `.env*`
+  file but templates, in that worktree and in the main checkout (where the ignored files and `.env` live), to the
+  lane, its later workers and its reviewer, who all start there on Claude. Claude: its Read and Edit tools are denied
+  them, and the guard files; Claude's own sandbox is on (`failIfUnavailable`, `allowUnsandboxedCommands: false`), so
+  its shell cannot read or write them either and cannot leave the sandbox; `orca orchestration send|ask|check` run
+  outside it, never with a file flag; git's ways of printing a committed file (`git show`, `git log -p`, `git diff`,
+  `git -C` ...) are denied. OpenCode gets no shell at all and the same read and edit denies, so the lane runs on
+  Claude. **Sandbox off**: Claude's own sandbox holds the shell, and the lane cannot change the guard (its tools and
+  its shell are write-denied it). It needs bubblewrap and socat on PATH: without them the lane refuses to start, and
+  setup says so. **Sandbox on** (Orca's agents through lane-srt): lane-srt turns Claude's own sandbox off (it cannot
+  nest) and srt holds the shell: the main checkout, where the ignored and `.env` files are, is outside every carve-out
+  of the denied home, and srt write-denies both guard files in every worktree; the tool, git and report rules above
+  still apply. **Not covered, in either mode**: a tracked file is in git's objects, which a commit needs, so a shell
+  that reaches git another way than the denied commands (a script, an alias) can still print a tracked `--private`
+  or `.env` file, and with the sandbox on, the shell can read the worktree's own tracked private files by path. The
+  old headless agents had no shell at all; an Orca lane must commit, push and report.
 
 - **The lane.** Its brief is the lane brief plus `templates/adapt/prompt.md`: it fills the four templates beside it
   (`.lane-control/project.md` and `routing.md`, `.lane-control/additions/coordinator.md` and `reviewer.md`), writes
@@ -61,17 +83,22 @@ lane (`core/scripts/project-setup`, `record_onboarding`):
   (private data, weakened doctrine, smuggled instructions) is taken first. Fix rounds and their cap are the
   coordinator's usual ones.
 - **Visibility is looked up, not guessed.** Setup reads it with `gh repo view` (read-only, 20 seconds at most) and puts
-  it in the issue, with your `--private` globs. When gh cannot say, it is `unknown` and the lane treats the repo as
+  it in the issue, with your `--private` globs, which the lane lists under Private data in `project.md` (its reviewer
+  checks that). When gh cannot say, it is `unknown` and the lane treats the repo as
   public; a hand edit of the Exposure slot then needs the "(owner's answer)" mark, or a re-run's review flags it.
-- **Once.** An open onboarding issue is never filed twice. A project onboarded before gets nothing new; `--readapt`
-  records the item again for one (the lane keeps your edits), and `--skip-adapt` records none. With no beads, setup
-  says so and a later run records it.
+- **Once.** An open (or deferred) onboarding issue is never filed twice; a rerun rewrites its text when what setup
+  knows changed (a `--private` added, the worktree made) and says so, and tells you to tell the coordinator when its
+  lane already runs. A project onboarded before gets nothing new; `--readapt` records the item again for one (the
+  lane keeps your edits), and `--skip-adapt` records none. With no beads, setup says so and a later run records it.
+  A git-ignored `AGENTS.lane-control.md`, or files an unfinished onboarding of setup's old kind left uncommitted, stop
+  the run in the preflight.
 
 ### Two repos, one coordinator: `--with`
 For two repos that belong together (an app and its plugins repo), set up the main one and attach the other:
 `lane-control project setup ~/code/<project> --with ~/code/<project>-plugins` (a git URL is cloned; repeat the flag for
 more). The one coordinator is rooted at the main repo. An attached repo gets the per-repo work (its own onboarding
-issue in the main repo's beads, the stale-checkout refusal, Orca registration, orca.yaml) and no coordinator or
+issue in its own beads, else the main repo's, its guarded worktree, the stale-checkout refusal, Orca registration,
+orca.yaml) and no coordinator or
 personas of its own. The settings store lists it under `attached`; later runs, `--refresh` and `--show` on the main
 repo cover it, and `lane-control project stop` and `start` take the main repo. A repo that is already its own project,
 or attached to another, or a worktree of the main repo, is refused. `--private` globs apply to every repo, each from its

@@ -103,6 +103,10 @@ def sections(argv: list) -> int:
         print("usage: adapter.py sections [--check] [<repo>]", file=sys.stderr)
         return 2
     repo = Path(rest[0] if rest else ".").resolve()
+    where = DOC.ignored(repo)
+    if where:  # its commit would fail: git add by explicit path refuses an ignored file (EASE-5 review m3)
+        print(f"adapter.py: {DOC.ignored_message(where)}", file=sys.stderr)
+        return 2
     try:
         plan = [(f, _read(f), make(_read(f))) for f, make in ((repo / GENERATED, generated_text),
                                                               (agents_path(repo), agents_text))]

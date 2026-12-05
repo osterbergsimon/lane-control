@@ -333,6 +333,21 @@ class OnboardingTests(unittest.TestCase):
         self.assertEqual(self.origin_main(bare), git("rev-parse", "HEAD", cwd=self.repo))
         self.assertNotIn("could not tell", out)
 
+    def test_an_empty_origin_gets_its_first_push_with_nothing_to_commit(self):
+        # EASE-5 r1 M3: no lockfile (no orca.yaml to commit) and no onboarding commit: an origin with no branches still
+        # gets the current branch on the owner's yes, so the coordinator starts and lanes have a base
+        bare = self.e.home / "origin.git"
+        git("init", "-q", "--bare", "-b", "main", str(bare), cwd=self.e.home)
+        git("remote", "add", "origin", str(bare), cwd=self.repo)
+        self.e.script_agents()  # a started coordinator keeps running
+        status, out, ask = self.in_terminal(["y"])
+        self.assertEqual(status, 0, out + self.err)
+        self.assertIn("Push main to origin?", str(ask.call_args_list))
+        self.assertIn("origin has no branches yet", out)
+        self.assertEqual(self.origin_main(bare), git("rev-parse", "HEAD", cwd=self.repo))
+        self.assertTrue(self.started(), out)
+        self.assertNotIn("has no branches", self.err)
+
     def test_no_origin_and_no_draft_says_nothing_about_lanes(self):
         self.onboard()
         status, out, ask = self.in_terminal("y")
