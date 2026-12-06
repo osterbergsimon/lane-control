@@ -32,8 +32,8 @@ From the field report 2026-11-26 (a site running native Orca with paired boxes);
   not apply to it. Set the project's own rule ("Custom").
 - When the app is only a client of the server that was read, "No rule is on here" (`rules-off`) reports that server,
   not what the app's Settings page shows. The paths to the global rules in this page are for the Orca of the machine
-  you sit at, unless Settings' host picker is on the box; for a box's project, use the project's own setting. `project-setup`'s report says so itself
-  ([below](#what-lane-control-does)).
+  you sit at, unless Settings' host picker is on the box; for a box's project, use the project's own setting.
+  `project-setup`'s report says so itself ([below](#what-lane-control-does)).
 
 ## What "merged" means
 
@@ -60,11 +60,10 @@ turning it on is the owner's, and lane-control only says so.
 
 A workspace with no commits beyond the default branch is `unchanged`, a different rule, not `merged`.
 
-A lane merged only into a side branch (away-improve's `away/<date>`) is not `merged` until its commits reach the
-default branch, so `no-rule-matched` was seen there (field report 2026-11-26). Case 1 above does not fit that: in Orca
-1.4.286's source it asks only that a merged PR for the branch hold HEAD, whatever the PR's base. So a lane whose PR
-merged into a side branch should read `merged` while Orca's cache holds that PR; the field row probably had no cache
-entry for it. Not run: never count on either reading.
+A lane merged only into a side branch (away-improve's `away/<date>`) read `no-rule-matched` in the field (2026-11-26).
+In Orca 1.4.286's source, case 1 above asks only that a merged PR for the branch hold HEAD, whatever the PR's base. So
+such a lane should read `merged` while Orca's cache holds that PR; the field row probably had no cache entry for it.
+Not run: never count on either reading.
 
 ## The released-workers rule does not wait for a merge
 "Delete released orchestration worker workspaces" does not ask whether the lane merged. From Orca 1.4.274's help and

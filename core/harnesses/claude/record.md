@@ -71,10 +71,13 @@ Adapter: `adapter.py`. Orca agent id `claude`; Orca passes `--model` and `--effo
   the rules of each project still running, so one that went missing is put back. Still **a backstop, not a wall**.
   The rule covers the whole session: an attached repo's queued PR has no route while the ratchet is on (lc-7y1q).
 - 2026-11-29 idle from the last turn, not the transcript's mtime (lc-pol): on one machine, 164 of 1,245 transcripts
-  had an mtime over an hour past their last turn (the worst 173 hours). The session record is unchanged. A session with no turn yet (started or `/clear`ed, never prompted) keeps the old behaviour: its newest mtime counts, so it reads as active.
+  had an mtime over an hour past their last turn (the worst 173 hours). The session record is unchanged. A session with
+  no turn yet (started or `/clear`ed, never prompted) keeps the old behaviour: its newest mtime counts, so it reads as
+  active.
 
 ## Retest when
-- Claude Code changes its hook events, its transcript folder layout or its transcript record format (`type`, a zoned `timestamp`: without them the idle signal falls back to the mtime, silently).
+- Claude Code changes its hook events, its transcript folder layout or its transcript record format (`type`, a zoned
+  `timestamp`: without them the idle signal falls back to the mtime, silently).
 
 ## Trials
 
