@@ -4121,5 +4121,6 @@ class NewerOrcaDocTests(unittest.TestCase):
 
     def test_the_persona_skill_and_template_grew_only_by_what_review_put_back(self):
         # the word counts before this lane, plus the words of the trims review round 1 put back (43 and 34)
-        for path, most in ((NATIVE / "coordinator.md", 4284 + 43), (NATIVE_SKILL, 4631 + 34), (self.AGENTS, 431)):
+        # SKILL.md +32: PR #125's approved brief-check line, merged after PR #127 set the cap
+        for path, most in ((NATIVE / "coordinator.md", 4284 + 43), (NATIVE_SKILL, 4631 + 34 + 32), (self.AGENTS, 431)):
             self.assertLessEqual(len(path.read_text().split()), most, path.name)
