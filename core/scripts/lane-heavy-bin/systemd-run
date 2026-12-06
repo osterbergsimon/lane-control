@@ -4,41 +4,62 @@
 # A unit the job starts with `systemd-run --user` (a project's caps wrapper, a memory-capped test) goes into the job's
 # own slice, LANE_HEAVY_SLICE, whose memory and cpu limits are the slot's: without this it lands in app.slice, outside
 # the job's scope and its limits. A --slice or --slice-inherit it asked for is dropped; its own limits (-p) still hold
-# inside the slice. Anything else passes to the real systemd-run unchanged: the system manager, another host or
-# container (-H, -M), or a call with no LANE_HEAVY_SLICE. The real one is LANE_HEAVY_SYSTEMD_RUN, or else the next
-# systemd-run on PATH. Options end where systemd-run's own do: at `--` or the first argument that is not an option.
+# inside the slice. Anything else passes to the real systemd-run unchanged: the system manager (--system after the last
+# --user), another host or container (-H, -M, -C), or a call with no LANE_HEAVY_SLICE. The real one is the next
+# systemd-run on PATH that is in no lane-heavy-bin/ folder, so a stub a test puts first on PATH still wins. Long
+# options may be cut short as systemd-run allows (--us is --user). Options end where systemd-run's own do: at `--` or
+# the first argument that is not an option.
+#
+# A unit meant to outlive the job (a shared build daemon) is started by the real systemd-run's full path
+# (/usr/bin/systemd-run --user ...): it then lands where it asks, outside the job's slice and its limits.
 set -u
 
-real=${LANE_HEAVY_SYSTEMD_RUN:-}
-if [ -z "$real" ]; then
-  here=$(cd -P -- "${BASH_SOURCE[0]%/*}" && pwd)
-  IFS=: read -ra dirs <<<"$PATH"
-  for d in "${dirs[@]}"; do
-    [ -n "$d" ] && [ "$(cd -P -- "$d" 2>/dev/null && pwd)" != "$here" ] && [ -x "$d/systemd-run" ] &&
-      { real=$d/systemd-run; break; }
-  done
-  [ -n "$real" ] || { echo "systemd-run: not found" >&2; exit 127; }
-fi
+real=
+IFS=: read -ra dirs <<<"$PATH"
+for d in "${dirs[@]}"; do
+  [ -n "$d" ] && [ "$(cd -P -- "$d" 2>/dev/null && echo "${PWD##*/}")" != lane-heavy-bin ] && [ -x "$d/systemd-run" ] &&
+    { real=$d/systemd-run; break; }
+done
+[ -n "$real" ] || { echo "systemd-run: not found" >&2; exit 127; }
 [ -n "${LANE_HEAVY_SLICE:-}" ] || exec "$real" "$@"
 
-# The options that take their value as the next argument (systemd-run --help); a short one takes the rest of its
-# argument, or the next one when it ends the argument.
-long_value=" --host --machine --capsule --unit --property --description --slice --expand-environment --service-type
-  --uid --gid --nice --working-directory --root-directory --setenv --json --job-mode --background --path-property
-  --socket-property --timer-property --on-active --on-boot --on-startup --on-unit-active --on-unit-inactive
-  --on-calendar "
-long_value=" ${long_value//$'\n'/ } "
+# systemd-run's long options (systemd-run --help, and the hidden --system); a trailing = takes a value, as the next
+# argument when it is not given after =. A short one takes the rest of its argument, or the next one when it ends it.
+longs=" help version no-ask-password user system host= machine= capsule= scope unit= property= description= slice=
+  slice-inherit expand-environment= no-block remain-after-exit wait send-sighup service-type= uid= gid= nice=
+  working-directory= same-dir root-directory= same-root-dir setenv= pty pty-late pipe quiet verbose json= collect
+  shell job-mode= ignore-failure background= no-pager path-property= socket-property= timer-property= on-active=
+  on-boot= on-startup= on-unit-active= on-unit-inactive= on-calendar= on-timezone-change on-clock-change "
+longs=" ${longs//$'\n'/ } "
+
+# long <name>: the option it names, exactly or as the one option it begins (getopt's rule), in $opt (with = when it
+# takes a value); empty when it names none or several.
+long() {
+  local o found=
+  opt=
+  case $longs in *" $1 "* | *" $1= "*) found=" $1 " ;; esac
+  [ -n "$found" ] || for o in $longs; do
+    case $o in "$1"*) [ -z "$found" ] || return 0; found=" $o " ;; esac
+  done
+  [ -z "$found" ] || case $longs in *" ${1}= "*) opt=$1= ;; *) found=${found# }; opt=${found% } ;; esac
+}
+
 user= other= kept=() i=1
 while [ "$i" -le $# ]; do
   a=${!i} value=
   case $a in
     --) break ;;
-    --user) user=1 ;;
-    --slice-inherit | --slice=*) i=$((i + 1)); continue ;;
-    --slice) i=$((i + 2)); continue ;;
-    --host* | --machine* | --capsule*) other=1 ;;&
-    --*=*) ;;
-    --*) case $long_value in *" $a "*) value=1 ;; esac ;;
+    --?*)
+      name=${a#--} name=${name%%=*}
+      long "$name"
+      case $opt in
+        user) user=1 ;;
+        system) user= ;;
+        slice-inherit) i=$((i + 1)); continue ;;
+        slice=) [ "$a" != "${a#*=}" ] || i=$((i + 1)); i=$((i + 1)); continue ;;
+        host= | machine= | capsule=) other=1 ;;&
+        *=) [ "$a" != "${a#*=}" ] || value=1 ;;
+      esac ;;
     -?*)
       rest=${a#-}
       while [ -n "$rest" ]; do
