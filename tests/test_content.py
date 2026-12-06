@@ -1469,7 +1469,7 @@ class FieldReportDocTests(unittest.TestCase):
         t = flat(ROOT / "docs" / "orca-cleanup.md")
         for needle in ("`workspaceCleanupPolicy`", "`preview`, `run` and `report`", "page is the client's",
                        "that server's global rules", "unprotected until its own rule is set",
-                       "(`rules-off`) reports that server", "`no-rule-matched` is correct there"):
+                       "(`rules-off`) reports that server", "`no-rule-matched` was seen there", "host picker"):
             self.assertIn(needle, t, needle)
 
     def test_each_field_tip_has_a_failure_a_fix_and_its_mark(self):
@@ -2694,7 +2694,7 @@ class ParkingTests(unittest.TestCase):
         """EASE-4 (lc-cnm, lc-93i)."""
         night = flat(ROOT / "orchestrators" / "native-orca" / "night-manager.md")
         self.assertNotIn("workers done, stuck or waiting", night)  # Orca tells a coordinator about its workers
-        self.assertLess(len(night.split()), 1243)
+        self.assertLess(len(night.split()), 1257)  # NIT: +13 words, the checkout may be a link
         remote = flat(ROOT / "orchestrators" / "native-orca" / "remote.md")
         self.assertIn("not tested across hosts, with an OpenCode worker, nor that it wakes an idle coordinator", remote)
         for name in ("docs/orca-cleanup.md", "docs/getting-started.md"):
