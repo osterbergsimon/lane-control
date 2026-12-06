@@ -50,6 +50,7 @@ podman exec -it lc-box-<project> gh auth login                      # a token fo
 podman exec lc-box-<project> gh auth setup-git
 lane-control box container pair <project>                           # this desktop's Orca saves the box
 podman exec -it -w /agent/code/<project> lc-box-<project> lane-control project setup   # its coordinator
+podman exec -w /agent/code/<project> lc-box-<project> lane-control coordinator start <project>   # if setup did not
 lane-control box container pair <A> --to <B>                        # route 1: A's agents may mail B's
 lane-control box container check <A> --peer <B> [--label "one lane"] [--restart] [--revoke]
 lane-control box container down <project> | --all [--purge] [--images]

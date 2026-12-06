@@ -416,7 +416,10 @@ class Box(unittest.TestCase):
                     f"101000 64536: agent 1000 is host {os.getuid()}, root 0 is host 100000 |",
                     "| edge | on the internal network and its own way out only | pass | networks=['lc-box-net', "
                     "'lc-box-out'] |", "| edge | resolves an allowed outside name (api.github.com) | pass |",
-                    "### lc-box-edge: its last decisions", "    deny example.com:443 (not on the allow list)"):
+                    "### lc-box-edge: its last decisions", "    deny example.com:443 (not on the allow list)",
+                    "your step: podman exec -w /agent/code/b lc-box-b lane-control coordinator start b |",
+                    "### lc-box-b: no coordinator terminal", "    lane-control coordinator status b (exit 0):",
+                    "    to start it: podman exec -w /agent/code/b lc-box-b lane-control coordinator start b"):
             self.assertIn(row, text)
         self.assertNotIn(str(self.home), text.replace("~", ""))  # your home is written as ~
 

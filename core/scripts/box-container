@@ -1106,6 +1106,26 @@ def escape_probes(rep: Report, project: str, peer: "str | None") -> None:
         rep.add(f"escape {project}", name, "pass" if ok else "FAIL", ev.replace(home, "~"))
 
 
+def start_line(project: str) -> str:
+    """The owner's line that starts a box's coordinator (project setup starts it too, unless it stopped first)."""
+    return f"podman exec -w {HOME_IN}/code/{project} {ctr(project)} lane-control coordinator start {project}"
+
+
+def no_coordinator(project: str) -> str:
+    """Why a box shows no coordinator: lane-control's own view, the agents running there, Orca's terminals."""
+    name = ctr(project)
+    st = in_box(name, "lane-control", "coordinator", "status", project, workdir=f"{HOME_IN}/code/{project}")
+    ps = in_box(name, "ps", "-eo", "pid,etime,comm,args")
+    agents = [l for l in ps.stdout.splitlines()[1:] if re.search(r"\b(claude|opencode)\b", l)]
+    raw = in_box(name, "orca-ide", "terminal", "list", "--json")
+    lines = [f"lane-control coordinator status {project} (exit {st.returncode}):",
+             *("  " + redact(l) for l in (st.stdout + st.stderr).splitlines()[-15:]),
+             f"agent processes: {len(agents)}", *("  " + redact(l)[:200] for l in agents[:10]),
+             f"orca-ide terminal list (exit {raw.returncode}): " + redact(" ".join(raw.stdout.split()))[:600],
+             f"to start it: {start_line(project)}"]
+    return "\n".join(lines)
+
+
 def handles(project: str) -> "tuple[str | None, list]":
     """(the coordinator terminal's handle in the project's box, every terminal title there)."""
     res, _ = orca_in(ctr(project), "terminal", "list")
@@ -1195,7 +1215,11 @@ def route1(rep: Report, a_project: str, b_project: str, a) -> None:
     res, why = orca_in(A, "terminal", "list", "--environment", B)
     seen = [t.get("handle") for t in (res or {}).get("terminals") or []]
     rep.ok(sec, "4 A finds B's coordinator", hb and hb in seen,
-           f"B coordinator {hb or 'none'} (B titles {titles_b}); A sees {len(seen)} terminals in B {why}")
+           f"B coordinator {hb or 'none'} (B titles {titles_b}); A sees {len(seen)} terminals in B {why}"
+           + ("" if hb else f"; your step: {start_line(b_project)}"))
+    for p, h in ((a_project, ha), (b_project, hb)):
+        if not h:
+            rep.note(f"{ctr(p)}: no coordinator terminal", no_coordinator(p))
     if ha and hb:
         mail(rep, sec, A, B, ha, hb, a.wait)
     else:
@@ -1266,7 +1290,7 @@ def measure(rep: Report, label: str) -> None:
     use = usage(names, SAMPLE)
     for n in names:
         mem, cpu, pids = use.get(n, (None, None, None))
-        agents = in_box(n, "sh", "-c", "ps -eo comm= | grep -cE '^(claude|opencode|node)$' || true").stdout.strip() \
+        agents = in_box(n, "sh", "-c", "ps -eo comm= | grep -cE '^(claude|opencode)$' || true").stdout.strip() \
             if n != EDGE else "-"
         rep.add("measure", f"{n} ({label})", "recorded",
                 f"memory {human(mem)}, cpu {cpu if cpu is not None else '?'}% of one core over {SAMPLE:g} s, "
