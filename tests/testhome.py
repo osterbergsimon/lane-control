@@ -44,7 +44,7 @@ XDG = {"XDG_CONFIG_HOME": ".config", "XDG_DATA_HOME": ".local/share", "XDG_STATE
        "XDG_CACHE_HOME": ".cache"}
 FILE_OVERRIDES = (
     "LANE_AWAY_FILE", "LANE_BUDGET_STOPPED_FILE", "LANE_LIMITS_FILE", "LANE_PRIVATE_NAMES", "LANE_MACHINE_CONF",
-    "LANE_IMPROVE_FILE", "LANE_IMPROVE_DRAIN_FILE", "LANE_SSH_CONFIG", "GUARD_STATE_FILE", "NIGHT_START_DIR",
+    "LANE_IMPROVE_FILE", "LANE_IMPROVE_DRAIN_FILE", "LANE_SSH_CONFIG", "NIGHT_START_DIR",
     "PLAYBOOK_CONFIG", "OPENCODE_CONFIG", "CLAUDE_CONFIG_DIR", "ORCA_CLAUDE_CONFIG_DIR", "CLAUDE_PROJECT_DIR")
 SHALLOW_CACHES = ("uv", "pypoetry", "pnpm", "yarn", "go-build", "fish")  # why these and no others: above
 OPT_OUT = "LANE_TEST_HOME_GUARD"  # =warn: report, do not fail (a local run on a busy machine; never in CI)

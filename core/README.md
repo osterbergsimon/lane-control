@@ -8,10 +8,10 @@ These files do not depend on the orchestrator; what does is in `orchestrators/na
 |---|---|
 | `roles.md` | jobs and rules of the machine coordinator and a project coordinator |
 | `model-routing.md` | tiers, routing by path map, escalation, limits, weekly and window steps, night mode, message protocol, third-party lane conventions, context protocol, cloud sessions |
-| `issues.md` | beads doctrine: claim, close, parking, filing bar, weekly grooming, stale claims |
+| `issues.md` | beads doctrine: claim, close, parking, filing bar, weekly grooming |
 | `reliability.md` | numbered failure, fix, reuse log; entries that came from one orchestrator say which |
 | `machine.md` | what is machine-specific; checks for a new box; CI runner patterns |
-| `config.example.sh` | the one config the scripts read: tiers, budgets, thresholds, coordinators |
+| `config.example.sh` | the one config the scripts read: tiers, budgets, thresholds |
 | `limits.example.sh` | a machine's own limits for the heavy-work and room gates |
 | `lane-ledger.tsv` | one row per finished task, used to calibrate routing |
 | `scripts/lane-heavy`, `lane-room`, `lane-tier`, `lane-limits.sh` | the machine caps: the gate for builds and full test suites, the check before opening a lane, the tier lookup, their shared limits |
@@ -29,9 +29,8 @@ These files do not depend on the orchestrator; what does is in `orchestrators/na
 | `briefchars.py` | the characters a worker's brief may not hold (bidi, format, control, line and paragraph separators), written as `U+XXXX` text; for `lane-control lane brief` and `lane new --note` |
 | `orcaworkers.py` | Orca's supervised workers from `worker-list`, read-only: the one pager (every page up to a cap, and a cut list is said), which are finished, which live; for `lane-sweep`, `lane-wait`, `lane-control doctor`, `away-watchdog`, `lane-control lane list` and project-setup's person check |
 | `prlookup.py` | the one way a lane is mapped to its PR, for `lane-sweep` and `lane-control lane list`: the branch name, then this repo's PR whose head commit is the lane's HEAD and whose branch is the lane's without Orca's `-<n>`; read-only gh, and "could not check" is never "no PR" |
-| `scripts/window-guard.sh`, `window-guard-install` | budget orders and the low-memory notice; it reads budgets. Kept (the budget window guard), but it sends its orders with `cotal send`, so nothing runs it on native Orca today |
-| `scripts/stale-claims.sh`, `park-check.sh`, `lib.sh` | daily beads checks and the shared config and budget helpers; the two checks send through `rove api` (`stale-claims.sh` also reads live tasks from `rove api list`), so nothing runs them on native Orca today (`issues.md`) |
-| `templates/budget-ceiling.json`, `window-guard.service` | the weekly ceiling file and the guard's systemd unit |
+| `scripts/lib.sh` | the shared config and budget helpers |
+| `templates/budget-ceiling.json` | the weekly ceiling file |
 | `templates/machine.conf.example`, `ci-presence.service`, `ci-presence.timer` | the machine config's example and the ci-presence user units |
 | `lcroot.py` | finds the lane-control checkout by its marker file, `.lane-control-root` |
 | `frontdoor.py` | the one front door's table: each `lane-control project\|machine\|improve <verb>` form, the script it runs and the arguments it puts first (every other argument goes through unchanged), and the one-line hint an old name gives a person in a terminal (never a script, an automation or a box run) |
@@ -50,7 +49,7 @@ starts the agents.
 Every script in `core/scripts/`, `scripts/` and `orchestrators/*/scripts/`, one row each. How they work together:
 [docs/how-it-fits.md](../docs/how-it-fits.md). Other paths in a row are links to the first one. "Run by" is who starts
 it: you (owner), a coordinator, a lane (reviewers too), an automation (an Orca automation, a timer or a routine) or
-setup; "library" is only read by other scripts. A **parked** script does not run on native Orca.
+setup; "library" is only read by other scripts.
 
 | Script | What it does | Run by | Doc |
 |---|---|---|---|
@@ -81,19 +80,15 @@ setup; "library" is only read by other scripts. A **parked** script does not run
 | `core/scripts/lane-sweep` | reports merged, parked, superseded, broken and stuck lanes (stuck: no live worker, since Orca reports its own); removes some only with `--apply`, and none Orca keeps (a pin, its cleanup preview) | automation, owner | [lane cleanup](../docs/orca-cleanup.md) |
 | `core/scripts/lane-tier`, `scripts/lane-tier` | looks a tier up in a project's tier table | coordinator, setup | [model routing](model-routing.md#tiers) |
 | `core/scripts/lane-tunnel` | `lane-tunnel@<host>` (`ssh -R`, direction 2): starts, stops and checks the box's way back to the desktop; its ssh never multiplexes (`ControlPath=none`), and it runs through a link | setup, owner | [direction 2](../orchestrators/native-orca/remote.md#direction-2-the-boxs-coordinator-runs-lanes-here) |
-| `core/scripts/lib.sh`, `scripts/lib.sh` | the config and budget helpers `budget-state` and the watch scripts share | library | [config example](config.example.sh) |
+| `core/scripts/lib.sh`, `scripts/lib.sh` | the config and budget helpers of `budget-state` and `budget-ceiling` | library | [config example](config.example.sh) |
 | `core/scripts/machine-check` | finds changes in budget step, memory, runners, coordinators and `lane-heavy` slot holders with no CPU; the `machine check` automation runs it by this name (it records what it finds); `lane-control machine report` runs its read-only `--peek`, and `machine report --last` its `--last` | automation | [a machine](../orchestrators/native-orca/setup.md#a-machine) |
 | `core/scripts/machine-setup` | `lane-control machine setup` (its `--check` reads only): sets a machine up once, here or on a box | owner, setup | [a machine](../orchestrators/native-orca/setup.md#a-machine) |
 | `core/scripts/model-env` | writes the model environment from one source; `--check` compares every place that sets it | owner | [the model environment](../orchestrators/native-orca/setup.md#the-model-environment-claude-through-a-gateway) |
 | `core/scripts/night-precheck` | says which coordinators are due a night or away-improve check-in | automation | [night manager](../orchestrators/native-orca/night-manager.md) |
 | `core/scripts/pairing-code-stdin.cjs` | feeds a pairing code to Orca's CLI from stdin, so it is in no command line: on a box the desktop's link (direction 2), on the desktop the box's code (`orca-host-install`) | setup | [direction 2](../orchestrators/native-orca/remote.md#direction-2-the-boxs-coordinator-runs-lanes-here) |
-| `core/scripts/park-check.sh`, `scripts/park-check.sh` | **parked** (sends through `rove api`): daily check that parked lanes can be resumed | automation | [the check](issues.md#daily-parked-lane-check-script-no-tokens) |
 | `core/scripts/project-pause`, `scripts/project-pause` | `lane-control project rest\|wake\|stop\|start\|status <project>`: rests, wakes, stops or starts a project's coordinator; `start --force [--yes]` is what `lane-control coordinator start --force` runs | owner, coordinator | [stopping](../docs/getting-started.md#stopping) |
 | `core/scripts/project-setup`, `scripts/project-setup` | `lane-control project setup\|check <repo>`, `lane-control project refresh\|show <repo> [<host>]` and `lane-control box setup\|check <repo> <host>`, `lane-control box remove <host>`: sets a project up, here or on a box (direction 2's link made with `orca pair` after a yes, or by hand with `--pair-by-hand`); with `--check` lists what a box setup still needs; refreshes or removes it | owner | [native Orca setup](../orchestrators/native-orca/setup.md), [a box](../orchestrators/native-orca/remote.md) |
 | `core/scripts/queued-merge` | while the ratchet is on, the merge of a queued lane's PR into its own target (a PR number only; it refuses ratchet work and anything it cannot check, then merges pinned to the head) | coordinator | [away-improve](../docs/away-improve.md) |
-| `core/scripts/stale-claims.sh`, `scripts/stale-claims.sh` | **parked** (needs `rove api`): daily check for claimed issues with no live task | automation | [the check](issues.md#daily-stale-claim-check-script-no-tokens) |
-| `core/scripts/window-guard.sh`, `scripts/window-guard.sh` | **parked** (sends through `cotal send`): sends budget-window and low-memory orders | automation | [window steps](model-routing.md#weekly-ceiling-steps-and-window-steps-rule-enforced-by-scriptswindow-guardsh) |
-| `core/scripts/window-guard-install`, `scripts/window-guard-install` | **parked** (with the window guard): installs it as a systemd user service | owner | [window steps](model-routing.md#weekly-ceiling-steps-and-window-steps-rule-enforced-by-scriptswindow-guardsh) |
 | `orchestrators/native-orca/scripts/orca-host-install`, `scripts/orca-host-install` | puts Orca's server on a box; with `--pair` makes `orca-tunnel-<host>` (`ssh -L`, direction 1, `ControlPath=none`), stops an older build's server processes, proves one runtime and pairs it; `--tunnel` restores only that unit. | setup, owner | [direction 1](../orchestrators/native-orca/remote.md#direction-1-this-machine-drives-the-box) |
 
 ## Paths kept for live machines
@@ -104,11 +99,8 @@ uses it has been updated.
 
 | Old path | Now | Who uses it |
 |---|---|---|
-| `scripts/window-guard.sh` | `core/scripts/window-guard.sh` | the installed `lane-control-window-guard.service` runs it (written by `window-guard-install`) |
 | `scripts/lane-heavy`, `lane-room`, `lane-tier`, `lane-limits.sh` | `core/scripts/` | docs and briefs; `project-setup` and `lane-control install` link them into `~/.agents/bin` (from the installed tree's `core/scripts/`), which project build scripts call |
-| `scripts/lib.sh` | `core/scripts/lib.sh` | sourced by every watch script, wherever it is started from |
-| `scripts/stale-claims.sh`, `park-check.sh` | `core/scripts/` | a daily routine (`bash <repo>/scripts/...`) |
-| `scripts/window-guard-install` | `core/scripts/window-guard-install` | the install steps in the docs |
+| `scripts/lib.sh` | `core/scripts/lib.sh` | sourced by the budget scripts, wherever they are started from |
 | `scripts/project-setup`, `project-pause` | `core/scripts/` | settings.md (personas read in place), `project-setup --host` and the docs; `project-setup` also reports the integration branch's protection (read only, `protection.py`) |
 | `scripts/orca-host-install` | `orchestrators/native-orca/scripts/` | `lane-control box setup <repo> <host>`, the repair lines `doctor` prints and the docs |
 | `roles.md`, `model-routing.md` | `core/` | a machine coordinator whose persona was rendered before the move reads them there |

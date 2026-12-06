@@ -3,9 +3,9 @@
 Check each item on a new box before adopting the playbook.
 
 ## Resources
-- [ ] Cores and memory (`nproc`, `free -g`). Set `MEM_LOW_GB` and `SWAP_HIGH_GB` in the config from them; the owner's own work shares the machine, so leave headroom.
+- [ ] Cores and memory (`nproc`, `free -g`): the owner's own work shares the machine, so leave headroom (machine caps, below).
 - [ ] Machine caps (see below): check the limits `~/.agents/bin/lane-room` prints; a wrapper script per project if builds are large.
-- [ ] Swap size and whether the OS kills on OOM or freezes; the window guard's memory check fires on available memory, not on crashes.
+- [ ] Swap size and whether the OS kills on OOM or freezes; the memory checks (`lane-room`, the machine check) look at available memory, not at crashes.
 - [ ] Native Orca's own machine items: `orchestrators/native-orca/setup.md`, "A machine".
 
 ## Machine caps
@@ -18,7 +18,7 @@ The limit on heavy work is per machine, across every project and lane, not per p
 - **CI has its own pool:** a CI job (`GITHUB_ACTIONS=true`, or `LANE_HEAVY_CI=1`) goes through the same `lane-heavy` but takes a CI slot, so it never waits behind lane builds, and its scope joins the CI slice, whose limits hold all CI together.
 - **What slots are for:** OOM safety, mostly from CI, not budget fairness: the budget is guarded by the agent caps and the budget steps. So lane slots, the light slot, the CI slice and a reserve of about 10G for the desktop and agent sessions fit in memory together: the light slot comes out of CI's share, so builds keep theirs (on 46G: day 2 x 12G lanes + light 2G + CI 8G, night or away 3 x 8G lanes + light 2G + CI 12G; owner 2026-12-04). The defaults compute this from memory and presence; a `LANE_CI_MEM_GB` set by hand is taken as given, so leave the light slot room. When presence changes, running jobs keep their limits and a new lane job waits until its limit fits beside theirs, so the mix stays within the lane pool (each lane job's limit sits beside its slot as `heavy.N.gb`; admissions take turns on `heavy.admit`; both may be deleted when no job runs). A CI job's limit is the whole CI budget (`LANE_CI_MEM_GB`) and the CI slice's `MemoryMax` is CI's pool guard: CI never takes more than the slice in total, an overrun hits only CI, never the desktop, and CI admission counts slots only. "Budget stopped" counts as away for limits only, never for anything that spends budget (`LANE_OWNER_AWAY`).
 - **Presence:** the owner being away or asleep is when the machine has room. Limits branch on it: night (23-07 by default, `NIGHT_START`/`NIGHT_END` in `~/.config/lane-control/machine.conf`) or an away file (expires after 14 hours, `AWAY_HOURS`) against day. The CI slice and the `lane-heavy` slots both change. `lane-limits.sh` works out presence (`LANE_PRESENCE`, and `LANE_OWNER_AWAY` for anything that spends budget), its defaults follow it, and a machine's `limits.sh` can branch on it. Numbers and the reboot fallback: `reliability.md` entry 31. Native Orca's machine setup (phase 4 of the native-Orca plan) adds `lane-away` (writes the away file), `ci-presence` and `lane-control machine setup`.
-- **Settings:** one per-machine file outside any repo, `~/.config/lane-control/limits.sh` (`limits.example.sh`); without it the defaults follow cores and memory. `MEM_LOW_GB` and `SWAP_HIGH_GB` in the config are the window guard's memory check, a separate thing.
+- **Settings:** one per-machine file outside any repo, `~/.config/lane-control/limits.sh` (`limits.example.sh`); without it the defaults follow cores and memory.
 
 ## Usage feeds (per metered budget)
 - [ ] Each metered budget needs a feed: a command that prints `<weekly%> <window%>` as integers (`BUDGET_USAGE` in the config) and a ceiling (`BUDGET_CEILING`).

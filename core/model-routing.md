@@ -97,13 +97,12 @@ One line per task, appended when the coordinator closes the issue.
 - **Promotion:** one bad sample (2+ rounds or major) moves the category up one tier.
 - **Demotion:** only after 5 clean runs with the Tier C review kept, and never below standard for anything in a deep path.
 
-## Weekly ceiling steps and window steps (rule, enforced by `scripts/window-guard.sh`)
+## Weekly ceiling steps and window steps (rule)
 - Per metered budget the owner sets a weekly ceiling (config). The steps are the ceiling minus the configured margins, set in the config (`STEP_*`, `PRESSURE_MARGIN`): ceiling-`PRESSURE_MARGIN` pressure notice (no restriction); ceiling-`STEP_NO_NEW` no new work on the budget; ceiling-`STEP_WIP_STOP` lanes commit and push WIP and stop, and each coordinator writes its handover; ceiling-`STEP_STOP_ALL` everything on the budget stops. Never past the ceiling.
 - The steps are the only budget limit: no per-day or per-night share, day or night alike (caps still apply).
-- A project that mostly draws on a cheaper or separate allowance gets a higher ceiling with `COORD_CEILING_ADD[<project>]=<points>`; the guard applies the steps to that project's ceiling. Raise it only on the owner's decision, recorded in the instance.
-- The short window (e.g. 5 hours) is a brief outage, not a stop: at `WINDOW_WARN_PCT` coordinators start nothing new; at `WINDOW_STOP_PCT` the limit is imminent and lanes push WIP and update Resume notes (no handover); after the reset coordinators rebuild from live state (Orca's, and `bd`) and resume. Read the reset time from the feed (`BUDGET_RESET`); never assume a fixed time.
-- The guard sends each step once per climb and keeps its state in a persistent file (not the temp dir), so a restart does not repeat orders; the file is ignored when old or after the weekly reset.
-- Token-free: the window guard (which also checks memory) and the night and stale-claim routines are scripts, not model turns.
+- A project that mostly draws on a cheaper or separate allowance gets a higher ceiling with `COORD_CEILING_ADD[<project>]=<points>`; `lane-control budget state --project <project>` counts the steps from that ceiling. Raise it only on the owner's decision, recorded in the instance.
+- The short window (e.g. 5 hours) is a brief outage, not a stop: at `WINDOW_WARN_PCT` coordinators start nothing new; at `WINDOW_STOP_PCT` the limit is imminent and lanes push WIP and update Resume notes (no handover); after the reset coordinators rebuild from live state (Orca's, and `bd`) and resume. Never assume a fixed reset time.
+- Token-free: the machine check's and night manager's prechecks are scripts, not model turns. The first reports each weekly step, the second carries the short window at night or away; nothing sends it by day, nor a reset notice.
 
 ## Only owner-decided limits are enforced
 A script, brief or message enforces a limit only if the owner decided it (dated in the instance's routing file). Any other limit (a per-day share, a lane count, a throttle) needs the owner's yes first; until then it is, at most, a recommendation. Same for deterministic machine-wide slot caps: the machine coordinator arbitrates by judgment.

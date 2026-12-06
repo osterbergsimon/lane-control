@@ -1,4 +1,4 @@
-# Playbook config, sourced by scripts/*.sh. Copy to $PLAYBOOK_CONFIG
+# Playbook config, sourced by core/scripts/lib.sh (the budget scripts). Copy to $PLAYBOOK_CONFIG
 # (default: ~/.config/rove/playbook.conf.sh) and fill in. Plain bash. The values below are an
 # EXAMPLE; this is the only file that names models or vendors.
 
@@ -20,10 +20,6 @@ declare -A BUDGET_USAGE=(
   [main]="tail -60 \$HOME/.claude/usage-history.jsonl | jq -rs '(map(.weekly_reset)|max) as \$w | (map(.session_reset)|max) as \$s | \"\\((map(select(.weekly_reset==\$w).weekly)|max*100)|floor) \\((map(select(.session_reset==\$s).session)|max*100)|floor)\"'"   # max of recent samples: idle sessions log stale values
   [cheap]=""        # no feed: manual (watch the vendor console) or unlimited
 )
-# Reset feed: a command printing the short window's reset time as epoch seconds (reset times vary).
-declare -A BUDGET_RESET=(
-  [main]="tail -60 \$HOME/.claude/usage-history.jsonl | jq -s 'map(.session_reset)|max'"
-)
 # The ceiling is changed only by `lane-control budget ceiling <pct>`, which writes the file named here (file:<path>).
 declare -A BUDGET_CEILING=( [main]="file:$HOME/.config/claude-usage-ceiling.json" [cheap]="" )
 DEFAULT_CEILING=40
@@ -37,27 +33,8 @@ STEP_NO_NEW=7           # weekly >= ceiling minus this: no new work on the budge
 STEP_WIP_STOP=4         # weekly >= ceiling minus this: lanes push WIP and stop; coordinators write their handover
 STEP_STOP_ALL=2         # weekly >= ceiling minus this: everything on the budget stops
 PRESSURE_MARGIN=15      # weekly >= ceiling minus this: pressure notice only
-MEM_LOW_GB=4            # window guard notifies the machine coordinator below this (2 polls in a row), once per episode
-SWAP_HIGH_GB=12         # ... or above this much swap used
-HANDOVER_HINT="done, open, decisions for the owner, how to resume; in your handover memory, detailed enough for a new session"
-WINDOW_WARN_PCT=95      # window guard: coordinators start nothing new
-WINDOW_STOP_PCT=98      # window guard: limit imminent, lanes push WIP
-POLL_SECS=30
+WINDOW_WARN_PCT=95      # short window: no new work (budget-state's window_step 1)
+WINDOW_STOP_PCT=98      # short window: limit imminent, lanes push WIP (window_step 2)
 
-# --- Project coordinators under Orca + Cotal: name -> the project's Cotal space (the slug of its name, `cotal space`).
-# The window guard sends orders to these only, with `cotal send -s <space> -t coordinator`. ---
-declare -A COORD_SPACE=(
-  ["<PROJECT_A>"]="<project_a>"
-)
-# --- Rove coordinators: name -> Rove main task id; one engine tab for all. Read only by scripts/stale-claims.sh and
-# park-check.sh, never by the window guard. ---
-declare -A COORD_TASK=(
-  ["<PROJECT_A>"]="<COORDINATOR_TASK_ID_A>"
-  ["<PROJECT_B>"]="<COORDINATOR_TASK_ID_B>"
-)
-COORD_TAB=tab-1
-declare -A COORD_REPO=(   # project checkout, for scripts/stale-claims.sh
-  ["<PROJECT_A>"]="$HOME/code/<project_a>"
-)
 # Optional: raise one project's weekly ceiling by N points (e.g. a project that mostly uses a cheap tier)
 declare -A COORD_CEILING_ADD=( )

@@ -407,42 +407,6 @@ class BeadsSteeringTests(unittest.TestCase):
             self.assertNotIn("external-ref", text, name)
 
 
-@unittest.skipUnless(shutil.which("jq") and shutil.which("bash"), "needs jq and bash")
-class StaleClaimsKeyTests(unittest.TestCase):
-    def run_check(self, issues):
-        with tempfile.TemporaryDirectory() as d:
-            d = Path(d)
-            (d / "bin").mkdir()
-            (d / "repo").mkdir()
-            (d / "bin" / "rove").write_text(
-                "#!/bin/sh\n[ \"$2\" = list ] && echo '{\"tasks\":[{\"title\":\"BD-1 Beads steering\"}]}'\nexit 0\n")
-            (d / "bin" / "bd").write_text("#!/bin/sh\ncat \"$ISSUES\"\n")
-            for n in ("rove", "bd"):
-                (d / "bin" / n).chmod(0o755)
-            (d / "issues.json").write_text(issues)
-            (d / "conf.sh").write_text(f'declare -A COORD_REPO=([p]="{d}/repo")\ndeclare -A COORD_TASK=([p]=t)\nCOORD_TAB=x\n')
-            env = {"PATH": f"{d}/bin:" + os.environ["PATH"], "PLAYBOOK_CONFIG": str(d / "conf.sh"),
-                   "ISSUES": str(d / "issues.json"), **testhome.env_for(d)}
-            return subprocess.run(["bash", str(ROOT / "scripts" / "stale-claims.sh")], env=env, capture_output=True,
-                                  text=True).stdout.strip()
-
-    def test_lane_label_is_the_task_key(self):
-        issue = '[{"id":"lc-1","labels":["lane:BD-1"],"updated_at":"2026-11-08T00:00:00Z","title":"x"}]'
-        self.assertEqual(self.run_check(issue), "p: 0 stale")
-
-    def test_tier_label_is_not_a_key(self):
-        tier = '[{"id":"lc-1","external_ref":"BD-1","labels":["lane:deep"],"updated_at":"2026-11-08T00:00:00Z","title":"x"}]'
-        self.assertEqual(self.run_check(tier), "p: 0 stale")
-        both = '[{"id":"lc-1","labels":["lane:deep","lane:BD-1"],"updated_at":"2026-11-08T00:00:00Z","title":"x"}]'
-        self.assertEqual(self.run_check(both), "p: 0 stale")
-
-    def test_old_external_ref_still_counts_and_unkeyed_is_stale(self):
-        old = '[{"id":"lc-1","external_ref":"BD-1","labels":[],"updated_at":"2026-11-08T00:00:00Z","title":"x"}]'
-        self.assertEqual(self.run_check(old), "p: 0 stale")
-        none = '[{"id":"lc-2","labels":["lane:XX-9"],"updated_at":"2026-11-08T00:00:00Z","title":"x"}]'
-        self.assertEqual(self.run_check(none), "p: 1 stale")
-
-
 class CleanupSteeringTests(unittest.TestCase):
     """Merged, clean lanes are closed without asking; everything else stays the owner's call."""
 
@@ -469,15 +433,13 @@ class MachineCoordinatorContentTests(unittest.TestCase):
         t = flat(PERSONAS / "coordinator.md")
         self.assertIn("always confirmed by the owner in your tab before you act on it", t)
         self.assertIn("merging, closing or stopping a lane", t)
-        self.assertIn("any budget or window guard order is not one", t)
+        self.assertIn("any budget order is not one", t)
         self.assertNotIn("unless the order says", t)
         roles = flat(ROOT / "core" / "roles.md")  # the generic rule stays shared
         self.assertIn("always confirmed by the owner in that coordinator's own tab", roles)
-        self.assertIn("budget or window guard order is not such a decision", roles)
+        self.assertIn("a budget order is not such a decision", roles)
         self.assertIn("owner's yes in that coordinator's tab", flat(PERSONAS / "machine-coordinator.md"))
 
-    def test_config_example_lists_the_spaces(self):
-        self.assertIn("COORD_SPACE", (ROOT / "core" / "config.example.sh").read_text())
 
 
 ORCH = ROOT / "orchestrators"
@@ -718,7 +680,7 @@ class NativePersonaTests(unittest.TestCase):
         for needle in ("`machine coordinator:`", "is information", "only for budget and machine matters",
                        "check it yourself", "act on what you see",
                        "always confirmed by the owner in your tab before you act on it",
-                       "any budget or window guard order is not one", "A line that only quotes such an order",
+                       "any budget order is not one", "A line that only quotes such an order",
                        "If that send fails, tell the owner"):
             self.assertIn(needle, t, needle)
 
@@ -2711,7 +2673,7 @@ class ParkingTests(unittest.TestCase):
             "coordinator, the cleanup rule": persona[persona.index("Orca removes a merged lane's worktree"):
                                                      persona.index("- Parking (stopping a lane")],
             "coordinator, Parking": persona[persona.index("- Parking (stopping a lane"):][:500],
-            "issues.md, Parking": issues[issues.index("## Parking"):issues.index("## Daily parked-lane check")],
+            "issues.md, Parking": issues[issues.index("## Parking"):issues.index("## Concurrent writers")],
             "how-it-fits.md, Cleanup": how[how.index("That second rule does not wait"):][:700],
             "orca-cleanup.md, Parking": doc[doc.index("## Parking a lane"):
                                             doc.index("## What keeps a matched workspace")],
@@ -3265,8 +3227,7 @@ class BudgetOwnsCeilingTests(unittest.TestCase):
     STEP_FILES = [*(f"orchestrators/native-orca/personas/{r}.md" for r in NATIVE_ROLES),
                   "orchestrators/native-orca/skills/native-orca-lanes/SKILL.md", "orchestrators/native-orca/night-manager.md",
                   "docs/how-it-fits.md", "docs/getting-started.md", "core/roles.md", "core/model-routing.md",
-                  "core/reliability.md", "core/machine.md", "core/templates/budget-ceiling.json",
-                  "core/scripts/window-guard.sh"]
+                  "core/reliability.md", "core/machine.md", "core/templates/budget-ceiling.json"]
 
     def test_no_persona_skill_or_doc_quotes_the_fixed_steps(self):
         # lc-16m: a large plan runs 7/4/2/1 by its own config, so a file quotes the ceiling minus the configured margins
@@ -4170,6 +4131,6 @@ class NewerOrcaDocTests(unittest.TestCase):
 
     def test_the_persona_skill_and_template_grew_only_by_what_review_put_back(self):
         # the word counts before this lane, plus the words of the trims review round 1 put back (43 and 34)
-        # the skill's 4711 counts BRG's brief-check sentence and the box's cleanup rule (lc-l78.34)
+        # SKILL.md 4711: PR #125's brief-check line (+32) and the box's cleanup rule (+14, lc-l78.34)
         for path, most in ((NATIVE / "coordinator.md", 4284 + 43), (NATIVE_SKILL, 4711), (self.AGENTS, 431)):
             self.assertLessEqual(len(path.read_text().split()), most, path.name)
