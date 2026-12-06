@@ -214,6 +214,12 @@ if kind == "exec":
             s["paired"][name] = [e for e in s["paired"].get(name, []) if e != env]
             save(s)
         out("removed")
+    if cmd[:3] == ["python3", "-I", "-c"] and "srtpolicy" in cmd[3]:  # the box's own sandbox policy
+        if "status_line" in cmd[3]:
+            out(f"sandbox: container (machine: agents in container {name}; lane-srt is not stacked inside)")
+        s.setdefault("sandbox", {})[name] = "container"
+        save(s)
+        out("container")
     if cmd[:3] == ["python3", "-I", "-"]:
         f = D / "probes.json"
         out(f.read_text() if f.exists() else "[]")

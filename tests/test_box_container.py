@@ -293,6 +293,41 @@ class Box(unittest.TestCase):
         r = self.run_("up", "proj", "--scratch")  # no identity here: the owner's line, nothing set
         self.assertIn("git identity: none here; your step: podman exec lc-box-proj git config --global", r.stdout)
 
+    def test_up_makes_the_container_the_boxs_one_sandbox(self):
+        r = self.run_("up", "proj", "--scratch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sets = [c["argv"] for c in self.calls() if c["argv"][:5] == ["exec", "lc-box-proj", "python3", "-I", "-c"]
+                and "srtpolicy" in c["argv"][5]]
+        self.assertEqual(len(sets), 1)
+        self.assertIn("p['sandbox'] = 'container'; p['container'] = 'lc-box-proj'", sets[0][5])
+        self.assertIn("sandbox in lc-box-proj: container (the container is the agents' sandbox", r.stdout)
+        self.run_("check", "proj")
+        self.assertIn("| box proj | one sandbox: the container (lane-srt not stacked) | pass | sandbox: container",
+                      (self.tmp / "results.md").read_text())
+
+    def test_a_project_under_lane_srt_here_gets_a_box_only_when_the_owner_says_the_box_wins(self):
+        from importlib.machinery import SourceFileLoader
+        from unittest import mock
+        loader = SourceFileLoader("lc_box_container", str(SCRIPT))
+        spec = importlib.util.spec_from_loader("lc_box_container", loader)
+        m = importlib.util.module_from_spec(spec)
+        loader.exec_module(m)
+        repo = self.tmp / "code" / "proj"
+        with mock.patch.dict(os.environ, testhome.env_for(self.home)), \
+                mock.patch.object(m.P, "project_of", lambda folder: "proj"):
+            with self.assertRaises(m.Fail) as c:
+                m.one_sandbox("proj", repo, False)
+            self.assertIn("runs its agents under lane-srt on this machine", str(c.exception))
+            self.assertIn("--box-sandbox", str(c.exception))
+            self.assertFalse(m.P.policy_path().exists())  # nothing was changed
+            m.one_sandbox("proj", repo, True)
+            pol = m.P.load()
+            self.assertEqual(pol["projects"]["proj"], {"sandbox": "container", "container": "lc-box-proj"})
+            self.assertEqual(m.P.state(pol, "proj")[0], "container")  # no agent of it starts here now
+            m.one_sandbox("proj", repo, False)  # in its box already: up again needs no switch
+        with mock.patch.object(m.P, "project_of", lambda folder: None):
+            m.one_sandbox("scratch", repo, False)  # no project here: nothing to ask
+
     def test_a_box_from_an_older_build_is_replaced_and_keeps_its_home(self):
         self.assertEqual(self.run_("up", "proj", "--scratch").returncode, 0)
         state = json.loads((self.stub / "state.json").read_text())

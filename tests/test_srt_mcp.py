@@ -768,6 +768,38 @@ class CoordinatorStartTests(T.LaneSrtCase):
         with self.assertRaises(self.ps.Fail):
             self.ps.sandboxed(self.CMD, self.wt, "coordinator")
 
+    def test_in_a_box_the_container_is_the_one_sandbox_and_lane_srt_is_not_stacked(self):
+        # CTR-1 (owner 2026-12-06): one sandbox, never two
+        pol = P.defaults()
+        pol["sandbox"], pol["container"] = "container", "lc-box-proj"
+        P.save(pol)
+        envfile = self.wt.parent / "containerenv"
+        envfile.write_text("")
+        with mock.patch.object(P, "CONTAINERENV", envfile), mock.patch.dict(os.environ, {"LANE_BOX_CONTAINER": "proj"}):
+            cmd, line = P.sandboxed_start(self.CMD, self.wt)  # no srt here at all: none is needed
+            self.assertEqual(cmd, self.CMD)
+            self.assertIn("sandbox: container (machine: agents in container lc-box-proj): claude runs in the box",
+                          line)
+            self.assertIn("sandbox: container (machine: agents in container lc-box-proj; lane-srt is not stacked "
+                          "inside)", P.status_line("proj"))
+        for env in ({"LANE_BOX_CONTAINER": "proj"}, {}):  # on a host the machine's container reads on: lane-srt
+            with mock.patch.object(P, "CONTAINERENV", self.wt.parent / "none"), mock.patch.dict(os.environ, env):
+                with self.assertRaises(P.PolicyError) as c:
+                    P.sandboxed_start(self.CMD, self.wt)
+                self.assertIn("lane-srt cannot start an agent here", str(c.exception))
+
+    def test_a_project_in_its_box_starts_no_agent_on_the_host(self):
+        pol = P.defaults()
+        P.layer(pol, "proj").update({"sandbox": "container", "container": "lc-box-proj"})
+        P.save(pol)
+        with mock.patch.object(P, "CONTAINERENV", self.wt.parent / "none"):
+            with self.assertRaises(P.PolicyError) as c:
+                P.sandboxed_start(self.CMD, self.wt)
+            self.assertIn("project proj runs in a box (project proj: agents in container lc-box-proj)",
+                          str(c.exception))
+            self.assertIn("lane-control sandbox on --project proj", str(c.exception))
+            self.assertIn("none start on this machine", P.status_line("proj"))
+
     def test_the_launcher_script_runs_the_agent_through_lane_srt(self):
         self.tools("bwrap", "socat", "rg", "node")
         store = self.ps.store_dir(self.wt)

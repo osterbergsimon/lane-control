@@ -483,8 +483,26 @@ def lists(d: dict, side: str) -> dict:
     return {k: [str(x) for x in s.get(k, []) if isinstance(x, str)] for k in KINDS}
 
 
+CONTAINERENV = Path("/run/.containerenv")  # Podman makes it in every container; a user cannot make it on a host
+
+
+def in_box() -> "str | None":
+    """The box container this runs in (`lane-control box container up` names it in LANE_BOX_CONTAINER), only inside a
+    real Podman container; else None."""
+    name = os.environ.get("LANE_BOX_CONTAINER")
+    return name if name and CONTAINERENV.exists() else None
+
+
 def state(policy: dict, project: "str | None") -> "tuple[str, str]":
-    """('on'|'off', who): off when the machine or the project is off (owner's opt-out)."""
+    """('on'|'off'|'container', who): off when the machine or the project is off (owner's opt-out); container when
+    `box container up` set it: inside that box the container is the sandbox and lane-srt is not stacked in it, and on
+    the host a project set to its box starts no agent here (docs/containers.md: one sandbox, never two). A machine
+    layer set to container counts only inside a box (on a host it reads on)."""
+    proj = (policy.get("projects") or {}).get(project, {}) if project else {}
+    proj = proj if isinstance(proj, dict) else {}
+    for lay, scope in ((proj, f"project {project}"), (policy, "machine")):
+        if lay.get("sandbox") == "container" and (in_box() or lay is proj):
+            return "container", f"{scope}: agents in container {lay.get('container') or '?'}"
     if policy.get("sandbox") == "off":
         return "off", "machine"
     if project and (policy.get("projects") or {}).get(project, {}).get("sandbox") == "off":
@@ -1707,6 +1725,12 @@ def sandboxed_start(cmd: list, folder) -> "tuple[list, str]":
         st, who = "on", str(e)
     if st == "off":
         return cmd, f"sandbox off ({who}, the owner's opt-out): {cmd[i]} starts unsandboxed"
+    if st == "container":
+        if in_box():
+            return cmd, f"sandbox: container ({who}): {cmd[i]} runs in the box, its sandbox; lane-srt is not stacked"
+        raise PolicyError(f"project {project} runs in a box ({who}): its agents start there, never also here. Start "
+                          f"it in the box, or give it back to lane-srt here: lane-control sandbox on --project "
+                          f"{project}")
     why = ready()
     if why:
         flag = f" --project {project}" if project else ""
@@ -1749,6 +1773,9 @@ def status_line(project: "str | None", running=()) -> str:
         head = (f"sandbox: off for new starts (off: {who}, the owner's opt-out); "
                 + "; ".join(f"the running {t} (terminal {h}) is still under lane-srt until it restarts ({how})"
                             for t, h, how in inside))
+    elif st == "container":
+        head = f"sandbox: container ({who}; " + ("lane-srt is not stacked inside)" if in_box() else
+                                                  "none start on this machine)")
     else:
         head = f"sandbox: {st}" + (f" (off: {who}, the owner's opt-out)" if who else " (agents under lane-srt)")
     return (head + f"; MCP allowed by name: {', '.join(allow) or 'none'}" + (f"; denied: {', '.join(deny)}" if deny else

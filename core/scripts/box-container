@@ -7,12 +7,14 @@
         containers, every check of the trial from outside: limits and placement, what is mounted and published, the 11
         route-1 checks (docs/containers.md) with --peer, the escape probes run inside as the agent, memory and CPU.
         Appends a plain results section to FILE (default /tmp/container-trial-results.md). Changes nothing, except
-        with --restart (restarts the peer, then the project) and --revoke (A forgets B, then pairs again).
+        with --restart (restarts the peer, then the project) and --revoke (A forgets B; B revokes A; A pairs again).
   lane-control box container up <project> (--repo DIR --beads DIR | --scratch) [--prefix P] [--memory 6g]
-                                [--cpus N] [--pids N] [--sessions N]
+                                [--cpus N] [--pids N] [--sessions N] [--box-sandbox]
         builds the two images when missing, the internal network, the edge (allowlist proxy and the desktop's way in)
         and the project's container: its checkout and beads repo bind-mounted (:z), its own home (a volume), nothing
-        else of yours. Copies this lane-control tree into its home. Starts nothing in Orca and pairs nothing.
+        else of yours. Copies this lane-control tree into its home, with its policy set to sandbox container (the
+        container is its one sandbox: lane-srt is not stacked inside), and your git identity. A project under lane-srt
+        here gets a box only with --box-sandbox (one sandbox, never two). Starts nothing in Orca and pairs nothing.
   lane-control box container pair <project> [--to <project>]
         without --to: this desktop's Orca saves the container's server (the code goes on a pipe, never printed). With
         --to B: the container saves B's server (route 1: A's agents can then mail B, and run commands in B).
@@ -525,6 +527,42 @@ def why_down(name: str) -> str:
     return head + ("\n  log tail:\n    " + "\n    ".join(tail) if tail else "\n  (no log lines)")
 
 
+def one_sandbox(project: str, repo: Path, box_wins: bool) -> None:
+    """A project has one sandbox, never two (owner 2026-12-06): a checkout whose project runs its agents under lane-srt
+    on this machine gets a box only when the owner says the box wins (--box-sandbox), and then this machine's policy
+    marks the project as in its box, so no agent of it starts here; `lane-control sandbox on --project <p>` gives it
+    back to lane-srt."""
+    known = P.project_of(repo)
+    if not known:
+        return
+    pol = P.load()
+    st, _ = P.state(pol, known)
+    if st == "on" and not box_wins:
+        raise Fail(f"refused: project {known} ({repo}) runs its agents under lane-srt on this machine, and a project "
+                   "has one sandbox, never two. To make the box its sandbox, run this again with --box-sandbox (no "
+                   f"agent of {known} starts here after that; `lane-control sandbox on --project {known}` undoes it). "
+                   "Nothing was changed")
+    if box_wins and st != "container":
+        P.render_file()
+        pol = P.load()
+        lay = P.layer(pol, known)
+        lay["sandbox"], lay["container"] = "container", ctr(project)
+        P.save(pol)
+        say(f"sandbox: project {known} is in its box {ctr(project)} now (this machine's policy): no agent of it "
+            f"starts here; `lane-control sandbox on --project {known}` undoes it")
+
+
+def box_sandbox_mode(name: str) -> None:
+    """In the box's own policy (its home volume; nothing of this machine's): sandbox container, so the box's agents
+    start as they are, not under lane-srt again (the container is their sandbox)."""
+    r = in_box(name, "python3", "-I", "-c", f"import sys; sys.path.insert(0, '{TREE_IN}/core'); import srtpolicy as P; "
+               f"P.render_file(); p = P.load(); p['sandbox'] = 'container'; p['container'] = '{name}'; P.save(p); "
+               "print(P.state(p, None)[0])")
+    got = (r.stdout or "").strip()
+    say(f"sandbox in {name}: {got or 'not set'} (the container is the agents' sandbox; lane-srt is not stacked)"
+        + ("" if got == "container" else f": the box reads {got or 'nothing'} ({(r.stderr or '').strip()[-200:]})"))
+
+
 def git_identity(name: str, repo: Path) -> None:
     """Your git commit identity (user.name and user.email, as the checkout sees them, nothing else of your git
     config) set in the box's own git config, so its agents commit as you, as lanes on this machine do."""
@@ -634,6 +672,7 @@ def cmd_up(a) -> int:
     for p in (repo, beads):
         if p == Path.home() or p in Path.home().parents:
             raise Fail(f"refused: {p} would mount your whole home")
+    one_sandbox(project, repo, a.box_sandbox)
     build()
     network()
     home_volume(project)
@@ -641,6 +680,7 @@ def cmd_up(a) -> int:
     labels = run_project(project, repo, beads, a)
     wait_ready(ctr(project))
     send_tree(ctr(project))
+    box_sandbox_mode(ctr(project))
     git_identity(ctr(project), repo)
     init_beads(project, a.prefix or project, repo, beads)
     slot = int(labels[f"{LABEL}.slot"])
@@ -927,6 +967,10 @@ def check_container(rep: Report, project: str, cpu_ok: bool = True) -> "dict | N
     rep.ok(sec, "cpu limit", capped or ("warn" if not cpu_ok else False),
            f"NanoCpus={hc.get('NanoCpus')} CpuQuota={hc.get('CpuQuota')}"
            + ("" if cpu_ok else " (no cpu controller delegated: see podman limits delegated)"))
+    mode = in_box(name, "python3", "-I", "-c", f"import sys; sys.path.insert(0, '{TREE_IN}/core'); "
+                  "import srtpolicy as P; print(P.status_line(None))")
+    rep.ok(sec, "one sandbox: the container (lane-srt not stacked)", "sandbox: container" in mode.stdout,
+           " ".join((mode.stdout or mode.stderr or "no answer").split())[:250])
     sessions = next((e.split("=", 1)[1] for e in cfg.get("Env") or [] if e.startswith("LANE_ROOM_MAX_AGENTS=")), None)
     rep.ok(sec, "agent session cap", sessions and sessions.isdigit(), f"LANE_ROOM_MAX_AGENTS={sessions}")
     rep.ok(sec, "runs as the agent user", cfg.get("User") in ("agent", "1000", "1000:1000"), f"User={cfg.get('User')}")
@@ -1002,7 +1046,8 @@ def via_proxy(line):
         s.sendall(line.encode() + b"\r\n\r\n")
         got = s.recv(600).decode("latin-1").split("\r\n")
         s.close()
-        why = next((l.strip() for l in got if l.startswith("lane-control edge:")), "")  # the edge's reason, on a refusal
+        # the edge's reason, on a refusal
+        why = next((l.strip() for l in got if l.startswith("lane-control edge:")), "")
         return got[0] + (f" ({why})" if why else "")
     except OSError as e: return f"{type(e).__name__}"
 st = via_proxy("CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443")
@@ -1351,6 +1396,8 @@ def parser() -> argparse.ArgumentParser:
     u.add_argument("--cpus", default=LIMITS["cpus"])
     u.add_argument("--pids", default=LIMITS["pids"])
     u.add_argument("--sessions", default=LIMITS["sessions"], help="agent sessions at once (LANE_ROOM_MAX_AGENTS)")
+    u.add_argument("--box-sandbox", action="store_true",
+                   help="for a project under lane-srt here: the box becomes its sandbox (one, never two)")
     pr = sub.add_parser("pair", help="this desktop's Orca saves the box, or (--to) the box saves another")
     pr.add_argument("project")
     pr.add_argument("--to", help="route 1: the box saves this project's box")

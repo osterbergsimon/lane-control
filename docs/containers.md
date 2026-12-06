@@ -64,6 +64,10 @@ means a Podman pause process from before the range: `podman system migrate` (it 
 `check` again. With no cpu controller delegated at all, `check` warns and `up` gives the box memory and pids caps
 only.
 
+One sandbox, never two (owner 2026-12-06): in a box the container is the agents' sandbox, so `up` sets the box's own
+policy to `sandbox: container` and lane-srt is not stacked inside; a project that runs under lane-srt on this machine
+gets a box only with `up --box-sandbox`, which marks it in this machine's policy so none of its agents start here.
+
 `up` builds the images when missing (a few minutes once), copies this lane-control tree into the box's home, sets
 your git commit identity there (`user.name` and `user.email` as your checkout sees them, nothing else of your git
 config: the box's agents commit as you, as lanes here do; with none, it prints the line to run), and runs `bd init` in
