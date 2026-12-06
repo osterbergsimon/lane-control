@@ -42,7 +42,8 @@ merging nothing, with one line per failed check, unless all of these hold:
              `lane-improve drained`, then `on --continue`)
   deny       the PR touches none of improve.json's deny_paths: every old and new path in the `diff --git` headers of
              the PR's diff is checked (gh's file list stops at 100 files and drops a rename's old name); a diff it
-             cannot read paths from is a refusal
+             cannot read paths from is a refusal. In a public repo the refusal masks every private name (the names
+             check's list) in the path and the deny path, and shows neither when that list cannot be known
   gate       the owner's gate hooks (core/hooks.py: the machine's and the project's, from the checkout's settings
              store) pass for the PR at the head that was checked, after every check above passed; each is said with its
              exit code and last lines. None is a pass. A hook that fails, times out or changed since it was added refuses
@@ -96,7 +97,7 @@ import privatenames  # noqa: E402
 import prchecks  # noqa: E402
 from prchecks import GREEN, MARKER, ci_green  # noqa: E402,F401  shared with queued-merge
 from textscan import (as_diff, HEADER, PRIVATE, Refuse, _unquote, added_lines, gh, is_public, name_check, names_scan,  # noqa: E402,F401
-                      new_paths, scan_added, secret_scan)
+                      new_paths, private_names, scan_added, secret_scan)
 
 AWAY_BRANCH = re.compile(r"away/\d{4}-\d{2}-\d{2}")
 
@@ -275,13 +276,13 @@ def run(a) -> int:
     if paths is None or (pr.get("files") and not paths):
         refuse("deny", "the PR's diff has no `diff --git` headers to read paths from, so the deny paths cannot be checked")
     else:
-        for g, rx in [(g, glob_re(g)) for g in state["deny_paths"]]:
-            for f in sorted(paths):
-                if rx.fullmatch(f):
-                    refuse("deny", f"{f} matches the owner's deny path {g}")
+        hits = [(f, g) for g, rx in [(g, glob_re(g)) for g in state["deny_paths"]] for f in sorted(paths)
+                if rx.fullmatch(f)]
+        for line in deny_lines(a.project, cos, hits):
+            refuse("deny", line)
     pglobs = None
     if maint:
-        pglobs = maintenance_checks(a, checkout, state, target, branch, head, diff, paths, refuse, fallback)
+        pglobs = maintenance_checks(a, checkout, cos, state, target, branch, head, diff, paths, refuse, fallback)
     if failed:
         print("\n".join(failed), file=sys.stderr)
         return 1
@@ -348,7 +349,10 @@ def run(a) -> int:
         finally:
             Path(fh.name).unlink(missing_ok=True)
         if sha is None:
-            print(f"away-merge: the merge did not go through: {problem}" + (
+            what = f"the merge did not go through: {problem}" if gh_failed is not None else (
+                f"the merge could not be confirmed; check PR {a.pr} on GitHub ({problem}, and the PR's state could not "
+                "be read either): nothing was recorded here")
+            print(f"away-merge: {what}" + (
                 f" (PR {a.pr} was marked ready before and stays ready)" if pr.get("isDraft") else ""), file=sys.stderr)
             return 1
         if gh_failed:
@@ -414,8 +418,26 @@ def settings_moved(checked: dict, now: dict, mode: str, project: str, maint: boo
     return out
 
 
-def maintenance_checks(a, checkout: Path, state: dict, integ: str, branch: str, head: str, diff: str, paths, refuse,
-                       fallback: str) -> None:
+DENIED = " matches the owner's deny path "
+
+
+def deny_lines(project: str, cos: dict, hits: list) -> list:
+    """The deny-path refusals for `hits` ([(path, deny path)]) as they may be shown (lc-4u6): in a public repo every
+    private name in a path or deny path is masked, as the name scan masks a path; when it cannot be known which names
+    those are, one line shows neither."""
+    if not hits:
+        return []
+    try:
+        names, _ = private_names(project, cos)
+    except Refuse:
+        return ["a path the PR changes matches one of the owner's deny paths (neither is shown: the private names to "
+                "mask in them cannot be known)"]
+    show = names.mask if names else str
+    return [f"{show(f)}{DENIED}{show(g)}" for f, g in hits]
+
+
+def maintenance_checks(a, checkout: Path, cos: dict, state: dict, integ: str, branch: str, head: str, diff: str, paths,
+                       refuse, fallback: str) -> None:
     """The checks only a maintenance merge has (each refusal goes through `refuse`): the period's kinds and the project's
     maintenance_paths, every path at the head sha from GitHub and in the diff (with its status, mode and whether it is
     binary), the integration branch's protection and the away branch's take-in."""
@@ -437,14 +459,16 @@ def maintenance_checks(a, checkout: Path, state: dict, integ: str, branch: str, 
         files = dict(at_head)
         for x in paths or set():
             files.setdefault(x, "modified")  # a path only the diff names: never taken for a new file
-        seen = paths or set()
+        seen, denied = paths or set(), []
         for p in maintenance.problems(files, kinds, pglobs, state["deny_paths"], maintenance.diff_modes(diff),
                                       maintenance.diff_binary(diff)):
             if "deny path" in p:  # the deny paths of the diff are refused above already
-                if not any(p.startswith(f"{s} matches the owner's deny path ") for s in seen):
-                    refuse("deny", p)
+                if not any(p.startswith(f"{s}{DENIED}") for s in seen):
+                    denied.append(tuple(p.rsplit(DENIED, 1)))
             else:
                 refuse("maintenance", p + fallback)
+        for line in deny_lines(a.project, cos, denied):
+            refuse("deny", line)
     why = protection.review_needed(checkout, integ)
     if why:
         refuse("protection", f"{why}: a maintenance merge is refused" + fallback)
@@ -563,6 +587,9 @@ def refresh_summary_pr(checkout: Path, state: dict, project: str) -> None:
     is said on stderr with the command to run by hand."""
     try:
         n, url, what = improve.sync_and_record(checkout, state, project)
+    except improve.BodyKept as e:  # its message says how to go on: a plain `lane-improve pr` would only refuse again
+        print(f"away-merge: the merge is done, but the summary PR was not refreshed ({e})", file=sys.stderr)
+        return
     except Exception as e:  # the merge happened: nothing after it may turn into a refusal or a traceback
         print(f"away-merge: the merge is done, but the summary PR was not refreshed ({e}); run `lane-improve pr {project}`",
               file=sys.stderr)

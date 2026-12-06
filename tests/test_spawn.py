@@ -827,12 +827,127 @@ class LaneNew(Spawn):
         self.assertIn("Orca terminal", err)
         self.assertEqual(self.sent(), [])
 
+    def test_a_notes_hidden_characters_reach_the_coordinator_as_text(self):  # lc-44da: it goes into a brief
+        self.setup_project()
+        code, out, err, _ = self.new("app", "app-7", "--note", "keep \u2068the\u2069 old\u2028API\x1b")
+        self.assertEqual(code, 0, err)
+        (msg,) = self.sent()
+        self.assertIn("keep U+2068theU+2069 oldU+2028APIU+001B", msg["body"])
+        (line,) = [l for l in out.splitlines() if l.startswith("lane new: --note")]
+        self.assertIn("U+2068", line)
+
     def test_a_bad_issue_tier_or_note_is_a_usage_error(self):
         self.setup_project()
         for args in (["app", "-x"], ["app", "a b"], ["app", "app-7", "--tier", "huge"],
                      ["app", "app-7", "--note", "two\nlines"]):
             self.assertEqual(self.spawn("lane", "new", *args).returncode, 2, args)
         self.assertEqual(self.sent(), [])
+
+
+# every kind a brief may not hold (lc-44da): bidi and other format (Cf), controls (Cc), line and paragraph separators
+HIDDEN = "\u2068\u2069\u202e\u200b\ufeff\U000e0041\x00\x1b\r\x7f\x85\u2028\u2029"
+
+
+class LaneBrief(unittest.TestCase):
+    """lc-44da: `lane-control lane brief <file>` writes a brief's invisible characters as U+XXXX text before
+    worker-start reads it. It needs no Orca, no project and no person."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.env = {"PATH": os.environ["PATH"], **testhome.env_for(self.tmp / "home")}
+        self.file = self.tmp / "brief.md"
+
+    def brief(self, *args, cli=False):
+        cmd = [str(CLI), "lane", "brief"] if cli else [str(SPAWN), "lane", "brief"]
+        return subprocess.run([sys.executable, *cmd, *args], env=self.env, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=60)
+
+    def test_each_hidden_character_is_written_as_text_and_said_in_one_line(self):
+        self.file.write_bytes(f"one\n\ttwo \u2068rtl\u2069\nthree {HIDDEN}\n".encode())
+        r = self.brief(str(self.file), cli=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        want = "".join(f"U+{ord(c):04X}" for c in HIDDEN)
+        self.assertEqual(self.file.read_bytes(), f"one\n\ttwo U+2068rtlU+2069\nthree {want}\n".encode())
+        (line,) = r.stdout.splitlines()
+        for needle in (str(self.file), f"{len(HIDDEN) + 2} ", "U+2068 (line 2, 2 times)", "U+202E (line 3)",
+                       "more kinds"):
+            self.assertIn(needle, line)
+        self.assertEqual(r.stderr, "")
+
+    def test_visible_text_newlines_and_tabs_stay_and_nothing_is_written(self):
+        text = "caf\u00e9 \u2192 \u05e9\u05dc\u05d5\u05dd\n\tindented\u00a0space\n".encode()
+        self.file.write_bytes(text)
+        os.utime(self.file, (1, 1))
+        r = self.brief(str(self.file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.file.read_bytes(), self.file.stat().st_mtime), (text, 1))
+        self.assertEqual(len(r.stdout.splitlines()), 1)
+        self.assertIn("no invisible characters", r.stdout)
+
+    def test_a_second_run_changes_nothing(self):
+        self.file.write_bytes("a\u2068b\n".encode())
+        self.brief(str(self.file))
+        self.assertIn("no invisible characters", self.brief(str(self.file)).stdout)
+        self.assertEqual(self.file.read_bytes(), b"aU+2068b\n")
+
+    def test_a_crlf_line_end_stays_and_any_other_carriage_return_is_written_as_text(self):
+        self.file.write_bytes(b"one\r\ntwo\rthree\r\r\nfour\r")
+        r = self.brief(str(self.file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.file.read_bytes(), b"one\r\ntwoU+000DthreeU+000D\r\nfourU+000D")
+        self.assertIn("3 invisible characters", r.stdout)
+        r = self.brief(str(self.tmp / "no\r\nsuch.md"))  # a file's name is shown on one line, its \r as text too
+        self.assertIn("noU+000DU+000Asuch.md", r.stderr)
+
+    def test_a_link_is_refused_and_its_target_left_untouched(self):
+        target = self.tmp / "target.txt"
+        for text in ("target a⁨b\n", "clean\n"):
+            target.write_bytes(text.encode())
+            self.file.unlink(missing_ok=True)
+            self.file.symlink_to(target)
+            r = self.brief(str(self.file))
+            self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+            for needle in (str(self.file), "symbolic link", "do not start a worker"):
+                self.assertIn(needle, r.stderr)
+            self.assertTrue(self.file.is_symlink())
+            self.assertEqual(target.read_bytes(), text.encode())
+
+    def test_anything_but_a_regular_file_is_refused(self):
+        os.mkfifo(self.tmp / "pipe")  # with no writer: opening it must not wait for one
+        (self.tmp / "dir").mkdir()
+        for name in ("pipe", "dir"):
+            r = self.brief(str(self.tmp / name))
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("not a regular file", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_the_rewrite_replaces_the_file_whole_and_keeps_its_mode(self):
+        old = "a⁨b\n".encode()
+        self.file.write_bytes(old)
+        self.file.chmod(0o600)
+        other = self.tmp / "other-name.md"
+        os.link(self.file, other)  # a second name of the old file: a write in place would change it too
+        r = self.brief(str(self.file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.file.read_bytes(), self.file.stat().st_mode & 0o777), (b"aU+2068b\n", 0o600))
+        self.assertEqual(other.read_bytes(), old)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.name != "home"),
+                         ["brief.md", "other-name.md"])
+
+    def test_a_file_that_cannot_be_checked_is_refused(self):
+        r = self.brief(str(self.tmp / "none.md"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("none.md", r.stderr)
+        self.file.write_bytes(b"caf\xe9\n")
+        r = self.brief(str(self.file))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("not UTF-8", r.stderr)
+        self.assertEqual(self.file.read_bytes(), b"caf\xe9\n")
+        for r in (r, self.brief()):
+            self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(self.brief().returncode, 2)
 
 
 # gh stand-in for lane list: prs.json is {head branch or "number only": view}; `pr list --head` finds a view by its

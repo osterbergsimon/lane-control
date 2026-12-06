@@ -69,16 +69,19 @@ def merge_pinned(checkout: Path, number: int, head: str, extra: "list | None" = 
     """Merge PR `number` with a merge commit, pinned to `head` (`--match-head-commit`: a push since the check is refused
     by GitHub). (sha, problem, gh_failed): sha None means nothing merged and problem is gh's error; a sha means merged,
     "" when the merge commit could not be read (problem says why). gh can fail after GitHub merged (a timeout, a 5xx):
-    then the PR is read once, and a merged one counts (gh_failed True, problem the error gh gave)."""
+    then the PR is read once, and a merged one counts (gh_failed True, problem the error gh gave). gh_failed None (with
+    sha None): that read failed too, so whether the PR merged is not known (lc-pxz)."""
     try:
         gh(["pr", "merge", str(number), "--merge", *(extra or []), "--match-head-commit", head], checkout)
     except Refuse as e:
         try:
             seen = json.loads(gh(["pr", "view", str(number), "--json", "state,mergeCommit"], checkout))
-            merged = str(seen.get("state", "")).upper() == "MERGED"
-            sha = ((seen.get("mergeCommit") or {}).get("oid") or "") if merged else None
+            state = str(seen.get("state") or "").upper()
+            if not state:
+                return None, str(e), None
+            sha = ((seen.get("mergeCommit") or {}).get("oid") or "") if state == "MERGED" else None
         except (Refuse, ValueError, AttributeError):
-            sha = None
+            return None, str(e), None
         return sha, str(e), True
     try:
         return gh(["pr", "view", str(number), "--json", "mergeCommit", "-q", ".mergeCommit.oid"], checkout).strip(), "", False

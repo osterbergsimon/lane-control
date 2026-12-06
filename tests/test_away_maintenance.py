@@ -158,6 +158,15 @@ class DocsMergeTests(MaintenanceTest):
         self.pr(baseRefName=self.branch, diff=diff_of("docs/migrations/notes.md"))
         self.assertRefused(self.merge(), "deny")
 
+    def test_a_deny_path_only_the_compare_names_is_masked_too(self):  # lc-4u6
+        (self.conf_dir / "private-names.txt").write_text("zebrabox\n")
+        self.pr(baseRefName="main", diff=DOCS_DIFF,
+                compare_files=[{"filename": "docs/guide.md"}, {"filename": "docs/migrations/zebrabox.md"}])
+        r = self.maint()
+        self.assertRefused(r, "deny")
+        self.assertIn("docs/migrations/***.md matches the owner's deny path **/migrations/**", r.stderr)
+        self.assertEqual([l for l in r.stderr.splitlines() if "refused (deny)" in l and "zebrabox" in l], [], r.stderr)
+
     def test_a_private_name_refuses_and_the_away_branch_refuses_it_too(self):
         (self.conf_dir / "private-names.txt").write_text("example-host\n")
         self.pr(baseRefName="main", diff=DOCS_DIFF + "+ssh example-host\n")

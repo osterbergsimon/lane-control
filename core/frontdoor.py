@@ -78,6 +78,7 @@ ROUTES = {
                       "send its coordinator a request"),
     ("lane", "list"): ("lane-spawn", ["lane", "list"], "<project>", "lane, issue, PR, CI, idle time"),
     ("lane", "status"): ("lane-spawn", ["lane", "status"], "<project>", "each lane in full"),
+    ("lane", "brief"): ("lane-spawn", ["lane", "brief"], "<file>", "invisible characters to U+XXXX"),
     ("lane", "wait"): ("lane-wait", [], "<dispatch|worktree> [--idle-min N]", "moving, waiting on CI or stalled"),
     ("lane", "prepare"): ("lane-extras", ["prepare"], "<project> <worktree> --role R",
                           "a lane's extras, before it starts"),
@@ -191,7 +192,8 @@ Exit 0 when something changed, 1 when nothing did.
 
 # The top help screen stays one screen (62 lines): these verbs share a line there; `lane-control <group> --help`
 # lists each one (SRT-3 r1 n1).
-SCREEN = {"project": ((("rest", "wake"), "<project>", "leave it alone; wake: undo"),
+SCREEN = {"lane": ((("list", "status"), "<project>", "lane, PR, CI, idle; status: in full"),),
+          "project": ((("rest", "wake"), "<project>", "leave it alone; wake: undo"),
                       (("start", "status"), "<project>", "start missing agents; status: say"),),
           "box": ((("setup", "check"), "<repo> <host> [options]", "set one up there; check: read only"),),
           "lessons": ((("search", "read"), "<words...>|<path>", "notes in the store; one note"),),
