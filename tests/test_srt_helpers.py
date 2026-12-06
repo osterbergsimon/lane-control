@@ -312,8 +312,14 @@ class LaneSrtHelperTests(LaneSrtCase):
                 break
             time.sleep(0.05)
         self.assertFalse(record.exists())
-        watchers = [d for d in os.listdir("/proc") if d.isdigit() and str(record) in " ".join(Hp.cmdline(int(d)))]
-        self.assertEqual(watchers, [])
+
+        def watchers():
+            return [d for d in os.listdir("/proc") if d.isdigit() and str(record) in " ".join(Hp.cmdline(int(d)))]
+
+        end = time.monotonic() + 10
+        while watchers() and time.monotonic() < end:  # the watcher removes the record first and exits after
+            time.sleep(0.05)
+        self.assertEqual(watchers(), [])  # one still here is a watcher left behind
 
     def test_the_next_start_stops_what_a_killed_session_left_and_says_so(self):
         helper = self.procs.sleep()
