@@ -157,14 +157,15 @@ on the branch on origin.
   `worktree list`; it names ignored files only on a row a rule took, so otherwise they go with the worktree (read from
   Orca v1.4.286's evaluation source, not run). Its own checks (pull request read live with gh, clean, quiet, no agent)
   stay.
-- **For a project on a box**, `project-setup` runs on the box and reads the box's own preview. Each of its cleanup
-  lines names that server ("the Orca server on the box `<name>`", the box's host name). Where a rule is to be turned
-  on, it names the project's own page in Settings, section "Workspace cleanup" -> "Custom", with that rule on, in
-  place of the global Settings paths. (Labels from Orca 1.4.274's shipped code, read-only.) It knows a box by `box`
-  (kept by a run with a host) or `paired_environment` in the project's settings store; a box set up with
-  `--no-desktop-lanes` before the store kept `box` is known after one more full run with the host (`--refresh`
-  does not read the preview or keep `box`). `machine-setup`'s
-  machine-wide lines do not do this yet: on a box they still name the global paths (lc-l78.34).
+- **On a box**, `project-setup`, `machine-setup` and `lane-control doctor` run on the box and read the box's own
+  preview. Each of `project-setup`'s and `machine-setup`'s cleanup lines (and doctor's "off" line) names that server
+  ("the Orca server on the box `<name>`", the box's host name). Where a rule is to be turned on, it names the
+  project's own page in Settings, section "Workspace cleanup" -> "Custom", with that rule on, in place of the global
+  Settings paths. (Labels from Orca 1.4.274's shipped code, read-only.) `project-setup` knows a box by `box` (kept by
+  a run with a host) or `paired_environment` in the project's settings store; a box set up with `--no-desktop-lanes`
+  before the store kept `box` is known after one more full run with the host (`--refresh` does not read the preview or
+  keep `box`). `machine-setup` and doctor, which are about the machine, know a box by its `~/.orca-remote` folder,
+  where a box's Orca server runs from.
 - With the rules on they report the recommended released-workers rule in its own line (`orca cleanup workers`):
   `exists` when a row's reason is `orchestration-worker` (a rule that matched it, so it is on), and otherwise `check`:
   "cannot tell; turn it on at Settings -> Workspace Cleanup -> Cleanup rules -> 'Delete released orchestration worker

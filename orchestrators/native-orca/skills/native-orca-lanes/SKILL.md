@@ -297,10 +297,11 @@ fallback's checks below always pass and prove nothing. Never use them for it. Af
 that it is done): `lane-control sandbox close <KEY>` (it refuses while the clone holds dirty files or unpushed
 commits; `--done` and `--discard` are the owner's), then remove its worktree as its last line says.
 
-Orca removes the worktree, not you. Its own cleanup rule "Delete merged workspaces" (in Orca: Settings -> Workspace
-Cleanup -> Cleanup rules) removes a merged lane's worktree and its merged branch once nothing runs in it, it is clean
-and pushed, and it was not used in the last hour, its worker released and its reviewer stopped. You never change
-Orca's settings, and never `orca-ide workspace cleanup run`, which is the owner's.
+Orca removes the worktree, not you. Its own cleanup rule "Delete merged workspaces" (Settings -> Workspace Cleanup ->
+Cleanup rules; on a box, the project's own page in Settings, 'Workspace cleanup' -> 'Custom', instead: rules are per
+server) removes a merged lane's worktree and its merged branch once nothing runs in it, it is clean and pushed, and it
+was not used in the last hour, its worker released and its reviewer stopped. You never change Orca's settings, and
+never `orca-ide workspace cleanup run`, which is the owner's.
 
 Then read the lane's own row in `orca-ide workspace cleanup preview --json` (read-only; the row whose `path` is the
 lane's worktree):
@@ -309,7 +310,7 @@ lane's worktree):
 - no reason and cause `rules-off`, `project-off` or `no-rule-matched`: close it with the fallback below.
 - any other row (`pinned`, `waiting`, ...): leave it and tell the owner its cause.
 
-The rule "Delete released orchestration worker workspaces" in the same list is recommended; setup reports it and the
+The rule "Delete released orchestration worker workspaces" is recommended there too; setup reports it and the
 owner switches it on. It does not wait for a merge to the main branch: it takes a released worker's workspace once its
 HEAD has landed in the workspace's own base, a merged PR or the coordinator's branch. And `lane-sweep --apply` removes
 a parked lane's worktree when its open PR holds its HEAD. So never count on an unmerged lane's worktree (Parking,
