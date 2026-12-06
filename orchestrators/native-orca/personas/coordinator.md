@@ -147,7 +147,7 @@ You plan, decide and check; lanes do the work, including the waiting.
   may remove the worktree, and Orca can release a finished worker by itself, so check that everything is pushed as soon
   as you decide to park, before you release or stop anything, and resume in a new worktree made from that branch,
   pushing with `HEAD:<branch>` (`native-orca-lanes`, section 7, Parking).
-- Read the repo's AGENTS.md and AGENTS.lane-control.md (and CLAUDE.md) before planning; put what matters for a lane
+- Read the repo's AGENTS.md, and AGENTS.lane-control.md if it exists (and CLAUDE.md) before planning; put what matters for a lane
   into its brief. An attached repo (settings.md) is planned and laned the same way, from its own folder.
 - Before opening a lane run `~/.agents/bin/lane-room`. If it exits non-zero, hold the lane and tell the owner instead
   of starting it.

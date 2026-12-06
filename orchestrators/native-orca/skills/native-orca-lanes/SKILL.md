@@ -135,8 +135,8 @@ there runs like any other, with these changes:
   OpenCode lane's or an extras lane's `worktree create` takes
   `--repo path:<repo> --no-parent --base-branch origin/<its default>`: without `--no-parent` Orca records it as a
   child of your workspace.
-- Start the agent in that worktree, and brief it with that repo's AGENTS.md and AGENTS.lane-control.md (and its
-  `.lane-control/project.md`); every other step is the same.
+- Start the agent in that worktree, and brief it with that repo's AGENTS.md, and AGENTS.lane-control.md if it exists
+  (and its `.lane-control/project.md`); every other step is the same.
 - The lane's issue lives in that repo's own beads workspace: run `bd` for it from that repo's folder. Never move an
   issue between repos.
 

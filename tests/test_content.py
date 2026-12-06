@@ -53,7 +53,7 @@ class AttachedRepoContentTests(unittest.TestCase):
         for needle in ("--worktree new-top-level --repo path:<repo>", "not `new-child`", "own default branch",
                        "--repo path:<repo> --no-parent --base-branch origin/<its default>", "git -C <repo> fetch origin", "git -C <repo> status -sb",
                        "git -C <repo> rev-list --count HEAD..origin/<default>", "hold the lane and tell the owner",
-                       "brief it with that repo's AGENTS.md and AGENTS.lane-control.md", "own beads workspace",
+                       "brief it with that repo's AGENTS.md, and AGENTS.lane-control.md if it exists", "own beads workspace",
                        "Never move an issue between repos"):
             self.assertIn(needle, section)
         # settings.md's attached-repos line names this section
@@ -1167,7 +1167,7 @@ class NoCoordinatorWaitLoopTests(unittest.TestCase):
 
 GENERATED_NAME = "AGENTS.lane-control.md"
 # "Read AGENTS.md" or "then AGENTS.md" not followed by the generated file: an entry point that misses half the rules.
-AGENTS_ONLY = re.compile(r"(?:Read|then|reread)(?: the repo's)? AGENTS\.md(?! and AGENTS\.lane-control\.md)", re.I)
+AGENTS_ONLY = re.compile(r"(?:Read|then|reread)(?: the repo's)? AGENTS\.md(?!,? and AGENTS\.lane-control\.md)", re.I)
 
 
 class NativeHandsAfterMainTests(unittest.TestCase):
@@ -1241,7 +1241,7 @@ class AdaptTemplatesKnowTheGeneratedFileTests(unittest.TestCase):
                 self.assertNotIn("The AGENTS.md block", t)
 
     def test_a_lane_in_an_attached_repo_is_briefed_with_both_files(self):
-        self.assertIn("brief it with that repo's AGENTS.md and AGENTS.lane-control.md", flat(SKILL))
+        self.assertIn("brief it with that repo's AGENTS.md, and AGENTS.lane-control.md if it exists", flat(SKILL))
 
 
 class EntryPointsNameTheGeneratedFileTests(unittest.TestCase):
@@ -1255,6 +1255,10 @@ class EntryPointsNameTheGeneratedFileTests(unittest.TestCase):
                      "reread AGENTS.md"):
             self.assertTrue(AGENTS_ONLY.search(text), text)
         self.assertFalse(AGENTS_ONLY.search("Read the repo's AGENTS.md and AGENTS.lane-control.md (and CLAUDE.md)"))
+
+    def test_the_briefs_read_the_generated_file_only_if_it_exists(self):
+        for f in (NATIVE_BRIEF, ROOT / "core" / "templates" / "away-scout-brief.md"):
+            self.assertIn("AGENTS.lane-control.md if it exists", flat(f), f.name)
 
     def test_every_entry_point_reads_both_files(self):
         for f in self.FILES:
@@ -4132,6 +4136,6 @@ class NewerOrcaDocTests(unittest.TestCase):
 
     def test_the_persona_skill_and_template_grew_only_by_what_review_put_back(self):
         # the word counts before this lane, plus the words of the trims review round 1 put back (43 and 34)
-        # SKILL.md 4711: PR #125's brief-check line (+32) and the box's cleanup rule (+14, lc-l78.34)
-        for path, most in ((NATIVE / "coordinator.md", 4284 + 43), (NATIVE_SKILL, 4711), (self.AGENTS, 431)):
+        # SKILL.md 4714: "if it exists" (+3, lc-h074); was 4711: PR #125's brief-check line (+32) and the box's cleanup rule (+14, lc-l78.34)
+        for path, most in ((NATIVE / "coordinator.md", 4284 + 43), (NATIVE_SKILL, 4714), (self.AGENTS, 431)):
             self.assertLessEqual(len(path.read_text().split()), most, path.name)
