@@ -301,6 +301,8 @@ class Box(unittest.TestCase):
         self.assertEqual(len(sets), 1)
         self.assertIn("p['sandbox'] = 'container'; p['container'] = 'lc-box-proj'", sets[0][5])
         self.assertIn("d['skipDangerousModePermissionPrompt'] = True", sets[0][5])  # the box's own Claude settings
+        self.assertIn("setdefault('/agent/code/proj', {})['hasTrustDialogAccepted'] = True", sets[0][5])
+        self.assertIn("os.path.expanduser('~/.claude.json')", sets[0][5])  # the box's own, never a path of yours
         self.assertIn("os.path.expanduser('~/.claude/settings.json')", sets[0][5])
         self.assertIn("sandbox in lc-box-proj: container (the container is the agents' sandbox", r.stdout)
         self.run_("check", "proj")
@@ -308,6 +310,7 @@ class Box(unittest.TestCase):
         self.assertIn("| box proj | one sandbox: the container (lane-srt not stacked) | pass | sandbox: container", text)
         self.assertIn("| box proj | bypass in the box, its dialog answered (nobody sees a box's terminals) | pass |",
                       text)
+        self.assertIn("| box proj | trust answered for /agent/code/proj (Claude's folder dialog) | pass |", text)
 
     def test_a_project_under_lane_srt_here_gets_a_box_only_when_the_owner_says_the_box_wins(self):
         from importlib.machinery import SourceFileLoader
@@ -456,9 +459,9 @@ class Box(unittest.TestCase):
                     "| edge | on the internal network and its own way out only | pass | networks=['lc-box-net', "
                     "'lc-box-out'] |", "| edge | resolves an allowed outside name (api.github.com) | pass |",
                     "### lc-box-edge: its last decisions", "    deny example.com:443 (not on the allow list)",
-                    "your step: podman exec -w /agent/code/b lc-box-b lane-control coordinator start b |",
+                    "your step: lane-control box container start b |",
                     "### lc-box-b: no coordinator terminal", "    lane-control coordinator status b (exit 0):",
-                    "    to start it: podman exec -w /agent/code/b lc-box-b lane-control coordinator start b"):
+                    "    to start it: lane-control box container start b"):
             self.assertIn(row, text)
         self.assertNotIn(str(self.home), text.replace("~", ""))  # your home is written as ~
 
@@ -476,6 +479,35 @@ class Box(unittest.TestCase):
         self.assertIn("### lc-box-b: its coordinator's screen (no reply)", text)
         self.assertIn("    2. Yes, I accept", text)  # what held it, in the report, not a hang
         self.assertIn("route1 5: A's coordinator mails B's (ctr1-", r.stdout)
+
+    def test_restart_row_is_the_pairing_and_the_listeners_and_coordinators_are_their_own_row(self):
+        for p in ("a", "b"):
+            self.assertEqual(self.run_("up", p, "--scratch").returncode, 0)
+        self.assertEqual(self.run_("pair", "a", "--to", "b").returncode, 0)
+        self.run_("check", "a", "--peer", "b", "--restart")
+        text = (self.tmp / "results.md").read_text()
+        self.assertIn("| route1 | 9 restart keeps the pairing, no widening | pass | after restarting B then A: A has B "
+                      "reachable;", text)  # a new loopback port is not a widening
+        self.assertIn("beyond loopback and 6768: nothing |", text)
+        self.assertIn("| route1 | 9 coordinators after restart | recorded | a: none (a restart ends them: lane-control box "
+                      "container start a)", text)
+
+    def test_start_waits_for_orca_keeps_a_live_coordinator_and_restart_replaces_it(self):
+        self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
+        r = self.run_("start", "a")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("session coordinator: started (terminal term_new_a)", r.stdout)
+        r = self.run_("start", "a")  # it runs now: kept, its screen shown, the way to replace it said
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("a coordinator runs (terminal term_new_a); its screen:", r.stdout)
+        self.assertIn("    2. Yes, I accept", r.stdout)
+        self.assertIn("lane-control box container start a --restart", r.stdout)
+        self.assertNotIn("closed", r.stdout)
+        r = self.run_("start", "a", "--restart")
+        self.assertIn("closed term_new_a", r.stdout)
+        self.assertIn("session coordinator: started", r.stdout)
+        execs = [c["argv"] for c in self.calls() if c["argv"][:1] == ["exec"] and "coordinator" in c["argv"]]
+        self.assertTrue(all(l[1:3] == ["-w", "/agent/code/a"] for l in execs), execs)
 
     def test_a_podman_call_of_a_check_that_takes_too_long_is_a_result_not_the_end(self):
         from importlib.machinery import SourceFileLoader

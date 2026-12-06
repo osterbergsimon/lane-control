@@ -72,7 +72,7 @@ podman exec -it lc-box-<project> gh auth login                      # a token fo
 podman exec lc-box-<project> gh auth setup-git
 lane-control box container pair <project>                           # this desktop's Orca saves the box
 podman exec -it -w /agent/code/<project> lc-box-<project> lane-control project setup   # its coordinator
-podman exec -w /agent/code/<project> lc-box-<project> lane-control coordinator start <project>   # if setup did not
+lane-control box container start <project>                          # if setup did not; waits for the box's Orca
 lane-control box container pair <A> --to <B>                        # route 1: A's agents may mail B's
 lane-control box container check <A> --peer <B> [--label "one lane"] [--restart] [--revoke]
 ```
@@ -99,8 +99,13 @@ gets a box only with `up --box-sandbox`, which marks it in this machine's policy
 In `sandbox: container`, and only inside a real box (Podman's `/run/.containerenv`, which a user cannot make on a
 host), coordinators start Claude with `--permission-mode bypassPermissions` (OpenCode: `--auto`), and Orca starts
 its Claude workers bypassed as everywhere; on a host this never happens, whatever the policy file says. `up` answers
-Claude's one-time bypass dialog in the box's own settings (`skipDangerousModePermissionPrompt`): nobody sees a box's
-terminals, so an unanswered dialog would hold the coordinator and every lane. What a bypassed agent can then do, and
+Claude's one-time bypass dialog in the box's own settings (`skipDangerousModePermissionPrompt`) and its folder-trust
+dialog for the box's checkout in the box's own `~/.claude.json` (lanes' worktrees share their checkout's answer):
+nobody sees a box's terminals, so an unanswered dialog would hold the coordinator and every lane. `check` has a row
+for each. A coordinator already held at one: `lane-control box container start <project> --restart` shows its
+screen, closes its terminal and starts a fresh one; without `--restart` a running coordinator is kept.
+
+What a bypassed agent can then do, and
 why that is accepted (owner 2026-12-06): anything inside its box, which holds only this project; push to the one repo
 its gh token is scoped to; reach the allowed domains only (github.com among them, so data of this project can still
 leave by the repo or a gist: the token's scope is the limit); and, when its box has saved another (`pair A --to B`),

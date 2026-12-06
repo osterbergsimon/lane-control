@@ -3938,17 +3938,33 @@ def resume_standing(repo: Path, force: bool = False, yes: bool = False) -> int:
     return 0
 
 
+def runtime_ready(place: Place) -> bool:
+    """Orca's runtime answers `status` as reachable and ready. In a box (CTR-1) its server may still be starting
+    (just made or restarted, nobody to open it), so there it waits for it, LANE_BOX_ORCA_WAIT seconds (90), saying so;
+    on a host one answer."""
+    wait = int(os.environ.get("LANE_BOX_ORCA_WAIT") or 90) if load_srtpolicy().in_box() else 0
+    end, said = time.monotonic() + wait, False
+    while True:
+        p = place.run("status", "--json", check=False, timeout=30)
+        try:
+            rt = json.loads(p.stdout)["result"]["runtime"]
+            if rt.get("reachable") and rt.get("state") == "ready":
+                return True
+        except (json.JSONDecodeError, KeyError, TypeError):
+            pass
+        if time.monotonic() >= end:
+            return False
+        if not said:
+            say("orca", "waiting", f"the box's Orca server is not ready yet; waiting up to {wait}s")
+            said = True
+        time.sleep(2)
+
+
 def native_preflight(needed: set, place: Place = LOCAL):
     """Orca's runtime reachable and each standing role's harness on PATH."""
     if not place.found():
         raise Fail("Orca CLI not found (orca-ide; on an Orca host ~/.orca/cli/bin/orca; or set ORCA_CLI)")
-    p = place.run("status", "--json", check=False, timeout=30)
-    try:
-        rt = json.loads(p.stdout)["result"]["runtime"]
-        ok = rt.get("reachable") and rt.get("state") == "ready"
-    except (json.JSONDecodeError, KeyError, TypeError):
-        ok = False
-    if not ok:
+    if not runtime_ready(place):
         raise Fail("orca runtime not reachable (`orca-ide status`): open Orca, or connect the host in Orca first")
     for h in sorted(needed):
         if not shutil.which(BINARIES[h]):
@@ -4003,13 +4019,7 @@ def engine_row(a, place: Place, harness: str, adapting: bool) -> tuple:
     if not place.found():
         stops.append("Orca CLI not found (orca-ide; on an Orca host ~/.orca/cli/bin/orca; or set ORCA_CLI)")
     else:
-        p = place.run("status", "--json", check=False, timeout=30)
-        try:
-            rt = json.loads(p.stdout)["result"]["runtime"]
-            up = rt.get("reachable") and rt.get("state") == "ready"
-        except (json.JSONDecodeError, KeyError, TypeError):
-            up = False
-        if not up:
+        if not runtime_ready(place):
             stops.append("orca runtime not reachable (`orca-ide status`): open Orca, or connect the host in Orca first")
     needed = {} if a.no_start else {harness: f"this project starts {harness} sessions"}
     if adapting:

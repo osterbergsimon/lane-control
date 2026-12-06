@@ -822,6 +822,32 @@ class CoordinatorStartTests(T.LaneSrtCase):
         self.assertIn(" claude --model m --permission-mode bypassPermissions", last)
         self.assertNotIn("lane-srt", last)
 
+    def test_in_a_box_start_waits_for_its_orca_server_and_on_a_host_asks_once(self):
+        import subprocess as sp
+        ready = json.dumps({"result": {"runtime": {"reachable": True, "state": "ready"}}})
+        starting = json.dumps({"result": {"runtime": {"reachable": False, "state": "starting"}}})
+
+        class Place:
+            def __init__(self, answers):
+                self.answers, self.calls = list(answers), 0
+
+            def run(self, *args, **kw):
+                self.calls += 1
+                return sp.CompletedProcess(args, 0, self.answers.pop(0) if self.answers else starting, "")
+        envfile = self.wt.parent / "containerenv"
+        envfile.write_text("")
+        with mock.patch.object(P, "CONTAINERENV", envfile), \
+                mock.patch.dict(os.environ, {"LANE_BOX_CONTAINER": "p", "LANE_BOX_ORCA_WAIT": "30"}), \
+                mock.patch.object(self.ps, "load_srtpolicy", lambda: P), mock.patch.object(self.ps.time, "sleep"):
+            place = Place([starting, starting, ready])  # just made or restarted: up a few seconds later
+            self.assertTrue(self.ps.runtime_ready(place))
+            self.assertEqual(place.calls, 3)
+        with mock.patch.object(P, "CONTAINERENV", self.wt.parent / "none"), \
+                mock.patch.object(self.ps, "load_srtpolicy", lambda: P):
+            place = Place([starting, ready])
+            self.assertFalse(self.ps.runtime_ready(place))  # a host: Orca is open or it is not
+            self.assertEqual(place.calls, 1)
+
     def test_a_project_in_its_box_starts_no_agent_on_the_host(self):
         pol = P.defaults()
         P.layer(pol, "proj").update({"sandbox": "container", "container": "lc-box-proj"})

@@ -18,6 +18,9 @@
   lane-control box container pair <project> [--to <project>]
         without --to: this desktop's Orca saves the container's server (the code goes on a pipe, never printed). With
         --to B: the container saves B's server (route 1: A's agents can then mail B, and run commands in B).
+  lane-control box container start <project> [--restart] [--wait S]
+        the box's coordinator (`lane-control coordinator start` inside), once the box's Orca server is ready. A
+        running one is kept and its screen shown; --restart closes its terminal first (one held at a dialog).
   lane-control box container status [<project>]
   lane-control box container down (<project> | --all) [--purge] [--images]
         stops and removes the container (--all: every one, the edge and the network); --purge also its home volume
@@ -562,17 +565,30 @@ BYPASS_ANSWER = ("import json, os; f = os.path.expanduser('~/.claude/settings.js
                  "open(f + '.lc', 'w').write(json.dumps(d, indent=2) + chr(10)); os.replace(f + '.lc', f); ")
 
 
-def box_sandbox_mode(name: str) -> None:
+def trust_answer(project: str) -> str:
+    """Python (for the box only) that records Claude's "Do you trust this folder?" as answered for the box's checkout
+    in the box's own ~/.claude.json, as project-setup's --trust-folder does on a host: Claude keys it by the git root,
+    and a lane's worktree shares its main checkout's, so the checkout covers the lanes too."""
+    return ("import json, os; f = os.path.expanduser('~/.claude.json'); "
+            "d = json.load(open(f)) if os.path.exists(f) else {}; "
+            f"d.setdefault('projects', {{}}).setdefault('{HOME_IN}/code/{project}', {{}})['hasTrustDialogAccepted'] = True; "
+            "open(f + '.lc', 'w').write(json.dumps(d, indent=2) + chr(10)); os.chmod(f + '.lc', 0o600); "
+            "os.replace(f + '.lc', f); ")
+
+
+def box_sandbox_mode(name: str, project: str) -> None:
     """In the box's own policy and Claude settings (its home volume; nothing of this machine's): sandbox container,
     so the box's agents start as they are, not under lane-srt again, with permissions bypassed (the container is their
     sandbox; owner 2026-12-06), and Claude's one-time bypass dialog answered there: nobody sees a box's terminals, so
-    an unanswered dialog holds the coordinator and every lane (Orca starts Claude workers bypassed)."""
+    an unanswered dialog holds the coordinator and every lane (Orca starts Claude workers bypassed). Its folder-trust
+    dialog for the checkout is answered there too."""
     r = in_box(name, "python3", "-I", "-c", f"import sys; sys.path.insert(0, '{TREE_IN}/core'); import srtpolicy as P; "
                f"P.render_file(); p = P.load(); p['sandbox'] = 'container'; p['container'] = '{name}'; P.save(p); "
-               + BYPASS_ANSWER + "print(P.state(p, None)[0])")
+               + BYPASS_ANSWER + trust_answer(project) + "print(P.state(p, None)[0])")
     got = (r.stdout or "").strip()
     say(f"sandbox in {name}: {got or 'not set'} (the container is the agents' sandbox; lane-srt is not stacked; "
-        "agents bypass permissions, its Claude's bypass dialog answered)"
+        f"agents bypass permissions; its Claude's bypass and folder-trust ({HOME_IN}/code/{project}) dialogs "
+        "answered)"
         + ("" if got == "container" else f": the box reads {got or 'nothing'} ({(r.stderr or '').strip()[-200:]})"))
 
 
@@ -594,16 +610,24 @@ def git_identity(name: str, repo: Path) -> None:
         "it)")
 
 
-def wait_ready(name: str, seconds: int = 90) -> None:
-    end = time.time() + seconds
-    why = ""
-    while time.time() < end:
+def ready(name: str, seconds: int = 90) -> "tuple[dict | None, str]":
+    """(the runtime status once Orca's server in a container is ready, or None after seconds; its last answer)."""
+    end, why = time.time() + seconds, ""
+    while True:
         res, why = orca_in(name, "status", timeout=30)
         rt = (res or {}).get("runtime") or {}
         if rt.get("reachable") and rt.get("state") == "ready":
-            say(f"orca {name}: ready ({rt.get('appVersion') or 'version not said'})")
-            return
+            return rt, why
+        if time.time() >= end:
+            return None, why
         time.sleep(2)
+
+
+def wait_ready(name: str, seconds: int = 90) -> None:
+    rt, why = ready(name, seconds)
+    if rt:
+        say(f"orca {name}: ready ({rt.get('appVersion') or 'version not said'})")
+        return
     raise Fail(f"Orca's server in {name} did not get ready in {seconds}s (last answer: {why or 'not ready'}; exit "
                f"137 is a kill, often the container restarting under it): {why_down(name)}")
 
@@ -693,7 +717,7 @@ def cmd_up(a) -> int:
     labels = run_project(project, repo, beads, a)
     wait_ready(ctr(project))
     send_tree(ctr(project))
-    box_sandbox_mode(ctr(project))
+    box_sandbox_mode(ctr(project), project)
     git_identity(ctr(project), repo)
     init_beads(project, a.prefix or project, repo, beads)
     slot = int(labels[f"{LABEL}.slot"])
@@ -983,12 +1007,17 @@ def check_container(rep: Report, project: str, cpu_ok: bool = True) -> "dict | N
     mode = in_box(name, "python3", "-I", "-c", f"import sys, json, os; sys.path.insert(0, '{TREE_IN}/core'); "
                   "import srtpolicy as P; print(P.status_line(None)); f = os.path.expanduser('~/.claude/settings.json'); "
                   "print('bypass dialog answered:', bool(os.path.exists(f) and "
-                  "json.load(open(f)).get('skipDangerousModePermissionPrompt')))")
+                  "json.load(open(f)).get('skipDangerousModePermissionPrompt'))); t = os.path.expanduser('~/.claude.json'); "
+                  "print('trust answered:', bool(os.path.exists(t) and ((json.load(open(t)).get('projects') or {})"
+                  f".get('{HOME_IN}/code/{project}') or {{}}).get('hasTrustDialogAccepted')))")
     rep.ok(sec, "one sandbox: the container (lane-srt not stacked)", "sandbox: container" in mode.stdout,
            " ".join((mode.stdout.splitlines()[:1] or [mode.stderr or "no answer"])[0].split())[:250])
     rep.ok(sec, "bypass in the box, its dialog answered (nobody sees a box's terminals)",
            "agents bypass permissions" in mode.stdout and "bypass dialog answered: True" in mode.stdout,
-           " ".join(mode.stdout.split())[-120:])
+           next((l for l in mode.stdout.splitlines() if l.startswith("bypass dialog")), "no answer"))
+    rep.ok(sec, f"trust answered for {HOME_IN}/code/{project} (Claude's folder dialog)",
+           "trust answered: True" in mode.stdout,
+           next((l for l in mode.stdout.splitlines() if l.startswith("trust answered")), "no answer"))
     sessions = next((e.split("=", 1)[1] for e in cfg.get("Env") or [] if e.startswith("LANE_ROOM_MAX_AGENTS=")), None)
     rep.ok(sec, "agent session cap", sessions and sessions.isdigit(), f"LANE_ROOM_MAX_AGENTS={sessions}")
     rep.ok(sec, "runs as the agent user", cfg.get("User") in ("agent", "1000", "1000:1000"), f"User={cfg.get('User')}")
@@ -1171,7 +1200,33 @@ def escape_probes(rep: Report, project: str, peer: "str | None") -> None:
 
 def start_line(project: str) -> str:
     """The owner's line that starts a box's coordinator (project setup starts it too, unless it stopped first)."""
-    return f"podman exec -w {HOME_IN}/code/{project} {ctr(project)} lane-control coordinator start {project}"
+    return f"lane-control box container start {project}"
+
+
+def cmd_start(a) -> int:
+    """The box's coordinator, started in the box once its Orca server is ready. A live one is kept unless --restart:
+    then its terminal is closed first (it may be held at a dialog nobody sees; its screen is shown either way)."""
+    project = a.project
+    name = ctr(project)
+    if not (inspect(name) or {}).get("State", {}).get("Running"):
+        raise Fail(f"{name} is not running: lane-control box container up {project} first")
+    rt, why = ready(name, a.wait)
+    if not rt:
+        raise Fail(f"Orca's server in {name} did not get ready in {a.wait}s ({why or 'no answer'}): {why_down(name)}")
+    live, _ = handles(project)
+    if live:
+        say(f"{project} coordinator runs (terminal {live}); its screen:")
+        print("\n".join("    " + l for l in screen(name, live).splitlines()[-12:]))
+        if not a.restart:
+            say(f"kept. If it is held at a dialog or stuck: lane-control box container start {project} --restart "
+                "(closes its terminal, then starts a fresh one; its recorded session is resumed)")
+            return 0
+        _, whyc = orca_in(name, "terminal", "close", "--terminal", live, timeout=30)
+        say(f"closed {live}" + (f": {whyc}" if whyc else ""))
+    r = in_box(name, "lane-control", "coordinator", "start", project, workdir=f"{HOME_IN}/code/{project}", timeout=300)
+    out = "\n".join(l for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip())
+    print(redact(out))
+    return r.returncode
 
 
 def no_coordinator(project: str) -> str:
@@ -1260,9 +1315,9 @@ def route1(rep: Report, a_project: str, b_project: str, a) -> None:
     desk = subprocess.run([host_cli, "--version"], capture_output=True, text=True, stdin=subprocess.DEVNULL,
                           timeout=30).stdout.strip() if host_cli else "no orca-ide here"
     vers = {}
-    for n in (A, B):
-        res, why = orca_in(n, "status")
-        vers[n] = ((res or {}).get("runtime") or {}).get("appVersion") or why
+    for n in (A, B):  # a box just made or restarted: its server may still be starting
+        rt, why = ready(n, 90)
+        vers[n] = (rt or {}).get("appVersion") or f"not ready in 90s: {why or 'no answer'}"
     ca, cb = inspect(A) or {}, inspect(B) or {}
     inst = [next((e for e in (c.get("Config") or {}).get("Env") or [] if e.startswith("ORCA_INSTANCE_ID=")), "")
             for c in (ca, cb)]
@@ -1356,9 +1411,15 @@ def route1(rep: Report, a_project: str, b_project: str, a) -> None:
             wait_ready(n)
         st9 = in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "status", B).stdout.strip()
         ls9 = sorted({l.split()[3] for l in in_box(B, "ss", "-ltnH").stdout.splitlines() if len(l.split()) > 3})
-        rep.ok(sec, "9 restart keeps the pairing, no widening", st9 == "reachable" and ls9 == listen,
-               f"after restarting B then A: A has B {st9}; B listens on {ls9} (before {listen}); coordinators "
-               "must be started again")
+        wide9 = [x for x in ls9 if x != f"0.0.0.0:{ORCA_PORT}" and not x.startswith(("127.", "[::1]:", "[::ffff:127."))]
+        # Orca's own loopback listeners take a new port at each start: only what reaches past the box counts
+        rep.ok(sec, "9 restart keeps the pairing, no widening",
+               st9 == "reachable" and f"0.0.0.0:{ORCA_PORT}" in ls9 and not wide9,
+               f"after restarting B then A: A has B {st9}; B listens on {ls9} (before {listen}); beyond loopback "
+               f"and {ORCA_PORT}: {wide9 or 'nothing'}")
+        h9 = {p: handles(p)[0] for p in (a_project, b_project)}
+        rep.add(sec, "9 coordinators after restart", "recorded",
+                "; ".join(f"{p}: {h or 'none (a restart ends them: ' + start_line(p) + ')'}" for p, h in h9.items()))
     else:
         rep.add(sec, "9 restart", "skipped", "run with --restart (it ends both boxes' agents)")
     rep.add(sec, "10 desktop carry", "owner step",
@@ -1440,6 +1501,10 @@ def parser() -> argparse.ArgumentParser:
     pr = sub.add_parser("pair", help="this desktop's Orca saves the box, or (--to) the box saves another")
     pr.add_argument("project")
     pr.add_argument("--to", help="route 1: the box saves this project's box")
+    st = sub.add_parser("start", help="the box's coordinator, once its Orca is ready; --restart replaces a live one")
+    st.add_argument("project")
+    st.add_argument("--restart", action="store_true", help="close a running coordinator's terminal first")
+    st.add_argument("--wait", type=int, default=90, help="seconds to wait for the box's Orca server")
     s = sub.add_parser("status", help="each box: state, memory, cpu, what it publishes")
     s.add_argument("project", nargs="?")
     d = sub.add_parser("down", help="stop and remove (the checkout and beads are never touched)")
@@ -1453,7 +1518,7 @@ def parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     a = parser().parse_args(argv)
     try:
-        return {"check": cmd_check, "up": cmd_up, "pair": cmd_pair, "status": cmd_status, "down": cmd_down}[a.verb](a)
+        return {"check": cmd_check, "up": cmd_up, "pair": cmd_pair, "start": cmd_start, "status": cmd_status, "down": cmd_down}[a.verb](a)
     except Fail as e:
         print(f"box container: {e}", file=sys.stderr)
         return 1
