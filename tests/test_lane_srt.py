@@ -1752,8 +1752,7 @@ class GitRecordsTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
         self.env = {**os.environ, **testhome.env_for(self.tmp / "home"), "GIT_AUTHOR_NAME": "t",
-                    "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x",
-                    "GIT_CONFIG_NOSYSTEM": "1"}
+                    "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@x"}
         import gitrecords
         self.G = gitrecords
 

@@ -1657,9 +1657,8 @@ class StartCommitTests(ImproveTest):
     def test_without_a_git_identity_the_branch_is_cut_plain_with_a_warning(self):
         for k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
             self.env.pop(k)
-        r = self.on("--project", "shop", env={"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
-                                              "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "user.useConfigOnly",
-                                              "GIT_CONFIG_VALUE_0": "true"})
+        r = self.on("--project", "shop", env={"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_COUNT": "1",
+                                              "GIT_CONFIG_KEY_0": "user.useConfigOnly", "GIT_CONFIG_VALUE_0": "true"})
         self.assertEqual(r.returncode, 0, r.stderr)
         b = self.state()["branches"]["shop"]
         self.assertEqual(git(self.shop, "rev-parse", f"origin/{b}").strip(), git(self.shop, "rev-parse", "origin/main").strip())

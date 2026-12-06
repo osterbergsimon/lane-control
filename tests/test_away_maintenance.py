@@ -9,7 +9,6 @@ import importlib.util
 import json
 import subprocess
 import sys
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "core"))
 import maintenance  # noqa: E402
 from test_away_merge import OID, OLD_OID, AwayMergeTest  # noqa: E402
+from test_away_watchdog import NOON  # noqa: E402
 from test_lane_away import git  # noqa: E402
 
 DOCS_DIFF = "diff --git a/docs/guide.md b/docs/guide.md\n--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1 +1 @@\n+A clearer line.\n"
@@ -42,6 +42,11 @@ class MaintenanceTest(AwayMergeTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.on_out = r.stdout
         self.pr(baseRefName="main", diff=DOCS_DIFF)
+
+    def run_script(self, name, *args, env=None, input=None):
+        # one clock for every script, from the base class's first `on`: a LANE_NOW beside a start stamped by the real
+        # clock depends on the time of day
+        return super().run_script(name, *args, env={"LANE_NOW": str(NOON), **(env or {})}, input=input)
 
     def maint(self, *extra, pr=7, item="Fix the guide's wording", project="shop", env=None):
         (self.tmp / "gh.log").write_text("")
@@ -287,7 +292,7 @@ class StopsWithTheModeTests(MaintenanceTest):  # M3
 
     def test_r2_m2_a_reached_max_hours_stops_them(self):  # r2 m2: the wall clock bounds writes to main too
         self.assertEqual(self.on("--continue", "--max-hours", "1").returncode, 0)
-        later = {"LANE_NOW": str(time.time() + 5 * 3600)}
+        later = {"LANE_NOW": str(NOON + 5 * 3600)}
         self.assertIn("cap reached", self.run_script("lane-improve", "status", env=later).stdout)
         r = self.maint(env=later)
         self.assertFallsBack(r, "a cap is reached for shop (hours:")

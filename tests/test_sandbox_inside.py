@@ -78,7 +78,7 @@ class InsideCase(unittest.TestCase):
         self.home = self.t / "home"
         self.home.mkdir()
         self.env = {**testhome.env_for(self.home), "PATH": f"{BIN}:{os.environ['PATH']}",
-                    "LANE_BROKER": str(self.sock), "LANE_OUTBOX": str(self.outbox), "GIT_CONFIG_NOSYSTEM": "1",
+                    "LANE_BROKER": str(self.sock), "LANE_OUTBOX": str(self.outbox), **testhome.git_env(),
                     "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
                     "GIT_COMMITTER_EMAIL": "t@example.com"}
 
