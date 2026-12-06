@@ -7,7 +7,7 @@ recommended "Delete released orchestration worker workspaces". GitHub's "Automat
 branches" is set only when handed the owner's yes (`yes` is a function that asks; None means no terminal).
 Cleanup rules are per Orca server (docs/orca-cleanup.md, "Rules are per server"). On a box (`box`, that
 machine's name; box_here) the report names the server the preview read and the project's own rule there, never the
-global Settings paths: those are for the Orca of the machine you sit at.
+global Settings paths: those are for the Orca of the machine you sit at, unless Settings' host picker is on the box.
 Every function returns `say` triples `(step, what, detail)` (project-setup's message shape); `what` in PROBLEMS
 means the owner should read it. A missing or failing CLI is a `skipped` line, never an exception.
 """

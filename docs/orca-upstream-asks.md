@@ -52,8 +52,9 @@ field's; lane-control has not reproduced it unless a section says so.
 - **Status:** recorded, not filed.
 
 ## J: workspace cleanup settings for a paired server
-- **Ask:** a way for the owner to read and set a paired server's cleanup rules, its global ones included.
-- **Field evidence:** the app's Settings page is the client's, even with the window on a paired server; per-project
+- **Ask:** a way for the owner to read and set a paired server's cleanup rules, its global ones included, from the CLI
+  (the app may already do it: Settings' host picker, read in 1.4.286's renderer, not run).
+- **Field evidence:** the app's Settings page edits the client's rules, even with the window on a paired server; per-project
   rules are kept on the server.
 - **Meanwhile:** give each project on a box its own rule ([rules are per server](orca-cleanup.md#rules-are-per-server)).
 - **Status:** recorded, not filed.

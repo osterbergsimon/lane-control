@@ -53,9 +53,6 @@ Adapter: `adapter.py`. Orca agent id `claude`; Orca passes `--model` and `--effo
 ## History
 - 2026-11-19 adapter (NO-1): start command, persona hook, idle signal.
 - 2026-11-19 review 1: the 10,000-character cap, other hooks kept, idle from the recorded session only.
-- 2026-11-29 idle from the last turn, not the transcript's mtime (lc-pol): on one machine, 164 of 1,245 transcripts
-  had an mtime over an hour past their last turn (the worst 173 hours). The session record is unchanged.
-
 - 2026-11-23 away-improve (lc-yzb): while the mode is on, `permissions.deny` in the checkout's
   `.claude/settings.local.json` gets `Bash(gh pr merge:*)` and the push rules for the integration branch
   (`install_away_denies`), taken out again on `lane-improve drained` (`remove_away_denies`, only what was added, noted
@@ -73,9 +70,14 @@ Adapter: `adapter.py`. Orca agent id `claude`; Orca passes `--model` and `--effo
   tried that and was parked: the spec's 2026-12-01 amendment says why). Every `lane-improve on --continue` re-installs
   the rules of each project still running, so one that went missing is put back. Still **a backstop, not a wall**.
   The rule covers the whole session: an attached repo's queued PR has no route while the ratchet is on (lc-7y1q).
+- 2026-11-29 idle from the last turn, not the transcript's mtime (lc-pol): on one machine, 164 of 1,245 transcripts
+  had an mtime over an hour past their last turn (the worst 173 hours). The session record is unchanged. A session with
+  no turn yet (started or `/clear`ed, never prompted) keeps the old behaviour: its newest mtime counts, so it reads as
+  active.
 
 ## Retest when
-- Claude Code changes its hook events or its transcript folder layout.
+- Claude Code changes its hook events, its transcript folder layout or its transcript record format (`type`, a zoned
+  `timestamp`: without them the idle signal falls back to the mtime, silently).
 
 ## Trials
 

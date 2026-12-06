@@ -125,7 +125,7 @@ worker, the idle time, the deadline).
   `--phase build --dispatch <new id>`) only once `orchestration worker-list` shows every worker on that worktree settled
   or stopped. Stopping a live one is the owner's word. When that worktree is gone (a settled worker is released, and a
   cleanup may then have removed it), start the fresh worker in a new worktree from the branch on origin instead
-  (`native-orca-lanes`, section 7, Parking). While it is unknown, or a worker waits, never reuse the worktree: ask the
+  (`native-orca-lanes`, section 7, Parking) and record its path with `--worktree <the new path>`. While it is unknown, or a worker waits, never reuse the worktree: ask the
   worker, ask the owner, or park the item: first make the push check of `native-orca-lanes`, section 7, Parking (the
   branch on origin is the lane), then write its findings, with anything that check found unpushed, to a file outside the
   project and run `lane-control ratchet cycle <your project> --close parked --findings-file <path>`. Then the next

@@ -27,7 +27,7 @@ lane-control checkout; `<lc>` below means that path. Keep every step short: you 
 3. **Check-ins.** For each `DUE` coordinator, find where to send it: run `<lc>/core/scripts/night-precheck --find
    <name>`. It prints `<harness> <handle> <checkout> <title>` (`COORDINATORS` in `~/.config/lane-control/machine.conf` gives only
    `<name> <checkout>`; Orca's single agent terminal in that checkout gives the rest, and a harness and title written
-   in the file win). Use that title as the session name below and that checkout in the message's first words. If it prints nothing and says why (no agent terminal
+   in the file win). Use that title as the session name below and that checkout in the message's first words (the path as machine.conf writes it: it may be a link to the folder the coordinator is in). If it prints nothing and says why (no agent terminal
    there, several, Orca not answering), send that coordinator nothing, never guess a session, run the `--checked` that line's kind
    takes (`<lc>/core/scripts/night-precheck --checked <name>`, with ` improve` or ` wrapup` after the name for those
    lines) all the same, so it is not due again and the next run, an hour on, does not start for nothing,

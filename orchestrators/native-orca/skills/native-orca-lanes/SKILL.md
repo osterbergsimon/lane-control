@@ -325,13 +325,14 @@ ask the owner, and run neither command. Then, in this order:
 orca-ide terminal close --worktree path:<W> --all --json
 orca-ide worktree rm --worktree path:<W> --delete-branch --json
 ```
-Both without `--force`: a dirty worktree stops the removal. Never force it; ask the owner. Ask the owner too, never
+Both without `--force`: a dirty worktree stops the removal; ask the owner. Ask the owner too, never
 automatic, for a lane whose work did not merge (its branch stays: no `--delete-branch`) and any failed check above.
 
 The remote branch goes at the merge when the repo has GitHub's "Automatically delete head branches" on (project-setup
 offers it, `github: exists` when it is); when it is off, say so to the owner and never delete the remote branch
-yourself. Stop a live lane only on the owner's word: `orca-ide orchestration worker-stop`, then put its issue back to
-open (`bd update <id> --status open`) with a Resume note (`--notes`): it is parked (below).
+yourself. Stop a live lane only on the owner's word: first Parking's push check (step 1), then
+`orca-ide orchestration worker-stop`, then put its issue back to open (`bd update <id> --status open`) with a
+Resume note (`--notes`): parked (below).
 
 ### Parking a lane, and resuming it
 Parking is stopping a lane without a merge: a review that did not pass, budget, a reboot, other priorities.
@@ -342,10 +343,10 @@ back `worker-release`. And `lane-sweep --apply` needs no release: by design it r
 HEAD once it is clean, quiet for 30 minutes and no agent runs in it, ignored files included (lane-control's
 `docs/orca-cleanup.md`).
 
-1. Everything is pushed. Check at once, before you release or stop anything (`<W>` the lane's worktree): `git -C <W>
+1. Everything is pushed. Check before you release or stop anything (`<W>` the lane's worktree): `git -C <W>
    status --porcelain --ignored` shows no uncommitted work and nothing you need among the ignored files (ignored files
    never reach origin), then `git -C <W> fetch origin`, and `git -C <W> merge-base --is-ancestor HEAD origin/<branch>`
-   is true. If not, have the lane commit and push (a live one: before you stop it); when it cannot, ask the owner.
+   is true. If not, have the lane commit and push (a live one: before you stop it); if it cannot, ask the owner.
    A worktree already gone: `git ls-remote origin refs/heads/<branch>` shows the commit the lane last reported; if it
    does not, tell the owner.
 2. Park the issue (lane-control's `core/issues.md`, Parking), with `<branch> @ <sha>` in its Resume note.

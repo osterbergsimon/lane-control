@@ -22,15 +22,18 @@ From the field report 2026-11-26 (a site running native Orca with paired boxes);
 - The rules are a key, `workspaceCleanupPolicy`, in each Orca server's own profile. The desktop and every box have
   their own.
 - The CLI offers only `preview`, `run` and `report`: no command reads or sets the rules.
-- The app's Settings page is the client's. Switching the window to a paired server does not change it.
+- The app's Settings page is the client's. Switching the window to a paired server does not change it, but
+  Settings has a host picker, and with the box chosen the Workspace Cleanup page reads and writes that server's global
+  rules (`settings.get` and `settings.update` with `workspaceCleanupPolicy`). Read in Orca 1.4.286's renderer, not run
+  against a paired server.
 - A project's cleanup setting is kept on its server. "Use global" means that server's global rules, which the owner
-  cannot reach from the desktop.
+  reaches from the desktop through that host picker (read, not run).
 - So a new project on a box is unprotected until its own rule is set: the global rules you turned on at the desktop do
   not apply to it. Set the project's own rule ("Custom").
 - When the app is only a client of the server that was read, "No rule is on here" (`rules-off`) reports that server,
   not what the app's Settings page shows. The paths to the global rules in this page are for the Orca of the machine
-  you sit at; for a box's project, use the project's own setting. `project-setup`'s report says so itself
-  ([below](#what-lane-control-does)).
+  you sit at, unless Settings' host picker is on the box; for a box's project, use the project's own setting.
+  `project-setup`'s report says so itself ([below](#what-lane-control-does)).
 
 ## What "merged" means
 
@@ -57,9 +60,10 @@ turning it on is the owner's, and lane-control only says so.
 
 A workspace with no commits beyond the default branch is `unchanged`, a different rule, not `merged`.
 
-A lane merged only into a side branch (away-improve's `away/<date>`) is not `merged` until its commits reach the
-default branch, so `no-rule-matched` is correct there (field report 2026-11-26). How that fits case 1 above, read from
-the source and naming no base branch, has not been checked.
+A lane merged only into a side branch (away-improve's `away/<date>`) read `no-rule-matched` in the field (2026-11-26).
+In Orca 1.4.286's source, case 1 above asks only that a merged PR for the branch hold HEAD, whatever the PR's base. So
+such a lane should read `merged` while Orca's cache holds that PR; the field row probably had no cache entry for it.
+Not run: never count on either reading.
 
 ## The released-workers rule does not wait for a merge
 "Delete released orchestration worker workspaces" does not ask whether the lane merged. From Orca 1.4.274's help and
