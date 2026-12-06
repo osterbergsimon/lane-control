@@ -1294,7 +1294,7 @@ class OpenCodeLiveTests(HomeTest):
                "XDG_CACHE_HOME": str(self.t / "cache"), "OPENCODE_DISABLE_MODELS_FETCH": "1",
                "OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1",
                "OPENCODE_DISABLE_FREE_MODELS": "1", "OPENCODE_SERVER_PASSWORD": "live-check",
-               "OPENCODE_CONFIG_CONTENT": self.conf}
+               "OPENCODE_CONFIG_CONTENT": self.conf, **testhome.git_env()}
         if markers:
             env.update(LANE_ROLE="coordinator", LANE_PERSONA=str(self.persona))
         self.log = self.t / ("serve-markers.log" if markers else "serve-plain.log")

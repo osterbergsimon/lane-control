@@ -8,6 +8,7 @@ import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -17,7 +18,7 @@ HEAVY = ROOT / "scripts" / "lane-heavy"
 ROOM = ROOT / "scripts" / "lane-room"
 LIMITS = ROOT / "scripts" / "lane-limits.sh"
 EXAMPLE = ROOT / "core" / "limits.example.sh"
-TIMEOUT = 20
+TIMEOUT = 60   # the ceiling of a wait on something observable; generous, since a loaded machine is slow and not broken
 
 # The fake scope: the probe answers with a real memory limit, anything else runs the command after `--`. Like the real
 # one it rewrites $$ to $ in the command unless told not to; old-systemd refuses that option and does not rewrite, unless
@@ -106,7 +107,15 @@ class Machine(unittest.TestCase):
     def write_limits(self, **settings):
         # lane-room samples three times, instantly, unless a test asks otherwise.
         settings = {"LANE_ROOM_SAMPLES": 3, "LANE_ROOM_SAMPLE_SECS": 0, **settings}
-        self.limits.write_text("".join(f"{k}={v}\n" for k, v in settings.items()))
+        new = self.limits.with_suffix(".next")
+        new.write_text("".join(f"{k}={v}\n" for k, v in settings.items()) +
+                       'echo $$ >>"$STUB_DIR/limits.reads"\n')   # who read them: a waiter does at every poll
+        os.replace(new, self.limits)   # a waiter polling beside us never reads half a file
+
+    def reads(self, p):
+        """How often the lane-heavy `p` has read the limits."""
+        f = self.stubs / "limits.reads"
+        return f.read_text().split().count(str(p.pid)) if f.exists() else 0
 
     def limits_seen(self, cores=12, mem_gb=64):
         self.stub("nproc", f"#!/usr/bin/env sh\necho {cores}\n")
@@ -142,10 +151,39 @@ class Machine(unittest.TestCase):
         p.communicate()
 
     def wait_for(self, path, seconds=TIMEOUT):
-        end = time.time() + seconds
+        end = time.monotonic() + seconds
         while not path.exists():
-            self.assertLess(time.time(), end, f"{path} never appeared")
+            self.assertLess(time.monotonic(), end, f"{path} never appeared")
             time.sleep(0.02)
+
+    def said(self, p):
+        """The next line `p` writes to stderr ('' when it ends without one). A waiter's first is its wait line: until
+        it is read, `p` may not have asked for a slot, however long the test slept."""
+        line = []
+        reader = threading.Thread(target=lambda: line.append(p.stderr.readline()), daemon=True)
+        reader.start()
+        reader.join(TIMEOUT)
+        if reader.is_alive():
+            p.kill()
+            reader.join()
+            self.fail(f"nothing on stderr in {TIMEOUT} s")
+        return line[0]
+
+    def rest(self, p):
+        """What `p`, which must end by itself and well, wrote to stderr after the lines `said` took. Not communicate():
+        that skips what readline buffered."""
+        self.assertEqual(p.wait(timeout=TIMEOUT), 0)
+        return p.stderr.read()
+
+    def assert_waits(self, p, marker, polls=3):
+        """`p`, which has said that it waits, looks again and still does not start: it reads the limits `polls` more
+        times, so at least `polls - 1` whole looks for a slot come after this call."""
+        end, seen = time.monotonic() + TIMEOUT, self.reads(p)
+        while self.reads(p) < seen + polls and p.poll() is None:
+            self.assertLess(time.monotonic(), end, "the waiter stopped looking")
+            time.sleep(0.02)
+        self.assertIsNone(p.poll())
+        self.assertFalse(marker.exists())
 
     def holder(self, name):
         """A job that holds a slot until its release file appears."""
@@ -237,11 +275,10 @@ class HeavyTests(Machine):
         holder, release = self.holder("first")
         marker = self.dir / "second.ran"
         waiter = self.start("sh", "-c", f"touch {marker}")
-        time.sleep(0.3)   # many polls: the message must not repeat, and the job must not have started
-        self.assertFalse(marker.exists())
+        said = self.said(waiter)
+        self.assert_waits(waiter, marker, polls=10)   # many polls: the message must not repeat
         release.touch()
-        _, err = waiter.communicate(timeout=TIMEOUT)
-        self.assertEqual(waiter.returncode, 0)
+        err = said + self.rest(waiter)
         self.assertTrue(marker.exists())
         self.assertEqual(err.count("waiting for a turn"), 1, err)
         self.assertEqual(holder.wait(timeout=TIMEOUT), 0)
@@ -251,21 +288,15 @@ class HeavyTests(Machine):
         holder, release = self.holder("first")
         marker = self.dir / "second.ran"
         waiter = self.start("sh", "-c", f"touch {marker}")
-        time.sleep(0.3)
-        self.assertFalse(marker.exists())
+        said = self.said(waiter)
+        self.assert_waits(waiter, marker)
         self.write_limits(LANE_HEAVY_SLOTS=2, LANE_HEAVY_MEM_GB=3, LANE_HEAVY_POLL_SECS=0.05)
-        _, err = waiter.communicate(timeout=TIMEOUT)
-        self.assertEqual(waiter.returncode, 0)
+        err = said + self.rest(waiter)
         self.assertTrue(marker.exists())
         self.assertEqual(err.count("waiting for a turn"), 1, err)
         self.assertIsNone(holder.poll())             # the first job still holds its slot
         release.touch()
         self.assertEqual(holder.wait(timeout=TIMEOUT), 0)
-
-    def assert_waits(self, p, marker, seconds=0.3):
-        time.sleep(seconds)
-        self.assertFalse(marker.exists())
-        self.assertIsNone(p.poll())
 
     def test_when_night_begins_day_jobs_keep_their_memory_and_the_pool_holds(self):
         # 2 x 12G running by day; night brings 3 x 8G (24G pool). The third slot is free, but 12 + 12 + 8 > 24.
@@ -274,19 +305,18 @@ class HeavyTests(Machine):
         self.write_limits(LANE_HEAVY_SLOTS=3, LANE_HEAVY_MEM_GB=8, LANE_HEAVY_POLL_SECS=0.02)
         m1, m2 = self.dir / "night-1.ran", self.dir / "night-2.ran"
         n1 = self.start("sh", "-c", f"touch {m1}; until [ -e {self.dir}/night.release ]; do sleep 0.02; done")
+        said = self.said(n1)
+        self.assertIn("hold 24G of the 24G pool", said)
         self.assert_waits(n1, m1)
         rel_a.touch()                                   # 12 + 8 = 20: fits
         self.wait_for(m1)
         n2 = self.start("sh", "-c", f"touch {m2}")
+        self.assertIn("hold 20G of the 24G pool", self.said(n2))
         self.assert_waits(n2, m2)                       # 12 + 8 + 8 = 28: waits for the other day job
         rel_b.touch()
-        _, err = n2.communicate(timeout=TIMEOUT)
-        self.assertEqual(n2.returncode, 0)
-        self.assertIn("hold 20G of the 24G pool", err)
+        self.rest(n2)
         (self.dir / "night.release").touch()
-        _, err = n1.communicate(timeout=TIMEOUT)
-        self.assertIn("hold 24G of the 24G pool", err)
-        self.assertEqual(err.count("waiting for a turn"), 1)
+        self.assertEqual((said + self.rest(n1)).count("waiting for a turn"), 1)
         self.assertEqual((a.wait(timeout=TIMEOUT), b.wait(timeout=TIMEOUT)), (0, 0))
 
     def test_when_day_begins_night_jobs_keep_their_memory_and_the_pool_holds(self):
@@ -295,11 +325,12 @@ class HeavyTests(Machine):
         self.write_limits(LANE_HEAVY_SLOTS=2, LANE_HEAVY_MEM_GB=12, LANE_HEAVY_POLL_SECS=0.02)
         marker = self.dir / "day.ran"
         day = self.start("sh", "-c", f"touch {marker}")
+        self.assertIn("all 2 heavy-work slot(s)", self.said(day))
         held[0][1].touch()                              # slot 0 frees: 8 + 8 + 12 = 28 > 24
-        self.assert_waits(day, marker)
+        self.assertEqual(held[0][0].wait(timeout=TIMEOUT), 0)
+        self.assert_waits(day, marker)                  # it looks at the free slot, and the pool holds it
         held[1][1].touch()                              # 8 + 12 = 20
-        _, err = day.communicate(timeout=TIMEOUT)
-        self.assertEqual(day.returncode, 0)
+        self.rest(day)
         self.assertTrue(marker.exists())
         held[2][1].touch()
         for p, _ in held:
@@ -314,11 +345,12 @@ class HeavyTests(Machine):
         self.assertTrue(all("MemoryMax=10G" in l for l in self.job_lines()))
         marker = self.dir / "ci-c.ran"
         c = self.start("sh", "-c", f"touch {marker}")
+        said = self.said(c)
+        self.assertIn("all 2 CI heavy-work slot(s)", said)
         self.assert_waits(c, marker)
         rel_a.touch()
-        _, err = c.communicate(timeout=TIMEOUT)
-        self.assertIn("all 2 CI heavy-work slot(s)", err)
-        self.assertNotIn("pool", err)
+        self.assertNotIn("pool", said + self.rest(c))
+        self.assertTrue(marker.exists())
         rel_b.touch()
         self.assertEqual((a.wait(timeout=TIMEOUT), b.wait(timeout=TIMEOUT)), (0, 0))
 
@@ -933,8 +965,6 @@ class PressureTests(Machine):
         self.assertTrue(marker.exists())
         release.touch()
         self.assertEqual(running.wait(timeout=TIMEOUT), 0)
-
-    assert_waits = HeavyTests.assert_waits
 
     def test_the_waiter_starts_when_the_ci_job_ends(self):
         _, release = self.ci_job()
