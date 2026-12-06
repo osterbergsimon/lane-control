@@ -50,17 +50,17 @@ RUN set -eu; cd /tmp; \
 ENV PATH=/opt/node/bin:$PATH
 RUN npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_VERSION}" "@opencode/cli@${OPENCODE_VERSION}" \
  && npm cache clean --force \
- && useradd -m -u 1000 -U -s /bin/bash agent \
- && mkdir -p /home/agent/code \
- && chown agent:agent /home/agent/code \
+ && useradd -m -d /agent -u 1000 -U -s /bin/bash agent \
+ && mkdir -p /agent/code \
+ && chown agent:agent /agent/code \
  && printf '#!/bin/sh\nexec "$HOME/.local/share/lane-control/current/core/scripts/lane-control" "$@"\n' > /usr/local/bin/lane-control \
  && chmod 755 /usr/local/bin/lane-control
 # The agents update themselves from nowhere: the image is the pin (rebuild to move them).
 ENV DISABLE_AUTOUPDATER=1 \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
-    PATH=/home/agent/.local/bin:/home/agent/.agents/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin
+    PATH=/agent/.local/bin:/agent/.agents/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin
 USER agent
-WORKDIR /home/agent
+WORKDIR /agent
 # Orca's own server: on every address of this container (its network is the internal one: the peers and the edge),
 # never public, no pairing link printed (box-container mints each one with `orca-ide pair`, read from a pipe).
 CMD ["orca-ide", "serve", "--port", "6768", "--bind", "0.0.0.0", "--refuse-public", "--no-pairing", "--json"]

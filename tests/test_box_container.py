@@ -147,8 +147,8 @@ class Box(unittest.TestCase):
         flat = " ".join(box)
         for want in ("--cap-drop all", "--security-opt no-new-privileges", "--userns keep-id:uid=1000,gid=1000",
                      "--memory 6g", "--memory-swap 6g", "--pids-limit 4096", "--cpus 4", "--init",
-                     f"{repo}:/home/agent/code/proj:z", f"{beads}:/home/agent/code/proj-beads:z",
-                     "lc-box-proj-home:/home/agent", "--network lc-box-net:ip=10.89.77.10",
+                     f"{repo}:/agent/code/proj:z", f"{beads}:/agent/code/proj-beads:z",
+                     "lc-box-proj-home:/agent", "--network lc-box-net:ip=10.89.77.10",
                      "LANE_ROOM_MAX_AGENTS=3", "HTTPS_PROXY=http://10.89.77.2:3128"):
             self.assertIn(want, flat)
         for never in ("--privileged", "--cap-add", "--network host", "--pid host", "docker.sock", "podman.sock",
