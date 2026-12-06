@@ -5,15 +5,16 @@ Report only, for Orca: `orca-ide workspace cleanup preview --json` removes nothi
 Orca's settings or files; it says where the owner turns the rules on: "Delete merged workspaces" and the
 recommended "Delete released orchestration worker workspaces". GitHub's "Automatically delete head
 branches" is set only when handed the owner's yes (`yes` is a function that asks; None means no terminal).
-Cleanup rules are per Orca server (docs/orca-cleanup.md, "Rules are per server"). For a project on a box (`box`, that
-machine's name) the report names the server the preview read and the project's own rule there, never the global
-Settings paths: those are for the Orca of the machine you sit at.
+Cleanup rules are per Orca server (docs/orca-cleanup.md, "Rules are per server"). On a box (`box`, that
+machine's name; box_here) the report names the server the preview read and the project's own rule there, never the
+global Settings paths: those are for the Orca of the machine you sit at.
 Every function returns `say` triples `(step, what, detail)` (project-setup's message shape); `what` in PROBLEMS
 means the owner should read it. A missing or failing CLI is a `skipped` line, never an exception.
 """
 import json
 import os
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 
@@ -32,6 +33,11 @@ BOX_PROJECT = "the project's own page in Settings, its 'Workspace cleanup' secti
 BOX_GLOBAL = "'Use global' follows that server's own global rules, not the ones you set for the Orca on the machine you sit at"
 MERGED_RULE = "'Delete merged workspaces'"
 WORKERS_RULE = "'Delete released orchestration worker workspaces'"
+
+
+def box_here(home: Path = None) -> "str | None":
+    """This machine's name when it is a box, else None: the Orca server of a box runs from ~/.orca-remote."""
+    return socket.gethostname() if ((home or Path.home()) / ".orca-remote").is_dir() else None
 
 
 def _server(box: str) -> str:
@@ -159,7 +165,7 @@ UNKNOWN_DETAIL = ("(no lane worktree yet, and the preview shows no rule for a ma
 
 
 def _box_detail(status: str, box: str) -> str:
-    """The merged rule's line for a box project that is not off."""
+    """The merged rule's line on a box for a status that is not off."""
     if status == "merged":
         return f"(the merged rule is on{_read_on(box)}: Orca removes a merged lane's worktree itself)"
     if status == "on":
@@ -169,6 +175,13 @@ def _box_detail(status: str, box: str) -> str:
     return (f"(no lane worktree yet, and no rule shows for a main workspace{_read_on(box)}: set the project's own rule "
             f"now, if it is not set yet, in Orca: {_own(MERGED_RULE)} ({BOX_GLOBAL}); run project-setup again once a "
             "lane exists)")
+
+
+def _detail(status: str, box=None) -> str:
+    """The merged rule's line for a status that is not off."""
+    if box:
+        return _box_detail(status, box)
+    return {"unknown": UNKNOWN_DETAIL, "merged": MERGED_DETAIL, "on": ON_DETAIL}[status]
 
 
 WORKERS_WHY = ("lane-control lanes run as supervised workers, and Orca removes a released worker's workspace once its "
@@ -246,9 +259,7 @@ def orca_report(orca: str, repo=None, timeout: float = TIMEOUT, box: str = None)
             merged = [(ORCA_STEP, "off", _off_detail({status: ""}, box))]
         else:
             what = {"unknown": "unknown", "merged": "exists", "on": "check"}[status]
-            detail = _box_detail(status, box) if box else \
-                {"unknown": UNKNOWN_DETAIL, "merged": MERGED_DETAIL, "on": ON_DETAIL}[status]
-            merged = [(ORCA_STEP, what, detail)]
+            merged = [(ORCA_STEP, what, _detail(status, box))]
         return merged + _workers_lines(projects, {mine[0]}, box)
     by = {}
     for name, rs in projects.values():
@@ -258,16 +269,16 @@ def orca_report(orca: str, repo=None, timeout: float = TIMEOUT, box: str = None)
     if off:  # once, however many projects
         lines.append((ORCA_STEP, "off", _off_detail(off, box)))
     if by.get("on"):
-        lines.append((ORCA_STEP, "check", ON_DETAIL[:-1] + f"; projects: {', '.join(sorted(by['on']))})"))
+        lines.append((ORCA_STEP, "check", _detail("on", box)[:-1] + f"; projects: {', '.join(sorted(by['on']))})"))
     if by.get("merged"):
-        lines.append((ORCA_STEP, "exists", MERGED_DETAIL))
+        lines.append((ORCA_STEP, "exists", _detail("merged", box)))
     if by.get("unknown"):
-        lines.append((ORCA_STEP, "unknown", f"({', '.join(sorted(by['unknown']))}: " + UNKNOWN_DETAIL[1:]))
+        lines.append((ORCA_STEP, "unknown", f"({', '.join(sorted(by['unknown']))}: " + _detail("unknown", box)[1:]))
     if not lines:
-        lines.append((ORCA_STEP, "unknown", UNKNOWN_DETAIL))
-    workers = _workers_lines(projects)
+        lines.append((ORCA_STEP, "unknown", _detail("unknown", box)))
+    workers = _workers_lines(projects, box=box)
     if not projects:
-        workers = [(WORKERS_STEP, "check", _workers_unsure(""))]
+        workers = [(WORKERS_STEP, "check", _workers_unsure("", box))]
     return lines + workers
 
 

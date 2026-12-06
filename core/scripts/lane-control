@@ -62,7 +62,6 @@ import os
 import re
 import shutil
 import signal
-import socket
 import sys
 from pathlib import Path
 
@@ -437,8 +436,8 @@ def cleanup_rules(out: dict) -> None:
     On a box (it has ~/.orca-remote) that is each project's own page."""
     C = _load("lc_cleanup", "core/cleanup.py")
     cli = _load("lc_machineconf", "core/machineconf.py").orca_cli()
-    box = socket.gethostname() if (I.home() / ".orca-remote").is_dir() else None
-    out["todo"] += [f"{step}: {what} {detail}" for step, what, detail in C.orca_report(cli, box=box) if what == "off"]
+    out["todo"] += [f"{step}: {what} {detail}" for step, what, detail in C.orca_report(cli, box=C.box_here(I.home()))
+                    if what == "off"]
 
 
 def doctor(a) -> dict:

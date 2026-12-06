@@ -390,8 +390,8 @@ If not:
   ~/code/<project>`.
 - Claude asks `Do you trust this folder?` the first time; `--trust-folder` answers yes for unattended runs.
 - Orca's cleanup report: if it says no rule is on, turn on "Delete merged workspaces" at Settings -> Workspace Cleanup
-  -> Cleanup rules, and "Delete released orchestration worker workspaces" beside it. For a project on a box, do what
-  the project's lines say instead (its own page, "Workspace cleanup" -> "Custom"): rules are per server. Setup never
+  -> Cleanup rules, and "Delete released orchestration worker workspaces" beside it. On a box, do what its lines say
+  instead (each project's own page, "Workspace cleanup" -> "Custom"): rules are per server. Setup never
   changes Orca's settings ([docs/orca-cleanup.md](orca-cleanup.md#rules-are-per-server)).
 
 ## 5. Start the coordinator and give it a first issue

@@ -3,6 +3,7 @@
 import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
 import json
 import os
+import socket
 import stat
 import sys
 import tempfile
@@ -371,6 +372,43 @@ class MachineWideTests(Stubs):
     def test_a_failing_cli_is_skipped(self):
         (step, what, detail), = self.machine(None, raw="boom", code=2)
         self.assertEqual(what, "skipped")
+
+
+class BoxMachineWideTests(Stubs):
+    """lc-l78.34: the machine-wide lines (machine-setup, doctor) on a box point at that server and each project's own
+    rule, as one project's do."""
+
+    def test_a_box_is_known_by_the_orca_server_folder_in_its_home(self):
+        self.assertIsNone(cleanup.box_here(self.dir))
+        (self.dir / ".orca-remote").mkdir()
+        self.assertEqual(cleanup.box_here(self.dir), socket.gethostname())
+
+    def test_no_machine_wide_line_names_the_global_settings_paths(self):
+        cases = {
+            "off": [row("l1", "a", "r-a", cause="rules-off"), row("l2", "b", "r-b", cause="project-off")],
+            "on": [row("l1", cause="no-rule-matched")],
+            "merged": [row("l1", action="delete", reason="merged")],
+            "workers": [row("l1", action="delete", reason="orchestration-worker")],
+            "unknown": [main_row()],
+            "no projects": [],
+        }
+        for name, rows in cases.items():
+            with self.subTest(name):
+                lines = cleanup.orca_report(self.orca(rows), None, box="trial-vps")
+                self.assertTrue(lines)
+                for step, what, detail in lines:
+                    self.assertIn("the Orca server on the box trial-vps", detail, (step, what))
+                    self.assertNotIn(GLOBAL_PATH, detail, (step, what))
+                    self.assertEqual(detail.count("("), detail.count(")"), detail)
+                    if what != "exists":
+                        self.assertIn(OWN, detail, (step, what))
+
+    def test_the_projects_a_line_is_about_are_still_named(self):
+        rows = [row("l1", "alpha", "r-a", cause="no-rule-matched"), main_row("beta", "r-b", "/src/beta")]
+        lines = {(s, w): d for s, w, d in cleanup.orca_report(self.orca(rows), None, box="trial-vps")}
+        self.assertIn("projects: alpha)", lines[cleanup.ORCA_STEP, "check"])
+        self.assertTrue(lines[cleanup.ORCA_STEP, "unknown"].startswith("(beta: no lane worktree yet"))
+        self.assertIn("for alpha, beta", lines[cleanup.WORKERS_STEP, "check"])
 
 
 class GithubTests(Stubs):

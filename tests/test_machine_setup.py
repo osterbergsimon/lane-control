@@ -5,6 +5,7 @@ import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on
 import fcntl
 import json
 import os
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -1966,6 +1967,18 @@ class MachineSetupTests(MachineSetupBase):
         self.assertNotIn("orca cleanup: exists", out)
         self.assertEqual([c for c in self.orca_calls() if c[:2] == ["workspace", "cleanup"]],
                          [["workspace", "cleanup", "preview"]])
+
+    def test_on_a_box_the_cleanup_lines_point_at_that_servers_project_rules(self):  # lc-l78.34
+        (self.home / ".orca-remote").mkdir()  # the box's marker: its Orca server runs from there
+        self.cleanup_rows(("alpha", "rules-off"), ("beta", "no-rule-matched"))
+        r = self.setup_machine("--no-start")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        lines = [l for l in r.stdout.splitlines() if l.startswith("orca cleanup")]
+        self.assertEqual(len(lines), 3, r.stdout)  # off, check, workers check
+        for line in lines:
+            self.assertIn(f"the Orca server on the box {socket.gethostname()}", line)
+            self.assertIn("'Workspace cleanup' section -> 'Custom'", line)
+            self.assertNotIn("Settings -> Workspace Cleanup", line)
 
     def test_an_orca_without_the_cleanup_command_is_skipped_not_a_failure(self):
         r = self.setup_machine("--no-start")  # the stub models no cleanup state: it exits 1

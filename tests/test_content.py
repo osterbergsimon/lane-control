@@ -1992,6 +1992,16 @@ class LaneCloseContentTests(unittest.TestCase):
         self.assertIn("never `orca-ide workspace cleanup run`", sk)
         self.assertIn("worker-release", sk)  # a running agent or terminal keeps the worktree
 
+    def test_a_project_on_a_box_is_pointed_at_its_own_cleanup_rule(self):  # lc-l78.34
+        for name, t in self.cleanup_texts().items():
+            for needle in ("on a box, the project's own page in Settings, 'Workspace cleanup' -> 'Custom', instead",
+                           "rules are per server"):
+                self.assertIn(needle, t, (name, needle))
+        for doc in (ROOT / "docs" / "orca-cleanup.md", NATIVE.parent / "setup.md"):
+            t = flat(doc)
+            self.assertNotIn("do not do this yet", t, doc.name)
+            self.assertNotIn("lines do not yet", t, doc.name)
+
     def test_the_fallback_when_the_rule_is_off_closes_terminals_then_removes_without_force(self):
         for name, t in self.cleanup_texts().items():
             close = "orca-ide terminal close --worktree path:<W> --all --json"
@@ -4121,6 +4131,6 @@ class NewerOrcaDocTests(unittest.TestCase):
 
     def test_the_persona_skill_and_template_grew_only_by_what_review_put_back(self):
         # the word counts before this lane, plus the words of the trims review round 1 put back (43 and 34)
-        # SKILL.md +32: PR #125's approved brief-check line, merged after PR #127 set the cap
-        for path, most in ((NATIVE / "coordinator.md", 4284 + 43), (NATIVE_SKILL, 4631 + 34 + 32), (self.AGENTS, 431)):
+        # SKILL.md 4711: PR #125's brief-check line (+32) and the box's cleanup rule (+14, lc-l78.34)
+        for path, most in ((NATIVE / "coordinator.md", 4284 + 43), (NATIVE_SKILL, 4711), (self.AGENTS, 431)):
             self.assertLessEqual(len(path.read_text().split()), most, path.name)

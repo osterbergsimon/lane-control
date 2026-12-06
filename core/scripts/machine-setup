@@ -74,7 +74,9 @@ says whether model-env, which sets the auto-mode classifier model explicitly, st
    workspace cleanup preview`, which removes nothing). When no rule is on, or a project has cleanup off, it says in one
    line where in Orca's Settings to turn on "Delete merged workspaces" and the recommended "Delete released
    orchestration worker workspaces"; with a rule on it reports the second one on its own (`exists`, or `check`: the
-   preview cannot always tell). Orca's settings are never edited, and an Orca without the command is skipped.
+   preview cannot always tell). On a box (cleanup.box_here: it has ~/.orca-remote) every line names that box's Orca
+   server and, where a rule is to be turned on, the project's own page there instead: rules are per server. Orca's
+   settings are never edited, and an Orca without the command is skipped.
 7. The ci-presence user timer (every 15 minutes and at boot), if systemd --user works; otherwise a warning and the
    CI limits stay the slice unit's own. An older timer that sets the CI slice (ci-cpu) is reported with the command
    to stop it, and ci-presence is not installed beside it.
@@ -402,7 +404,7 @@ def sandbox_step():
 def cleanup_step():
     """Whether Orca's workspace cleanup has the merged rule, and the recommended released-workers rule, on for lane
     worktrees, machine-wide. Report only: Orca's settings are never changed (core/cleanup.py)."""
-    for step, what, detail in cleanup.orca_report(machineconf.orca_cli()):
+    for step, what, detail in cleanup.orca_report(machineconf.orca_cli(), box=cleanup.box_here()):
         say(step, what, detail)
 
 
