@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""A stand-in for podman (CTR-1, tests/test_box_container.py): it runs nothing and starts nothing. Every call is one
+JSON line in $PODMAN_STUB_DIR/calls.jsonl (its argv, and its stdin when it reads one); images, networks, volumes and
+containers are kept in $PODMAN_STUB_DIR/state.json, so `up` twice, `down` and `check` see what the last call made.
+`podman info` answers $PODMAN_STUB_DIR/info.json; `exec ... python3 -I -` (the escape probes) answers probes.json;
+`exec <c> orca-ide ...` answers as an Orca server that is ready, mints a pairing link (PAIRING_SECRET below, so a test
+can look for it anywhere it must not be) and lists terminals.json."""
+import json
+import os
+import sys
+from pathlib import Path
+
+D = Path(os.environ["PODMAN_STUB_DIR"])
+STATE = D / "state.json"
+PAIRING_SECRET = "orca://pair?code=STUBPAIRINGSECRETdoNotLeak0123456789"
+argv = sys.argv[1:]
+
+
+def load():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {"images": [], "networks": {}, "volumes": {}, "containers": {}, "paired": {}}
+
+
+def save(s):
+    STATE.write_text(json.dumps(s, indent=1))
+
+
+def out(obj, rc=0):
+    print(obj if isinstance(obj, str) else json.dumps(obj))
+    sys.exit(rc)
+
+
+s = load()
+reads = argv[:1] == ["exec"] and "-i" in argv[:3]
+raw = sys.stdin.buffer.read() if reads else b""
+stdin = raw.decode("utf-8", "replace")
+with open(D / "calls.jsonl", "a") as f:
+    f.write(json.dumps({"argv": argv, "stdin": stdin if len(raw) < 10000 else f"<{len(raw)} bytes>"}) + "\n")
+if os.environ.get("PODMAN_STUB_FAIL") and argv[:1] == [os.environ["PODMAN_STUB_FAIL"]]:
+    print(f"Error: stub failure of {argv[0]}", file=sys.stderr)
+    sys.exit(125)
+
+if argv == ["--version"]:
+    out("podman version 5.8.8")
+if argv[:1] == ["info"]:
+    out((D / "info.json").read_text())
+
+
+def opts(args, names):
+    """{flag: [values]} for flags that take a value, and the positionals after them."""
+    got, pos, i = {}, [], 0
+    while i < len(args):
+        a = args[i]
+        if a in names:
+            got.setdefault(a, []).append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        pos.append(a)
+        i += 1
+    return got, pos
+
+
+kind = argv[0] if argv else ""
+if kind in ("image", "network", "volume", "container") and argv[1:2] == ["exists"]:
+    table = {"image": s["images"], "network": s["networks"], "volume": s["volumes"], "container": s["containers"]}
+    sys.exit(0 if argv[2] in table[kind] else 1)
+if kind == "build":
+    o, _ = opts(argv[1:], {"-t", "--target", "--label", "-f"})
+    s["images"].append(o["-t"][0])
+    save(s)
+    print(f"built {o['-t'][0]}")
+    sys.exit(0)
+if kind == "network":
+    if argv[1] == "create":
+        o, pos = opts(argv[2:], {"--subnet", "--label"})
+        s["networks"][pos[0]] = {"name": pos[0], "internal": "--internal" in argv,
+                                 "subnets": [{"subnet": o["--subnet"][0]}]}
+        save(s)
+        out(pos[0])
+    if argv[1] == "inspect":
+        out([s["networks"][argv[2]]])
+    if argv[1] == "rm":
+        s["networks"].pop(argv[2], None)
+        save(s)
+        out(argv[2])
+if kind == "volume":
+    if argv[1] == "create":
+        o, pos = opts(argv[2:], {"--label"})
+        s["volumes"][pos[0]] = {"Name": pos[0], "Labels": dict(x.split("=", 1) for x in o.get("--label", []))}
+        save(s)
+        out(pos[0])
+    if argv[1] == "ls":
+        out(list(s["volumes"].values()))
+    if argv[1] == "rm":
+        s["volumes"].pop(argv[2], None)
+        save(s)
+        out(argv[2])
+if kind == "run":
+    o, pos = opts(argv[1:], {"--name", "--hostname", "--label", "--network", "--userns", "--cap-drop", "--security-opt",
+                             "--memory", "--memory-swap", "--cpus", "--pids-limit", "--restart", "-v", "-p", "--env"})
+    name = o["--name"][0]
+    if name in s["containers"]:
+        print(f"Error: the container name {name!r} is already in use", file=sys.stderr)
+        sys.exit(125)
+    size = {"g": 1024 ** 3, "m": 1024 ** 2}
+    mem = o.get("--memory", ["0"])[0]
+    mem_b = int(mem[:-1]) * size[mem[-1]] if mem[-1:] in size else int(mem)
+    ports = {}
+    for p in o.get("-p", []):
+        ip, hp, cp = p.split(":")
+        ports[f"{cp}/tcp"] = [{"HostIp": ip, "HostPort": hp}]
+    mounts = []
+    for v in o.get("-v", []):
+        src, dst = v.split(":")[:2]
+        mounts.append({"Type": "bind" if src.startswith("/") else "volume", "Source": src, "Destination": dst})
+    s["containers"][name] = {
+        "Name": name, "Image": pos[0] if pos else "",
+        "State": {"Running": True, "Pid": 0},
+        "Config": {"Hostname": o.get("--hostname", [name])[0], "Env": o.get("--env", []),
+                   "User": "agent" if "lc-box:" in (pos[0] if pos else "") else "65534:65534",
+                   "Labels": dict(x.split("=", 1) for x in o.get("--label", []))},
+        "HostConfig": {"Privileged": "--privileged" in argv, "CapAdd": [], "CapDrop": ["ALL"],
+                       "SecurityOpt": o.get("--security-opt", []), "Memory": mem_b,
+                       "MemorySwap": mem_b, "PidsLimit": int(o.get("--pids-limit", ["0"])[0]),
+                       "NanoCpus": int(float(o.get("--cpus", ["0"])[0]) * 1e9), "PortBindings": ports,
+                       "UsernsMode": o.get("--userns", [""])[0]},
+        "NetworkSettings": {"Networks": {n.split(":")[0]: {} for n in o.get("--network", [])}},
+        "Mounts": mounts}
+    save(s)
+    out("0123456789ab")
+if kind in ("container", "inspect") and argv[1:2] == ["inspect"]:
+    c = s["containers"].get(argv[2])
+    if not c:
+        print(f"Error: no such container {argv[2]}", file=sys.stderr)
+        sys.exit(125)
+    out([c])
+if kind in ("start", "restart"):
+    s["containers"][argv[-1]]["State"]["Running"] = True
+    save(s)
+    out(argv[-1])
+if kind == "rm":
+    s["containers"].pop(argv[-1], None)
+    save(s)
+    out(argv[-1])
+if kind == "ps":
+    out([{"Names": [n], "State": "running" if c["State"]["Running"] else "exited",
+          "Ports": [{"host_ip": b["HostIp"], "host_port": b["HostPort"]}
+                    for v in c["HostConfig"]["PortBindings"].values() for b in v]}
+         for n, c in s["containers"].items()])
+if kind == "images":
+    out([{"Id": i, "Names": [i]} for i in s["images"]])
+if kind == "rmi":
+    s["images"] = [i for i in s["images"] if i != argv[1]]
+    save(s)
+    out(argv[1])
+if kind == "exec":
+    o, pos = opts(argv[1:], {"-w"})
+    name, cmd = pos[0], argv[argv.index(pos[0]) + 1:]
+    if cmd[:1] == ["orca-ide"]:
+        if cmd[1:2] == ["status"]:
+            out({"ok": True, "result": {"runtime": {"reachable": True, "state": "ready", "appVersion": "1.4.286"}}})
+        if cmd[1:2] == ["pair"]:
+            out({"ok": True, "result": {"available": True, "scope": "runtime", "pairingUrl": PAIRING_SECRET}})
+        if cmd[1:3] == ["terminal", "list"]:
+            f = D / "terminals.json"
+            out({"ok": True, "result": {"terminals": json.loads(f.read_text()).get(name, []) if f.exists() else []}})
+        if cmd[1:3] == ["environment", "list"]:
+            out({"ok": True, "result": {"environments": [{"name": n} for n in s["paired"].get(name, [])]}})
+        out({"ok": False, "error": {"code": "stub", "message": "not modelled"}}, 1)
+    if cmd[:2] == ["sh", "-c"] and "lane-control" in cmd[2] and "tar" in cmd[2]:
+        out("installed " + cmd[2].split("echo ")[1].split(" ")[0])
+    if cmd and cmd[0].endswith("core/scripts/project-setup") and "--box-pairing" in cmd:
+        op, env = cmd[cmd.index("--box-pairing") + 1:cmd.index("--box-pairing") + 3]
+        if op == "status":
+            out("reachable" if env in s["paired"].get(name, []) else "missing")
+        if op == "add":
+            if not stdin.strip().startswith("orca://"):
+                print("no code on stdin", file=sys.stderr)
+                sys.exit(2)
+            s["paired"].setdefault(name, []).append(env)
+            save(s)
+            out("paired")
+        out("removed")
+    if cmd[:3] == ["python3", "-I", "-"]:
+        f = D / "probes.json"
+        out(f.read_text() if f.exists() else "[]")
+    if cmd[:1] == ["ss"]:
+        out("LISTEN 0 511 0.0.0.0:6768 0.0.0.0:*")
+    sys.exit(0)
+print("podman stub: not modelled: " + " ".join(argv), file=sys.stderr)
+sys.exit(125)

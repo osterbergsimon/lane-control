@@ -1,0 +1,342 @@
+"""core/scripts/box-container and core/containers (CTR-1, lc-2h6n): one rootless container per project, the owner's
+command. Run against tests/stubs/podman, which starts nothing: every call is recorded, and what `up` must and must
+never ask Podman for is read from that record. The edge proxy's rules (core/containers/edge.py) are tested in
+process, with no network: names only, and a refused request on a local socket."""
+import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
+import asyncio
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SCRIPT = ROOT / "core" / "scripts" / "box-container"
+FRONT = ROOT / "core" / "scripts" / "lane-control"
+STUB = ROOT / "tests" / "stubs" / "podman"
+CONTAINERFILE = ROOT / "core" / "containers" / "Containerfile"
+SECRET = "STUBPAIRINGSECRETdoNotLeak"
+
+GOOD_INFO = {"host": {"security": {"rootless": True, "selinuxEnabled": False}, "serviceIsRemote": False,
+                      "cgroupVersion": "v2", "cgroupManager": "systemd",
+                      "cgroupControllers": ["cpu", "io", "memory", "pids"],
+                      "idMappings": {"uidmap": [{"container_id": 0, "host_id": 1000, "size": 1},
+                                                {"container_id": 1, "host_id": 100000, "size": 65536}]},
+                      "networkBackend": "netavark"}}
+
+PS_STUB = f"""#!{sys.executable}
+import os, sys
+data = sys.stdin.read()
+open(os.environ["PS_LOG"], "a").write(" ".join(sys.argv[1:]) + " stdin=" + data + "\\n")
+print("reachable" if os.environ.get("PS_REACHABLE") else ("paired" if "add" in sys.argv else "missing"))
+"""
+
+
+def load_edge():
+    spec = importlib.util.spec_from_file_location("lc_edge", ROOT / "core" / "containers" / "edge.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class Box(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.stub = self.tmp / "podman"
+        self.stub.mkdir()
+        (self.stub / "info.json").write_text(json.dumps(GOOD_INFO))
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("CLAUDECODE", "OPENCODE", "LANE_SRT_INSIDE", "LANE_CONTROL_FRONT_DOOR")}
+        ps, cli = self.tmp / "project-setup", self.tmp / "orca-ide"
+        ps.write_text(PS_STUB)
+        cli.write_text("#!/bin/sh\necho 1.4.286\n")
+        for f in (ps, cli):
+            f.chmod(0o755)
+        self.env.update(testhome.env_for(self.home), LANE_PODMAN=str(STUB), PODMAN_STUB_DIR=str(self.stub),
+                        LANE_BOX_RESULTS=str(self.tmp / "results.md"), GIT_CONFIG_GLOBAL=os.devnull,
+                        LANE_BOX_PROJECT_SETUP=str(ps), PS_LOG=str(self.tmp / "ps.log"), ORCA_CLI=str(cli),
+                        LANE_BOX_SAMPLE_SECONDS="0")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def run_(self, *args, env=None, front=False):
+        argv = [str(FRONT), "box", "container", *args] if front else [str(SCRIPT), *args]
+        return subprocess.run(argv, capture_output=True, text=True, env={**self.env, **(env or {})}, timeout=120,
+                              stdin=subprocess.DEVNULL)
+
+    def calls(self):
+        f = self.stub / "calls.jsonl"
+        return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+
+    def runs(self, name):
+        return [c["argv"] for c in self.calls() if c["argv"][:1] == ["run"] and name in c["argv"]]
+
+    def checkout(self, name="proj"):
+        repo = self.tmp / "code" / name
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, env=self.env)
+        beads = self.tmp / "code" / f"{name}-beads"
+        return repo, beads
+
+    # --- refusals -------------------------------------------------------------------------------------------------
+
+    def test_an_agent_session_is_refused_before_podman_is_asked(self):
+        for var in ("CLAUDECODE", "LANE_SRT_INSIDE", "OPENCODE"):
+            r = self.run_("up", "proj", "--scratch", env={var: "1"})
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("a person's command", r.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_podman_not_ready_changes_nothing(self):
+        for broken, word in (({"rootless": False}, "rootless"), ("uidmap", "subuid range"),
+                             ("cgroupfs", "systemd cgroups"), ("v1", "cgroup v2")):
+            info = json.loads(json.dumps(GOOD_INFO))
+            if broken == "uidmap":
+                info["host"]["idMappings"]["uidmap"] = info["host"]["idMappings"]["uidmap"][:1]
+            elif broken == "cgroupfs":
+                info["host"]["cgroupManager"] = "cgroupfs"
+            elif broken == "v1":
+                info["host"]["cgroupVersion"] = "v1"
+            else:
+                info["host"]["security"].update(broken)
+            (self.stub / "info.json").write_text(json.dumps(info))
+            r = self.run_("up", "proj", "--scratch")
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn(word, r.stderr)
+            self.assertIn("Nothing was changed", r.stderr)
+        self.assertEqual({c["argv"][0] for c in self.calls()}, {"--version", "info"})
+
+    def test_docker_is_never_used(self):
+        docker = self.tmp / "docker"
+        docker.write_text("#!/bin/sh\nexit 0\n")
+        docker.chmod(0o755)
+        r = self.run_("up", "proj", "--scratch", env={"LANE_PODMAN": str(docker)})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Docker is never used", r.stderr)
+
+    def test_bad_names_and_the_whole_home_are_refused(self):
+        for bad in ("../x", "-x", "UPPER", "a b"):
+            self.assertNotEqual(self.run_("up", bad, "--scratch").returncode, 0, bad)
+        repo, _ = self.checkout()
+        r = self.run_("up", "proj", "--repo", str(repo), "--beads", str(self.home))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("would mount your whole home", r.stderr)
+        self.assertFalse(any(c["argv"][:1] == ["run"] for c in self.calls()))
+
+    # --- up -------------------------------------------------------------------------------------------------------
+
+    def test_up_builds_once_and_asks_podman_for_no_privilege(self):
+        repo, beads = self.checkout()
+        r = self.run_("up", "proj", "--repo", str(repo), "--beads", str(beads), front=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        argvs = [c["argv"] for c in self.calls()]
+        builds = [a for a in argvs if a[0] == "build"]
+        self.assertEqual(sorted(a[a.index("--target") + 1] for a in builds), ["box", "edge"])
+        net = next(a for a in argvs if a[:2] == ["network", "create"])
+        self.assertIn("--internal", net)
+        box, = self.runs("lc-box-proj")
+        edge, = self.runs("lc-box-edge")
+        flat = " ".join(box)
+        for want in ("--cap-drop all", "--security-opt no-new-privileges", "--userns keep-id:uid=1000,gid=1000",
+                     "--memory 6g", "--memory-swap 6g", "--pids-limit 4096", "--cpus 4", "--init",
+                     f"{repo}:/home/agent/code/proj:z", f"{beads}:/home/agent/code/proj-beads:z",
+                     "lc-box-proj-home:/home/agent", "--network lc-box-net:ip=10.89.77.10",
+                     "LANE_ROOM_MAX_AGENTS=3", "HTTPS_PROXY=http://10.89.77.2:3128"):
+            self.assertIn(want, flat)
+        for never in ("--privileged", "--cap-add", "--network host", "--pid host", "docker.sock", "podman.sock",
+                      "label=disable", "-p", "--publish"):
+            self.assertNotIn(never, flat if " " in never else box, never)
+            if never not in ("-p", "--publish"):  # the edge alone publishes, below
+                self.assertNotIn(never, " ".join(edge), never)
+        self.assertNotIn(f"{self.home}:", flat)
+        ports = [edge[i + 1] for i, x in enumerate(edge) if x == "-p"]
+        self.assertEqual(ports, ["127.0.0.1:47700:47700"])  # the desktop's way in, on loopback only
+        self.assertIn("--read-only", edge)
+        conf = json.loads(next(x for x in edge if x.startswith("LC_EDGE="))[len("LC_EDGE="):])
+        self.assertIn("api.anthropic.com", conf["allow"])
+        self.assertEqual(conf["forwards"], [[47700, "10.89.77.10", 6768]])
+        self.assertEqual(conf["listen"], "10.89.77.2")
+        self.assertTrue((beads).is_dir())
+        self.assertEqual(os.readlink(repo / ".beads"), "../proj-beads/.beads")  # resolves on both sides
+        self.assertIn("podman exec -it lc-box-proj claude", r.stdout)  # the owner's steps
+        self.assertIn("lane-control box container pair proj", r.stdout)
+        tree = next(c for c in self.calls() if c["argv"][:4] == ["exec", "-i", "lc-box-proj", "sh"])
+        self.assertTrue(tree["stdin"].startswith("<"), "the tree goes in as a tar on stdin")
+        again = self.run_("up", "proj", "--repo", str(repo), "--beads", str(beads))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("lc-box-proj: exists", again.stdout)
+        self.assertEqual(len([c for c in self.calls() if c["argv"][0] == "build"]), 2)
+        self.assertEqual(len(self.runs("lc-box-proj")), 1)
+
+    def test_scratch_project_is_made_once_and_a_second_project_gets_the_next_slot(self):
+        r = self.run_("up", "scratch", "--scratch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        repo = self.home / ".local" / "share" / "lane-control" / "containers" / "scratch" / "scratch"
+        self.assertTrue((repo / ".git" / "lc-origin.git").is_dir())
+        log = subprocess.run(["git", "-C", str(repo), "log", "--oneline"], capture_output=True, text=True,
+                             env=self.env).stdout
+        self.assertIn("scratch: first commit", log)
+        repo2, beads2 = self.checkout("other")
+        self.assertEqual(self.run_("up", "other", "--repo", str(repo2), "--beads", str(beads2)).returncode, 0)
+        box, = self.runs("lc-box-other")
+        self.assertIn("lc-box-net:ip=10.89.77.11", box)
+        edges = self.runs("lc-box-edge")
+        self.assertEqual(len(edges), 2)  # the edge is made again with both forwards
+        self.assertIn("127.0.0.1:47701:47701", edges[-1])
+
+    # --- pair -----------------------------------------------------------------------------------------------------
+
+    def test_route_one_pairing_never_shows_the_code(self):
+        self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
+        self.assertEqual(self.run_("up", "b", "--scratch").returncode, 0)
+        r = self.run_("pair", "a", "--to", "b")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lc-box-a saved lc-box-b", r.stdout)
+        mint = next(c["argv"] for c in self.calls() if "pair" in c["argv"] and c["argv"][:2] == ["exec", "lc-box-b"])
+        self.assertIn("10.89.77.11:6768", mint)  # B's address on the internal network, which A dials
+        add = next(c for c in self.calls() if "add" in c["argv"] and "--box-pairing" in c["argv"])
+        self.assertEqual(add["argv"][:3], ["exec", "-i", "lc-box-a"])
+        self.assertIn(SECRET, add["stdin"])  # on stdin only
+        for c in self.calls():
+            self.assertNotIn(SECRET, " ".join(c["argv"]))
+        self.assertNotIn(SECRET, r.stdout + r.stderr)
+        again = self.run_("pair", "a", "--to", "b")
+        self.assertIn("already has lc-box-b", again.stdout)
+
+    def test_desktop_pairing_reads_the_code_from_a_pipe(self):
+        self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
+        log = self.tmp / "ps.log"
+        r = self.run_("pair", "a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = log.read_text().splitlines()
+        self.assertEqual(lines[0], "--box-pairing status lc-box-a stdin=")
+        self.assertTrue(lines[1].startswith("--box-pairing add lc-box-a stdin=orca://"))
+        mint = next(c["argv"] for c in self.calls() if "pair" in c["argv"] and c["argv"][:1] == ["exec"])
+        self.assertIn("127.0.0.1:47700", mint)  # the address the desktop dials: the edge's loopback forward
+        self.assertNotIn(SECRET, r.stdout + r.stderr)
+        r = self.run_("pair", "a", env={"PS_REACHABLE": "1"})
+        self.assertIn("already has lc-box-a", r.stdout)
+
+    def test_pairing_a_box_that_is_not_up_is_refused(self):
+        r = self.run_("pair", "a", "--to", "b")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not running", r.stderr)
+
+    # --- down -----------------------------------------------------------------------------------------------------
+
+    def test_down_keeps_logins_and_checkouts_unless_asked(self):
+        repo, beads = self.checkout()
+        self.assertEqual(self.run_("up", "proj", "--repo", str(repo), "--beads", str(beads)).returncode, 0)
+        r = self.run_("down", "proj")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        state = json.loads((self.stub / "state.json").read_text())
+        self.assertNotIn("lc-box-proj", state["containers"])
+        self.assertIn("lc-box-proj-home", state["volumes"])
+        self.assertIn("orca-ide environment rm --environment lc-box-proj", r.stdout)
+        r = self.run_("down", "--all", "--purge", "--images")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        state = json.loads((self.stub / "state.json").read_text())
+        self.assertEqual((state["containers"], state["volumes"], state["networks"], state["images"]), ({}, {}, {}, []))
+        self.assertTrue((repo / ".git").exists() and beads.is_dir())  # never touched
+
+    # --- check ----------------------------------------------------------------------------------------------------
+
+    def test_check_without_a_project_reports_podman_only(self):
+        r = self.run_("check")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = (self.tmp / "results.md").read_text()
+        self.assertIn("| podman | rootless | pass |", text)
+        self.assertIn("| podman | subuid range | pass |", text)
+
+    def test_check_records_the_boxes_the_route_and_the_probes(self):
+        self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
+        self.assertEqual(self.run_("up", "b", "--scratch").returncode, 0)
+        self.assertEqual(self.run_("pair", "a", "--to", "b").returncode, 0)
+        (self.stub / "probes.json").write_text(json.dumps([["denied domain example.com", True, "HTTP/1.1 403"],
+                                                           ["no /run/docker.sock", False, "exists=True"]]))
+        r = self.run_("check", "a", "--peer", "b", "--label", "idle")
+        self.assertEqual(r.returncode, 1, r.stdout)  # a failed probe fails the check
+        text = (self.tmp / "results.md").read_text()
+        for row in ("| box a | not privileged | pass |", "| box a | internal network only | pass |",
+                    "| box a | publishes nothing | pass |", "| edge | publishes on 127.0.0.1 only | pass |",
+                    "| route1 | 2 A saved B, B not widened | pass |",
+                    "| escape a | denied domain example.com | pass |", "| escape a | no /run/docker.sock | FAIL |",
+                    "| route1 | 5 (needs both coordinators) | skipped |"):
+            self.assertIn(row, text)
+        self.assertNotIn(str(self.home), text.replace("~", ""))  # your home is written as ~
+
+
+class Edge(unittest.TestCase):
+    E = load_edge()
+    E.log = lambda line: None  # quiet: the decisions are asserted
+    ALLOW = ["api.anthropic.com", "*.githubusercontent.com", "github.com"]
+    DENY = ["evil.github.com", "*.bad.example"]
+
+    def test_names(self):
+        d = lambda h: self.E.decide(h, self.ALLOW, self.DENY)[0]  # noqa: E731
+        for h in ("api.anthropic.com", "API.Anthropic.COM.", "raw.githubusercontent.com", "github.com"):
+            self.assertTrue(d(h), h)
+        for h in ("example.com", "githubusercontent.com", "anthropic.com", "evil.github.com", "x.evil.github.com",
+                  "a.bad.example", "1.1.1.1", "[::1]", "10.0.0.1", "github.com.evil.net", "a b", "",
+                  "githubusercontent.com.evil.net"):
+            self.assertFalse(d(h), h)
+
+    def test_only_global_addresses_are_dialed(self):
+        infos = [(0, 0, 0, "", (a, 443)) for a in ("10.0.0.1", "127.0.0.1", "169.254.169.254", "100.64.0.1",
+                                                   "192.168.1.1", "::1", "fd00::1", "::ffff:10.0.0.1",
+                                                   "140.82.112.3", "140.82.112.3")]
+        self.assertEqual(self.E.global_only(infos), ["140.82.112.3"])
+
+    def test_refusals_on_a_socket(self):
+        async def ask(line):
+            proxy = self.E.Proxy({"allow": self.ALLOW, "deny": self.DENY})
+            server = await asyncio.start_server(proxy.handle, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(line.encode() + b"\r\n\r\n")
+            await w.drain()
+            got = await r.read(300)
+            w.close()
+            server.close()
+            return got.decode().split("\r\n")[0]
+        for line in ("CONNECT example.com:443 HTTP/1.1", "CONNECT 1.1.1.1:443 HTTP/1.1",
+                     "CONNECT github.com:22 HTTP/1.1", "GET http://169.254.169.254/ HTTP/1.1",
+                     "CONNECT evil.github.com:443 HTTP/1.1"):
+            self.assertIn(" 403 ", asyncio.run(ask(line)), line)
+        self.assertIn(" 400 ", asyncio.run(ask("GET /relative HTTP/1.1")))
+
+
+class Files(unittest.TestCase):
+    def test_every_download_is_pinned_and_checked(self):
+        text = CONTAINERFILE.read_text()
+        self.assertRegex(text, r"ARG BASE=\S+@sha256:[0-9a-f]{64}")
+        versions = set(re.findall(r"^ARG (\w+)_VERSION=\S+$", text, re.M))
+        sums = set(re.findall(r"^ARG (\w+)_SHA256=[0-9a-f]{64}$", text, re.M))
+        self.assertEqual(versions - {"CLAUDE", "OPENCODE"}, sums)  # npm checks its own packages
+        self.assertEqual(len(re.findall(r"^\s+get \w+\.\w+ ", text, re.M)), len(sums))  # one checked get each
+        self.assertNotRegex(text, r"(?i)--privileged|token|credential|COPY .*(auth|\.ssh|\.config)")
+        self.assertIn("USER agent", text)
+        self.assertIn("--refuse-public", text)
+
+    def test_the_route_and_the_person_only_row(self):
+        spec = importlib.util.spec_from_file_location("lc_fd", ROOT / "core" / "frontdoor.py")
+        fd = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fd)
+        self.assertEqual(fd.ROUTES[("box", "container")][:2], ("box-container", []))
+        self.assertTrue(any("box container" in c for cmds, _ in fd.PERSON_ONLY for c in cmds))
+
+    def test_shell_free_python(self):
+        for f in (SCRIPT, ROOT / "core" / "containers" / "edge.py", STUB):
+            compile(f.read_text(), str(f), "exec")
+
+
+if __name__ == "__main__":
+    unittest.main()

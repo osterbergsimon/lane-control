@@ -3913,7 +3913,9 @@ class PersonOnlyCommandsTests(unittest.TestCase):
                   "lane new": ("test_spawn.py", "is for a person at a terminal"),
                   "--force": ("test_spawn.py", "def test_force_is_refused_when_an_agent_may_run_it"),
                   "--skip-hook": ("test_hooks.py", "def test_an_agent_cannot_skip"),
-                  "sandbox off": ("test_lane_srt.py", "def test_off_is_a_persons_only_and_shown")}
+                  "sandbox off": ("test_lane_srt.py", "def test_off_is_a_persons_only_and_shown"),
+                  "box container": ("test_box_container.py",
+                                    "def test_an_agent_session_is_refused_before_podman_is_asked")}
         rows = [ln for ln in s.splitlines() if ln.startswith("| `") and "refuses an agent" in ln]
         self.assertGreaterEqual(len(rows), 4)
         for row in rows:

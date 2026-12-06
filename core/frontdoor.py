@@ -66,6 +66,7 @@ ROUTES = {
     ("box", "setup"): ("project-setup", ["--box"], "<repo> <host> [options]", "set a project up there"),
     ("box", "check"): ("project-setup", ["--box", "--check"], "<repo> <host>", "what box setup needs; reads only"),
     ("box", "remove"): ("project-setup", ["--box", "--remove-host"], "<host>", "undo its desktop lanes"),
+    ("box", "container"): ("box-container", [], "up|pair|check|status|down <p>", "one rootless container per project"),
     ("coordinator", "start"): ("lane-spawn", ["coordinator", "start"], "<project>|machine [--force]",
                                "start it unless it runs"),
     ("coordinator", "restart"): ("lane-spawn", ["coordinator", "restart"], "<project> [--wait S]",
@@ -136,7 +137,7 @@ OLD = ("project-setup", "project-pause", "machine-setup", "machine-check", "lane
 # scripts only their forms run (lc-wja, lc-7c6, lc-3lm0, lc-vlt6): no old name to hint at (budget-state is run by
 # scripts and personas by its own name, as always)
 NEW = ("lane-spawn", "lane-extras", "lane-sandbox", "budget-state", "budget-ceiling", "lane-wait", "lane-lessons",
-       "sandbox-policy", "lane-relay")
+       "sandbox-policy", "lane-relay", "box-container")
 INTERNAL = ("--via-host", "--box-pairing")  # project-setup run by another project-setup: never a person
 
 # `<verb> --help` for the forms whose script has no help of its own for that verb (review M1); the others pass it on.
@@ -195,7 +196,8 @@ Exit 0 when something changed, 1 when nothing did.
 SCREEN = {"lane": ((("list", "status"), "<project>", "lane, PR, CI, idle; status: in full"),),
           "project": ((("rest", "wake"), "<project>", "leave it alone; wake: undo"),
                       (("start", "status"), "<project>", "start missing agents; status: say"),),
-          "box": ((("setup", "check"), "<repo> <host> [options]", "set one up there; check: read only"),),
+          "box": ((("setup", "check"), "<repo> <host> [options]", "set one up there; check: read only"),
+                  (("remove", "container"), "<host> | up|pair|check|down <p>", "undo; or a container per project")),
           "lessons": ((("search", "read"), "<words...>|<path>", "notes in the store; one note"),),
           "budget": ((("state", "steps"), "[--project <name>]", "each step now; the thresholds"),),
           "sandbox": ((("selftest", "inspect", "close"), "[<lane>]", "the bwrap lanes: suite, clone, end"),
@@ -375,6 +377,9 @@ PERSON_ONLY = (
     (("lane-control box setup <repo> <host>",),
      "asks you what project setup asks, and whether this machine's Orca may pair with the box; like project setup, "
      "agents print it for you"),
+    (("lane-control box container up|pair|check|down <project>",),
+     "runs Podman, which works only outside an agent sandbox, and never hands an agent its socket (that would let it "
+     "mount your home); it refuses an agent session"),
     (("lane-control machine setup",),
      "asks you for the machine coordinator's model and Claude's folder question; like project setup, agents print it "
      "for you"),

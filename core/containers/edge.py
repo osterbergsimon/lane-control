@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""lane-control's edge (CTR-1, docs/containers.md): the one way out of a project container, and the desktop's way in.
+
+It runs alone in the edge container, the only one on both the internal network (the project containers, which have no
+route out) and Podman's default network. It does two things and nothing else:
+
+- an HTTP proxy (CONNECT for https, absolute-form for plain http) on the internal network's address, that lets a
+  request through only when its host name is allowed by the sandbox policy's domain lists (the same lists srt uses,
+  `lane-control sandbox allow|deny`): deny beats allow, `*.d` takes the subdomains of d (not d), a denied d takes its
+  subdomains with it. A literal IP address is never allowed. An allowed name is resolved once here, every address that
+  is not global (private ranges, loopback, link-local, cloud metadata, 100.64/10) is dropped, and the first one left is
+  the one dialed: no second lookup. Ports 443 (CONNECT) and 80 (plain http) only.
+- a plain TCP forward per project, from a port Podman publishes on the host's 127.0.0.1 to that project's Orca server,
+  so the desktop's Orca can reach it (the project containers publish nothing themselves).
+
+Every decision is one line on stderr (`podman logs lc-box-edge`): `allow|deny <host>:<port> (<why>)`. The config is one
+JSON object in LC_EDGE: {"listen": "<ip>", "port": 3128, "allow": [...], "deny": [...], "forwards": [[<port>, "<ip>",
+<port>], ...]}. Standard library only; python3 -I."""
+import asyncio
+import ipaddress
+import json
+import os
+import re
+import socket
+import sys
+
+HEAD_MAX = 64 * 1024
+HEAD_TIMEOUT = 30
+NAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
+
+
+def log(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
+
+
+def norm(host: str) -> str:
+    return host.strip().lower().rstrip(".")
+
+
+def literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def decide(host: str, allow: list, deny: list) -> "tuple[bool, str]":
+    """(allowed, why) for a host name, by name only (the address is checked after the lookup)."""
+    h = norm(host)
+    if literal(h):
+        return False, "an IP address, not a name"
+    if not NAME.match(h):
+        return False, "not a host name"
+    for d in deny:
+        d = norm(d)[2:] if norm(d).startswith("*.") else norm(d)
+        if h == d or h.endswith("." + d):
+            return False, f"denied ({d})"
+    for a in allow:
+        a = norm(a)
+        if a.startswith("*.") and h.endswith(a[1:]) and h != a[2:]:
+            return True, f"allowed ({a})"
+        if h == a:
+            return True, "allowed"
+    return False, "not on the allow list"
+
+
+def global_only(infos: list) -> list:
+    """The addresses of a getaddrinfo answer that are global (no private, loopback, link-local, metadata or shared
+    range), in order, without repeats."""
+    out = []
+    for info in infos:
+        addr = info[4][0]
+        try:
+            ip = ipaddress.ip_address(addr.split("%")[0])
+        except ValueError:
+            continue
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        if ip.is_global and not ip.is_multicast and addr not in out:
+            out.append(addr)
+    return out
+
+
+async def pipe(reader, writer) -> None:
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionError, OSError, asyncio.CancelledError):
+        pass
+    finally:
+        try:
+            writer.close()
+        except OSError:
+            pass
+
+
+async def splice(a_reader, a_writer, b_reader, b_writer) -> None:
+    await asyncio.gather(pipe(a_reader, b_writer), pipe(b_reader, a_writer))
+
+
+def refuse(writer, code: int, why: str) -> None:
+    body = f"lane-control edge: {why}\n".encode()
+    writer.write(f"HTTP/1.1 {code} {'Forbidden' if code == 403 else 'Bad Request'}\r\nContent-Type: text/plain\r\n"
+                 f"X-Proxy-Error: blocked-by-lane-control-edge\r\nContent-Length: {len(body)}\r\nConnection: close\r\n"
+                 "\r\n".encode() + body)
+
+
+class Proxy:
+    def __init__(self, conf: dict):
+        self.allow = [str(x) for x in conf.get("allow") or []]
+        self.deny = [str(x) for x in conf.get("deny") or []]
+
+    async def dial(self, host: str, port: int):
+        """(reader, writer) to the first global address of host, or raise PermissionError with why."""
+        ok, why = decide(host, self.allow, self.deny)
+        if not ok:
+            raise PermissionError(why)
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await loop.getaddrinfo(norm(host), port, type=socket.SOCK_STREAM)
+        except OSError:
+            raise PermissionError("does not resolve") from None
+        addrs = global_only(infos)
+        if not addrs:
+            raise PermissionError("resolves only to addresses that are not global")
+        return await asyncio.wait_for(asyncio.open_connection(addrs[0], port), 30)
+
+    async def handle(self, reader, writer) -> None:
+        peer = writer.get_extra_info("peername")
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), HEAD_TIMEOUT)
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, ConnectionError):
+            writer.close()
+            return
+        lines = head.decode("latin-1").split("\r\n")
+        parts = lines[0].split(" ")
+        if len(parts) != 3:
+            refuse(writer, 400, "not an HTTP request")
+            writer.close()
+            return
+        method, target, version = parts
+        if method.upper() == "CONNECT":
+            host, _, port = target.rpartition(":")
+            want = 443
+        else:
+            m = re.match(r"^http://([^/:]+)(?::(\d+))?(/.*)?$", target, re.I)
+            if not m:
+                refuse(writer, 400, "only CONNECT and absolute http:// requests")
+                writer.close()
+                return
+            host, port, path = m.group(1), m.group(2) or "80", m.group(3) or "/"
+            want = 80
+        if not port.isdigit() or int(port) != want:
+            log(f"deny {host}:{port} (port {port}; only {want} for {method.upper()}) from {peer}")
+            refuse(writer, 403, f"port {port} is not allowed")
+            writer.close()
+            return
+        try:
+            up_reader, up_writer = await self.dial(host, int(port))
+        except PermissionError as e:
+            log(f"deny {norm(host)}:{port} ({e}) from {peer}")
+            refuse(writer, 403, f"{norm(host)}: {e}")
+            writer.close()
+            return
+        except (OSError, asyncio.TimeoutError) as e:
+            log(f"fail {norm(host)}:{port} ({type(e).__name__}) from {peer}")
+            refuse(writer, 403, f"{norm(host)}: cannot connect")
+            writer.close()
+            return
+        log(f"allow {norm(host)}:{port} from {peer}")
+        if method.upper() == "CONNECT":
+            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            await writer.drain()
+        else:  # origin-form, one request per connection
+            keep = [h for h in lines[1:] if h and not re.match(r"(?i)^(proxy-connection|connection|keep-alive):", h)]
+            up_writer.write("\r\n".join([f"{method} {path} {version}", *keep, "Connection: close", "", ""])
+                            .encode("latin-1"))
+        await splice(reader, writer, up_reader, up_writer)
+
+
+async def forward(port: int, ip: str, to: int) -> None:
+    async def one(reader, writer):
+        try:
+            up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(ip, to), 15)
+        except (OSError, asyncio.TimeoutError):
+            writer.close()
+            return
+        await splice(reader, writer, up_reader, up_writer)
+    await asyncio.start_server(one, "0.0.0.0", port)
+    log(f"forward 0.0.0.0:{port} -> {ip}:{to}")
+
+
+async def main() -> int:
+    try:
+        conf = json.loads(os.environ.get("LC_EDGE") or "")
+    except ValueError:
+        log("lane-control edge: LC_EDGE is not JSON")
+        return 2
+    proxy = Proxy(conf)
+    server = await asyncio.start_server(proxy.handle, conf.get("listen") or "0.0.0.0", int(conf.get("port") or 3128),
+                                        limit=HEAD_MAX)
+    log(f"proxy {conf.get('listen')}:{conf.get('port') or 3128}: {len(proxy.allow)} allowed, {len(proxy.deny)} denied")
+    for port, ip, to in conf.get("forwards") or []:
+        await forward(int(port), str(ip), int(to))
+    async with server:
+        await server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(asyncio.run(main()))
+    except KeyboardInterrupt:
+        sys.exit(0)
