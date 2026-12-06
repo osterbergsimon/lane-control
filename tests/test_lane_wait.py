@@ -94,7 +94,7 @@ class LaneWaitTests(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "LANE_", "ORCA_", "GH_", "STUB_"))}
         self.env.update(testhome.env_for(self.home))
         self.env.update(PATH=f"{self.bin}:{os.environ['PATH']}", ORCA_CLI=str(self.bin / "orca-ide"),
-                        STUB_LOG=str(self.log), STUB_WORKERS=str(self.workers_file), GIT_CONFIG_NOSYSTEM="1",
+                        STUB_LOG=str(self.log), STUB_WORKERS=str(self.workers_file),
                         SOME_API_TOKEN=SECRET)
         self.children = []
         self.addCleanup(self.reap)

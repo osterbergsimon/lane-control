@@ -584,7 +584,7 @@ class LaneSweepTests(MachineTest):
     def setUp(self):
         super().setUp()
         self.env.update(GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t",
-                        GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+                        GIT_COMMITTER_EMAIL="t@example.com", GIT_CONFIG_GLOBAL="/dev/null")
         self.origin = self.tmp / "origin.git"
         self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.origin))
         self.main = self.tmp / "main"

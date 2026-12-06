@@ -3,6 +3,7 @@ folders or ~/.agents changed while it ran. The "real" home in these tests is a t
 import testhome  # noqa: I001  first: temp HOME and XDG_*, and the watch on the real ones
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -52,6 +53,48 @@ class DefaultHomeTests(unittest.TestCase):
             if not imports or not imports[0].startswith("import testhome"):
                 late.append(f.name)
         self.assertEqual(late, [], "each tests/test*.py has `import testhome` as its first import")
+
+
+class GitUpkeepTests(unittest.TestCase):
+    """No git a test starts leaves maintenance running behind it (lc-31ud): a detached run's lock files can race a later
+    look at the same tree."""
+
+    def traced(self, base: dict) -> str:
+        """GIT_TRACE of commits, pushes to a local bare repo, a fetch and a merge, all run with the environment `base`."""
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        top = Path(t.name)
+        origin, one, two, trace = (str(top / n) for n in ("origin.git", "one", "two", "trace"))
+        who = {f"GIT_{r}_{k}": v for r in ("AUTHOR", "COMMITTER") for k, v in (("NAME", "t"), ("EMAIL", "t@example.com"))}
+        commit = ["commit", "-q", "--allow-empty", "-m", "x"]
+        for args in (["init", "-q", "--bare", "-b", "main", origin], ["init", "-q", "-b", "main", one], ["-C", one, *commit],
+                     ["-C", one, "push", "-q", origin, "HEAD:main"], ["clone", "-q", origin, two], ["-C", two, *commit],
+                     ["-C", two, "push", "-q", "origin", "HEAD:main"], ["-C", one, "fetch", "-q", origin, "main"],
+                     ["-C", one, "merge", "-q", "FETCH_HEAD"]):
+            r = subprocess.run(["git", *args], env={**base, **who, "GIT_TRACE": trace}, capture_output=True, text=True,
+                               timeout=60)
+            self.assertEqual(r.returncode, 0, f"git {args}: {r.stderr}")
+        return Path(trace).read_text()
+
+    def assert_no_upkeep(self, base: dict):
+        out = self.traced(base)
+        self.assertIn("built-in: git receive-pack", out)  # the pushes did go through a receiving git
+        self.assertEqual(re.findall(r"run_command: git (?:maintenance|gc)\b.*", out), [])
+
+    def test_a_git_that_inherits_the_environment_starts_none(self):
+        self.assert_no_upkeep(dict(os.environ))
+
+    def test_a_git_in_an_environment_built_from_scratch_starts_none(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.assert_no_upkeep({"PATH": os.environ["PATH"], **testhome.env_for(t.name), **testhome.git_env()})
+
+    def test_no_test_switches_the_system_config_off(self):  # git_env() is a system config: that would switch it off too
+        off = "GIT_CONFIG_" + "NOSYSTEM"
+        self.assertNotIn(off, os.environ)
+        self.assertEqual([f.name for f in sorted(TESTS.glob("*.py"))
+                          if f.name != "testhome.py" and off in f.read_text()], [],
+                         "use testhome.git_env(): it keeps the machine's /etc/gitconfig out too")
 
 
 class WatchTests(unittest.TestCase):

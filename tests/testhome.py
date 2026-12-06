@@ -5,7 +5,9 @@ On import, once per run:
   listed with their mtimes (the watch);
 - HOME and every XDG_*_HOME are pointed at a temp dir, and the variables that name a real file or folder are dropped,
   so a test that sets up nothing of its own still reaches nothing real. A test that sets its own HOME takes all five
-  with `env_for(home)`. A test that must have the real home says so with `real_home()`: to read it, or an opt-in live
+  with `env_for(home)`.
+- git's own upkeep is off for every git the tests start (`git_env()`, in os.environ; an env built from scratch adds
+  it). A test that must have the real home says so with `real_home()`: to read it, or an opt-in live
   test that needs the owner's sign-in or installed browsers. It may write nothing the watch covers.
 
 The watch compares the folders on disk, so it sees a write by any program (sh, node, git), not only by Python.
@@ -47,11 +49,23 @@ FILE_OVERRIDES = (
 SHALLOW_CACHES = ("uv", "pypoetry", "pnpm", "yarn", "go-build", "fish")  # why these and no others: above
 OPT_OUT = "LANE_TEST_HOME_GUARD"  # =warn: report, do not fail (a local run on a busy machine; never in CI)
 BY_RUNNER = "LANE_TEST_GUARD_BY_RUNNER"  # =1: tests/run.py runs the check once for all files; this process skips its own
+# git's own upkeep, off for every git a test starts (lc-31ud): after a commit, merge, fetch or received push git can
+# leave a detached `git maintenance run` behind, whose lock files race a later look at the same tree. It goes in a file
+# that stands in for /etc/gitconfig, not in GIT_CONFIG_COUNT: git drops that (and `-c`) for the receiving side of a
+# push to a local repo, and code under test reads whether it is set (core/srt-inside/start).
+GIT_NO_UPKEEP = "[maintenance]\n\tauto = false\n[gc]\n\tauto = 0\n[receive]\n\tautogc = false\n"
+GIT_NO_SYSTEM = "GIT_CONFIG_NOSYSTEM"  # dropped: it would switch the stand-in off; git_env() keeps /etc/gitconfig out
 
 
 def env_for(home) -> dict:
     """HOME and the XDG dirs of one temp home: what a test that sets its own HOME puts in its environment."""
     return {"HOME": str(home), **{k: f"{home}/{sub}" for k, sub in XDG.items()}}
+
+
+def git_env() -> dict:
+    """What every git a test starts needs (GIT_NO_UPKEEP above). os.environ has it from the import on; an environment
+    built from scratch takes it from here, and so does one that must not read the machine's /etc/gitconfig."""
+    return {"GIT_CONFIG_SYSTEM": str(GIT_SYSTEM_CONFIG)}
 
 
 def watch_roots(homes, env) -> dict:
@@ -171,9 +185,11 @@ def real_home():
 
 
 DEFAULT = Path(tempfile.mkdtemp(prefix="lane-tests-home-"))
-for _key in FILE_OVERRIDES:
+GIT_SYSTEM_CONFIG = DEFAULT / "gitconfig"
+GIT_SYSTEM_CONFIG.write_text(GIT_NO_UPKEEP)
+for _key in (*FILE_OVERRIDES, GIT_NO_SYSTEM):
     os.environ.pop(_key, None)
-os.environ.update(env_for(DEFAULT / "home"), LANE_STATE_DIR=str(DEFAULT / "slots"))
+os.environ.update(env_for(DEFAULT / "home"), LANE_STATE_DIR=str(DEFAULT / "slots"), **git_env())
 (DEFAULT / "home").mkdir()
 _owner = os.getpid()
 

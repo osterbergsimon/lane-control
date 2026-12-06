@@ -2058,7 +2058,7 @@ class DirenvLineTests(unittest.TestCase):
         self.assertIn("command -v direnv", line)
         self.assertLess(text.index("direnv allow"), text.index("uv sync"))
         for path, stubbed in (("", False), (str(self.e.bin), True)):  # no direnv at all; one whose allow fails
-            env = {"PATH": path, "STUB_DIRENV": "allowfail", **testhome.env_for(self.e.home)}
+            env = {"PATH": path, "STUB_DIRENV": "allowfail", **testhome.env_for(self.e.home), **testhome.git_env()}
             r = subprocess.run([shutil.which("sh"), "-c", line.strip()], cwd=self.repo, env=env, capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, (stubbed, r.stderr))
 
@@ -2074,7 +2074,7 @@ class DirenvLineTests(unittest.TestCase):
             (tools / tool).symlink_to(shutil.which(tool))
         subprocess.run(["git", "init", "-q"], cwd=work, check=True)
         r = subprocess.run([shutil.which("sh"), "-e", "-c", script], cwd=work,
-                           env={"PATH": str(tools), **testhome.env_for(self.e.home)},
+                           env={"PATH": str(tools), **testhome.env_for(self.e.home), **testhome.git_env()},
                            capture_output=True, text=True)  # -e: a failing step must still not stop the marker
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("uv not on PATH, skipped", r.stderr)
@@ -2095,7 +2095,8 @@ class DirenvLineTests(unittest.TestCase):
         for tool in ("git", "touch", "ln"):
             (tools / tool).symlink_to(shutil.which(tool))
         r = subprocess.run([shutil.which("sh"), "-e", "-c", script], cwd=work,
-                           env={"PATH": str(tools), **testhome.env_for(self.e.home)}, capture_output=True, text=True)
+                           env={"PATH": str(tools), **testhome.env_for(self.e.home), **testhome.git_env()},
+                           capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((work / ".git" / "orca-setup-done").exists())
 
