@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# systemd-run as a lane-heavy job sees it: lane-heavy puts this folder first on the job's PATH (lc-8me).
+#
+# A unit the job starts with `systemd-run --user` (a project's caps wrapper, a memory-capped test) goes into the job's
+# own slice, LANE_HEAVY_SLICE, whose memory and cpu limits are the slot's: without this it lands in app.slice, outside
+# the job's scope and its limits. A --slice or --slice-inherit it asked for is dropped; its own limits (-p) still hold
+# inside the slice. Anything else passes to the real systemd-run unchanged: the system manager, another host or
+# container (-H, -M), or a call with no LANE_HEAVY_SLICE. The real one is LANE_HEAVY_SYSTEMD_RUN, or else the next
+# systemd-run on PATH. Options end where systemd-run's own do: at `--` or the first argument that is not an option.
+set -u
+
+real=${LANE_HEAVY_SYSTEMD_RUN:-}
+if [ -z "$real" ]; then
+  here=$(cd -P -- "${BASH_SOURCE[0]%/*}" && pwd)
+  IFS=: read -ra dirs <<<"$PATH"
+  for d in "${dirs[@]}"; do
+    [ -n "$d" ] && [ "$(cd -P -- "$d" 2>/dev/null && pwd)" != "$here" ] && [ -x "$d/systemd-run" ] &&
+      { real=$d/systemd-run; break; }
+  done
+  [ -n "$real" ] || { echo "systemd-run: not found" >&2; exit 127; }
+fi
+[ -n "${LANE_HEAVY_SLICE:-}" ] || exec "$real" "$@"
+
+# The options that take their value as the next argument (systemd-run --help); a short one takes the rest of its
+# argument, or the next one when it ends the argument.
+long_value=" --host --machine --capsule --unit --property --description --slice --expand-environment --service-type
+  --uid --gid --nice --working-directory --root-directory --setenv --json --job-mode --background --path-property
+  --socket-property --timer-property --on-active --on-boot --on-startup --on-unit-active --on-unit-inactive
+  --on-calendar "
+long_value=" ${long_value//$'\n'/ } "
+user= other= kept=() i=1
+while [ "$i" -le $# ]; do
+  a=${!i} value=
+  case $a in
+    --) break ;;
+    --user) user=1 ;;
+    --slice-inherit | --slice=*) i=$((i + 1)); continue ;;
+    --slice) i=$((i + 2)); continue ;;
+    --host* | --machine* | --capsule*) other=1 ;;&
+    --*=*) ;;
+    --*) case $long_value in *" $a "*) value=1 ;; esac ;;
+    -?*)
+      rest=${a#-}
+      while [ -n "$rest" ]; do
+        c=${rest:0:1} rest=${rest:1}
+        case $c in H | M | C) other=1 ;; esac
+        case $c in H | M | C | u | p | E) [ -n "$rest" ] || value=1; break ;; esac
+      done ;;
+    *) break ;;
+  esac
+  kept+=("$a")
+  if [ -n "$value" ] && [ "$i" -lt $# ]; then i=$((i + 1)); kept+=("${!i}"); fi
+  i=$((i + 1))
+done
+[ -n "$user" ] && [ -z "$other" ] || exec "$real" "$@"
+exec "$real" --slice="$LANE_HEAVY_SLICE" "${kept[@]}" "${@:i}"

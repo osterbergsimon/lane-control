@@ -33,9 +33,12 @@ case "$*" in *--expand-environment=no*)
   expand= ;;
 esac
 [ -e "$STUB_DIR/old-systemd" ] && [ ! -e "$STUB_DIR/old-expands" ] && expand=
+# The probe reads its scope's limits and its slice's: the slot's own slice holds the same ones, unless slice-uncapped.
+slice="$limit $cpu"
+[ -e "$STUB_DIR/slice-uncapped" ] && slice="max max"
 case "$*" in *-probe*)
   [ -e "$STUB_DIR/no-scope" ] && exit 1
-  if [ -n "$expand" ]; then echo "\\$ $limit $cpu"; else echo "\\$\\$ $limit $cpu"; fi
+  if [ -n "$expand" ]; then echo "\\$ $limit $cpu $slice"; else echo "\\$\\$ $limit $cpu $slice"; fi
   exit 0 ;;
 esac
 while [ "$1" != "--" ]; do shift; done
@@ -48,11 +51,22 @@ exec "$@"
 SYSTEMCTL = """#!/usr/bin/env sh
 echo "$*" >> "$STUB_DIR/systemctl.log"
 case "$*" in
+  *ControlGroup*) echo /slot ;;
+  *" kill "*) : > "$STUB_DIR/killed" ;;
   *MemoryMax*) if [ -e "$STUB_DIR/slice-unlimited" ]; then echo infinity; else echo 10737418240; fi ;;
   *show*) [ -e "$STUB_DIR/scope-result" ] && cat "$STUB_DIR/scope-result" ;;
 esac
 exit 0
 """
+
+# The slot's slice: StartTransientUnit through busctl; no-slice makes the host refuse it.
+BUSCTL = """#!/usr/bin/env sh
+echo "$*" >> "$STUB_DIR/busctl.log"
+[ -e "$STUB_DIR/no-slice" ] && exit 1
+exit 0
+"""
+SHIM = ROOT / "core" / "scripts" / "lane-heavy-bin" / "systemd-run"
+REAL_SYSTEMD = os.environ.get("LANE_TEST_REAL_SYSTEMD") == "1"
 
 
 def started_at(pid):
@@ -79,9 +93,11 @@ class Machine(unittest.TestCase):
         self.stub("nproc", "#!/usr/bin/env sh\necho 12\n")
         self.stub("systemd-run", SYSTEMD_RUN)
         self.stub("systemctl", SYSTEMCTL)
+        self.stub("busctl", BUSCTL)
         self.env = dict(os.environ, PATH=f"{self.stubs}:{os.environ['PATH']}", STUB_DIR=str(self.stubs),
                         LANE_PROC_DIR=str(self.proc), LANE_STATE_DIR=str(self.dir / "state"),
-                        LANE_LIMITS_FILE=str(self.limits), LANE_AWAY_FILE=str(self.dir / "away"), LANE_HOUR="12",
+                        LANE_LIMITS_FILE=str(self.limits), LANE_CGROUP_DIR=str(self.dir / "cgroup"),
+                        LANE_AWAY_FILE=str(self.dir / "away"), LANE_HOUR="12",
                         LANE_BUDGET_STOPPED_FILE=str(self.dir / "budget-stopped"))
         for name in ("LANE_HEAVY_HOLDS_SLOT", "GITHUB_ACTIONS", "LANE_HEAVY_CI"):   # a CI run of this suite is no CI job
             self.env.pop(name, None)
@@ -497,7 +513,7 @@ class HeavyTests(Machine):
             (self.stubs / "systemd-run.log").unlink(missing_ok=True)
             r = self.heavy("sh", "-c", "exit 5")
             self.assertEqual((r.returncode, r.stderr), (5, ""), flag)
-            self.assertIn("--slice=ci.slice", self.job_lines()[0])
+            self.assertRegex(self.job_lines()[0], r"--slice=ci-lane_heavy_\d+_\d+\.slice ")   # its own, in the CI slice
         self.assertTrue((state / "ci-heavy.0").is_file())
         self.assertFalse((state / "heavy.0").exists())
 
@@ -507,7 +523,7 @@ class HeavyTests(Machine):
             self.env["LANE_HEAVY_CI"] = off
             (self.stubs / "systemd-run.log").unlink(missing_ok=True)
             self.assertEqual(self.heavy("true").returncode, 0)
-            self.assertNotIn("--slice", self.job_lines()[0])
+            self.assertNotIn("ci", re.search(r"--slice=(\S+)", self.job_lines()[0]).group(1))
 
     def test_ci_never_waits_behind_lanes_and_has_its_own_limit(self):
         self.write_limits(LANE_HEAVY_SLOTS=1, LANE_CI_SLOTS=1, LANE_HEAVY_MEM_GB=3, LANE_HEAVY_POLL_SECS=0.02)
@@ -547,12 +563,12 @@ class HeavyTests(Machine):
         self.env["LANE_HEAVY_CI"] = "1"
         self.write_limits(LANE_HEAVY_SLOTS=1, LANE_HEAVY_MEM_GB=3, LANE_CI_SLICE="runners.slice")
         self.assertEqual(self.heavy("true").returncode, 0)
-        self.assertIn("--slice=runners.slice", self.job_lines()[-1])
+        self.assertIn("--slice=runners-lane_heavy_", self.job_lines()[-1])
         self.write_limits(LANE_HEAVY_SLOTS=1, LANE_HEAVY_MEM_GB=3, LANE_CI_SLICE="'x y'")
         r = self.heavy("true")
         self.assertEqual(r.returncode, 0)
         self.assertIn("LANE_CI_SLICE", r.stderr)
-        self.assertIn("--slice=ci.slice", self.job_lines()[-1])
+        self.assertIn("--slice=ci-lane_heavy_", self.job_lines()[-1])
 
     def test_missing_command_takes_no_slot_and_exits_127(self):
         self.assertEqual(self.heavy("no-such-command-here").returncode, 127)
@@ -565,6 +581,194 @@ class HeavyTests(Machine):
         r = self.heavy("sh", "-c", "exit 6")
         self.assertEqual(r.returncode, 6)
         self.assertIn("without the machine-wide limit", r.stderr)
+
+
+class SliceTests(Machine):
+    """lc-8me: a project's caps wrapper inside a job starts its own `systemd-run --user --scope`, which landed in
+    app.slice beside the job's scope, outside its limits. The job now runs in a slice of its own that holds the slot's
+    limits, and every nested --user unit goes into that slice."""
+
+    NESTED = "systemd-run --user --scope --quiet --unit=proj-test -p MemoryMax=1G -- sh -c 'echo nested'"
+
+    def slot_slice(self, parent="app"):
+        line = self.job_lines()[0]
+        m = re.search(rf"--slice=({parent}-lane_heavy_\d+_\d+\.slice) ", line)
+        self.assertTrue(m, line)
+        return m.group(1)
+
+    def systemctl(self):
+        log = self.stubs / "systemctl.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def slice_cgroup(self, **files):
+        d = self.dir / "cgroup" / "slot"
+        d.mkdir(parents=True, exist_ok=True)
+        for name, text in files.items():
+            (d / name.replace("_", ".")).write_text(text)
+
+    def test_the_job_runs_in_a_slice_of_its_own_that_holds_the_slots_limits(self):
+        r = self.heavy("true")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        slice_ = self.slot_slice()
+        self.assertEqual((self.stubs / "busctl.log").read_text().splitlines(), [
+            "--user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager "
+            f"StartTransientUnit ssa(sv)a(sa(sv)) {slice_} fail 4 CPUWeight t 20 IOWeight t 20 "
+            "MemoryMax t 3221225472 MemorySwapMax t 0 0"])
+        probes = [l for l in (self.stubs / "systemd-run.log").read_text().splitlines() if "-probe" in l]
+        self.assertIn(f"--slice={slice_} ", probes[-1])   # the limits are read back from inside it
+        self.assertIn("MemoryMax=3G", self.job_lines()[0])   # the scope keeps its own limits too
+
+    def test_a_light_jobs_slice_is_held_to_one_cpu(self):
+        self.write_limits(LANE_HEAVY_SLOTS=1, LANE_HEAVY_MEM_GB=3, LANE_LIGHT_SLOTS=1, LANE_LIGHT_MEM_GB=2)
+        r = self.heavy("--light", "true")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn(f" {self.slot_slice()} fail 5 CPUWeight t 20 IOWeight t 20 MemoryMax t 2147483648 "
+                      "MemorySwapMax t 0 CPUQuotaPerSecUSec t 1000000 0", (self.stubs / "busctl.log").read_text())
+
+    def test_a_ci_jobs_slice_sits_in_the_ci_slice(self):
+        self.env["LANE_HEAVY_CI"] = "1"
+        r = self.heavy("true")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn(f" {self.slot_slice('ci')} fail ", (self.stubs / "busctl.log").read_text())
+
+    def test_a_nested_user_scope_lands_in_the_slots_slice_and_keeps_its_own_limit(self):
+        r = self.heavy("sh", "-c", self.NESTED)
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "nested\n", ""))
+        nested = self.job_lines()[1:]
+        self.assertEqual(nested, [f"--slice={self.slot_slice()} --user --scope --quiet --unit=proj-test "
+                                  "-p MemoryMax=1G -- sh -c echo nested"])
+
+    def test_the_jobs_own_scope_is_started_by_the_real_systemd_run(self):
+        self.assertEqual(self.heavy("true").returncode, 0)
+        self.assertEqual(self.job_lines()[0].count("--slice="), 1)
+
+    def test_a_host_that_cannot_make_the_slice_runs_the_job_as_before_and_says_so(self):
+        (self.stubs / "no-slice").touch()
+        r = self.heavy("sh", "-c", 'command -v systemd-run; ' + self.NESTED)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, f"{self.stubs}/systemd-run\nnested\n")   # no shim: nested units pass as they are
+        self.assertEqual(r.stderr.count("nested systemd-run --user units are not held"), 1, r.stderr)
+        job, nested = self.job_lines()
+        self.assertNotIn("--slice", job)
+        self.assertIn("MemoryMax=3G", job)
+        self.assertTrue(nested.startswith("--user --scope"), nested)
+
+    def test_a_slice_that_does_not_hold_the_limits_is_stopped_and_not_used(self):
+        (self.stubs / "slice-uncapped").touch()
+        r = self.heavy("true")
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stderr.count("nested systemd-run --user units are not held"), 1, r.stderr)
+        self.assertNotIn("--slice", self.job_lines()[0])
+        slice_ = re.search(r"(app-lane_heavy_\d+_\d+\.slice)", (self.stubs / "busctl.log").read_text()).group(1)
+        self.assertIn(f"--user stop {slice_}", self.systemctl())
+
+    def test_an_empty_slice_is_stopped_when_the_job_ends(self):
+        self.slice_cgroup(cgroup_events="populated 0\nfrozen 0\n")
+        self.assertEqual(self.heavy("true").returncode, 0)
+        self.assertIn(f"--user stop {self.slot_slice()}", self.systemctl())
+
+    def test_a_slice_something_still_runs_in_is_left_to_it(self):
+        # a daemon the job left behind runs on, as in the job's scope, and stays under the slot's limits
+        self.slice_cgroup(cgroup_events="populated 1\nfrozen 0\n")
+        self.assertEqual(self.heavy("true").returncode, 0)
+        self.assertFalse([l for l in self.systemctl() if " stop " in f" {l} "])
+
+    def test_term_stops_everything_in_the_slice(self):
+        mark, killed = self.dir / "term.started", self.stubs / "killed"   # the stub's kill
+        p = self.start("sh", "-c", f"touch {mark}; until [ -e {killed} ]; do sleep 0.02; done; exit 143")
+        self.wait_for(mark)
+        p.terminate()
+        p.communicate(timeout=TIMEOUT)
+        self.assertIn(f"--user kill --signal=TERM {self.slot_slice()}", self.systemctl())
+
+    def test_an_oom_in_a_nested_scope_is_named(self):
+        self.slice_cgroup(cgroup_events="populated 0\n", memory_events="low 0\nhigh 0\nmax 9\noom 1\noom_kill 1\n")
+        r = self.heavy("sh", "-c", "exit 1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("OUT OF MEMORY: the job hit its 3G limit", r.stderr)
+
+    def test_no_oom_in_the_slice_says_nothing(self):
+        self.slice_cgroup(cgroup_events="populated 0\n", memory_events="oom 0\noom_kill 0\n")
+        r = self.heavy("sh", "-c", "exit 1")
+        self.assertEqual((r.returncode, r.stderr), (1, ""))
+
+
+class ShimTests(Machine):
+    """The systemd-run first on a job's PATH: what it hands the real one."""
+
+    S = "app-lane_heavy_1_2.slice"
+
+    def setUp(self):
+        super().setUp()
+        self.stub("argv", '#!/usr/bin/env sh\nprintf "%s\\n" "$@"\nexit 6\n')
+
+    def shim(self, *args, **env):
+        env = {"LANE_HEAVY_SLICE": self.S, "LANE_HEAVY_SYSTEMD_RUN": str(self.stubs / "argv"), **env}
+        r = subprocess.run([str(SHIM), *args], env={**self.env, **env}, capture_output=True, text=True,
+                           timeout=TIMEOUT)
+        self.assertEqual((r.returncode, r.stderr), (6, ""))
+        return r.stdout.splitlines()
+
+    def test_a_user_unit_goes_into_the_slot_slice_and_the_command_is_untouched(self):
+        cases = {
+            ("--user", "--scope", "-p", "MemoryMax=1G", "make", "--slice=keep"):
+                ["--user", "--scope", "-p", "MemoryMax=1G", "make", "--slice=keep"],
+            ("--user", "--slice", "x.slice", "--scope", "--", "--slice-inherit"):
+                ["--user", "--scope", "--", "--slice-inherit"],
+            ("--slice=x.slice", "--user", "--slice-inherit", "cmd"): ["--user", "cmd"],
+            ("--user", "-u", "--slice=a-name", "cmd"): ["--user", "-u", "--slice=a-name", "cmd"],
+            ("--user", "-qp", "--slice=a-value", "cmd"): ["--user", "-qp", "--slice=a-value", "cmd"],
+            ("--user", "-pCPUWeight=5", "--slice=x.slice", "cmd"): ["--user", "-pCPUWeight=5", "cmd"],
+            ("--user", "--unit", "u", "--slice", "x.slice", "cmd"): ["--user", "--unit", "u", "cmd"],
+        }
+        for args, kept in cases.items():
+            self.assertEqual(self.shim(*args), [f"--slice={self.S}", *kept], args)
+
+    def test_other_managers_and_calls_outside_a_job_pass_unchanged(self):
+        for args in (("--scope", "--slice=x.slice", "cmd"),            # the system manager
+                     ("--user", "-H", "user@host", "--slice=x.slice", "cmd"),
+                     ("--user", "--machine=box", "cmd"), ("--user", "-qM", "box", "cmd"),
+                     ("cmd", "--user")):
+            self.assertEqual(self.shim(*args), list(args), args)
+        self.assertEqual(self.shim("--user", "cmd", LANE_HEAVY_SLICE=""), ["--user", "cmd"])
+
+    def test_without_the_real_ones_path_it_finds_the_next_on_path(self):
+        self.stub("systemd-run", '#!/usr/bin/env sh\nprintf "%s\\n" "$@"\nexit 6\n')
+        out = self.shim("--user", "cmd", LANE_HEAVY_SYSTEMD_RUN="", PATH=f"{SHIM.parent}:{self.stubs}:/usr/bin:/bin")
+        self.assertEqual(out, [f"--slice={self.S}", "--user", "cmd"])
+
+
+@unittest.skipUnless(REAL_SYSTEMD, "opt-in: LANE_TEST_REAL_SYSTEMD=1 (real transient units in your systemd user "
+                                   "manager, named lane-heavy-* and lc-8me-probe-*)")
+class RealSliceTests(unittest.TestCase):
+    """The probe lc-8me asks for: a real nested scope started in a real job lands under the slot and its limits."""
+
+    def test_a_nested_scope_stays_in_the_slot_and_under_its_memory_limit(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        (tmp / "limits.sh").write_text("LANE_HEAVY_SLOTS=1\nLANE_HEAVY_MEM_GB=1\n")
+        (tmp / "inner.sh").write_text('cg=$(cut -d: -f3 /proc/self/cgroup)\n'
+                                      'echo "inner $cg $(cat "/sys/fs/cgroup$cg/../memory.max")"\n')
+        (tmp / "outer.sh").write_text(f'echo "outer $(cut -d: -f3 /proc/self/cgroup)"\n'
+                                      f'systemd-run --user --scope --quiet --unit=lc-8me-probe-$$ -- sh {tmp}/inner.sh\n')
+        env = {**os.environ, **testhome.env_for(tmp), "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}",
+               "LANE_STATE_DIR": str(tmp / "state"), "LANE_LIMITS_FILE": str(tmp / "limits.sh"),
+               "LANE_AWAY_FILE": str(tmp / "away"), "LANE_BUDGET_STOPPED_FILE": str(tmp / "stopped")}
+        for name in ("LANE_HEAVY_HOLDS_SLOT", "GITHUB_ACTIONS", "LANE_HEAVY_CI", "LANE_PROC_DIR", "LANE_CGROUP_DIR"):
+            env.pop(name, None)
+        r = subprocess.run([str(HEAVY), "timeout", "-k", "5", "60", "sh", str(tmp / "outer.sh")], env=env,
+                           capture_output=True, text=True, timeout=90)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        lines = dict(l.split(" ", 1) for l in r.stdout.splitlines())
+        outer = lines["outer"]
+        inner, limit = lines["inner"].rsplit(" ", 1)
+        slot = outer.rsplit("/", 1)[0]
+        self.assertRegex(slot, r"/app\.slice/app-lane_heavy_\d+_\d+\.slice$")
+        self.assertTrue(inner.startswith(slot + "/lc-8me-probe-"), (outer, inner))
+        self.assertEqual(limit, str(1 << 30))
+        state = subprocess.run(["systemctl", "--user", "show", "-p", "ActiveState", "--value", slot.rsplit("/", 1)[1]],
+                               env=env, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(state, "inactive")   # stopped once empty
 
 
 class HolderTests(Machine):
@@ -819,7 +1023,7 @@ class LightTests(Machine):
         self.env["GITHUB_ACTIONS"] = "true"
         r = self.heavy("--light", "true")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("--slice=ci.slice", self.job_lines()[-1])
+        self.assertIn("--slice=ci-lane_heavy_", self.job_lines()[-1])
 
     def test_an_oom_in_a_light_job_names_the_light_setting(self):
         (self.stubs / "scope-result").write_text("ActiveState=failed\nResult=oom-kill\n")
@@ -1236,7 +1440,7 @@ class LimitsTests(Machine):
         self.assertEqual(self.sizing(), (2, 12, 8, 400))
         self.env["LANE_HEAVY_CI"] = "1"
         self.assertEqual(self.heavy("true").returncode, 0)
-        self.assertIn("--slice=ci.slice", self.job_lines()[-1])
+        self.assertIn("--slice=ci-lane_heavy_", self.job_lines()[-1])
 
     def test_memory_can_be_what_limits_the_slots(self):
         self.limits.unlink()

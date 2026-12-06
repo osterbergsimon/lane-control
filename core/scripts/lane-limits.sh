@@ -19,9 +19,11 @@
 # it started with.
 # Not settings; for tests:
 #   LANE_PROC_DIR      /proc to read (default /proc)   LANE_STATE_DIR   where slots live (default below)
+#   LANE_CGROUP_DIR    /sys/fs/cgroup to read (default /sys/fs/cgroup)
 #   LANE_HOUR          the hour of the day (default: now)
 
 LANE_PROC_DIR=${LANE_PROC_DIR:-/proc}
+LANE_CGROUP_DIR=${LANE_CGROUP_DIR:-/sys/fs/cgroup}
 LANE_LIMITS_FILE=${LANE_LIMITS_FILE:-$HOME/.config/lane-control/limits.sh}
 LANE_AWAY_FILE=${LANE_AWAY_FILE:-$HOME/.config/lane-control/away}
 LANE_BUDGET_STOPPED_FILE=${LANE_BUDGET_STOPPED_FILE:-$HOME/.config/lane-control/budget-stopped}
