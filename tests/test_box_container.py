@@ -300,10 +300,14 @@ class Box(unittest.TestCase):
                 and "srtpolicy" in c["argv"][5]]
         self.assertEqual(len(sets), 1)
         self.assertIn("p['sandbox'] = 'container'; p['container'] = 'lc-box-proj'", sets[0][5])
+        self.assertIn("d['skipDangerousModePermissionPrompt'] = True", sets[0][5])  # the box's own Claude settings
+        self.assertIn("os.path.expanduser('~/.claude/settings.json')", sets[0][5])
         self.assertIn("sandbox in lc-box-proj: container (the container is the agents' sandbox", r.stdout)
         self.run_("check", "proj")
-        self.assertIn("| box proj | one sandbox: the container (lane-srt not stacked) | pass | sandbox: container",
-                      (self.tmp / "results.md").read_text())
+        text = (self.tmp / "results.md").read_text()
+        self.assertIn("| box proj | one sandbox: the container (lane-srt not stacked) | pass | sandbox: container", text)
+        self.assertIn("| box proj | bypass in the box, its dialog answered (nobody sees a box's terminals) | pass |",
+                      text)
 
     def test_a_project_under_lane_srt_here_gets_a_box_only_when_the_owner_says_the_box_wins(self):
         from importlib.machinery import SourceFileLoader

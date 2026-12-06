@@ -3486,7 +3486,10 @@ def launcher(repo: Path, role: str, pin: tuple, mode: str, checkout: Path, title
     makes it), then the harness with the markers, started as the adapter says. Orca types --command into the login
     shell, so it only gets `sh <this file>`; the first message and the JSON go in here, quoted for sh."""
     harness, model = pin
-    cmd = load_harness(harness).start_command(role, persona_files(repo, role), model, mode)
+    boxed = load_srtpolicy().box_mode(mode, checkout)  # in a box: bypass, the container is the sandbox (CTR-1)
+    if boxed != mode:
+        say(f"session {role}", "permissions", f"{boxed} (in a box: the container is the sandbox; was {mode})")
+    cmd = load_harness(harness).start_command(role, persona_files(repo, role), model, boxed)
     drop_moved(repo)
     if harness == "claude" and role == "coordinator":  # its own extras, given at launch: no lane reads them (lc-7c6)
         at = cmd.index("claude") + 3  # after `claude --model <model>`: every flag here takes its own value

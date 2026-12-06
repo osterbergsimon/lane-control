@@ -216,7 +216,8 @@ if kind == "exec":
         out("removed")
     if cmd[:3] == ["python3", "-I", "-c"] and "srtpolicy" in cmd[3]:  # the box's own sandbox policy
         if "status_line" in cmd[3]:
-            out(f"sandbox: container (machine: agents in container {name}; lane-srt is not stacked inside)")
+            out(f"sandbox: container (machine: agents in container {name}; lane-srt is not stacked inside; agents "
+                f"bypass permissions)\nbypass dialog answered: {s.get('sandbox', {}).get(name) == 'container'}")
         s.setdefault("sandbox", {})[name] = "container"
         save(s)
         out("container")

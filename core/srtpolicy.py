@@ -493,6 +493,22 @@ def in_box() -> "str | None":
     return name if name and CONTAINERENV.exists() else None
 
 
+BOX_MODE = "bypassPermissions"  # owner 2026-12-06: in a box the container is the sandbox, so its agents ask nothing
+
+
+def box_mode(mode: "str | None", folder) -> "str | None":
+    """The permission mode a session in this folder starts with: bypassPermissions in sandbox container inside a real
+    box (docs/containers.md, 'Bypass in a box'), else mode as given; never bypass on a host, whatever the policy
+    file says."""
+    if not in_box():
+        return mode
+    try:
+        st, _ = state(load(), project_of(folder))
+    except PolicyError:
+        return mode
+    return BOX_MODE if st == "container" else mode
+
+
 def state(policy: dict, project: "str | None") -> "tuple[str, str]":
     """('on'|'off'|'container', who): off when the machine or the project is off (owner's opt-out); container when
     `box container up` set it: inside that box the container is the sandbox and lane-srt is not stacked in it, and on
@@ -1774,8 +1790,8 @@ def status_line(project: "str | None", running=()) -> str:
                 + "; ".join(f"the running {t} (terminal {h}) is still under lane-srt until it restarts ({how})"
                             for t, h, how in inside))
     elif st == "container":
-        head = f"sandbox: container ({who}; " + ("lane-srt is not stacked inside)" if in_box() else
-                                                  "none start on this machine)")
+        head = f"sandbox: container ({who}; " + ("lane-srt is not stacked inside; agents bypass permissions)"
+                                                  if in_box() else "none start on this machine)")
     else:
         head = f"sandbox: {st}" + (f" (off: {who}, the owner's opt-out)" if who else " (agents under lane-srt)")
     return (head + f"; MCP allowed by name: {', '.join(allow) or 'none'}" + (f"; denied: {', '.join(deny)}" if deny else

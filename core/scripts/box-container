@@ -90,6 +90,8 @@ def pod(*args, input=None, check=True, timeout=600, capture=True) -> subprocess.
     except FileNotFoundError:
         raise Fail(f"{PODMAN} not found: install Podman (rootless), then run this again") from None
     except subprocess.TimeoutExpired:
+        if not check:  # a check's own call: a result (exit 124), never the end of the whole run
+            return subprocess.CompletedProcess([PODMAN, *args], 124, "", f"took more than {timeout}s")
         raise Fail(f"podman {' '.join(args[:2])} took more than {timeout}s") from None
     if check and r.returncode != 0:
         said = [l for l in (r.stderr or "").splitlines() if l.strip()]
@@ -118,6 +120,8 @@ def in_box(name: str, *cmd, input=None, timeout=120, workdir=None) -> subprocess
 def orca_in(name: str, *args, timeout=60):
     """(result or None, error text) of `orca-ide <args> --json` in a container."""
     r = in_box(name, "orca-ide", *args, "--json", timeout=timeout)
+    if r.returncode == 124 and not r.stdout:
+        return None, f"orca-ide {' '.join(args[:2])}: {r.stderr}"
     try:
         d = json.loads(r.stdout)
     except ValueError:
@@ -552,14 +556,23 @@ def one_sandbox(project: str, repo: Path, box_wins: bool) -> None:
             f"starts here; `lane-control sandbox on --project {known}` undoes it")
 
 
+BYPASS_ANSWER = ("import json, os; f = os.path.expanduser('~/.claude/settings.json'); "
+                 "os.makedirs(os.path.dirname(f), exist_ok=True); "
+                 "d = json.load(open(f)) if os.path.exists(f) else {}; d['skipDangerousModePermissionPrompt'] = True; "
+                 "open(f + '.lc', 'w').write(json.dumps(d, indent=2) + chr(10)); os.replace(f + '.lc', f); ")
+
+
 def box_sandbox_mode(name: str) -> None:
-    """In the box's own policy (its home volume; nothing of this machine's): sandbox container, so the box's agents
-    start as they are, not under lane-srt again (the container is their sandbox)."""
+    """In the box's own policy and Claude settings (its home volume; nothing of this machine's): sandbox container,
+    so the box's agents start as they are, not under lane-srt again, with permissions bypassed (the container is their
+    sandbox; owner 2026-12-06), and Claude's one-time bypass dialog answered there: nobody sees a box's terminals, so
+    an unanswered dialog holds the coordinator and every lane (Orca starts Claude workers bypassed)."""
     r = in_box(name, "python3", "-I", "-c", f"import sys; sys.path.insert(0, '{TREE_IN}/core'); import srtpolicy as P; "
                f"P.render_file(); p = P.load(); p['sandbox'] = 'container'; p['container'] = '{name}'; P.save(p); "
-               "print(P.state(p, None)[0])")
+               + BYPASS_ANSWER + "print(P.state(p, None)[0])")
     got = (r.stdout or "").strip()
-    say(f"sandbox in {name}: {got or 'not set'} (the container is the agents' sandbox; lane-srt is not stacked)"
+    say(f"sandbox in {name}: {got or 'not set'} (the container is the agents' sandbox; lane-srt is not stacked; "
+        "agents bypass permissions, its Claude's bypass dialog answered)"
         + ("" if got == "container" else f": the box reads {got or 'nothing'} ({(r.stderr or '').strip()[-200:]})"))
 
 
@@ -967,10 +980,15 @@ def check_container(rep: Report, project: str, cpu_ok: bool = True) -> "dict | N
     rep.ok(sec, "cpu limit", capped or ("warn" if not cpu_ok else False),
            f"NanoCpus={hc.get('NanoCpus')} CpuQuota={hc.get('CpuQuota')}"
            + ("" if cpu_ok else " (no cpu controller delegated: see podman limits delegated)"))
-    mode = in_box(name, "python3", "-I", "-c", f"import sys; sys.path.insert(0, '{TREE_IN}/core'); "
-                  "import srtpolicy as P; print(P.status_line(None))")
+    mode = in_box(name, "python3", "-I", "-c", f"import sys, json, os; sys.path.insert(0, '{TREE_IN}/core'); "
+                  "import srtpolicy as P; print(P.status_line(None)); f = os.path.expanduser('~/.claude/settings.json'); "
+                  "print('bypass dialog answered:', bool(os.path.exists(f) and "
+                  "json.load(open(f)).get('skipDangerousModePermissionPrompt')))")
     rep.ok(sec, "one sandbox: the container (lane-srt not stacked)", "sandbox: container" in mode.stdout,
-           " ".join((mode.stdout or mode.stderr or "no answer").split())[:250])
+           " ".join((mode.stdout.splitlines()[:1] or [mode.stderr or "no answer"])[0].split())[:250])
+    rep.ok(sec, "bypass in the box, its dialog answered (nobody sees a box's terminals)",
+           "agents bypass permissions" in mode.stdout and "bypass dialog answered: True" in mode.stdout,
+           " ".join(mode.stdout.split())[-120:])
     sessions = next((e.split("=", 1)[1] for e in cfg.get("Env") or [] if e.startswith("LANE_ROOM_MAX_AGENTS=")), None)
     rep.ok(sec, "agent session cap", sessions and sessions.isdigit(), f"LANE_ROOM_MAX_AGENTS={sessions}")
     rep.ok(sec, "runs as the agent user", cfg.get("User") in ("agent", "1000", "1000:1000"), f"User={cfg.get('User')}")
@@ -1187,32 +1205,52 @@ def devices(name: str) -> list:
     return [d.get("deviceId") for d in (res or {}).get("devices") or [] if d.get("deviceId")]
 
 
+def screen(name: str, handle: str) -> str:
+    """The last lines of a terminal in a box (redacted): a dialog an agent waits at shows here."""
+    r = in_box(name, "orca-ide", "terminal", "read", "--terminal", handle, "--json", timeout=30)
+    try:
+        d = json.loads(r.stdout or "")
+        text = json.dumps(d.get("result") or d) if not isinstance((d.get("result") or {}).get("text"), str) \
+            else d["result"]["text"]
+    except ValueError:
+        text = (r.stdout or "") + (r.stderr or "")
+    lines = [redact(l)[:200] for l in text.splitlines() if l.strip()][-30:]
+    return "\n".join(lines) or f"(nothing read: exit {r.returncode})"
+
+
 def mail(rep: Report, sec: str, A: str, B: str, ha: str, hb: str, wait: int) -> None:
     """Checks 5 and 6: a question from A's coordinator to B's and the reply back; B starting a thread to A."""
     # 5: send and wake
+    # every call here has its own short deadline, and the wait for the reply says where it is: nothing hangs
     nonce = "ctr1-" + secrets.token_hex(4)
+    say(f"route1 5: A's coordinator mails B's ({nonce})")
     res, why = orca_in(A, "orchestration", "send", "--on", B, "--from", ha, "--to", hb, "--type", "question",
                        "--subject", f"CTR-1 container trial {nonce}",
                        "--body", f"CTR-1 container trial, check 5 (mail between boxes). Reply to this message with "
-                       f"the body: {nonce} ok. Do nothing else.")
+                       f"the body: {nonce} ok. Do nothing else.", timeout=30)
     found = re.search(r"msg_[0-9a-f]+", json.dumps(res)) if res else None
     mid = (res or {}).get("messageId") or (found.group(0) if found else None)
-    got, waited, t0 = "", 0, time.time()
+    got, waited, t0, said = "", 0, time.time(), 0
     while mid and time.time() - t0 < wait:
-        r = in_box(A, "orca-ide", "orchestration", "inbox", "--terminal", ha, "--full", "--json", timeout=60)
+        r = in_box(A, "orca-ide", "orchestration", "inbox", "--terminal", ha, "--full", "--json", timeout=20)
         if f"{nonce} ok" in (r.stdout or ""):
             got = "reply arrived"
             break
+        if time.time() - t0 >= said + 30:
+            said = int(time.time() - t0)
+            say(f"route1 5: no reply yet after {said}s of {wait}s (--wait)")
         time.sleep(10)
     waited = int(time.time() - t0)
-    seen_b = in_box(B, "orca-ide", "orchestration", "inbox", "--terminal", hb, "--full", "--json").stdout
+    seen_b = in_box(B, "orca-ide", "orchestration", "inbox", "--terminal", hb, "--full", "--json", timeout=30).stdout
     rep.ok(sec, "5 send and wake", mid and got,
            f"sent {mid or why}; {got or 'no reply'} after {waited}s; "
            f"B's inbox has it: {mid in (seen_b or '') if mid else False}"
            "; busy and OpenCode variants: by hand")
+    if not got:
+        rep.note(f"{B}: its coordinator's screen (no reply)", screen(B, hb))
     # 6: the other direction
     res6, why6 = orca_in(B, "orchestration", "send", "--on", A, "--from", hb, "--to", ha, "--type", "status",
-                         "--subject", "CTR-1 probe B to A", "--body", "CTR-1 trial check 6: ignore this.")
+                         "--subject", "CTR-1 probe B to A", "--body", "CTR-1 trial check 6: ignore this.", timeout=30)
     rep.add(sec, "6 B starts to A", "refused (as expected)" if res6 is None else "SENT: B can start to A",
             why6 or f"messageId {(res6 or {}).get('messageId')}")
 

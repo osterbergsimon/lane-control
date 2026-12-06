@@ -781,12 +781,46 @@ class CoordinatorStartTests(T.LaneSrtCase):
             self.assertIn("sandbox: container (machine: agents in container lc-box-proj): claude runs in the box",
                           line)
             self.assertIn("sandbox: container (machine: agents in container lc-box-proj; lane-srt is not stacked "
-                          "inside)", P.status_line("proj"))
+                          "inside; agents bypass permissions)", P.status_line("proj"))
         for env in ({"LANE_BOX_CONTAINER": "proj"}, {}):  # on a host the machine's container reads on: lane-srt
             with mock.patch.object(P, "CONTAINERENV", self.wt.parent / "none"), mock.patch.dict(os.environ, env):
                 with self.assertRaises(P.PolicyError) as c:
                     P.sandboxed_start(self.CMD, self.wt)
                 self.assertIn("lane-srt cannot start an agent here", str(c.exception))
+
+    def test_bypass_only_in_a_box_in_container_mode_never_on_a_host(self):
+        # owner 2026-12-06: in a box the container is the sandbox, so its agents bypass permissions; never on a host
+        envfile = self.wt.parent / "containerenv"
+        envfile.write_text("")
+        box = {"LANE_BOX_CONTAINER": "proj"}
+        pol = P.defaults()
+        pol["sandbox"], pol["container"] = "container", "lc-box-proj"
+        P.save(pol)
+        with mock.patch.object(P, "CONTAINERENV", envfile), mock.patch.dict(os.environ, box):
+            self.assertEqual(P.box_mode("auto", self.wt), "bypassPermissions")
+            self.assertIn("agents bypass permissions", P.status_line("proj"))
+        for env in (box, {}):  # the same policy file on a host: the mode as given
+            with mock.patch.object(P, "CONTAINERENV", self.wt.parent / "none"), mock.patch.dict(os.environ, env):
+                self.assertEqual(P.box_mode("auto", self.wt), "auto")
+        P.save(P.defaults())  # in a box, but the policy is lane-srt's: the mode as given
+        with mock.patch.object(P, "CONTAINERENV", envfile), mock.patch.dict(os.environ, box):
+            self.assertEqual(P.box_mode("auto", self.wt), "auto")
+
+    def test_the_launcher_in_a_box_starts_claude_bypassed_and_not_under_lane_srt(self):
+        envfile = self.wt.parent / "containerenv"
+        envfile.write_text("")
+        pol = P.defaults()
+        pol["sandbox"], pol["container"] = "container", "lc-box-proj"
+        P.save(pol)
+        store = self.ps.store_dir(self.wt)
+        store.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(P, "CONTAINERENV", envfile), mock.patch.dict(os.environ, {"LANE_BOX_CONTAINER": "p"}), \
+                mock.patch.object(self.ps, "persona_files", lambda repo, role: [Path("/p.md")]), \
+                mock.patch.object(self.ps, "load_srtpolicy", lambda: P):
+            f = self.ps.launcher(self.wt, "coordinator", ("claude", "m"), "auto", self.wt, "proj coordinator", "go")
+        last = f.read_text().strip().splitlines()[-1]
+        self.assertIn(" claude --model m --permission-mode bypassPermissions", last)
+        self.assertNotIn("lane-srt", last)
 
     def test_a_project_in_its_box_starts_no_agent_on_the_host(self):
         pol = P.defaults()
