@@ -226,7 +226,9 @@ computer, until it is revoked (step 1, what the link grants).
 ### The fallback: `send --on-client`
 When neither link can be made, setup says so and points here; it does not fall back by itself, and lane-control has
 not built this route. The box's coordinator can still mail an agent here with `orca orchestration send --on-client
-<this machine> --to bot:<id>` (Orca 1.4.272 or later), which a person here approves once (not run). It is not a
+<this machine> --to bot:<id>` (Orca 1.4.272 or later). Unless that bot always lets the box ask, a person here
+allows it once or always, or declines; the reply comes to the sender's own `check`, and the send fails at once when
+Orca cannot tell which computer is meant (1.4.286's help and Orca's change notes; not run). It is not a
 drop-in: it needs direction 1 in place and the desktop connected, it reaches a bot, not a lane, so it can ask the
 desktop for work but cannot start a supervised lane there ([pairing research](../../docs/research/2026-11-25-orca-pairing.md),
 section 6).
@@ -395,6 +397,14 @@ needs a dispatch of yours, so it is no route to a peer session: for that, the ro
    terminal with that title: the owner.
 3. The reply comes to the sender's own `check`. To answer mail from another server, use plain `orca-ide orchestration
    reply --id <msg_id>` (`reply --on` is refused). A sender does not poll for it or look up the other side's handle.
+
+Two things Orca (1.4.272 or later) says about this mail (read in 1.4.286's source and Orca's change notes; not run):
+- A `send --on` receipt, and a `reply` to mail from a paired server, can warn `recipient_delivery_held`: that server
+  stored the mail but is not delivering it (its agent died, say). Read the warnings; held mail has reached nobody.
+- A question sent with `send --on <server> --type question` is told it "will not be answered" when that computer is
+  removed or paired again, or a bot there stops without answering. A plain agent there that stops may send nothing,
+  so silence is never an answer.
+
 `worker_done` from the other server's lane is not a message of this kind: it is covered below.
 
 **A box coordinator is woken by its lane on the desktop.** On current builds, with both servers at the same version
@@ -409,6 +419,11 @@ What catches a report that is lost or never sent: the night manager's idle check
 the owner is away or it is night), Orca's "Worker stopped without reporting" notice where the build has it
 ([overlap audit](../../docs/research/2026-11-25-orca-overlap.md), row 10; seen live reaching a coordinator on one machine;
 not tested across hosts, with an OpenCode worker, nor that it wakes an idle coordinator), and otherwise the owner.
+From 1.4.272 Orca has more such notices (titles read in 1.4.286's source; none set off here): a worker that stopped,
+errored, exited or was lost without reporting, or waits on a prompt; a brief that may not have been submitted; a start
+that needs a person or failed; a usage limit; a model that retries, or no progress for 10 minutes; a background task
+still waited on 20 minutes after the turn ended (that bound from Orca's change notes). None of them limits how long a
+lane may take.
 
 Canary 2026-11-21 (scratch servers in containers, a plain shell terminal as the coordinator on the side that
 started the lane, a haiku worker on the other; docs/research/2026-11-21-orca-newer.md, Canary results):
@@ -427,6 +442,20 @@ started the lane, a haiku worker on the other; docs/research/2026-11-21-orca-new
 ## A dispatch that can no longer report
 A worker can finish its work and still be unable to report: a runtime restart left its dispatch with another owner
 (`worker_identity_changed`), so every `worker_done` is refused. The work is on the lane's branch, so nothing is lost.
+
+First, after a reboot or a crash of Orca or its terminal daemon, check Orca's switch `Resume work on restart` (1.4.272
+or later; on in a new profile, off in one made before the switch unless someone turned it on). On, Orca reopens a lost
+terminal worker in its own conversation, once, under the same Dispatch, and tells the coordinator only if that fails.
+Off, the Dispatch stays open, a person is offered Resume or Dismiss in the window, and the coordinator hears nothing
+until they pick. So never start a second worker before you know which (Orca's change notes; the switch read in
+1.4.286's source; not run). Whether it prevents a `worker_identity_changed` is not known.
+
+Then read the stop reason of Orca's notice (`orca-ide skills get orchestration`, 1.4.272 or later; before that both
+meant gone):
+- `exited`: the process exit is confirmed. Stop the worker if needed, then retry it or tell the owner.
+- `lost`: the original agent may still be running. Inspect `worker-show` first; while its liveness is `unverifiable`,
+  send it nothing, start no second agent and report the uncertainty to the owner.
+
 Coordinator:
 1. `check` shows the `Rejected worker_done` with the code and the dispatch id; `orca-ide orchestration worker-show
    --dispatch <dispatch>` shows what Orca knows of the worker. Orca's own rule holds: silence or an `unverifiable`

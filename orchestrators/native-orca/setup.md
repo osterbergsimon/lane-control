@@ -21,7 +21,10 @@ where we can"; what overlaps today: `docs/research/2026-11-25-orca-overlap.md`).
   setup` installs it with the caps in `~/.agents/skills/native-orca-lanes` (with the lane brief as its `brief.md`),
   linked into `~/.claude/skills` and `~/.config/opencode/skills`; `--refresh` puts back a changed or missing file.
   Orca's own `orchestration` guide (`orca-ide skills get orchestration`) stays the command reference.
-- Check: `orca-ide orchestration --help` lists the commands below.
+- Check: `orca-ide orchestration --help` lists the commands below. `orca-ide status` answering `runtime_access_denied`
+  (Orca 1.4.272 or later) means that command may not reach Orca (a sandbox, a file's permissions), not that Orca is
+  down: run it outside the sandbox, and never restart Orca or run `orca-ide open` for it. `lane-control project setup`
+  still reports it as an unreachable runtime.
 
 ## A project
 `lane-control project setup` writes a short section
@@ -107,17 +110,25 @@ Enter, y or yes turns it on, anything else leaves it off; without a terminal it 
 
 ## How a coordinator works
 - **Run and tasks:** the coordinator makes a run and its tasks (with dependencies), then starts every ready task
-  itself: a run never schedules work.
+  itself: a run never schedules work. Orca (1.4.262 or later) deletes a settled Run, its tasks and mail, a day after
+  its last activity, once nothing in it is open, no worker terminal is still held, none of its terminals is alive and
+  it has no worker on another server (read in 1.4.286's source). When `run-current` or `run-use` no longer finds a Run
+  after a quiet day, make a new one.
 - **Workers:** `orca-ide orchestration worker-start` starts a worker in its own worktree and branch, with its brief as
   the first message. Release a worker as soon as its report is in and its work is pushed; a fix or review round
   gets a fresh worker, never a follow-up message to a finished one (owner 2026-12-04: idle workers filled the
   machine's memory).
+- **A lane's setup:** Orca's setup approval (1.4.252 or later) does not hold back a lane. In a Git project
+  `worker-start` and `worktree create` run the new worktree's `orca.yaml` setup under the project's setup run policy
+  (run by default; `--setup run` forces it): a lane's own new worktree on 1.4.286 ran it, and in that source the
+  script is compared with an approved copy only where the creator sends one (the desktop window, automations). A folder
+  workspace made without `--setup run` skips an unapproved one.
 - **Messages:** `send`, `ask`, `reply` and `check` (a coordinator never uses `check --wait`: waits are lane work).
   A message reaches the agent as a one-line prompt in its composer telling it to run `check`; the content shows only
   after it does. If a worker that also coordinates its own run seems not to get a reply, nudge it to run `check`
   (`record.md`, point 3).
-- **Nesting:** a worker may not start its own worker until the owner raises Settings > Orchestration > Nested worker
-  depth (default 1). Prefer one coordinator level, or raise the depth knowingly.
+- **Nesting:** workers may start workers, 4 levels deep by default (Settings > Orchestration > Nested worker depth;
+  1.4.286 moves a stored old default of one level to 4, once, and keeps a later choice). Prefer one coordinator level.
 - **Between sessions:** never type into another session's terminal (`orca-ide terminal send`): it disturbs what the
   owner types (owner, 2026-11-19). Claude sessions on one machine message each other with SendMessage; everything
   else on this machine goes to the peer's own Run (`orca-ide orchestration run-create` from its own terminal, then
