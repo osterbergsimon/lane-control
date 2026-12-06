@@ -1,7 +1,8 @@
 """The characters a worker's brief may not hold (lc-44da): bidirectional and other format characters (Unicode Cf),
-control characters (Cc, newline and tab excepted) and line and paragraph separators (Zl, Zp). Briefs holding some of
-them were left unsent in a worker's composer. lane-spawn writes each as the text U+XXXX (`lane-control lane brief
-<file>` for a brief, `lane new --note` for a note that goes into one) and says so in one line."""
+control characters (Cc; newline, tab and a carriage return right before a newline excepted) and line and paragraph
+separators (Zl, Zp). Briefs holding some of them were left unsent in a worker's composer. lane-spawn writes each as the
+text U+XXXX (`lane-control lane brief <file>` for a brief, `lane new --note` for a note that goes into one) and says so
+in one line."""
 import unicodedata
 
 KINDS = ("Cf", "Cc", "Zl", "Zp")
@@ -13,8 +14,8 @@ def as_text(text: str) -> "tuple[str, str]":
     """(`text` with each such character written as U+XXXX, what was rewritten: how many, each with its first line and
     count; "" when none was)."""
     out, found, line, total = [], {}, 1, 0
-    for c in text:
-        if c not in KEPT and unicodedata.category(c) in KINDS:
+    for i, c in enumerate(text):
+        if c not in KEPT and unicodedata.category(c) in KINDS and not text.startswith("\r\n", i):
             code = f"U+{ord(c):04X}"
             found.setdefault(code, [line, 0])[1] += 1
             total += 1

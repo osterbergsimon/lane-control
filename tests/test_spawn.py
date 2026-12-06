@@ -892,6 +892,50 @@ class LaneBrief(unittest.TestCase):
         self.assertIn("no invisible characters", self.brief(str(self.file)).stdout)
         self.assertEqual(self.file.read_bytes(), b"aU+2068b\n")
 
+    def test_a_crlf_line_end_stays_and_any_other_carriage_return_is_written_as_text(self):
+        self.file.write_bytes(b"one\r\ntwo\rthree\r\r\nfour\r")
+        r = self.brief(str(self.file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.file.read_bytes(), b"one\r\ntwoU+000DthreeU+000D\r\nfourU+000D")
+        self.assertIn("3 invisible characters", r.stdout)
+        r = self.brief(str(self.tmp / "no\r\nsuch.md"))  # a file's name is shown on one line, its \r as text too
+        self.assertIn("noU+000DU+000Asuch.md", r.stderr)
+
+    def test_a_link_is_refused_and_its_target_left_untouched(self):
+        target = self.tmp / "target.txt"
+        for text in ("target a⁨b\n", "clean\n"):
+            target.write_bytes(text.encode())
+            self.file.unlink(missing_ok=True)
+            self.file.symlink_to(target)
+            r = self.brief(str(self.file))
+            self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+            for needle in (str(self.file), "symbolic link", "do not start a worker"):
+                self.assertIn(needle, r.stderr)
+            self.assertTrue(self.file.is_symlink())
+            self.assertEqual(target.read_bytes(), text.encode())
+
+    def test_anything_but_a_regular_file_is_refused(self):
+        os.mkfifo(self.tmp / "pipe")  # with no writer: opening it must not wait for one
+        (self.tmp / "dir").mkdir()
+        for name in ("pipe", "dir"):
+            r = self.brief(str(self.tmp / name))
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("not a regular file", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_the_rewrite_replaces_the_file_whole_and_keeps_its_mode(self):
+        old = "a⁨b\n".encode()
+        self.file.write_bytes(old)
+        self.file.chmod(0o600)
+        other = self.tmp / "other-name.md"
+        os.link(self.file, other)  # a second name of the old file: a write in place would change it too
+        r = self.brief(str(self.file))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.file.read_bytes(), self.file.stat().st_mode & 0o777), (b"aU+2068b\n", 0o600))
+        self.assertEqual(other.read_bytes(), old)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir() if p.name != "home"),
+                         ["brief.md", "other-name.md"])
+
     def test_a_file_that_cannot_be_checked_is_refused(self):
         r = self.brief(str(self.tmp / "none.md"))
         self.assertEqual(r.returncode, 1)
