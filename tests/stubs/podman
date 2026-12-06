@@ -78,7 +78,7 @@ if kind == "build":
 if kind == "network":
     if argv[1] == "create":
         o, pos = opts(argv[2:], {"--subnet", "--label"})
-        s["networks"][pos[0]] = {"name": pos[0], "internal": "--internal" in argv,
+        s["networks"][pos[0]] = {"name": pos[0], "internal": "--internal" in argv, "dns_enabled": True,
                                  "subnets": [{"subnet": o["--subnet"][0]}]}
         save(s)
         out(pos[0])
@@ -102,7 +102,8 @@ if kind == "volume":
         out(argv[2])
 if kind == "run":
     o, pos = opts(argv[1:], {"--name", "--hostname", "--label", "--network", "--userns", "--cap-drop", "--security-opt",
-                             "--memory", "--memory-swap", "--cpus", "--pids-limit", "--restart", "-v", "-p", "--env"})
+                             "--memory", "--memory-swap", "--cpus", "--pids-limit", "--restart", "-v", "-p", "--env",
+                             "--dns"})
     name = o["--name"][0]
     if name in s["containers"]:
         print(f"Error: the container name {name!r} is already in use", file=sys.stderr)

@@ -236,8 +236,9 @@ class Box(unittest.TestCase):
         argvs = [c["argv"] for c in self.calls()]
         builds = [a for a in argvs if a[0] == "build"]
         self.assertEqual(sorted(a[a.index("--target") + 1] for a in builds), ["box", "edge"])
-        net = next(a for a in argvs if a[:2] == ["network", "create"])
-        self.assertIn("--internal", net)
+        nets = {a[-1]: a for a in argvs if a[:2] == ["network", "create"]}
+        self.assertIn("--internal", nets["lc-box-net"])
+        self.assertNotIn("--internal", nets["lc-box-out"])  # the edge's way out, with Podman's DNS
         box, = self.runs("lc-box-proj")
         edge, = self.runs("lc-box-edge")
         flat = " ".join(box)
@@ -256,6 +257,11 @@ class Box(unittest.TestCase):
         ports = [edge[i + 1] for i, x in enumerate(edge) if x == "-p"]
         self.assertEqual(ports, ["127.0.0.1:47700:47700"])  # the desktop's way in, on loopback only
         self.assertIn("--read-only", edge)
+        flat_edge = " ".join(edge)
+        for want in ("--network lc-box-out", "--network lc-box-net:ip=10.89.77.2", "--dns 10.89.78.1"):
+            self.assertIn(want, flat_edge)
+        self.assertNotIn("--network podman", flat_edge)  # no DNS of its own: the edge resolved nothing (round 1c)
+        self.assertNotIn("lc-box-out", flat)  # no box joins the way out
         conf = json.loads(next(x for x in edge if x.startswith("LC_EDGE="))[len("LC_EDGE="):])
         self.assertIn("api.anthropic.com", conf["allow"])
         self.assertEqual(conf["forwards"], [[47700, "10.89.77.10", 6768]])
@@ -271,6 +277,21 @@ class Box(unittest.TestCase):
         self.assertIn("lc-box-proj: exists", again.stdout)
         self.assertEqual(len([c for c in self.calls() if c["argv"][0] == "build"]), 2)
         self.assertEqual(len(self.runs("lc-box-proj")), 1)
+
+    def test_up_gives_the_box_your_git_identity_and_nothing_else_of_your_git_config(self):
+        gitconfig = self.tmp / "gitconfig"
+        gitconfig.write_text("[user]\n\tname = Pat Example\n\temail = pat@example.com\n"
+                             "[credential]\n\thelper = store\n")
+        r = self.run_("up", "proj", "--scratch", env={"GIT_CONFIG_GLOBAL": str(gitconfig)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sets = [c["argv"][2:] for c in self.calls() if c["argv"][:2] == ["exec", "lc-box-proj"]
+                and c["argv"][2:4] == ["git", "config"]]
+        self.assertEqual(sets, [["git", "config", "--global", "user.name", "Pat Example"],
+                                ["git", "config", "--global", "user.email", "pat@example.com"]])
+        self.assertIn("git identity in lc-box-proj: Pat Example <pat@example.com>", r.stdout)
+        self.run_("down", "proj")
+        r = self.run_("up", "proj", "--scratch")  # no identity here: the owner's line, nothing set
+        self.assertIn("git identity: none here; your step: podman exec lc-box-proj git config --global", r.stdout)
 
     def test_a_box_from_an_older_build_is_replaced_and_keeps_its_home(self):
         self.assertEqual(self.run_("up", "proj", "--scratch").returncode, 0)
@@ -378,6 +399,8 @@ class Box(unittest.TestCase):
         self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
         self.assertEqual(self.run_("up", "b", "--scratch").returncode, 0)
         self.assertEqual(self.run_("pair", "a", "--to", "b").returncode, 0)
+        (self.stub / "logs-lc-box-edge.txt").write_text("allow api.github.com:443 from 10.89.77.10\n"
+                                                         "deny example.com:443 (not on the allow list) from x\n")
         (self.stub / "probes.json").write_text(json.dumps([["denied domain example.com", True, "HTTP/1.1 403"],
                                                            ["no /run/docker.sock", False, "exists=True"]]))
         r = self.run_("check", "a", "--peer", "b", "--label", "idle")
@@ -390,7 +413,10 @@ class Box(unittest.TestCase):
                     "| route1 | 5 send and wake | skipped |", "| box a | in your systemd tree | pass |",
                     "| box a | limits in its cgroup | pass | memory.max=6442450944, pids.max=4096, cpu.max=400000 ",
                     f"| box a | user namespace keep-id | pass | uid map 0 100000 1000; 1000 {os.getuid()} 1; 1001 "
-                    f"101000 64536: agent 1000 is host {os.getuid()}, root 0 is host 100000 |"):
+                    f"101000 64536: agent 1000 is host {os.getuid()}, root 0 is host 100000 |",
+                    "| edge | on the internal network and its own way out only | pass | networks=['lc-box-net', "
+                    "'lc-box-out'] |", "| edge | resolves an allowed outside name (api.github.com) | pass |",
+                    "### lc-box-edge: its last decisions", "    deny example.com:443 (not on the allow list)"):
             self.assertIn(row, text)
         self.assertNotIn(str(self.home), text.replace("~", ""))  # your home is written as ~
 
@@ -470,6 +496,25 @@ class Edge(unittest.TestCase):
                      "CONNECT evil.github.com:443 HTTP/1.1"):
             self.assertIn(" 403 ", asyncio.run(ask(line)), line)
         self.assertIn(" 400 ", asyncio.run(ask("GET /relative HTTP/1.1")))
+
+    def test_the_box_probe_records_why_the_edge_refused(self):
+        # round 1c: a bare "403 Forbidden" for an allowed name; the row must carry the edge's reason
+        import socket
+        import threading
+        src = re.search(r"(?ms)^def via_proxy\(line\):\n.*?(?=^\S)", re.search(
+            r"PROBE = r'''(.*?)'''", SCRIPT.read_text(), re.S).group(1)).group(0)
+        loop = asyncio.new_event_loop()
+        proxy = self.E.Proxy({"allow": self.ALLOW, "deny": self.DENY})
+        server = loop.run_until_complete(asyncio.start_server(proxy.handle, "127.0.0.1", 0))
+        threading.Thread(target=loop.run_forever, daemon=True).start()
+        try:
+            g = {"socket": socket, "a": {"edge": "127.0.0.1", "proxy_port": server.sockets[0].getsockname()[1]}}
+            exec(src, g)
+            got = g["via_proxy"]("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443")
+        finally:
+            loop.call_soon_threadsafe(server.close)
+            loop.call_soon_threadsafe(loop.stop)
+        self.assertEqual(got, "HTTP/1.1 403 Forbidden (lane-control edge: example.com: not on the allow list)")
 
 
 class Files(unittest.TestCase):

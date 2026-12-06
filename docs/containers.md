@@ -24,7 +24,9 @@ your home into a container). It refuses an agent session. Docker is never used.
   `box`: Orca's official server-only build at the desktop's version (a pairing needs one version on both sides),
   Claude Code, OpenCode, gh, bd, git, Python. `edge`: Python only.
 - **`lc-box-net`**, an internal Podman network: the boxes on it have no route out and no outside DNS.
-- **`lc-box-edge`**, the only container on both that network and Podman's default one. It runs
+- **`lc-box-out`**, the edge's way out: a routed Podman network with Podman's DNS, which answers outside names (on
+  the internal network it answers none). No box joins it.
+- **`lc-box-edge`**, the only container on both networks, with `lc-box-out`'s DNS as its only resolver. It runs
   `core/containers/edge.py`: an HTTP proxy that lets a request out only to a name the sandbox policy allows (the same
   domain lists as srt, `lane-control sandbox allow|deny`; deny wins; no IP address, no private or metadata address
   after the lookup; ports 443 and 80), and one plain forward per box from `127.0.0.1:<port>` on your machine to that
@@ -61,8 +63,10 @@ means a Podman pause process from before the range: `podman system migrate` (it 
 `check` again. With no cpu controller delegated at all, `check` warns and `up` gives the box memory and pids caps
 only.
 
-`up` builds the images when missing (a few minutes once), copies this lane-control tree into the box's home, and runs
-`bd init` in an empty beads folder. `pair` hands each pairing code from one Orca to the other on a pipe; it is never
+`up` builds the images when missing (a few minutes once), copies this lane-control tree into the box's home, sets
+your git commit identity there (`user.name` and `user.email` as your checkout sees them, nothing else of your git
+config: the box's agents commit as you, as lanes here do; with none, it prints the line to run), and runs `bd init` in
+an empty beads folder. `pair` hands each pairing code from one Orca to the other on a pipe; it is never
 printed, kept in a file or put in an argument. The desktop saving a box is the only direction: a box never saves the
 desktop (that would let it run commands as you). `down` never touches the checkout or the beads folder; `--purge`
 removes the home volume and the logins in it. `down` prints the line that makes the desktop forget the box.
