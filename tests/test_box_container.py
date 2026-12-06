@@ -272,6 +272,17 @@ class Box(unittest.TestCase):
         self.assertEqual(len([c for c in self.calls() if c["argv"][0] == "build"]), 2)
         self.assertEqual(len(self.runs("lc-box-proj")), 1)
 
+    def test_a_box_from_an_older_build_is_replaced_and_keeps_its_home(self):
+        self.assertEqual(self.run_("up", "proj", "--scratch").returncode, 0)
+        state = json.loads((self.stub / "state.json").read_text())
+        state["containers"]["lc-box-proj"]["Config"]["Labels"]["lane-control.box.image"] = "localhost/lc-box:old"
+        (self.stub / "state.json").write_text(json.dumps(state))
+        r = self.run_("up", "proj", "--scratch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("from localhost/lc-box:old, replaced (home volume kept)", r.stdout)
+        self.assertEqual(len(self.runs("lc-box-proj")), 2)
+        self.assertFalse([c for c in self.calls() if c["argv"][:2] == ["volume", "rm"]])
+
     def test_scratch_project_is_made_once_and_a_second_project_gets_the_next_slot(self):
         r = self.run_("up", "scratch", "--scratch")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -425,8 +436,16 @@ class Files(unittest.TestCase):
         self.assertRegex(text, r"ARG BASE=\S+@sha256:[0-9a-f]{64}")
         versions = set(re.findall(r"^ARG (\w+)_VERSION=\S+$", text, re.M))
         sums = set(re.findall(r"^ARG (\w+)_SHA256=[0-9a-f]{64}$", text, re.M))
-        self.assertEqual(versions - {"CLAUDE", "OPENCODE"}, sums)  # npm checks its own packages
-        self.assertEqual(len(re.findall(r"^\s+get \w+\.\w+ ", text, re.M)), len(sums))  # one checked get each
+        sums |= set(re.findall(r"^ARG (\w+)_SHA512=[0-9a-f]{128}$", text, re.M))
+        self.assertEqual(versions, sums)  # every pinned version has its checksum
+        gets = re.findall(r'^\s+get \w+\.\w+ "\$\{(\w+)\}/[^"]+" "\$(\w+)_SHA(256|512)" sha\3sum;', text, re.M)
+        self.assertEqual({g[1] for g in gets}, sums)  # one checked get each, from a source's build arg
+        self.assertLessEqual({g[0] for g in gets}, {"GITHUB_DOWNLOADS", "NPM_REGISTRY"})
+        self.assertNotRegex(text, r"https?://(?!deb\.debian\.org)[\w.-]+/\S*\$\{")  # no fetch by a fixed host
+        for arg in ("DEBIAN_MIRROR", "DEBIAN_SECURITY_MIRROR", "GITHUB_DOWNLOADS", "NPM_REGISTRY"):
+            self.assertRegex(text, rf"(?m)^ARG {arg}=https?://\S+$")
+        self.assertNotIn("npm install", text)  # no npm, no Node: the native builds by their checked tarballs
+        self.assertIn("ln -s /opt/orca-server/bin/orca-ide", text)  # the launcher that lets `serve` run headless
         self.assertNotRegex(text, r"(?i)--privileged|token|credential|COPY .*(auth|\.ssh|\.config)")
         self.assertIn("USER agent", text)
         self.assertIn("--refuse-public", text)

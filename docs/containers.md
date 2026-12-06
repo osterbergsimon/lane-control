@@ -20,8 +20,9 @@ does not work inside an agent sandbox, and an agent must never get Podman's sock
 your home into a container). It refuses an agent session. Docker is never used.
 
 - **Two images**, from `core/containers/Containerfile` (plain OCI, Debian base, every version pinned and every
-  download checked by sha256; no secret in either). `box`: Orca's official server-only build at the desktop's version
-  (a pairing needs one version on both sides), Claude Code, OpenCode, gh, bd, git, Python. `edge`: Python only.
+  download checked against a checksum written there; no secret in either; every download listed below).
+  `box`: Orca's official server-only build at the desktop's version (a pairing needs one version on both sides),
+  Claude Code, OpenCode, gh, bd, git, Python. `edge`: Python only.
 - **`lc-box-net`**, an internal Podman network: the boxes on it have no route out and no outside DNS.
 - **`lc-box-edge`**, the only container on both that network and Podman's default one. It runs
   `core/containers/edge.py`: an HTTP proxy that lets a request out only to a name the sandbox policy allows (the same
@@ -95,6 +96,37 @@ All from outside, as you; it changes nothing unless `--restart` (restarts B, the
   Orca folders, Docker's and Podman's sockets and your `/run/user/<uid>`, another project's checkout, capabilities,
   root, host processes, cgroup files.
 - Memory, CPU (over 10 seconds) and pids per container, read from each one's own cgroup, under `--label`.
+
+## Downloads, mirrors and publishing
+
+Every outside fetch of a build goes through one build arg per source, so a mirror can stand in for each in an
+estate with no internet (`podman build --build-arg NPM_REGISTRY=https://npm.mirror.example ...`). Each file is
+checked against the checksum in the Containerfile, whatever served it; Debian's packages are checked by apt against
+Debian's signed package lists (point the two Debian args at `snapshot.debian.org/archive/debian/<date>` and
+`.../debian-security/<date>` for the same package versions on every build).
+
+| what | build arg (default) | path under it | size | checksum |
+|---|---|---|---|---|
+| base image `debian:trixie-20261123-slim` | `BASE` (`docker.io/library/...`) | the image, by digest | about 30 MB | `@sha256:8aa5a7bf...` in `BASE` |
+| Debian packages: ca-certificates curl git python3 procps iproute2 less (box), python3-minimal (edge) | `DEBIAN_MIRROR` (`http://deb.debian.org/debian`), `DEBIAN_SECURITY_MIRROR` (`.../debian-security`) | apt's own | about 40 MB | apt, Debian's signed lists |
+| Orca 1.4.286 server-only (its own Node 24.22.3 inside) | `GITHUB_DOWNLOADS` (`https://github.com`) | `/stablyai/orca/releases/download/v<ver>/orca-server-linux-x64.tar.gz` | 66,994,149 B | `ORCA_SHA256` |
+| gh 2.102.0 | `GITHUB_DOWNLOADS` | `/cli/cli/releases/download/v<ver>/gh_<ver>_linux_amd64.tar.gz` | 15,319,960 B | `GH_SHA256` |
+| bd 1.0.4 | `GITHUB_DOWNLOADS` | `/gastownhall/beads/releases/download/v<ver>/beads_<ver>_linux_amd64.tar.gz` | 47,668,079 B | `BD_SHA256` |
+| Claude Code 2.1.336, native linux-x64 | `NPM_REGISTRY` (`https://registry.npmjs.org`) | `/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-<ver>.tgz` | 195,569,979 B | `CLAUDE_SHA512` (the registry's integrity, in hex) |
+| OpenCode 2.2.1, native linux-x64 | `NPM_REGISTRY` | `/@opencode/cli-linux-x64/-/cli-linux-x64-<ver>.tgz` | 115,326,303 B | `OPENCODE_SHA512` |
+
+**No Node to install.** Claude Code and OpenCode ship native binaries in their per-platform npm packages; the image
+takes those tarballs from the registry (or its mirror) and checks them, so it runs no npm and needs no Node. Orca's
+server brings its own Node (24.22.3) inside its tarball. For reference, where Node is wanted from the distro: Claude
+Code's npm wrapper asks for Node 22 or later (`engines`), OpenCode's for none; Debian trixie ships nodejs 20.19.2
+(too old for that wrapper), Debian sid 22.22 and 24.22, Fedora 44 `nodejs22` 22.23.4 and `nodejs24` 24.22.3.
+
+**Publishing (not done; a follow-up).** The trial builds locally. The path to publish: a GitHub Actions job in this
+repo builds both targets from the Containerfile on a tag, pushes them to `ghcr.io/<owner>/lc-box` and
+`ghcr.io/<owner>/lc-box-edge`, and records each image's digest in the repo; `up` then pulls by digest (`image@sha256:`)
+instead of building, and builds only when told to. Who builds: that CI job, never a person's machine, so the digest
+names what the Containerfile made. An airgapped estate mirrors the two images by digest, or builds them itself with
+the build args above.
 
 ## If the trial holds: what goes
 

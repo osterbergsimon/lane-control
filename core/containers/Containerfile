@@ -4,13 +4,27 @@
 # `podman build`, `buildah` and other builders read it alike, on any Linux host. No secret goes into an image: agent
 # logins live in each container's own home volume, made by the owner after `up`.
 #
-# Every version is pinned, and every download is checked against its sha256 (npm checks its own packages). To move
-# one, change its two lines together and run `lane-control box container check` again.
+# Every outside fetch goes through one build arg per source, so a mirror can stand in for each in an airgapped estate
+# (docs/containers.md lists every download): BASE (an image registry), DEBIAN_MIRROR and DEBIAN_SECURITY_MIRROR
+# (Debian's packages, checked by apt against Debian's signed lists), GITHUB_DOWNLOADS (the release files of Orca, gh
+# and bd), NPM_REGISTRY (Claude Code's and OpenCode's native builds, as plain tarballs: no npm, no Node). Every
+# version is pinned and every file is checked against the checksum written here, whatever served it. To move one,
+# change its version and checksum lines together and run `lane-control box container check` again.
 ARG BASE=docker.io/library/debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG DEBIAN_MIRROR=http://deb.debian.org/debian
+ARG DEBIAN_SECURITY_MIRROR=http://deb.debian.org/debian-security
+ARG GITHUB_DOWNLOADS=https://github.com
+ARG NPM_REGISTRY=https://registry.npmjs.org
 
 # --- the edge: python3 only, no agent, no login ---
 FROM ${BASE} AS edge
-RUN apt-get update \
+ARG DEBIAN_MIRROR
+ARG DEBIAN_SECURITY_MIRROR
+RUN sed -i -e "s#^URIs: http://deb.debian.org/debian\$#URIs: ${DEBIAN_MIRROR}#" \
+           -e "s#^URIs: http://deb.debian.org/debian-security\$#URIs: ${DEBIAN_SECURITY_MIRROR}#" \
+           /etc/apt/sources.list.d/debian.sources \
+ && grep -qx "URIs: ${DEBIAN_MIRROR}" /etc/apt/sources.list.d/debian.sources \
+ && apt-get update \
  && apt-get install -y --no-install-recommends python3-minimal \
  && rm -rf /var/lib/apt/lists/*
 COPY edge.py /usr/local/lib/lc-edge/edge.py
@@ -19,38 +33,46 @@ ENTRYPOINT ["python3", "-I", "/usr/local/lib/lc-edge/edge.py"]
 
 # --- a project's box: Orca's server, Claude Code, OpenCode, gh, bd, git ---
 FROM ${BASE} AS box
-# Orca: the official server-only tarball, the same version as the desktop (a pairing needs one version both sides)
+ARG DEBIAN_MIRROR
+ARG DEBIAN_SECURITY_MIRROR
+ARG GITHUB_DOWNLOADS
+ARG NPM_REGISTRY
+# Orca: the official server-only tarball (its own Node inside), the same version as the desktop (a pairing needs one
+# version both sides)
 ARG ORCA_VERSION=1.4.286
 ARG ORCA_SHA256=9dcd7e213b916d7352c65f80610540237cc1fd91f8ec381098db3a728c924975
-ARG NODE_VERSION=22.23.3
-ARG NODE_SHA256=df450af89261115ef9f9e3830c3eeb2cc9213b63c720b1af623cb5dcbe2e02de
 ARG GH_VERSION=2.102.0
 ARG GH_SHA256=bb766f710eef8ede859c18578c72c327597cd4c8a85b06001b1f3843c6019386
 ARG BD_VERSION=1.0.4
 ARG BD_SHA256=643e602e27f666c8726abff0f22001e2b5883988fa960204bde20a3129d448a5
+# Claude Code and OpenCode: the native linux-x64 packages npm would pick, by their registry tarball (the sha512 is
+# the registry's own integrity value, in hex)
 ARG CLAUDE_VERSION=2.1.336
+ARG CLAUDE_SHA512=15118123d2547d7468120039105928fce902fe5df30d1c04411d37dafd136527b52aef9eb2d59734175b6cefefeee6602daf30fe348b422c49e781f061d9358b
 ARG OPENCODE_VERSION=2.2.1
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git python3 xz-utils procps iproute2 less \
+ARG OPENCODE_SHA512=66a353def7d10e9fbfa3ba65cfb5f9f956f969b9f19ee7e5450c10daddac5c86a801df0b8dadb80feef3f2bb9944df577d969b51fbc162e0cbc78c41bae6a77e
+RUN sed -i -e "s#^URIs: http://deb.debian.org/debian\$#URIs: ${DEBIAN_MIRROR}#" \
+           -e "s#^URIs: http://deb.debian.org/debian-security\$#URIs: ${DEBIAN_SECURITY_MIRROR}#" \
+           /etc/apt/sources.list.d/debian.sources \
+ && grep -qx "URIs: ${DEBIAN_MIRROR}" /etc/apt/sources.list.d/debian.sources \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl git python3 procps iproute2 less \
  && rm -rf /var/lib/apt/lists/*
 RUN set -eu; cd /tmp; \
-    get() { curl -fsSL --retry 3 -o "$1" "$2"; echo "$3  $1" | sha256sum -c -; }; \
-    get orca.tgz "https://github.com/stablyai/orca/releases/download/v${ORCA_VERSION}/orca-server-linux-x64.tar.gz" "$ORCA_SHA256"; \
+    get() { curl -fsSL --retry 3 -o "$1" "$2"; echo "$3  $1" | "$4" -c -; }; \
+    get orca.tgz "${GITHUB_DOWNLOADS}/stablyai/orca/releases/download/v${ORCA_VERSION}/orca-server-linux-x64.tar.gz" "$ORCA_SHA256" sha256sum; \
     mkdir -p /opt/orca-server; tar -xzf orca.tgz -C /opt/orca-server --strip-components=1; \
-    node=$(ls -d /opt/orca-server/runtimes/node-*/bin/node); \
-    printf "#!/bin/sh\nexec '%s' '%s' \"\$@\"\n" "$node" /opt/orca-server/orcad/out/cli/index.js > /usr/local/bin/orca-ide; \
-    chmod 755 /usr/local/bin/orca-ide; ln -s orca-ide /usr/local/bin/orca; \
-    get node.txz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" "$NODE_SHA256"; \
-    mkdir -p /opt/node; tar -xJf node.txz -C /opt/node --strip-components=1; \
-    get gh.tgz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" "$GH_SHA256"; \
+    ln -s /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide; ln -s orca-ide /usr/local/bin/orca; \
+    get gh.tgz "${GITHUB_DOWNLOADS}/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" "$GH_SHA256" sha256sum; \
     tar -xzf gh.tgz --strip-components=2 -C /usr/local/bin "gh_${GH_VERSION}_linux_amd64/bin/gh"; \
-    get bd.tgz "https://github.com/gastownhall/beads/releases/download/v${BD_VERSION}/beads_${BD_VERSION}_linux_amd64.tar.gz" "$BD_SHA256"; \
+    get bd.tgz "${GITHUB_DOWNLOADS}/gastownhall/beads/releases/download/v${BD_VERSION}/beads_${BD_VERSION}_linux_amd64.tar.gz" "$BD_SHA256" sha256sum; \
     mkdir bd; tar -xzf bd.tgz -C bd; install -m 755 bd/bd /usr/local/bin/bd; \
+    get claude.tgz "${NPM_REGISTRY}/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-${CLAUDE_VERSION}.tgz" "$CLAUDE_SHA512" sha512sum; \
+    tar -xzf claude.tgz package/claude; install -m 755 package/claude /usr/local/bin/claude; \
+    get opencode.tgz "${NPM_REGISTRY}/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz" "$OPENCODE_SHA512" sha512sum; \
+    tar -xzf opencode.tgz package/bin/opencode; install -m 755 package/bin/opencode /usr/local/bin/opencode; \
     rm -rf /tmp/*
-ENV PATH=/opt/node/bin:$PATH
-RUN npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_VERSION}" "@opencode/cli@${OPENCODE_VERSION}" \
- && npm cache clean --force \
- && useradd -m -d /agent -u 1000 -U -s /bin/bash agent \
+RUN useradd -m -d /agent -u 1000 -U -s /bin/bash agent \
  && mkdir -p /agent/code \
  && chown agent:agent /agent/code \
  && printf '#!/bin/sh\nexec "$HOME/.local/share/lane-control/current/core/scripts/lane-control" "$@"\n' > /usr/local/bin/lane-control \
@@ -58,9 +80,10 @@ RUN npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_VERS
 # The agents update themselves from nowhere: the image is the pin (rebuild to move them).
 ENV DISABLE_AUTOUPDATER=1 \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
-    PATH=/agent/.local/bin:/agent/.agents/bin:/opt/node/bin:/usr/local/bin:/usr/bin:/bin
+    PATH=/agent/.local/bin:/agent/.agents/bin:/usr/local/bin:/usr/bin:/bin
 USER agent
 WORKDIR /agent
-# Orca's own server: on every address of this container (its network is the internal one: the peers and the edge),
-# never public, no pairing link printed (box-container mints each one with `orca-ide pair`, read from a pipe).
+# Orca's own server, by the tarball's launcher (it sets what `serve` needs to run headless, with no app installed):
+# on every address of this container (its network is the internal one: the peers and the edge), never public, no
+# pairing link printed (box-container mints each one with `orca-ide pair`, read from a pipe).
 CMD ["orca-ide", "serve", "--port", "6768", "--bind", "0.0.0.0", "--refuse-public", "--no-pairing", "--json"]

@@ -462,6 +462,11 @@ def run_project(project: str, repo: Path, beads: Path, a) -> dict:
     labels = home_volume(project)
     slot = int(labels[f"{LABEL}.slot"])
     have = inspect(ctr(project))
+    built = ((have or {}).get("Config", {}).get("Labels") or {}).get(f"{LABEL}.image")
+    if have and built != image("box"):  # made from an older build: replaced, its home volume kept
+        say(f"container {ctr(project)}: from {built or 'an older image'}, replaced (home volume kept)")
+        pod("rm", "-f", "-t", "10", ctr(project), timeout=60)
+        have = None
     if have:
         if not (have.get("State") or {}).get("Running"):
             pod("start", ctr(project), timeout=60)
@@ -469,6 +474,7 @@ def run_project(project: str, repo: Path, beads: Path, a) -> dict:
         return labels
     pod("run", "-d", "--name", ctr(project), "--hostname", ctr(project),
         "--label", f"{LABEL}=1", "--label", f"{LABEL}.project={project}", "--label", f"{LABEL}.slot={slot}",
+        "--label", f"{LABEL}.image={image('box')}",
         "--network", f"{NET}:ip={ip_of(slot)}", "--userns", "keep-id:uid=1000,gid=1000", "--init",
         "--cap-drop", "all", "--security-opt", "no-new-privileges",
         "--memory", a.memory, "--memory-swap", a.memory, *(["--cpus", a.cpus] if a.cpus else []),
@@ -483,6 +489,17 @@ def run_project(project: str, repo: Path, beads: Path, a) -> dict:
     return labels
 
 
+def why_down(name: str) -> str:
+    """The container's state and the tail of its log (pairing links and long tokens redacted): what a failed
+    start says, so the owner need not ask Podman again."""
+    st = ((inspect(name) or {}).get("State")) or {}
+    head = (f"state {st.get('Status') or '?'}, exit {st.get('ExitCode')}, OOMKilled {st.get('OOMKilled')}, "
+            f"restarts {(inspect(name) or {}).get('RestartCount', '?')}")
+    r = pod("logs", "--tail", "40", name, check=False, timeout=60)
+    tail = [redact(l) for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip()][-40:]
+    return head + ("\n  log tail:\n    " + "\n    ".join(tail) if tail else "\n  (no log lines)")
+
+
 def wait_ready(name: str, seconds: int = 90) -> None:
     end = time.time() + seconds
     why = ""
@@ -493,8 +510,8 @@ def wait_ready(name: str, seconds: int = 90) -> None:
             say(f"orca {name}: ready ({rt.get('appVersion') or 'version not said'})")
             return
         time.sleep(2)
-    raise Fail(f"Orca's server in {name} did not get ready in {seconds}s ({why or 'not ready'}): "
-               f"podman logs {name}")
+    raise Fail(f"Orca's server in {name} did not get ready in {seconds}s (last answer: {why or 'not ready'}; exit "
+               f"137 is a kill, often the container restarting under it): {why_down(name)}")
 
 
 def tree() -> "tuple[Path, str, object]":
