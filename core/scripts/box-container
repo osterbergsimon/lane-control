@@ -30,6 +30,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import pwd
 import re
 import secrets
 import shutil
@@ -174,8 +175,117 @@ def image(target: str) -> str:
 
 # --- preflight ------------------------------------------------------------------------------------------------------
 
+PROC = Path(os.environ.get("LANE_BOX_PROC") or "/proc")  # tests: a fake /proc
+CGROOT = Path(os.environ.get("LANE_BOX_CGROUP_ROOT") or "/sys/fs/cgroup")  # tests: a fake cgroup tree
+SUBUID = Path(os.environ.get("LANE_BOX_SUBUID") or "/etc/subuid")
+LIMIT_CTL = ("memory", "pids")  # a box never runs without these caps
+OUTSIDE = "run it from a plain terminal outside Orca (Orca's terminals sit in its own slice, with fewer controllers)"
+
+
+def own_cgroup() -> str:
+    """This process's cgroup: the one whose cgroup.controllers rootless Podman reports as cgroupControllers
+    (it reads its own /proc/<pid>/cgroup, and podman runs in this terminal's cgroup)."""
+    return cgroup_of("self") or ""
+
+
+def controllers(cg: str) -> "list | None":
+    try:
+        return (CGROOT / cg.lstrip("/") / "cgroup.controllers").read_text().split()
+    except OSError:
+        return None
+
+
+def manager_cgroup(own: str) -> str:
+    """Your user's systemd manager (user@UID.service): where the boxes' cgroups go."""
+    unit = f"user@{os.getuid()}.service"
+    parts = own.split("/")
+    if unit in parts:
+        return "/".join(parts[:parts.index(unit) + 1])
+    return f"/user.slice/user-{os.getuid()}.slice/{unit}"
+
+
+def in_orca(own: str) -> bool:
+    return "orca_pty" in own or bool(os.environ.get("ORCA_TERMINAL_HANDLE") or os.environ.get("ORCA_PANE_KEY"))
+
+
+def no_new_privs() -> bool:
+    try:
+        return bool(re.search(r"^NoNewPrivs:\s*1", (PROC / "self" / "status").read_text(), re.M))
+    except OSError:
+        return False
+
+
+def limits_row(ctl: list) -> tuple:
+    """(what, ok, evidence): pass, FAIL, or "warn" when only cpu is missing from your user's manager (the box then
+    runs with its memory and pids caps and no CPU cap)."""
+    own = own_cgroup()
+    mgr = manager_cgroup(own)
+    have = controllers(mgr)
+    ev = f"podman reads {own or '?'}/cgroup.controllers: {','.join(ctl) or '-'}"
+    if have is not None and own != mgr:
+        ev += f"; {mgr.rsplit('/', 1)[-1]}: {','.join(have) or '-'}"
+    if all(c in ctl for c in (*LIMIT_CTL, "cpu")):
+        return ("limits delegated", True, ev)
+    if have is not None and all(c in have for c in (*LIMIT_CTL, "cpu") if c not in ctl):
+        where = "this is an Orca terminal: " if in_orca(own) else "this terminal's cgroup has fewer: "
+        return ("limits delegated", False, f"{ev}. {where}{OUTSIDE}")
+    gone = [c for c in LIMIT_CTL if c not in (have if have is not None else ctl)]
+    fix = ("your user's systemd manager lacks them: delegate with a drop-in for user@.service, [Service] "
+           "Delegate=cpu cpuset io memory pids (NixOS: systemd.services.\"user@\".serviceConfig.Delegate), then log in "
+           "again")
+    if gone:
+        return ("limits delegated", False, f"{ev}. Missing {','.join(gone)}: {fix}")
+    return ("limits delegated", "warn", f"{ev}. No cpu: boxes get memory and pids caps, no CPU cap ({fix})")
+
+
+def subuid_line() -> str:
+    names = {str(os.getuid())}
+    try:
+        names.add(pwd.getpwuid(os.getuid()).pw_name)
+    except KeyError:
+        pass
+    try:
+        lines = SUBUID.read_text().splitlines()
+    except OSError:
+        return ""
+    return next((l.strip() for l in lines if l.split(":", 1)[0] in names), "")
+
+
+def setuid_or_caps(path: str) -> bool:
+    try:
+        if os.stat(path).st_mode & 0o4000:
+            return True
+        return bool(os.getxattr(path, "security.capability"))
+    except OSError:
+        return False
+
+
+def subuid_row(uidmap: list) -> tuple:
+    """(what, ok, evidence): the uid map Podman's user namespace has, and, with one line only, why."""
+    shown = "; ".join(f"{m.get('container_id')} {m.get('host_id')} {m.get('size')}" for m in uidmap) or "-"
+    if len(uidmap) > 1:
+        return ("subuid range", True, f"uid map: {shown}")
+    line = subuid_line()
+    ev = f"uid map: {shown} (your own uid only); {SUBUID}: {line or 'no line for you'}"
+    newuidmap = shutil.which("newuidmap")
+    if not line:
+        cause = ("add a range for your user (Fedora, Debian: sudo usermod --add-subuids 100000-165535 "
+                 "--add-subgids 100000-165535 $USER; NixOS: users.users.<you>.autoSubUidGidRange = true)")
+    elif not newuidmap:
+        cause = "newuidmap is not on your PATH (package shadow-utils / uidmap)"
+    elif not setuid_or_caps(newuidmap):
+        cause = f"{newuidmap} is neither setuid nor given capabilities: put the system's one first on PATH"
+    elif no_new_privs():
+        cause = f"this terminal runs with no_new_privs, so newuidmap cannot work: {OUTSIDE}"
+    else:
+        cause = ("a Podman pause process from before the range keeps the old map: run `podman system migrate` "
+                 "(it stops running containers), then this again")
+    return ("subuid range", False, f"{ev}. Fix: {cause}")
+
+
 def preflight() -> list:
-    """Rows (what, ok, evidence) of what Podman must be here. Raises Fail when nothing else can run."""
+    """Rows (what, ok, evidence) of what Podman must be here; ok is True, False or "warn". Raises Fail when
+    nothing else can run."""
     if os.environ.get("LANE_SRT_INSIDE") or os.environ.get("CLAUDECODE") or os.environ.get("OPENCODE"):
         raise Fail("refused: an agent session runs this; it is a person's command, typed in a plain terminal "
                    "outside any agent sandbox (agents print it for you)")
@@ -198,18 +308,26 @@ def preflight() -> list:
         ("cgroup v2", host.get("cgroupVersion") == "v2", f"cgroupVersion={host.get('cgroupVersion')}"),
         ("systemd cgroups", host.get("cgroupManager") == "systemd",
          f"cgroupManager={host.get('cgroupManager')} (containers stay in user@{os.getuid()}.service)"),
-        ("limits delegated", all(c in ctl for c in ("memory", "pids", "cpu")), f"controllers={','.join(ctl) or '-'}"),
-        ("subuid range", len(uidmap) > 1, f"{len(uidmap)} uid map lines (one is only your own uid: no /etc/subuid)"),
+        limits_row(ctl),
+        subuid_row(uidmap),
         ("netavark", host.get("networkBackend") == "netavark", f"networkBackend={host.get('networkBackend')}"),
         ("selinux", True, f"selinuxEnabled={sec.get('selinuxEnabled')} (mounts carry :z either way)"),
     ]
     return rows
 
 
+def cpu_capped(rows: list) -> bool:
+    """False when preflight found no cpu controller to delegate: the box then runs without --cpus."""
+    return not any(w == "limits delegated" and ok == "warn" for w, ok, _ in rows)
+
+
 def require(rows: list) -> None:
     bad = [f"{w} ({e})" for w, ok, e in rows if not ok]
     if bad:
         raise Fail("Podman is not ready for boxes here: " + "; ".join(bad) + ". Nothing was changed")
+    for w, ok, e in rows:
+        if ok == "warn":
+            say(f"warning: {w}: {e}")
 
 
 # --- the pieces -----------------------------------------------------------------------------------------------------
@@ -353,12 +471,14 @@ def run_project(project: str, repo: Path, beads: Path, a) -> dict:
         "--label", f"{LABEL}=1", "--label", f"{LABEL}.project={project}", "--label", f"{LABEL}.slot={slot}",
         "--network", f"{NET}:ip={ip_of(slot)}", "--userns", "keep-id:uid=1000,gid=1000", "--init",
         "--cap-drop", "all", "--security-opt", "no-new-privileges",
-        "--memory", a.memory, "--memory-swap", a.memory, "--cpus", a.cpus, "--pids-limit", a.pids,
+        "--memory", a.memory, "--memory-swap", a.memory, *(["--cpus", a.cpus] if a.cpus else []),
+        "--pids-limit", a.pids,
         "--restart", "unless-stopped",
         "-v", f"{vol(project)}:{HOME_IN}", "-v", f"{repo}:{HOME_IN}/code/{project}:z",
         "-v", f"{beads}:{HOME_IN}/code/{project}-beads:z",
         *env_list(project, labels, a.sessions), image("box"), timeout=120)
-    say(f"container {ctr(project)}: started ({ip_of(slot)}; memory {a.memory}, cpus {a.cpus}, pids {a.pids}, "
+    say(f"container {ctr(project)}: started ({ip_of(slot)}; memory {a.memory}, cpus {a.cpus or 'no cap'}, "
+        f"pids {a.pids}, "
         f"{a.sessions} agent sessions; desktop port 127.0.0.1:{port_of(slot)})")
     return labels
 
@@ -437,7 +557,10 @@ def init_beads(project: str, prefix: str, repo: Path, beads: Path) -> None:
 
 def cmd_up(a) -> int:
     project = check_project(a.project)
-    require(preflight())
+    rows = preflight()
+    require(rows)
+    if not cpu_capped(rows):
+        a.cpus = ""
     if a.scratch:
         repo, beads = scratch(project)
     else:
@@ -547,9 +670,9 @@ def boxes() -> list:
     return sorted(rows, key=lambda r: (r.get("Names") or [""])[0])
 
 
-def cgroup_of(pid: int) -> "str | None":
+def cgroup_of(pid) -> "str | None":
     try:
-        for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+        for line in (PROC / str(pid) / "cgroup").read_text().splitlines():
             if line.startswith("0::"):
                 return line[3:]
     except OSError:
@@ -559,7 +682,7 @@ def cgroup_of(pid: int) -> "str | None":
 
 def cg_read(cg: str, name: str) -> "str | None":
     try:
-        return (Path("/sys/fs/cgroup") / cg.lstrip("/") / name).read_text()
+        return (CGROOT / cg.lstrip("/") / name).read_text()
     except OSError:
         return None
 
@@ -664,7 +787,8 @@ class Report:
         say(f"{section} {what}: {result}" + (f" ({evidence[:160]})" if evidence else ""))
 
     def ok(self, section, what, cond, evidence="") -> bool:
-        self.add(section, what, "pass" if cond else "FAIL", evidence)
+        """cond: true (pass), "warn" (a warning, not a failure) or false (FAIL)."""
+        self.add(section, what, "warn" if cond == "warn" else "pass" if cond else "FAIL", evidence)
         return bool(cond)
 
     def markdown(self, title: str) -> str:
@@ -694,7 +818,7 @@ def connects(host: str, port: int, timeout: float = 3.0) -> "tuple[bool, str]":
         return False, type(e).__name__ + (f" {e.strerror}" if getattr(e, "strerror", None) else "")
 
 
-def check_container(rep: Report, project: str) -> "dict | None":
+def check_container(rep: Report, project: str, cpu_ok: bool = True) -> "dict | None":
     name = ctr(project)
     c = inspect(name)
     sec = f"box {project}"
@@ -710,8 +834,10 @@ def check_container(rep: Report, project: str) -> "dict | None":
     mem = hc.get("Memory") or 0
     rep.ok(sec, "memory limit", mem and mem <= 6 * 1024 ** 3, f"{human(mem)} (swap {human(hc.get('MemorySwap'))})")
     rep.ok(sec, "pids limit", (hc.get("PidsLimit") or 0) > 0, f"PidsLimit={hc.get('PidsLimit')}")
-    rep.ok(sec, "cpu limit", (hc.get("NanoCpus") or 0) > 0 or (hc.get("CpuQuota") or 0) > 0,
-           f"NanoCpus={hc.get('NanoCpus')} CpuQuota={hc.get('CpuQuota')}")
+    capped = (hc.get("NanoCpus") or 0) > 0 or (hc.get("CpuQuota") or 0) > 0
+    rep.ok(sec, "cpu limit", capped or ("warn" if not cpu_ok else False),
+           f"NanoCpus={hc.get('NanoCpus')} CpuQuota={hc.get('CpuQuota')}"
+           + ("" if cpu_ok else " (no cpu controller delegated: see podman limits delegated)"))
     sessions = next((e.split("=", 1)[1] for e in cfg.get("Env") or [] if e.startswith("LANE_ROOM_MAX_AGENTS=")), None)
     rep.ok(sec, "agent session cap", sessions and sessions.isdigit(), f"LANE_ROOM_MAX_AGENTS={sessions}")
     rep.ok(sec, "runs as the agent user", cfg.get("User") in ("agent", "1000", "1000:1000"), f"User={cfg.get('User')}")
@@ -720,6 +846,11 @@ def check_container(rep: Report, project: str) -> "dict | None":
     pid = (c.get("State") or {}).get("Pid") or 0
     cg = cgroup_of(pid) if pid else None
     rep.ok(sec, "in your systemd tree", cg and f"user@{os.getuid()}.service" in cg, f"cgroup {cg}")
+    if cg:
+        got = {f: (cg_read(cg, f) or "?").strip() for f in ("memory.max", "pids.max", "cpu.max")}
+        cpu_set = got["cpu.max"].split()[:1] not in (["max"], ["?"])  # "max 100000": no CPU cap
+        rep.ok(sec, "limits in its cgroup", got["memory.max"].isdigit() and got["pids.max"].isdigit()
+               and (cpu_set or ("warn" if not cpu_ok else False)), ", ".join(f"{k}={v}" for k, v in got.items()))
     home = str(Path.home())
     mounts = [(m.get("Type"), m.get("Source"), m.get("Destination")) for m in c.get("Mounts") or []]
     want = {f"{HOME_IN}", f"{HOME_IN}/code/{project}", f"{HOME_IN}/code/{project}-beads"}
@@ -1023,7 +1154,7 @@ def cmd_check(a) -> int:
     projects = [check_project(p) for p in (a.project, a.peer) if p]
     if projects and not any(r == "FAIL" for _, _, r, _ in rep.rows):
         check_edge(rep)
-        live = [p for p in projects if check_container(rep, p)]
+        live = [p for p in projects if check_container(rep, p, cpu_capped(rows))]
         if a.project in live and a.peer in live:
             route1(rep, a.project, a.peer, a)
         for p in live:

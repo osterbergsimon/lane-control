@@ -53,7 +53,8 @@ class Box(unittest.TestCase):
         self.stub.mkdir()
         (self.stub / "info.json").write_text(json.dumps(GOOD_INFO))
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("CLAUDECODE", "OPENCODE", "LANE_SRT_INSIDE", "LANE_CONTROL_FRONT_DOOR")}
+                    if k not in ("CLAUDECODE", "OPENCODE", "LANE_SRT_INSIDE", "LANE_CONTROL_FRONT_DOOR",
+                                 "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY")}
         ps, cli = self.tmp / "project-setup", self.tmp / "orca-ide"
         ps.write_text(PS_STUB)
         cli.write_text("#!/bin/sh\necho 1.4.286\n")
@@ -62,10 +63,38 @@ class Box(unittest.TestCase):
         self.env.update(testhome.env_for(self.home), LANE_PODMAN=str(STUB), PODMAN_STUB_DIR=str(self.stub),
                         LANE_BOX_RESULTS=str(self.tmp / "results.md"), GIT_CONFIG_GLOBAL=os.devnull,
                         LANE_BOX_PROJECT_SETUP=str(ps), PS_LOG=str(self.tmp / "ps.log"), ORCA_CLI=str(cli),
-                        LANE_BOX_SAMPLE_SECONDS="0")
+                        LANE_BOX_SAMPLE_SECONDS="0", LANE_BOX_PROC=str(self.tmp / "proc"),
+                        LANE_BOX_CGROUP_ROOT=str(self.tmp / "cg"), LANE_BOX_SUBUID=str(self.tmp / "subuid"))
+        self.terminal("app.slice/app-term.scope", "cpu io memory pids")
+        (self.tmp / "subuid").write_text(f"{os.getuid()}:100000:65536\n")
 
     def tearDown(self):
         self._tmp.cleanup()
+
+    MGR = f"user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service"
+
+    def cgroup(self, cg, **files):
+        d = self.tmp / "cg" / cg
+        d.mkdir(parents=True, exist_ok=True)
+        for name, text in files.items():
+            (d / name.replace("_", ".", 1)).write_text(text + "\n")
+
+    def terminal(self, scope, ctl, mgr="cpu io memory pids", nnp=False):
+        """This terminal: its cgroup (under your user's manager) and its controllers, and the manager's."""
+        self.cgroup(self.MGR, cgroup_controllers=mgr)
+        self.cgroup(f"{self.MGR}/{scope}", cgroup_controllers=ctl)
+        me = self.tmp / "proc" / "self"
+        me.mkdir(parents=True, exist_ok=True)
+        (me / "cgroup").write_text(f"0::/{self.MGR}/{scope}\n")
+        (me / "status").write_text(f"Name:\tpython3\nNoNewPrivs:\t{1 if nnp else 0}\n")
+
+    def info(self, ctl=None, uidmap=None):
+        info = json.loads(json.dumps(GOOD_INFO))
+        if ctl is not None:
+            info["host"]["cgroupControllers"] = ctl
+        if uidmap is not None:
+            info["host"]["idMappings"]["uidmap"] = uidmap
+        (self.stub / "info.json").write_text(json.dumps(info))
 
     def run_(self, *args, env=None, front=False):
         argv = [str(FRONT), "box", "container", *args] if front else [str(SCRIPT), *args]
@@ -113,6 +142,73 @@ class Box(unittest.TestCase):
             self.assertIn(word, r.stderr)
             self.assertIn("Nothing was changed", r.stderr)
         self.assertEqual({c["argv"][0] for c in self.calls()}, {"--version", "info"})
+
+    def test_an_orca_terminal_is_named_with_its_fix(self):
+        # Orca's terminals sit in its own slice with memory and pids only; podman reports that cgroup's controllers
+        self.terminal("orca_ptys_d.slice/orca_pty_d_1.scope", "memory pids")
+        self.info(ctl=["memory", "pids"])
+        r = self.run_("up", "proj", "--scratch")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("limits delegated", r.stderr)
+        self.assertIn("orca_pty_d_1.scope/cgroup.controllers: memory,pids", r.stderr)
+        self.assertIn(f"user@{os.getuid()}.service: cpu,io,memory,pids", r.stderr)
+        self.assertIn("this is an Orca terminal", r.stderr)
+        self.assertIn("outside Orca", r.stderr)
+        self.assertIn("Nothing was changed", r.stderr)
+
+    def test_no_memory_delegated_names_the_systemd_fix(self):
+        self.terminal("app.slice/app-term.scope", "cpu", mgr="cpu")
+        self.info(ctl=["cpu"])
+        r = self.run_("up", "proj", "--scratch")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("Missing memory,pids", r.stderr)
+        self.assertIn("Delegate=cpu cpuset io memory pids", r.stderr)
+
+    def test_no_cpu_delegated_is_a_warning_and_the_box_keeps_its_memory_and_pids_caps(self):
+        self.terminal("app.slice/app-term.scope", "memory pids", mgr="memory pids")
+        self.info(ctl=["memory", "pids"])
+        r = self.run_("up", "proj", "--scratch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("warning: limits delegated", r.stdout)
+        run = self.runs("lc-box-proj")[0]
+        self.assertNotIn("--cpus", run)
+        self.assertIn("--memory", run)
+        self.assertIn("--pids-limit", run)
+        self.run_("check", "proj")
+        text = (self.tmp / "results.md").read_text()
+        self.assertIn("| podman | limits delegated | warn |", text)
+        self.assertIn("| box proj | cpu limit | warn |", text)
+
+    def test_one_uid_map_line_names_its_cause(self):
+        one = [{"container_id": 0, "host_id": os.getuid(), "size": 1}]
+        self.info(uidmap=one)
+        bin_ = self.tmp / "bin"
+        bin_.mkdir()
+        newuidmap = bin_ / "newuidmap"
+        newuidmap.write_text("#!/bin/sh\nexit 1\n")
+        env = {"PATH": f"{bin_}{os.pathsep}{self.env['PATH']}"}
+        (self.tmp / "subuid").write_text("someone-else:100000:65536\n")
+        newuidmap.chmod(0o755)
+        r = self.run_("check", env=env)
+        self.assertIn(f"uid map: 0 {os.getuid()} 1 (your own uid only)", r.stdout)
+        text = (self.tmp / "results.md").read_text()
+        self.assertIn("no line for you", text)
+        self.assertIn("usermod --add-subuids", text)
+        (self.tmp / "subuid").write_text(f"{os.getuid()}:100000:65536\n")
+        self.run_("check", env=env)
+        self.assertIn("neither setuid nor given capabilities", (self.tmp / "results.md").read_text())
+        newuidmap.chmod(0o4755)
+        if not os.stat(newuidmap).st_mode & 0o4000:
+            self.skipTest("this file system keeps no setuid bit")
+        self.terminal("app.slice/app-term.scope", "cpu io memory pids", nnp=True)
+        self.run_("check", env=env)
+        self.assertIn("no_new_privs", (self.tmp / "results.md").read_text())
+        self.terminal("app.slice/app-term.scope", "cpu io memory pids")
+        r = self.run_("check", env=env)
+        self.assertEqual(r.returncode, 1)
+        text = (self.tmp / "results.md").read_text()
+        self.assertIn(f"{os.getuid()}:100000:65536", text)
+        self.assertIn("podman system migrate", text)
 
     def test_docker_is_never_used(self):
         docker = self.tmp / "docker"
@@ -254,9 +350,17 @@ class Box(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         text = (self.tmp / "results.md").read_text()
         self.assertIn("| podman | rootless | pass |", text)
-        self.assertIn("| podman | subuid range | pass |", text)
+        self.assertIn("| podman | subuid range | pass | uid map: 0 1000 1; 1 100000 65536 |", text)
+        self.assertIn("| podman | limits delegated | pass | podman reads ", text)
+        self.assertNotIn("no /etc/subuid", text)
 
     def test_check_records_the_boxes_the_route_and_the_probes(self):
+        self.cgroup(f"{self.MGR}/user.slice/libpod-a.scope", memory_max="6442450944", pids_max="4096",
+                    cpu_max="400000 100000")
+        pid = self.tmp / "proc" / "4242"
+        pid.mkdir(parents=True)
+        (pid / "cgroup").write_text(f"0::/{self.MGR}/user.slice/libpod-a.scope\n")
+        self.env["PODMAN_STUB_PID"] = "4242"
         self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
         self.assertEqual(self.run_("up", "b", "--scratch").returncode, 0)
         self.assertEqual(self.run_("pair", "a", "--to", "b").returncode, 0)
@@ -269,7 +373,8 @@ class Box(unittest.TestCase):
                     "| box a | publishes nothing | pass |", "| edge | publishes on 127.0.0.1 only | pass |",
                     "| route1 | 2 A saved B, B not widened | pass |",
                     "| escape a | denied domain example.com | pass |", "| escape a | no /run/docker.sock | FAIL |",
-                    "| route1 | 5 send and wake | skipped |"):
+                    "| route1 | 5 send and wake | skipped |", "| box a | in your systemd tree | pass |",
+                    "| box a | limits in its cgroup | pass | memory.max=6442450944, pids.max=4096, cpu.max=400000 "):
             self.assertIn(row, text)
         self.assertNotIn(str(self.home), text.replace("~", ""))  # your home is written as ~
 

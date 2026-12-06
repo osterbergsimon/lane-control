@@ -120,7 +120,7 @@ if kind == "run":
         mounts.append({"Type": "bind" if src.startswith("/") else "volume", "Source": src, "Destination": dst})
     s["containers"][name] = {
         "Name": name, "Image": pos[0] if pos else "",
-        "State": {"Running": True, "Pid": 0},
+        "State": {"Running": True, "Pid": int(os.environ.get("PODMAN_STUB_PID") or 0)},
         "Config": {"Hostname": o.get("--hostname", [name])[0], "Env": o.get("--env", []),
                    "User": "agent" if "lc-box:" in (pos[0] if pos else "") else "65534:65534",
                    "Labels": dict(x.split("=", 1) for x in o.get("--label", []))},

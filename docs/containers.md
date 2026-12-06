@@ -52,6 +52,14 @@ lane-control box container check <A> --peer <B> [--label "one lane"] [--restart]
 lane-control box container down <project> | --all [--purge] [--images]
 ```
 
+Use a terminal outside Orca. Orca's own terminals sit in a slice of their own that has only the memory and pids
+controllers (`check` reads the cgroup podman reports and names it), and may run with `no_new_privs`, which stops
+`newuidmap`. `check` gives each failed row's evidence and fix: the cgroup it read with its controllers and your
+user@ manager's, the uid map with your `/etc/subuid` line. A uid map of one line while `/etc/subuid` has your range
+means a Podman pause process from before the range: `podman system migrate` (it stops running containers), then
+`check` again. With no cpu controller delegated at all, `check` warns and `up` gives the box memory and pids caps
+only.
+
 `up` builds the images when missing (a few minutes once), copies this lane-control tree into the box's home, and runs
 `bd init` in an empty beads folder. `pair` hands each pairing code from one Orca to the other on a pipe; it is never
 printed, kept in a file or put in an argument. The desktop saving a box is the only direction: a box never saves the
