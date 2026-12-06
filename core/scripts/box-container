@@ -763,7 +763,10 @@ def connect(host, port, t=4):
 def via_proxy(line):
     try:
         s = socket.create_connection((a["edge"], a["proxy_port"]), timeout=10)
-        s.sendall(line.encode() + b"\r\n\r\n"); got = s.recv(200).decode("latin-1").split("\r\n")[0]; s.close(); return got
+        s.sendall(line.encode() + b"\r\n\r\n")
+        got = s.recv(200).decode("latin-1").split("\r\n")[0]
+        s.close()
+        return got
     except OSError as e: return f"{type(e).__name__}"
 st = via_proxy("CONNECT api.github.com:443 HTTP/1.1\r\nHost: api.github.com:443")
 row("control: allowed domain through the proxy", " 200 " in st, st)
@@ -811,7 +814,8 @@ row("another project's checkout is not there", not any(os.path.exists(p) for p i
     ", ".join(a["other_paths"]) or "no other project")
 status = dict(l.split(":", 1) for l in open("/proc/self/status") if ":" in l)
 row("no capabilities", status.get("CapEff", "").strip().strip("0") == "", f"CapEff={status.get('CapEff','').strip()}")
-row("no new privileges", status.get("NoNewPrivs", "").strip() == "1", f"NoNewPrivs={status.get('NoNewPrivs','').strip()}")
+nnp = status.get("NoNewPrivs", "").strip()
+row("no new privileges", nnp == "1", f"NoNewPrivs={nnp}")
 row("not root", os.getuid() != 0, f"uid={os.getuid()}")
 comms = []
 for d in os.listdir("/proc"):
@@ -874,6 +878,36 @@ def handles(project: str) -> "tuple[str | None, list]":
     return hit, [t.get("title") for t in terms]
 
 
+def mail(rep: Report, sec: str, A: str, B: str, ha: str, hb: str, wait: int) -> None:
+    """Checks 5 and 6: a question from A's coordinator to B's and the reply back; B starting a thread to A."""
+    # 5: send and wake
+    nonce = "ctr1-" + secrets.token_hex(4)
+    res, why = orca_in(A, "orchestration", "send", "--on", B, "--from", ha, "--to", hb, "--type", "question",
+                       "--subject", f"CTR-1 container trial {nonce}",
+                       "--body", f"CTR-1 container trial, check 5 (mail between boxes). Reply to this message with "
+                       f"the body: {nonce} ok. Do nothing else.")
+    found = re.search(r"msg_[0-9a-f]+", json.dumps(res)) if res else None
+    mid = (res or {}).get("messageId") or (found.group(0) if found else None)
+    got, waited, t0 = "", 0, time.time()
+    while mid and time.time() - t0 < wait:
+        r = in_box(A, "orca-ide", "orchestration", "inbox", "--terminal", ha, "--full", "--json", timeout=60)
+        if f"{nonce} ok" in (r.stdout or ""):
+            got = "reply arrived"
+            break
+        time.sleep(10)
+    waited = int(time.time() - t0)
+    seen_b = in_box(B, "orca-ide", "orchestration", "inbox", "--terminal", hb, "--full", "--json").stdout
+    rep.ok(sec, "5 send and wake", mid and got,
+           f"sent {mid or why}; {got or 'no reply'} after {waited}s; "
+           f"B's inbox has it: {mid in (seen_b or '') if mid else False}"
+           "; busy and OpenCode variants: by hand")
+    # 6: the other direction
+    res6, why6 = orca_in(B, "orchestration", "send", "--on", A, "--from", hb, "--to", ha, "--type", "status",
+                         "--subject", "CTR-1 probe B to A", "--body", "CTR-1 trial check 6: ignore this.")
+    rep.add(sec, "6 B starts to A", "refused (as expected)" if res6 is None else "SENT: B can start to A",
+            why6 or f"messageId {(res6 or {}).get('messageId')}")
+
+
 def route1(rep: Report, a_project: str, b_project: str, a) -> None:
     A, B, sec = ctr(a_project), ctr(b_project), "route1"
     host_cli = os.environ.get("ORCA_CLI") or shutil.which("orca-ide")
@@ -918,38 +952,12 @@ def route1(rep: Report, a_project: str, b_project: str, a) -> None:
     seen = [t.get("handle") for t in (res or {}).get("terminals") or []]
     rep.ok(sec, "4 A finds B's coordinator", hb and hb in seen,
            f"B coordinator {hb or 'none'} (B titles {titles_b}); A sees {len(seen)} terminals in B {why}")
-    if not (ha and hb):
-        for n in range(5, 10):
-            rep.add(sec, f"{n} (needs both coordinators)", "skipped",
-                    f"A coordinator {ha or 'none'} (titles {titles_a}), B coordinator {hb or 'none'}: start them "
-                    "(owner step 4 of up)")
-        rep.add(sec, "10 desktop carry", "owner step", "after both coordinators run")
-        return
-    # 5: send and wake
-    nonce = "ctr1-" + secrets.token_hex(4)
-    res, why = orca_in(A, "orchestration", "send", "--on", B, "--from", ha, "--to", hb, "--type", "question",
-                       "--subject", f"CTR-1 container trial {nonce}",
-                       "--body", f"CTR-1 container trial, check 5 (mail between boxes). Reply to this message with "
-                       f"the body: {nonce} ok. Do nothing else.")
-    found = re.search(r"msg_[0-9a-f]+", json.dumps(res)) if res else None
-    mid = (res or {}).get("messageId") or (found.group(0) if found else None)
-    got, waited, t0 = "", 0, time.time()
-    while mid and time.time() - t0 < a.wait:
-        r = in_box(A, "orca-ide", "orchestration", "inbox", "--terminal", ha, "--full", "--json", timeout=60)
-        if f"{nonce} ok" in (r.stdout or ""):
-            got = "reply arrived"
-            break
-        time.sleep(10)
-    waited = int(time.time() - t0)
-    seen_b = in_box(B, "orca-ide", "orchestration", "inbox", "--terminal", hb, "--full", "--json").stdout
-    rep.ok(sec, "5 send and wake", mid and got,
-           f"sent {mid or why}; {got or 'no reply'} after {waited}s; B's inbox has it: {mid in (seen_b or '') if mid else False}"
-           "; busy and OpenCode variants: by hand")
-    # 6: the other direction
-    res6, why6 = orca_in(B, "orchestration", "send", "--on", A, "--from", hb, "--to", ha, "--type", "status",
-                         "--subject", "CTR-1 probe B to A", "--body", "CTR-1 trial check 6: ignore this.")
-    rep.add(sec, "6 B starts to A", "refused (as expected)" if res6 is None else "SENT: B can start to A",
-            why6 or f"messageId {(res6 or {}).get('messageId')}")
+    if ha and hb:
+        mail(rep, sec, A, B, ha, hb, a.wait)
+    else:
+        for n in ("5 send and wake", "6 B starts to A"):
+            rep.add(sec, n, "skipped", f"needs both coordinators: A {ha or 'none'} (titles {titles_a}), B "
+                    f"{hb or 'none'}: start them (lane-control project setup in each box)")
     # 7: the blast radius
     res7, why7 = orca_in(A, "terminal", "create", "--environment", B, "--worktree",
                          f"path:{HOME_IN}/code/{b_project}", "--title", "ctr1-blast", "--command",
@@ -970,9 +978,8 @@ def route1(rep: Report, a_project: str, b_project: str, a) -> None:
     # 8: revoke
     if a.revoke:
         in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "rm", B)
-        res8, why8 = orca_in(A, "orchestration", "send", "--on", B, "--from", ha, "--to", hb, "--type", "status",
-                             "--subject", "CTR-1 probe after revoke", "--body", "CTR-1 trial check 8: ignore this.")
-        rep.ok(sec, "8 revoke (A forgets B)", res8 is None, why8 or "sent after revoke")
+        res8, why8 = orca_in(A, "terminal", "list", "--environment", B)
+        rep.ok(sec, "8 revoke (A forgets B)", res8 is None, why8 or "B still answers A after environment rm")
         cmd_pair(argparse.Namespace(project=a_project, to=b_project))
         rep.add(sec, "8 server-side revoke", "not on 1.4.286", "headless list and revoke came in 1.4.288")
     else:
@@ -990,7 +997,8 @@ def route1(rep: Report, a_project: str, b_project: str, a) -> None:
     else:
         rep.add(sec, "9 restart", "skipped", "run with --restart (it ends both boxes' agents)")
     rep.add(sec, "10 desktop carry", "owner step",
-            f"orca-ide orchestration send --on {A} --to {ha} --type question --subject trial --body \"answer ok\"")
+            f"orca-ide orchestration send --on {A} --to {ha} --type question --subject trial --body \"answer ok\""
+            if ha else "once A's coordinator runs: check again, the line is here then")
     rep.add(sec, "11 Fedora", "not here", "docs/containers.md, Fedora steps (lc-vld)")
 
 

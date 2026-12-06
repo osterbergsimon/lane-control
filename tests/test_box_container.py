@@ -269,7 +269,7 @@ class Box(unittest.TestCase):
                     "| box a | publishes nothing | pass |", "| edge | publishes on 127.0.0.1 only | pass |",
                     "| route1 | 2 A saved B, B not widened | pass |",
                     "| escape a | denied domain example.com | pass |", "| escape a | no /run/docker.sock | FAIL |",
-                    "| route1 | 5 (needs both coordinators) | skipped |"):
+                    "| route1 | 5 send and wake | skipped |"):
             self.assertIn(row, text)
         self.assertNotIn(str(self.home), text.replace("~", ""))  # your home is written as ~
 
