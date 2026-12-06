@@ -26,6 +26,22 @@
 #   MemoryMax holds all CI together, so CI never takes more than the slice and an overrun hits only CI, never the
 #   desktop. CI admission therefore counts slots only. When the slice has no MemoryMax, it says so.
 #   LANE_HEAVY_CI=0, false or no is not CI.
+# - Units the job starts: a job's own `systemd-run --user` (a project's caps wrapper, a memory-capped test) asks the
+#   user manager for a unit of its own, which would land in app.slice beside the job's scope and outside its limits.
+#   So the job's scope runs in a slice of its own that holds the same limits (app-lane_heavy_<pid>_<n>.slice; a CI
+#   job's sits in the CI slice), and the systemd-run first on the job's PATH (lane-heavy-bin/) puts every --user unit
+#   the job starts in that slice, in place of any --slice it asked for; the unit's own limits still hold inside it.
+#   TERM, INT and HUP stop everything in the slice. An OOM at the slot's limit is the job's; one at a nested unit's
+#   own limit is named as that unit's. The slice ends with the job once nothing runs in it. A daemon the job left
+#   behind keeps it, under the slot's limits, and so does a SIGKILLed lane-heavy: each slice is recorded in the slot
+#   directory (slices/), and every later job's end stops a recorded slice whose lane-heavy is gone and in which
+#   nothing runs; never one still in use, never a unit it did not make. A host that cannot make the slice (no busctl,
+#   no lane-heavy-bin/ beside lane-heavy, or a slice that does not hold the limits) runs the job in its scope alone
+#   and says so. A unit started another way (systemd-run by its full path, D-Bus, systemctl start) still lands
+#   outside: a unit meant to outlive the job, such as a shared build daemon, is started by the real systemd-run's
+#   full path. The real systemd-run, for lane-heavy and for the shim, is the first on PATH in no lane-heavy-bin/
+#   folder, so a stub a test puts first still wins; a nested lane-heavy that takes a slot of its own makes a slice of
+#   its own and gives its job that one.
 # - Light work (--light) is for dependency installs and fetches (under one core and about 1G when measured), never for
 #   builds or tests. It has slots of its own: LANE_LIGHT_SLOTS jobs at once, each with a memory limit of
 #   LANE_LIGHT_MEM_GB and held to one cpu (CPUQuota=100%), so a worktree's setup never waits behind builds, a build
@@ -200,6 +216,8 @@ case ${LANE_HEAVY_HOLDS_SLOT:-} in
   light) [ -z "$light" ] || exec "$@" ;;
   *) exec "$@" ;;
 esac
+# An outer job's slice is not this job's: this job makes its own, or none (see the header).
+unset LANE_HEAVY_SLICE
 
 type -P -- "$1" >/dev/null || { say "$1: command not found or not executable"; exit 127; }
 
@@ -366,7 +384,14 @@ state_dir_usable() {
 new_scope() {
   unit=lane-heavy-$$-$RANDOM$RANDOM
   scope_args=(--user --scope --quiet)
-  [ -z "$ci" ] || scope_args+=(--slice="$LANE_CI_SLICE")   # in the probe too: it must test where the job will run
+  no_slot_slice
+}
+
+# Where the scope runs without a slice of its own: the user manager's default, or the CI slice. In the probe too: it
+# must test where the job will run.
+no_slot_slice() {
+  slice= slice_args=()
+  [ -z "$ci" ] || slice_args=(--slice="$LANE_CI_SLICE")
 }
 
 # nice only ranks processes inside one cgroup, so the scope needs low weights of its own. A light job is also held to
@@ -378,31 +403,115 @@ set_props() {
 }
 
 # systemd-run accepts MemoryMax and CPUQuota and silently ignores one whose controller is not delegated to the user, so
-# ask the kernel what the scope really got: memory.max and the quota in cpu.max, "max" or nothing for none. The `$$`
-# argument must come back as it went in: expanded, the job would silently be a different command.
+# ask the kernel what the scope really got: memory.max and the quota in cpu.max, "max" or "-" for none; and the same
+# for the slot's slice, the scope's parent, when it has one. The `$$` argument must come back as it went in: expanded,
+# the job would silently be a different command.
 is_number() { case $1 in '' | *[!0-9]*) return 1 ;; esac; }
 scope_probe() {
-  local out max= cpu= ok=
-  out=$(systemd-run "${scope_args[@]}" "$@" --unit="$unit-probe" "${scope_props[@]}" -- \
-    sh -c 'cd "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)" && echo "$0 $(cat memory.max) $(cut -d" " -f1 cpu.max)"' \
-    '$$' 2>/dev/null </dev/null {slot_fd}>&-)
-  case $out in
-    '$$ '*)
-      out=${out#'$$ '} ok=1
-      max=${out%% *}
-      case $out in *' '*) cpu=${out#* } ;; esac ;;
-  esac
+  local out dollars= max= cpu= smax= scpu= ok=
+  # one line, as a test's stub logs it
+  local limits='r() { v=$(cat "$1" 2>/dev/null); v=${v%% *}; echo "${v:--}"; }; '
+  limits+='cd "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)" && '
+  limits+='echo "$0 $(r memory.max) $(r cpu.max) $(r ../memory.max) $(r ../cpu.max)"'
+  out=$("$sdrun" "${scope_args[@]}" "${slice_args[@]}" "$@" --unit="$unit-probe" "${scope_props[@]}" -- \
+    sh -c "$limits" '$$' 2>/dev/null </dev/null {slot_fd}>&-)
+  read -r dollars max cpu smax scpu <<<"$out"
+  [ "$dollars" != '$$' ] || ok=1
   [ "$LANE_HEAVY_MEM_GB" -eq 0 ] || is_number "$max" || ok=
   [ -z "$light" ] || is_number "$cpu" || ok=
+  if [ -n "$slice" ]; then
+    [ "$LANE_HEAVY_MEM_GB" -eq 0 ] || is_number "$smax" || ok=
+    [ -z "$light" ] || is_number "$scpu" || ok=
+  fi
   [ -n "$ok" ] || { systemctl --user reset-failed "$unit-probe.scope" >/dev/null 2>&1; return 1; }
 }
 
+# real_systemd_run: the first systemd-run on PATH in no lane-heavy-bin/ folder, in $sdrun: never a shim a job's PATH
+# starts with (this copy's or another's), and a stub a test puts first on PATH still wins. Builtins only.
+real_systemd_run() {
+  local d dirs
+  sdrun=
+  IFS=: read -ra dirs <<<"$PATH"
+  for d in "${dirs[@]}"; do
+    [ -n "$d" ] && [ -x "$d/systemd-run" ] && [ ! -d "$d/systemd-run" ] || continue
+    [ "$(cd -P -- "$d" 2>/dev/null && echo "${PWD##*/}")" != lane-heavy-bin ] || continue
+    sdrun=$d/systemd-run
+    return 0
+  done
+  return 1
+}
+
+# A build started inside a light job makes a slice of its own, outside the light one.
 scope_works() {
-  command -v systemd-run >/dev/null && command -v systemctl >/dev/null || return 1
+  real_systemd_run || return 1
+  command -v systemctl >/dev/null || return 1
   [ -n "${XDG_RUNTIME_DIR:-}" ] || export XDG_RUNTIME_DIR=/run/user/$(id -u)
   set_props
   if scope_probe --expand-environment=no; then scope_args+=(--expand-environment=no); return 0; fi
   scope_probe
+}
+
+# slot_slice: the slice the job's scope runs in (see the header), made with the slot's limits before the job and read
+# back by a probe inside it. A dash in a slice's name is a level, so app-... sits in app.slice, where the job's scope
+# would otherwise be, and a CI job's in the CI slice. busctl, since systemd-run makes no slice; a transient slice stays
+# until it is stopped.
+slot_slice() {
+  local parent=app.slice props=(CPUWeight t 20 IOWeight t 20)
+  [ -z "$ci" ] || parent=$LANE_CI_SLICE
+  # a hand copy of lane-heavy alone has no shim to send nested units there
+  command -v busctl >/dev/null && [ -x "${self%/*}/lane-heavy-bin/systemd-run" ] || return 1
+  [ "$LANE_HEAVY_MEM_GB" -eq 0 ] || props+=(MemoryMax t $((LANE_HEAVY_MEM_GB << 30)) MemorySwapMax t 0)
+  [ -z "$light" ] || props+=(CPUQuotaPerSecUSec t 1000000)
+  slice=${parent%.slice}-${unit//-/_}.slice slice_args=()
+  record_slice
+  if busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
+    StartTransientUnit 'ssa(sv)a(sa(sv))' "$slice" fail $((${#props[@]} / 3)) "${props[@]}" 0 \
+    >/dev/null 2>&1 </dev/null {slot_fd}>&-; then
+    slice_args=(--slice="$slice")
+    scope_probe && return 0
+    # only a slice this job made: a refused name may be another job's
+    systemctl --user stop "$slice" >/dev/null 2>&1 </dev/null {slot_fd}>&-
+  fi
+  { rm -f -- "$slice_record"; } 2>/dev/null
+  no_slot_slice
+  return 1
+}
+
+# Slices outlive a job when something it left still runs in them, or when lane-heavy is SIGKILLed, and a transient
+# slice never ends by itself. So each is recorded before it is made (slices/<name>: the pid and start of the
+# lane-heavy that made it), and every job's end sweeps the records. A slot directory this job cannot use keeps none.
+slice_dir=$LANE_STATE_DIR/slices
+record_slice() {
+  local started
+  slice_record=$slice_dir/$slice
+  proc_start $$
+  { state_dir_ours && mkdir -p -- "$slice_dir" && echo "$$ $started" >"$slice_record"; } 2>/dev/null
+}
+
+# end_slice <name>: stop that slice when nothing runs in it. 0 when it is gone now (stopped, or not there at all).
+end_slice() {
+  local cg
+  cg=$(systemctl --user show -p ControlGroup --value "$1" 2>/dev/null </dev/null {slot_fd}>&-) || return 1
+  [ -n "$cg" ] || return 0
+  grep -qx 'populated 0' "${LANE_CGROUP_DIR:-/sys/fs/cgroup}$cg/cgroup.events" 2>/dev/null || return 1
+  systemctl --user stop "$1" >/dev/null 2>&1 </dev/null {slot_fd}>&-
+}
+
+# sweep_slices: end every recorded slice whose lane-heavy is gone, once nothing runs in it; drop its record when it is
+# gone. Only names lane-heavy makes, and only those it recorded: never another unit, never a slice still in use.
+sweep_slices() {
+  local f name pid start started
+  state_dir_ours || return 0
+  for f in "$slice_dir"/*-lane_heavy_*.slice; do
+    name=${f##*/}
+    [[ -f $f && $name =~ ^[A-Za-z0-9_.:@-]+-lane_heavy_[0-9]+_[0-9]+\.slice$ ]] || continue
+    pid= start= started=
+    { read -r pid start <"$f"; } 2>/dev/null
+    ! is_number "$pid" || proc_start "$pid"
+    [ -z "$started" ] || [ "$started" != "$start" ] || continue   # its lane-heavy still runs
+    end_slice "$name" || continue
+    { rm -f -- "$f"; } 2>/dev/null
+  done
 }
 
 # --- the pool --------------------------------------------------------------------------------------------------------
@@ -424,7 +533,7 @@ slot_prefix=heavy mem_setting=LANE_HEAVY_MEM_GB kind=heavy-work holds=1
 [ -z "$ci" ] || slot_prefix=ci-heavy mem_setting=LANE_CI_MEM_GB kind="CI heavy-work"
 [ -z "$light" ] || slot_prefix=light mem_setting=LANE_LIGHT_MEM_GB kind=light holds=light
 
-slot_no= why= name= pressed= pressure=
+slot_no= why= name= pressed= pressure= slice=
 set_name
 if ! command -v flock >/dev/null; then
   say "no flock on this host: running without the machine-wide limit"
@@ -461,8 +570,11 @@ if [ "$LANE_HEAVY_MEM_GB" -eq 0 ]; then
 elif [ -z "$scoped" ]; then
   say "no memory limit: this host has no working systemd user scope; running without one"
 fi
+if [ -n "$scoped" ] && ! slot_slice; then
+  say "nested systemd-run --user units are not held by the job's limits: this host cannot give the job a slice of its own"
+fi
 if [ -n "$scoped" ]; then
-  job=(systemd-run "${scope_args[@]}" --unit="$unit" "${scope_props[@]}" -- "${job[@]}")
+  job=("$sdrun" "${scope_args[@]}" "${slice_args[@]}" --unit="$unit" "${scope_props[@]}" -- "${job[@]}")
   if [ -n "$ci" ]; then
     case $(systemctl --user show -p MemoryMax --value "$LANE_CI_SLICE" 2>/dev/null) in
       '' | infinity) say "$LANE_CI_SLICE has no MemoryMax: each CI job is held to ${LANE_HEAVY_MEM_GB}G, but CI jobs together are not" ;;
@@ -476,6 +588,12 @@ fi
 # Its own process group, whose id is the job's pid (setsid does not fork here), so a signal reaches every step of `sh -c`.
 if command -v setsid >/dev/null; then job=(setsid "${job[@]}"); fi
 
+# The job's PATH starts with lane-heavy-bin/: units it starts go in its slice. lane-heavy itself runs no systemd-run
+# from here on.
+if [ -n "$slice" ]; then
+  export LANE_HEAVY_SLICE=$slice PATH=${self%/*}/lane-heavy-bin:$PATH
+fi
+
 oom_kills() { awk '$1 == "oom_kill" { print $2 }' "$LANE_PROC_DIR/vmstat" 2>/dev/null; }
 oom_before=$(oom_kills)
 
@@ -488,7 +606,7 @@ child=$!
 interrupted=
 stop_job() {
   interrupted=1
-  if [ -n "$scoped" ] && systemctl --user kill --signal=TERM "$unit.scope" >/dev/null 2>&1; then return; fi
+  if [ -n "$scoped" ] && systemctl --user kill --signal=TERM "${slice:-$unit.scope}" >/dev/null 2>&1; then return; fi
   kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null
 }
 trap stop_job TERM INT HUP
@@ -519,9 +637,29 @@ if [ -n "$scoped" ]; then
   result=$(scope_result)
   [ -z "$result" ] || systemctl --user reset-failed "$unit.scope" >/dev/null 2>&1
 fi
+# The slice. An OOM kill anywhere in it counts in its memory.events; its own `oom` in memory.events.local says the
+# slot's limit was reached, and otherwise a unit the job started hit a limit of its own (a kernel without that file:
+# the slot's). It ends once nothing runs in it; a daemon the job left behind keeps it, as it would keep the job's
+# scope, and a later job's sweep ends it then.
+nested_oom=
+if [ -n "$slice" ]; then
+  cg=$(systemctl --user show -p ControlGroup --value "$slice" 2>/dev/null)
+  if [ -n "$cg" ] && [ "$result" != oom-kill ]; then
+    cg=${LANE_CGROUP_DIR:-/sys/fs/cgroup}$cg   # the fallback: an older lane-limits.sh beside it
+    oom=$(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events" 2>/dev/null)
+    if is_number "$oom" && [ "$oom" -gt 0 ]; then
+      own=$(awk '$1 == "oom" { print $2 }' "$cg/memory.events.local" 2>/dev/null)
+      if is_number "$own" && [ "$own" -eq 0 ]; then nested_oom=$oom; else result=oom-kill; fi
+    fi
+  fi
+  ! end_slice "$slice" || { rm -f -- "$slice_record"; } 2>/dev/null
+fi
+sweep_slices   # no process at all while no slice is recorded
 
 if [ "$result" = oom-kill ] && [ "$LANE_HEAVY_MEM_GB" -gt 0 ]; then
   say "OUT OF MEMORY: the job hit its ${LANE_HEAVY_MEM_GB}G limit and was killed; exit $rc is that kill, not a test failure or a hang. Use fewer threads, or raise $mem_setting."
+elif [ -n "$nested_oom" ]; then
+  say "OUT OF MEMORY in a unit the job started: $nested_oom process(es) killed at that unit's own memory limit (its MemoryMax), not the job's ${LANE_HEAVY_MEM_GB}G; exit $rc."
 elif [ "$rc" -ne 0 ]; then
   oom_after=$(oom_kills)
   if [ "${oom_after:-0}" -gt "${oom_before:-0}" ]; then
