@@ -65,8 +65,11 @@ You plan, decide and check; lanes do the work, including the waiting.
   measured (`<lane-control>/orchestrators/native-orca/remote.md`, Reports across hosts). If a wake seems lost, run
   `orca-ide orchestration check`; never loop on it. Before you call a quiet lane lost, run `orca-ide orchestration
   worker-show --dispatch <dispatch>`.
-- Orca tells you when a worker stops; act on that. Its flag "Worker X is waiting on its background task ..." is not a
-  stall: the lane skill, section 4, says what to run and when to act.
+- Orca tells you when a worker stops; act on that. `exited` is confirmed; `lost` (1.4.272+) may still run: read
+  `worker-show` first and, while liveness is `unverifiable`, send and retry nothing: tell the owner. After a reboot,
+  check `Resume working chats automatically after a restart` first (`remote.md`, A dispatch that can no longer report).
+  Its flag "Worker X is waiting on its background task ..." is not a stall: the lane skill, section 4, says what to run
+  and when to act.
 - A `Rejected worker_done` in `check` names a code and a dispatch. `missing_task_id` or `missing_dispatch_id`: tell
   the lane to send again with both ids. `worker_identity_changed`: that dispatch can no longer report, and the lane's
   work is on its branch: read the lane's branch, check it is all on origin (`native-orca-lanes`, section 7, Parking:

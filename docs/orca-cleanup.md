@@ -94,6 +94,17 @@ script with the same open-PR rule as lane-control's `lane-sweep --apply`. Nothin
 unmerged lane; what it can match, above, is read from the source. The sweep removes some unmerged lanes and this rule
 can match others, so never count on an unmerged lane's worktree.
 
+## `gh pr merge --delete-branch` removes a worktree
+A field report (Orca 1.4.268, three times): merging a pull request with `--delete-branch` removed the Orca worktree on
+that branch, and `worker-release` then answered `already_released` (it exits 0: treat it as released). The likely cause
+is `gh`, not Orca: from `gh` 2.99.0, `--delete-branch` runs `git worktree remove` on another linked worktree that holds
+the pull request's head branch, then deletes the branch (cli/cli#14007, read; not reproduced here). Git refuses a
+worktree with changes or untracked files, but removes one that has only ignored files besides, and those are lost. So
+no Orca setting changes it. lane-control never passes `--delete-branch` to a merge. GitHub's "Automatically delete head
+branches" and `git push origin --delete <branch>` delete the branch on origin and touch no worktree (Orca's own cleanup
+rules, above, still apply to a merged lane). A standing lane keeps a branch no pull request merges, and ships through
+short-lived pull request branches cut from it.
+
 ## Parking a lane: the branch on origin is the lane
 Parking is stopping a lane without a merge. **The branch on origin is the lane**; its worktree is only a checkout.
 Two things can remove it:
