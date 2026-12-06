@@ -47,9 +47,9 @@ class LessonsCase(unittest.TestCase):
         self.cwd.mkdir()
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("LANE_", "LESSONS_", "STUB_", "GIT_", "BASIC_MEMORY_"))}
-        self.env.update(testhome.env_for(self.home), PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
-                        STUB_LOG=str(self.log), LANE_PRIVATE_NAMES=str(self.names), USER="madeupowner",
-                        LOGNAME="madeupowner")
+        self.env.update({**testhome.env_for(self.home), **testhome.git_env()},
+                        PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}", STUB_LOG=str(self.log),
+                        LANE_PRIVATE_NAMES=str(self.names), USER="madeupowner", LOGNAME="madeupowner")
         self.store("basic-memory:lessons")
 
     def store(self, value):
