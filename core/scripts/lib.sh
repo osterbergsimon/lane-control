@@ -1,4 +1,4 @@
-# Shared by the watch scripts: loads the config, defines budget helpers.
+# Shared by the budget scripts: loads the config, defines budget helpers.
 
 # lc_root: the lane-control checkout of the running script, found by its marker file (symlinks resolved).
 lc_root() {
@@ -11,8 +11,6 @@ lc_root() {
 }
 CONF="${PLAYBOOK_CONFIG:-$HOME/.config/rove/playbook.conf.sh}"
 declare -A COORD_CEILING_ADD=( )   # default: no per-project raise (config may override)
-declare -A COORD_REPO=( )
-declare -A COORD_SPACE=( )         # project -> Cotal space of its coordinator: the window guard's only target list
 [ -r "$CONF" ] || { echo "no config: $CONF (copy config.example.sh)" >&2; exit 2; }
 # shellcheck disable=SC1090
 . "$CONF"
@@ -58,10 +56,3 @@ project_ceiling() {
   [[ "$v" =~ ^[0-9]+$ ]] || return 1
   echo "$v"
 }
-# budget_usage <budget>: "<weekly%> <window%>"; a failed feed reads "100 100" (fail safe: blocks night launches)
-budget_usage() { local o; o=$(bash -c "${BUDGET_USAGE[$1]}" 2>/dev/null) && [ -n "$o" ] && echo "$o" || echo "100 100"; }
-# budget_tiers <budget>: tiers drawing on it
-budget_tiers() { local t; for t in $TIERS; do [ "${TIER_BUDGET[$t]:-}" = "$1" ] && printf '%s ' "$t"; done; }
-MEMINFO="${GUARD_MEMINFO:-/proc/meminfo}"
-mem_avail_gb() { awk '/MemAvailable/{print int($2/1048576)}' "$MEMINFO"; }
-swap_used_gb() { awk '/SwapTotal/{t=$2}/SwapFree/{f=$2}END{print int((t-f)/1048576)}' "$MEMINFO"; }

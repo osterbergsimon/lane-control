@@ -173,7 +173,6 @@ OPENCODE_SCHEMA = ("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT
 
 PLAYBOOK = """
 declare -A BUDGET_USAGE=( [main]="cat {feed}" [cheap]="" )
-declare -A BUDGET_RESET=( )
 declare -A BUDGET_CEILING=( [main]={ceiling} )
 DEFAULT_CEILING=40
 TIERS="swift standard"

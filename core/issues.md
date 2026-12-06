@@ -63,13 +63,6 @@ Parking a lane (stopping it without a merge: budget, reboot, priorities) must be
 - **Delete the task (the orchestrator's lane) only after** all three are verified and `branch @ commit` exists on origin.
 - **Resume** = a fresh lane in a new worktree made from that branch on origin, brief = the Resume note. If its local branch has another name, it pushes with `git push origin HEAD:<branch>`, never forced. Remove the `parked` label when resumed.
 - **Free slots take `bd ready --label parked` first**, by priority, before other ready issues.
-- `scripts/park-check.sh` checks this daily (below).
-
-## Daily parked-lane check (script, no tokens)
-`scripts/park-check.sh`, a script routine run daily next to `stale-claims.sh` (it sends through `rove api`, so nothing runs it on native Orca today), lists per project the `parked` issues that lack a `Resume (` note, whose branch is not on origin or does not contain the named commit, or that are closed, plus any parked over 7 days. One message to that project's coordinator; a clean run sends nothing.
-
-## Daily stale-claim check (script, no tokens)
-`scripts/stale-claims.sh` (a daily script routine; it needs `rove api`, so nothing runs it on native Orca today) lists in-progress issues whose key has no live task and sends the list to that project's coordinator, who fixes the claims per Lifecycle.
 
 ## Concurrent writers
 - beads runs embedded Dolt (single writer, owner's setup: no server). Lanes write rarely: one claim, notes, a follow-up; bulk writes (grooming, closing after a merge) are the coordinator's, one at a time.
