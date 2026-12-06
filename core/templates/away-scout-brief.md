@@ -2,7 +2,7 @@ You are the scout lane for <PROJECT>, started by <PARENT> in improve mode (the o
 <KEY>. You work read-only: never edit, commit, push, open a PR or file an issue; you write nothing but your report.
 You run on the deep tier: idea quality is the point.
 
-Read, in this order: AGENTS.md and AGENTS.lane-control.md; the code and docs; the issue tracker (open and recently
+Read, in this order: AGENTS.md, and AGENTS.lane-control.md if it exists; the code and docs; the issue tracker (open and recently
 closed; `bd list` and `bd search`); open and recently merged PRs (`gh pr list`, read-only); specs and plans; and the
 away items so far (the merge commits on <AWAY_BRANCH>, `git log --first-parent --merges origin/<AWAY_BRANCH>`: each
 message holds the item's log entry; and the branch's draft summary PR, `gh pr list --head <AWAY_BRANCH>`).

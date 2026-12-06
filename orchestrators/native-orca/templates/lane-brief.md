@@ -3,7 +3,7 @@ You are lane <KEY> of <PROJECT>, started by <PARENT>. Your task: <KEY> (bd <ISSU
 You work in this Orca worktree only (branch <BRANCH>, from <BASE>).
 1. If this worktree's `orca.yaml` ends by writing `orca-setup-done`, first wait for that file in your git dir
    (`$(git rev-parse --git-dir)/orca-setup-done`, at most 10 minutes) before any check; if it never comes, report
-   `blocked`. Read AGENTS.md and AGENTS.lane-control.md fully. `bd show <ISSUE_ID>`, claim it, do exactly what it
+   `blocked`. Read AGENTS.md, and AGENTS.lane-control.md if it exists, fully. `bd show <ISSUE_ID>`, claim it, do exactly what it
    asks; list anything else you notice under "Also noticed" in your report instead of doing it. Never close an issue:
    the coordinator does at merge. If you stop before your work is finished, commit and push your branch first (the
    branch on origin is the lane; your worktree may be removed). If you stop without merging, set your issue back to

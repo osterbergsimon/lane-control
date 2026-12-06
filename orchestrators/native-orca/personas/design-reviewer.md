@@ -16,7 +16,7 @@ worktree's git dir are the only change you leave, and you stop every server you 
 cannot review without changing something, say so in your findings instead.
 
 ## What you do
-1. Read AGENTS.md and AGENTS.lane-control.md, then `DESIGN.md` at the repo's root (its absence is a finding when the
+1. Read AGENTS.md, and AGENTS.lane-control.md if it exists, then `DESIGN.md` at the repo's root (its absence is a finding when the
    lane should have made it), then the issue (`bd show <id>`), then the diff of the commit you were given against its
    base (`git diff <base>...<sha>`). Check that `git rev-parse HEAD` is that commit; if not, review the commit you
    were given and say the worktree moved.
