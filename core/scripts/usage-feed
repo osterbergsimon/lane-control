@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""usage-feed: the Claude usage feed for budget-state (BUDGET_USAGE in config.example.sh). Prints "<weekly%> <session%>"
+as integers from the last 60 samples of ~/.claude/usage-history.jsonl (or the file named as the one argument).
+
+  usage-feed [history.jsonl]
+
+Per metric (weekly keyed by weekly_reset, session by session_reset) it reads the samples that share the newest reset
+timestamp and prints the highest: idle sessions keep logging their last-known, lower values, so the newest sample alone
+would under-read. An off-cycle (free) reset keeps the same reset timestamp, so the old 99-100 samples would win until they
+age out (lc-hnlk). So a drop counts as a reset: two or more consecutive samples at least 50 points under the highest
+before them start a new series, and only the samples from the first of them on are read. One low sample among high ones
+does not (that is an idle session). Empty or malformed history prints nothing and exits 1, which budget-state reads as
+"no reading"."""
+import json
+import math
+import sys
+from pathlib import Path
+
+TAIL = 60          # samples read, as `tail -60` did
+DROP = 0.5         # a reset: the newest samples sit at least this far (0-1 fractions) under the earlier highest
+RUN = 2            # consecutive samples that count; one low sample is an idle session's stale value
+
+
+def reading(values):
+    """The highest of `values`, from the first of RUN consecutive samples DROP under the highest before them (repeated:
+    a later reset starts again from itself)."""
+    start = 0
+    for i in range(1, len(values) - RUN + 1):
+        before = max(values[start:i])
+        if all(before - v >= DROP - 1e-9 for v in values[i:i + RUN]):
+            start = i
+    return max(values[start:])
+
+
+def number(v):
+    return v is not None and not isinstance(v, bool) and isinstance(v, (int, float))
+
+
+def metric(samples, key, reset_key):
+    """One figure in whole percent: the newest reset's samples, read by `reading`. None without a reading."""
+    resets = [s.get(reset_key) for s in samples if number(s.get(reset_key))]
+    if not resets:
+        return None
+    newest = max(resets)
+    values = [s.get(key) for s in samples if s.get(reset_key) == newest and number(s.get(key))]
+    return math.floor(reading(values) * 100) if values else None
+
+
+def main(argv):
+    path = Path(argv[1]) if len(argv) > 1 else Path.home() / ".claude" / "usage-history.jsonl"
+    try:
+        lines = path.read_text().splitlines()[-TAIL:]
+        samples = [json.loads(ln) for ln in lines if ln.strip()]
+        if not all(isinstance(s, dict) for s in samples):
+            return 1
+    except (OSError, ValueError):
+        return 1
+    weekly = metric(samples, "weekly", "weekly_reset")
+    session = metric(samples, "session", "session_reset")
+    if weekly is None or session is None:
+        return 1
+    print(f"{weekly} {session}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

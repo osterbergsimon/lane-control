@@ -17,7 +17,7 @@ declare -A TIER_BUDGET=( [swift]=none [standard]=main [deep]=main [top]=main )  
 # Feed: a command printing "<weekly%> <window%>" (integers). Ceiling: a number (percent) or file:<path>
 # to a JSON {"ceiling": <percent>} that the owner updates.
 declare -A BUDGET_USAGE=(
-  [main]="tail -60 \$HOME/.claude/usage-history.jsonl | jq -rs '(map(.weekly_reset)|max) as \$w | (map(.session_reset)|max) as \$s | \"\\((map(select(.weekly_reset==\$w).weekly)|max*100)|floor) \\((map(select(.session_reset==\$s).session)|max*100)|floor)\"'"   # max of recent samples: idle sessions log stale values
+  [main]="\$LC_SCRIPTS_DIR/usage-feed"   # the newest reset's highest recent sample (idle sessions log stale values), from where a drop starts a new series (free reset)
   [cheap]=""        # no feed: manual (watch the vendor console) or unlimited
 )
 # The ceiling is changed only by `lane-control budget ceiling <pct>`, which writes the file named here (file:<path>).

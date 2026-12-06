@@ -120,7 +120,8 @@ Orchestrator: Rove
 
 ## 21. The usage feed interleaves stale samples
 - **Failure:** every session's status line appends to the usage history, and an idle session keeps logging its last-known values. The last line jumped between two weekly values second by second.
-- **Fix:** read the max of the last 60 samples for the newest reset (`BUDGET_USAGE` in `config.example.sh`); usage only rises within a window.
+- **Fix:** read the max of the last 60 samples for the newest reset (`BUDGET_USAGE` in `config.example.sh`, which runs `core/scripts/usage-feed`); usage only rises within a window.
+- **Follow-up (lc-hnlk):** an off-cycle (free) reset keeps the same reset timestamp, so the old 99-100 samples won for about 2 hours and `budget-state` read weekly 100 (stop). `usage-feed` now counts two or more consecutive newest samples at least 50 points under the earlier highest as a reset and reads from the first of them on; one low sample among high ones is still an idle session and does not count.
 
 ## 22. `rove api feedback` is a public post under the owner's account
 Orchestrator: Rove
