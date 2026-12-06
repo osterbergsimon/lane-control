@@ -5,11 +5,15 @@ as integers from the last 60 samples of ~/.claude/usage-history.jsonl (or the fi
   usage-feed [history.jsonl]
 
 Per metric (weekly keyed by weekly_reset, session by session_reset) it reads the samples that share the newest reset
-timestamp and prints the highest: idle sessions keep logging their last-known, lower values, so the newest sample alone
-would under-read. An off-cycle (free) reset keeps the same reset timestamp, so the old 99-100 samples would win until they
-age out (lc-hnlk). So a drop counts as a reset: two or more consecutive samples at least 50 points under the highest
-before them start a new series, and only the samples from the first of them on are read. One low sample among high ones
-does not (that is an idle session). Empty or malformed history prints nothing and exits 1, which budget-state reads as
+time and prints the highest: idle sessions keep logging their last-known, lower values, so the newest sample alone
+would under-read. An off-cycle (free) reset keeps the same reset time, so the old 99-100 samples would win until they
+age out (lc-hnlk). So a drop that has PERSISTED counts as a reset. A sample is low when it is at most half the highest
+before it and at least 15 points under it. The drop is taken only when, from its first low sample on, every sample is
+low (no high one in between), that first low sample is at least 10 minutes older than the newest one, and the last 10
+minutes (by ts) hold at least 3 samples. Then only the samples from the first low one on are read. Otherwise it reads
+the highest, as before: idle sessions log stale lows seconds apart, interleaved with live highs, and a stale-low pair
+must never read as a reset (that under-reads, the dangerous direction). A stale high logged after a real reset reads
+as high again, as the old line did. Empty or malformed history prints nothing and exits 1, which budget-state reads as
 "no reading"."""
 import json
 import math
@@ -17,33 +21,64 @@ import sys
 from pathlib import Path
 
 TAIL = 60          # samples read, as `tail -60` did
-DROP = 0.5         # a reset: the newest samples sit at least this far (0-1 fractions) under the earlier highest
-RUN = 2            # consecutive samples that count; one low sample is an idle session's stale value
+LOW_RATIO = 0.5    # low: at most this share of the highest sample before it (0-1 fractions) ...
+LOW_GAP = 0.15     # ... and at least this far under it
+WINDOW = 600       # a drop must have lasted this many seconds, with every sample in it low
+MIN_SAMPLES = 3    # and the window must hold at least this many samples
+EPS = 1e-9
 
 
-def reading(values):
-    """The highest of `values`, from the first of RUN consecutive samples DROP under the highest before them (repeated:
-    a later reset starts again from itself)."""
+def is_low(v, before):
+    return v <= before * LOW_RATIO + EPS and before - v >= LOW_GAP - EPS
+
+
+def persisted(tail, before):
+    """tail: (ts, value) samples from a candidate first low one to the newest. True when it is a persisted drop."""
+    if any(ts is None for ts, _ in tail) or not all(is_low(v, before) for _, v in tail):
+        return False
+    newest = max(ts for ts, _ in tail)
+    in_window = [1 for ts, _ in tail if ts >= newest - WINDOW]
+    return len(in_window) >= MIN_SAMPLES and tail[0][0] <= newest - WINDOW
+
+
+def reading(series):
+    """The highest value of `series` ((ts, value) in file order), from the first low sample of a persisted drop (repeated:
+    a later free reset starts again from itself)."""
     start = 0
-    for i in range(1, len(values) - RUN + 1):
-        before = max(values[start:i])
-        if all(before - v >= DROP - 1e-9 for v in values[i:i + RUN]):
+    for i in range(1, len(series)):
+        before = max(v for _, v in series[start:i])
+        if persisted(series[i:], before):
             start = i
-    return max(values[start:])
+    return max(v for _, v in series[start:])
 
 
 def number(v):
     return v is not None and not isinstance(v, bool) and isinstance(v, (int, float))
 
 
+def timestamp(v):
+    """Seconds, or None. A value past 1e11 is milliseconds."""
+    return (v / 1000 if v > 1e11 else v) if number(v) else None
+
+
+def is_key(v):
+    return number(v) or isinstance(v, str)
+
+
+def order(key):
+    """jq's order for what a reset key can be: numbers sort under strings, each by value."""
+    return (0, key, "") if number(key) else (1, 0, key)
+
+
 def metric(samples, key, reset_key):
     """One figure in whole percent: the newest reset's samples, read by `reading`. None without a reading."""
-    resets = [s.get(reset_key) for s in samples if number(s.get(reset_key))]
+    resets = [s[reset_key] for s in samples if is_key(s.get(reset_key))]
     if not resets:
         return None
-    newest = max(resets)
-    values = [s.get(key) for s in samples if s.get(reset_key) == newest and number(s.get(key))]
-    return math.floor(reading(values) * 100) if values else None
+    newest = max(resets, key=order)
+    series = [(timestamp(s.get("ts")), s[key]) for s in samples
+              if is_key(s.get(reset_key)) and s[reset_key] == newest and number(s.get(key))]
+    return math.floor(reading(series) * 100) if series else None
 
 
 def main(argv):
