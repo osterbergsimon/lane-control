@@ -1214,6 +1214,13 @@ class SummaryPrTests(ImproveTest):
         self.assertIn("items region was edited", r.stderr)
         self.assertEqual(self.summary_prs(self.shop)[n]["body"], edited)
 
+    def test_strip_markers_leaves_nothing_of_a_marker(self):  # lc-nlr: a closed one left its `>` behind
+        for marker in (f"{improve.SUMMARY_START} sha256=0123456789abcdef -->", improve.SUMMARY_END,
+                       improve.ITEMS_END, "<!--away-items-->", "<!-- away-items", "<!-- away-items -- x -->"):
+            self.assertEqual(improve.strip_markers(f"a {marker}"), "a ", marker)
+            if marker.endswith(">"):
+                self.assertEqual(improve.strip_markers(f"a {marker} > b"), "a  > b", marker)
+
     def test_a_clean_body_takes_a_new_summary(self):
         self.on("--project", "shop")
         n = str(self.state()["prs"]["shop"])

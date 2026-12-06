@@ -1145,7 +1145,7 @@ SUMMARY_START = "<!-- away-summary"   # the start of the marker; the full one is
 SUMMARY_END = "<!-- /away-summary -->"
 ITEMS_START = "<!-- away-items"
 ITEMS_END = "<!-- /away-items -->"
-_ANY_MARKER = re.compile(r"<!--[ \t]*/?away-(?:summary|items)\b[^>]*(?:-->)?")
+_ANY_MARKER = re.compile(r"<!--[ \t]*/?away-(?:summary|items)\b(?:(?!-->)[^>])*(?:-->)?")
 NO_SUMMARY = ("No summary yet: the coordinator writes one at wrap-up (`lane-improve pr <project> --summary-file <path>`).")
 # The headings every item PR's body must have; away-merge copies them into the merge commit's message.
 ENTRY_HEADINGS = ("What", "Why", "Builds on", "Existing work checked", "How to try it", "How to drop it", "Tests")
@@ -1562,7 +1562,8 @@ def sync_summary_pr(repo: Path, project: str, branch: str, integration: str, num
     summary = summary or kept
     if summary and len(summary) > SUMMARY_LIMIT:
         raise BodyKept(f"summary PR #{number}'s body is left as it is: its summary is {len(summary)} characters, over the "
-                       f"limit of {SUMMARY_LIMIT}; shorten it", number, url)
+                       f"limit of {SUMMARY_LIMIT}; to go on, shorten it: `lane-improve pr {project} --summary-file <file>`",
+                       number, url)
     edit_body(repo, number, pr_body(project, branch, integration, summary, items, maint))
     return number, url, what
 

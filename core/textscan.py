@@ -126,13 +126,15 @@ def is_public(checkout: Path) -> bool:
     return gh(["repo", "view", "--json", "visibility", "-q", ".visibility"], checkout).strip().upper() == "PUBLIC"
 
 
-def name_check(project: str, cos: dict, diff: str) -> "tuple[str | None, str]":
-    """(why not clean or None, a line for the merge output). The public-repo rule is for public repos: a private one is
-    not checked, and one whose visibility cannot be read is refused. Only private projects' names count as private."""
+def private_names(project: str, cos: dict) -> "tuple[privatenames.Names | None, str]":
+    """(the names `project`'s public text must not hold, a line for the merge output); (None, line) for a private repo,
+    where the public-repo rule does not apply. Refuse when that cannot be known: the repo's visibility cannot be read,
+    or the list cannot be built. Only private projects' names count as private."""
     try:
         public = is_public(cos[project].checkout)
     except Refuse as e:
-        return f"the repo's visibility cannot be read ({e}), so it is not known whether names must be checked", ""
+        raise Refuse(f"the repo's visibility cannot be read ({e}), so it is not known whether names must be checked") \
+            from None
     if not public:
         return None, f"name scan skipped: {project} is a private repo, where the public-repo rule does not apply"
     private, unread = [], 0
@@ -148,10 +150,19 @@ def name_check(project: str, cos: dict, diff: str) -> "tuple[str | None, str]":
     try:
         names = privatenames.load(projects=private, own=project)
     except privatenames.NamesError as e:
+        raise Refuse(str(e)) from None
+    return names, "name scan: " + names.note + (
+        f"; {unread} other project(s)' visibility could not be read, counted as private" if unread else "")
+
+
+def name_check(project: str, cos: dict, diff: str) -> "tuple[str | None, str]":
+    """(why not clean or None, a line for the merge output). The public-repo rule is for public repos: a private one is
+    not checked, and one whose names cannot be known (private_names) is refused."""
+    try:
+        names, line = private_names(project, cos)
+    except Refuse as e:
         return str(e), ""
-    line = "name scan: " + names.note + (f"; {unread} other project(s)' visibility could not be read, counted as private"
-                                         if unread else "")
-    return names_scan(diff, names), line
+    return (names_scan(diff, names) if names else None), line
 
 
 def secret_scan(checkout: Path, diff: str) -> "str | None":

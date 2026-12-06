@@ -74,6 +74,10 @@ if pr is None:
 if a[:2] == ["pr", "diff"]:
     print(pr.get("diff", "")); sys.exit(0)
 if a[:2] == ["pr", "view"] and "state,mergeCommit" in a:  # the one look after a failed `pr merge`
+    if os.environ.get("GH_STATE_FAIL"):
+        print("gh: " + os.environ["GH_STATE_FAIL"], file=sys.stderr); sys.exit(1)
+    if os.environ.get("GH_STATE_RAW"):
+        print(os.environ["GH_STATE_RAW"]); sys.exit(0)
     print(json.dumps({"state": os.environ.get("GH_STATE_AFTER", "MERGED"), "mergeCommit": {"oid": pr.get("merge_oid", "")}})); sys.exit(0)
 if a[:2] == ["pr", "view"] and "mergeCommit" in a:
     if os.environ.get("GH_SHA_FAIL"):
@@ -430,6 +434,41 @@ class AwayMergeTests(AwayMergeTest):
                 self.assertRefused(r, "names")
                 self.assertNotIn("zebrabox", r.stderr.lower(), msg="a refusal printed the name")
                 self.assertIn("***", r.stderr)
+
+    @staticmethod
+    def edit_of(path):  # an edited file: the name scan does not read its unchanged path, so only the deny check names it
+        return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n+x\n"
+
+    def test_a_deny_refusal_masks_a_private_name_in_the_path_and_the_deny_path(self):  # lc-4u6
+        self.names_file("zebrabox\n")
+        self.pr(diff=self.edit_of("infra/myZebraBox.tf"), files=[{"path": "x"}])
+        r = self.merge()
+        self.assertRefused(r, "deny")
+        self.assertIn("infra/my***.tf matches the owner's deny path infra/*", r.stderr)
+        self.assertNotIn("zebrabox", r.stderr.lower())
+        st = self.state()
+        st["deny_paths"] = ["zebrabox/**"]
+        self.improve_file().write_text(json.dumps(st))
+        self.pr(diff=self.edit_of("zebrabox/a.nix"), files=[{"path": "x"}])
+        r = self.merge()
+        self.assertRefused(r, "deny")
+        self.assertIn("***/a.nix matches the owner's deny path ***/**", r.stderr)
+        self.assertNotIn("zebrabox", r.stderr.lower())
+
+    def test_a_deny_refusal_in_a_private_repo_shows_the_path(self):  # lc-4u6: masked as the name scan, public only
+        self.names_file("zebrabox\n")
+        self.pr(diff=self.edit_of("infra/zebrabox.tf"), files=[{"path": "x"}])
+        r = self.run_script("away-merge", "--project", "shop", "--pr", "7", "--item", "x", env={"GH_PRIVATE": "shop"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("infra/zebrabox.tf matches the owner's deny path infra/*", r.stderr)
+
+    def test_a_deny_refusal_shows_no_path_when_the_names_cannot_be_known(self):  # lc-4u6
+        self.names_file("zebrabox\n")
+        self.pr(diff=self.edit_of("infra/zebrabox.tf"), files=[{"path": "x"}])
+        r = self.run_script("away-merge", "--project", "shop", "--pr", "7", "--item", "x", env={"GH_VIS_FAIL": "shop"})
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("refused (deny): a path the PR changes matches one of the owner's deny paths", r.stderr)
+        self.assertNotIn("zebrabox", r.stderr.lower())
 
     def test_only_new_paths_are_checked_not_deleted_old_or_edited_ones(self):
         self.names_file("example-host\n")
@@ -932,7 +971,9 @@ class AwayMergeSummaryTests(AwayMergeTest):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("merged PR 7", r.stdout)
         self.assertIn("items region was edited", r.stderr)
-        self.assertIn("lane-improve pr shop", r.stderr)
+        self.assertIn("To go on:", r.stderr)
+        self.assertEqual(r.stderr.count("lane-improve pr shop"), 1, r.stderr)  # lc-nlr: one way on, not a second
+        self.assertIn("lane-improve pr shop --summary-file <file>", r.stderr)
         self.assertEqual(self.body(), before)
 
     def test_a_closed_summary_pr_is_left_alone(self):
@@ -1048,6 +1089,19 @@ class AwayMergeCapTests(AwayMergeTest):
         self.assertEqual(r.returncode, 1)
         self.assertIn("did not go through", r.stderr)
         self.assertIn("items 0/2", self.status())
+
+    def test_a_failed_merge_whose_state_cannot_be_read_is_not_called_unmerged(self):  # lc-pxz
+        for env in ({"GH_STATE_FAIL": "HTTP 502"}, {"GH_STATE_RAW": "junk"}, {"GH_STATE_RAW": "[]"},
+                    {"GH_STATE_RAW": "{}"}):
+            with self.subTest(env=env):
+                r = self.run_script("away-merge", "--project", "shop", "--pr", "7", "--item", "one",
+                                    env={"GH_MERGE_FAIL": "timeout", **env})
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn("the merge could not be confirmed; check PR 7 on GitHub", r.stderr)
+                self.assertIn("timeout", r.stderr)
+                self.assertNotIn("did not go through", r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertIn("items 0/2", self.status())
 
     def test_a_weekly_cap_is_reached_at_the_value(self):
         self.playbook(65, 10, ceiling=70)
