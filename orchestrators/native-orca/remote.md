@@ -443,12 +443,14 @@ started the lane, a haiku worker on the other; docs/research/2026-11-21-orca-new
 A worker can finish its work and still be unable to report: a runtime restart left its dispatch with another owner
 (`worker_identity_changed`), so every `worker_done` is refused. The work is on the lane's branch, so nothing is lost.
 
-First, after a reboot or a crash of Orca or its terminal daemon, check Orca's switch `Resume work on restart` (1.4.272
-or later; on in a new profile, off in one made before the switch unless someone turned it on). On, Orca reopens a lost
-terminal worker in its own conversation, once, under the same Dispatch, and tells the coordinator only if that fails.
-Off, the Dispatch stays open, a person is offered Resume or Dismiss in the window, and the coordinator hears nothing
-until they pick. So never start a second worker before you know which (Orca's change notes; the switch read in
-1.4.286's source; not run). Whether it prevents a `worker_identity_changed` is not known.
+First, after a reboot or a crash of Orca or its terminal daemon, check Orca's switch
+`Resume working chats automatically after a restart` (1.4.286's title, in Settings > Chat UI, under Behavior; on in a
+new profile, off in one made before the switch unless someone turned it on). Its description speaks of chats, but in
+1.4.286's source its terminal worker resume reads it too. On, Orca (1.4.272 or later) reopens a lost terminal worker in
+its own conversation, once, under the same Dispatch, and tells the coordinator only if that fails. Off, the Dispatch
+stays open, a person is offered Resume or Dismiss in the window, and the coordinator hears nothing until they pick. So
+never start a second worker before you know which (Orca's change notes and 1.4.286's source; not run). Whether it
+prevents a `worker_identity_changed` is not known.
 
 Then read the stop reason of Orca's notice (`orca-ide skills get orchestration`, 1.4.272 or later; before that both
 meant gone):

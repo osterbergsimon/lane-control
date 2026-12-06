@@ -4071,6 +4071,9 @@ class EaseTwoRulesTests(unittest.TestCase):
         self.assertLess(sum(len(f.read_text().split()) for f in files), 20215)
 
 
+RESUME_SETTING = "`Resume working chats automatically after a restart`"  # as Orca 1.4.286 titles it
+
+
 class NewerOrcaDocTests(unittest.TestCase):
     """DOC (lc-i7z, lc-afz, lc-ufz): what Orca changed after 1.4.268, as the docs, persona and skill say it."""
 
@@ -4098,14 +4101,15 @@ class NewerOrcaDocTests(unittest.TestCase):
 
     def test_the_persona_reads_a_stop_reason_before_it_acts(self):
         t = flat(NATIVE / "coordinator.md")
-        for needle in ("`exited`", "after `lost` (1.4.272+) it may still run", "`unverifiable`", "`worker-show`",
-                       "`Resume work on restart`"):
+        for needle in ("`exited`", "`lost` (1.4.272+) may still run", "`unverifiable`", "`worker-show`",
+                       RESUME_SETTING):
             self.assertIn(needle, t, needle)
 
     def test_remote_md_matches_the_stop_reasons_and_checks_resume_first(self):
         t = self.section(self.REMOTE, "## A dispatch that can no longer report", "Coordinator: 1.")
-        for needle in ("`Resume work on restart`", "Resume or Dismiss", "`exited`", "confirmed", "`lost`",
-                       "may still be running", "`unverifiable`", "report the uncertainty"):
+        for needle in (RESUME_SETTING, "Settings > Chat UI, under Behavior", "its terminal worker resume reads it",
+                       "Resume or Dismiss", "`exited`", "confirmed", "`lost`", "may still be running",
+                       "`unverifiable`", "report the uncertainty"):
             self.assertIn(needle, t, needle)
 
     def test_remote_md_has_the_newer_notices_and_cross_computer_mail(self):
@@ -4120,7 +4124,7 @@ class NewerOrcaDocTests(unittest.TestCase):
     def test_the_lane_skill_names_the_newer_mail_and_stop_facts(self):
         t = flat(NATIVE_SKILL)
         for needle in ("`recipient_delivery_held`", "will not be answered", "`--on-client` mails only a bot",
-                       "usage limit", "`Resume work on restart`"):
+                       "usage limit", RESUME_SETTING):
             self.assertIn(needle, t, needle)
 
     def test_no_lane_merge_deletes_the_branch_with_gh(self):
@@ -4131,7 +4135,18 @@ class NewerOrcaDocTests(unittest.TestCase):
         for needle in ("2.99.0", "`already_released`", "ignored files", "no Orca setting"):
             self.assertIn(needle, doc, needle)
 
-    def test_the_persona_skill_and_template_did_not_grow(self):
-        # the word counts before this lane
-        for path, before in ((NATIVE / "coordinator.md", 4284), (NATIVE_SKILL, 4631), (self.AGENTS, 431)):
-            self.assertLessEqual(len(path.read_text().split()), before, path.name)
+    def test_the_persona_and_skill_keep_their_pointers(self):
+        persona = flat(NATIVE / "coordinator.md")
+        for needle in ("read in place from the installed lane-control tree", "take it only for the heavy command itself",
+                       "adds a `design:` line to its report"):
+            self.assertIn(needle, persona, needle)
+        skill = flat(NATIVE_SKILL)
+        for needle in ("(project-setup offers it, `github: exists` when it is)", "(add it once the PR exists)",
+                       "a review that did not pass, budget, a reboot, other priorities",
+                       "so the owner sees it at a glance"):
+            self.assertIn(needle, skill, needle)
+
+    def test_the_persona_skill_and_template_grew_only_by_what_review_put_back(self):
+        # the word counts before this lane, plus the words of the trims review round 1 put back (43 and 34)
+        for path, most in ((NATIVE / "coordinator.md", 4284 + 43), (NATIVE_SKILL, 4631 + 34), (self.AGENTS, 431)):
+            self.assertLessEqual(len(path.read_text().split()), most, path.name)
