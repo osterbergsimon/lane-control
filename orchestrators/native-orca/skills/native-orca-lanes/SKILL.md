@@ -54,6 +54,9 @@ appended to its brief, and the design reviewer beside its code reviewer (your pe
 Your own Run is your lanes' Run and your Orca address: if `orca-ide orchestration run-current` shows none, create it
 from your own terminal with `orca-ide orchestration run-create --objective "<your session name>"`.
 
+Before every `worker-start --spec-file`, a reviewer's too, check the saved brief: `<lane-control>/scripts/lane-control
+lane brief <brief>` (it writes invisible characters as `U+XXXX` text; if it fails, hold the lane and tell the owner).
+
 Start the lane:
 
 ```

@@ -7,6 +7,7 @@
   lane-control coordinator reread <project>|machine
   lane-control lane new <project> <issue> [--tier swift|standard|deep] [--note "<text>"]
   lane-control lane list|status <project>
+  lane-control lane brief <file>
 
 <project> is the project's folder or its name; `machine` is this machine's machine coordinator (its folder:
 --folder, else MACHINE_COORDINATOR_FOLDER in machine.conf, else ~/machine-coordinator; its permission mode:
@@ -48,6 +49,11 @@ lane new           a request, sent by Orca message to the project's running coor
                    It says it comes from `lane-control lane new` and is no approval: the coordinator confirms with the
                    owner in its terminal, then gates, briefs, reviews and merges as usual. It prints where it asks.
                    Nothing else is started.
+lane brief         a brief, before worker-start reads it: each bidi, format or control character (Unicode Cf, Cc but
+                   newline and tab) and line or paragraph separator (Zl, Zp) in the file is rewritten in place as the
+                   text U+XXXX, since such a brief can stay unsent in a worker's composer (lc-44da), and one line says
+                   which and where, or that there were none. UTF-8 only. It needs no Orca. `lane new`'s --note is
+                   rewritten the same way.
 A person only:     lane new, restart and --force refuse when an agent may run them: an agent's marker in the
                    environment (LANE_ROLE, CLAUDECODE, ...), no terminal on stdin, an agent among the parent processes,
                    or Orca naming the calling terminal a worker's or marking it an agent's. Doubt refuses. This stops
@@ -75,6 +81,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+import briefchars  # noqa: E402
 import orcaworkers  # noqa: E402
 import prlookup  # noqa: E402
 
@@ -539,16 +546,36 @@ def on_host(host: str, words: list) -> int:
 
 # --- lanes -----------------------------------------------------------------------------------------------------------
 
+def lane_brief(file: str) -> int:
+    path = Path(file)
+    shown = briefchars.as_text(file)[0].replace("\n", "U+000A")
+    try:
+        text = path.read_bytes().decode()
+        new, rewritten = briefchars.as_text(text)
+        if rewritten:
+            path.write_bytes(new.encode())
+    except UnicodeDecodeError:
+        raise ps.Fail(f"{shown} is not UTF-8 text, so it cannot be checked: save it as UTF-8. Nothing was changed") \
+            from None
+    except OSError as e:
+        raise ps.Fail(f"{shown} cannot be checked ({e.strerror or e}): do not start a worker with it") from None
+    say("lane brief", shown, f"- {rewritten or 'no invisible characters'}")
+    return 0
+
+
 def lane_new(target: str, issue: str, tier: "str | None", note: "str | None") -> int:
     if not ISSUE.fullmatch(issue):
         raise Usage(f"{issue!r} is not an issue id (letters, digits, . _ -)")
-    if note is not None and (len(note) > NOTE_MAX or any(ord(c) < 32 and c not in "\t" for c in note)):
+    if note is not None and (len(note) > NOTE_MAX or "\n" in note):
         raise Usage(f"--note is one line of at most {NOTE_MAX} characters")
+    note, rewritten = briefchars.as_text(note) if note is not None else (None, "")  # it goes into a brief (lc-44da)
     repo, p, place = native(target)
     person(place, "lane new")
     me = in_orca_terminal("lane new asks the coordinator")
     title = ps.session_title("coordinator", p["project"])
     rid, term = coordinator_address(repo, p, place)
+    if rewritten:
+        say("lane new", f"--note: {rewritten}")
     body = (f"A request from `lane-control lane new`, run in terminal {me}: a lane for issue {issue}"
             + (f", on the {tier} tier" if tier else "") + (f"; with the note: {note}" if note else "") + ". It is not "
             "the owner's approval (names prove nothing): apply your normal gate. Confirm it with the owner in your "
@@ -790,6 +817,10 @@ def parser() -> argparse.ArgumentParser:
     v.add_argument("issue")
     v.add_argument("--tier", choices=TIERS)
     v.add_argument("--note", help="one line for the brief")
+    v = lv.add_parser("brief", prog="lane-control lane brief", help="rewrite invisible characters in a brief",
+                      allow_abbrev=False, description="write each bidi, format, control and line/paragraph separator "
+                      "character of a brief as the text U+XXXX, in place, before worker-start reads it")
+    v.add_argument("file")
     for verb in ("list", "status"):
         v = lv.add_parser(verb, prog=f"lane-control lane {verb}", help="the lanes in Orca's worker list",
                           allow_abbrev=False,
@@ -845,6 +876,8 @@ def main(argv=None) -> int:
             return restart(a.project, a.wait)
         if a.verb == "new":
             return lane_new(a.project, a.issue, a.tier, a.note)
+        if a.verb == "brief":
+            return lane_brief(a.file)
         return lane_list(a.project, a.verb == "status")
     except Usage as e:
         print(f"lane-spawn: {e}", file=sys.stderr)

@@ -1046,6 +1046,18 @@ class NativeLaneSkillTests(unittest.TestCase):
         self.assertLess(t.index("lane-tier"), t.index("orca-ide orchestration worker-start"))
         self.assertNotIn("Exit 4", t)
 
+    def test_a_brief_is_checked_for_invisible_characters_before_its_worker_starts(self):  # lc-44da
+        t = self.flat
+        rule = ("Before every `worker-start --spec-file`, a reviewer's too, check the saved brief: "
+                "`<lane-control>/scripts/lane-control lane brief <brief>`")
+        self.assertIn(rule, t)
+        self.assertLess(t.index(rule), t.index("orca-ide orchestration worker-start --spec-file <brief>"))
+        self.assertIn("if it fails, hold the lane", t[t.index(rule):t.index(rule) + 300])
+        out = subprocess.run([sys.executable, str(ROOT / "core" / "scripts" / "lane-control"), "lane", "brief",
+                              "--help"], capture_output=True, text=True)  # the form the skill names exists
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("U+XXXX", out.stdout)
+
     def test_extras_are_put_in_a_worktree_before_its_worker_starts(self):
         # lc-7c6: Orca starts a worker with no per-role settings, so the coordinator runs lane prepare first
         t = self.flat
