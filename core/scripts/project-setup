@@ -5732,6 +5732,8 @@ def listens_beyond_loopback(port: int) -> bool:
 
 LAUNCHER_CLI = 'CLI="$RESOURCES_DIR/app.asar.unpacked/out/cli/index.js"'  # Orca's packaged resources/bin/orca-ide
 LAUNCHER_EXEC = 'ELECTRON_RUN_AS_NODE=1 exec "$ELECTRON" "$CLI" "$@"'
+SERVER_EXEC = 'exec "$node" "$root/orcad/out/cli/index.js" "$@"'  # the server-only tarball's bin/orca-ide
+SERVER_NODE = re.compile(r'^node="\$root/(runtimes/node-[0-9a-f]{16,}/bin/node)"\s*$', re.M)
 
 
 def cli_parts(cli: str, depth: int = 0, handoff: bool = True) -> tuple:
@@ -5739,7 +5741,9 @@ def cli_parts(cli: str, depth: int = 0, handoff: bool = True) -> tuple:
     launcher `cli` names, without running it. Three shapes: the one Orca writes on a host (~/.orca/cli/bin/orca:
     `exec '<node>' '<cli.js>' "$@"`), the desktop's shim (~/.config/orca/linux-orca-cli-shim/orca: `exec '<launcher>'
     "$@"`) and the packaged launcher (resources/bin/orca-ide: Electron as node on resources/app.asar.unpacked/out/cli/
-    index.js, after handing off once to ORCA_CLI_COMMAND as it does itself). Anything else is refused."""
+    index.js, after handing off once to ORCA_CLI_COMMAND as it does itself). A fourth, the launcher of Orca's
+    server-only tarball (orca-server-<ver>-<target>/bin/orca-ide, the one a box container runs): its bundled node on
+    orcad/out/cli/index.js, both under the tarball's root. Anything else is refused."""
     no = Fail(f"{cli} is not an Orca CLI launcher setup knows, so the pairing code cannot reach it by stdin; nothing "
               "was saved")
     if depth > 4:
@@ -5755,6 +5759,15 @@ def cli_parts(cli: str, depth: int = 0, handoff: bool = True) -> tuple:
     m = re.search(r"""^exec '([^']+)' "\$@"\s*$""", text, re.M)
     if m:
         return cli_parts(m.group(1), depth + 1, handoff)
+    node = SERVER_NODE.search(text)
+    if SERVER_EXEC in text and node:
+        root = Path(cli).resolve().parent.parent
+        exe, js = root / node.group(1), root / "orcad" / "out" / "cli" / "index.js"
+        if not (exe.is_file() and os.access(exe, os.X_OK) and js.is_file()):
+            raise no
+        # as the launcher sets them: Electron's switch on, the app and runtime pointers it unsets cleared
+        return str(exe), str(js), None, {"ELECTRON_RUN_AS_NODE": "1", "ORCA_APP_EXECUTABLE": "",
+                                         "ORCA_SERVE_RUNTIME": ""}
     if LAUNCHER_CLI not in text or LAUNCHER_EXEC not in text:
         raise no
     real = Path(cli).resolve()

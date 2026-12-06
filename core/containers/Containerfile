@@ -16,7 +16,7 @@ ARG DEBIAN_SECURITY_MIRROR=http://deb.debian.org/debian-security
 ARG GITHUB_DOWNLOADS=https://github.com
 ARG NPM_REGISTRY=https://registry.npmjs.org
 
-# --- the edge: python3 only, no agent, no login ---
+# --- the edge: python3 (with its standard library: python3-minimal has no asyncio), no agent, no login ---
 FROM ${BASE} AS edge
 ARG DEBIAN_MIRROR
 ARG DEBIAN_SECURITY_MIRROR
@@ -25,9 +25,11 @@ RUN sed -i -e "s#^URIs: http://deb.debian.org/debian\$#URIs: ${DEBIAN_MIRROR}#" 
            /etc/apt/sources.list.d/debian.sources \
  && grep -qx "URIs: ${DEBIAN_MIRROR}" /etc/apt/sources.list.d/debian.sources \
  && apt-get update \
- && apt-get install -y --no-install-recommends python3-minimal \
+ && apt-get install -y --no-install-recommends python3 \
  && rm -rf /var/lib/apt/lists/*
 COPY edge.py /usr/local/lib/lc-edge/edge.py
+# smoke: edge.py loads here (every import it makes), or the build stops
+RUN python3 -I -c "import importlib.util as u; s = u.spec_from_file_location('edge', '/usr/local/lib/lc-edge/edge.py'); s.loader.exec_module(u.module_from_spec(s))"
 USER 65534:65534
 ENTRYPOINT ["python3", "-I", "/usr/local/lib/lc-edge/edge.py"]
 
@@ -39,8 +41,8 @@ ARG GITHUB_DOWNLOADS
 ARG NPM_REGISTRY
 # Orca: the official server-only tarball (its own Node inside), the same version as the desktop (a pairing needs one
 # version both sides)
-ARG ORCA_VERSION=1.4.286
-ARG ORCA_SHA256=9dcd7e213b916d7352c65f80610540237cc1fd91f8ec381098db3a728c924975
+ARG ORCA_VERSION=1.4.291
+ARG ORCA_SHA256=e12ddca09642f198cfcf5cfc30a96a14643a9412b7649c86b496dafd8338d633
 ARG GH_VERSION=2.102.0
 ARG GH_SHA256=bb766f710eef8ede859c18578c72c327597cd4c8a85b06001b1f3843c6019386
 ARG BD_VERSION=1.0.4
@@ -72,6 +74,10 @@ RUN set -eu; cd /tmp; \
     get opencode.tgz "${NPM_REGISTRY}/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz" "$OPENCODE_SHA512" sha512sum; \
     tar -xzf opencode.tgz package/bin/opencode; install -m 755 package/bin/opencode /usr/local/bin/opencode; \
     rm -rf /tmp/*
+# smoke: each tool runs here, or the build stops (a scratch HOME, removed after)
+RUN set -eu; export HOME=/tmp/smoke; mkdir -p "$HOME"; \
+    orca-ide --version; gh --version; bd --version; claude --version; opencode --version; git --version; \
+    rm -rf /tmp/smoke
 RUN useradd -m -d /agent -u 1000 -U -s /bin/bash agent \
  && mkdir -p /agent/code \
  && chown agent:agent /agent/code \

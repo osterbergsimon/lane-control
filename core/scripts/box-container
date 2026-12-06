@@ -798,6 +798,11 @@ def base_image() -> str:
 class Report:
     def __init__(self):
         self.rows = []
+        self.notes = []  # (title, text): longer evidence, written after the table
+
+    def note(self, title: str, text: str) -> None:
+        self.notes.append((title, text))
+        say(f"{title}:\n{text}")
 
     def add(self, section: str, what: str, result: str, evidence: str = "") -> None:
         self.rows.append((section, what, result, evidence.replace("|", "/").replace("\n", " ")[:400]))
@@ -813,6 +818,8 @@ class Report:
         out += [f"| {s} | {w} | {r} | {e} |" for s, w, r, e in self.rows]
         fails = [f"{s} {w}" for s, w, r, _ in self.rows if r == "FAIL"]
         out += ["", f"{len(self.rows)} rows, {len(fails)} failed" + (": " + ", ".join(fails) if fails else ""), ""]
+        for title, text in self.notes:  # an indented block: nothing in a log line can end it
+            out += [f"### {title}", "", *("    " + l for l in text.splitlines()), ""]
         return "\n".join(out)
 
 
@@ -835,11 +842,31 @@ def connects(host: str, port: int, timeout: float = 3.0) -> "tuple[bool, str]":
         return False, type(e).__name__ + (f" {e.strerror}" if getattr(e, "strerror", None) else "")
 
 
+def keep_id(pid: int, hc: dict) -> tuple:
+    """(ok, evidence): the agent (uid 1000 inside) is you outside, and root inside is not, read from the container's
+    own uid map (Podman's inspect says UsernsMode=private for keep-id too). Without a pid: what inspect says."""
+    try:
+        rows = [tuple(int(x) for x in l.split()) for l in (PROC / str(pid) / "uid_map").read_text().splitlines()
+                if l.strip()] if pid else []
+    except (OSError, ValueError):
+        rows = []
+    if not rows:
+        mode = str(hc.get("UsernsMode") or "")
+        return "keep-id" in mode, f"UsernsMode={mode} (no uid map read)"
+    def host(uid):
+        return next((h + uid - c for c, h, n in rows if c <= uid < c + n), None)
+    return (host(1000) == os.getuid() and host(0) != 0 and host(0) != os.getuid(),
+            f"uid map {'; '.join(' '.join(map(str, r)) for r in rows)}: agent 1000 is host {host(1000)}, root 0 is "
+            f"host {host(0)}")
+
+
 def check_container(rep: Report, project: str, cpu_ok: bool = True) -> "dict | None":
     name = ctr(project)
     c = inspect(name)
     sec = f"box {project}"
     if not rep.ok(sec, "running", c and (c.get("State") or {}).get("Running"), name):
+        if c:
+            rep.note(f"{name} is down", why_down(name))
         return None
     hc, cfg = c.get("HostConfig") or {}, c.get("Config") or {}
     rep.ok(sec, "not privileged", not hc.get("Privileged"), f"Privileged={hc.get('Privileged')}")
@@ -858,9 +885,8 @@ def check_container(rep: Report, project: str, cpu_ok: bool = True) -> "dict | N
     sessions = next((e.split("=", 1)[1] for e in cfg.get("Env") or [] if e.startswith("LANE_ROOM_MAX_AGENTS=")), None)
     rep.ok(sec, "agent session cap", sessions and sessions.isdigit(), f"LANE_ROOM_MAX_AGENTS={sessions}")
     rep.ok(sec, "runs as the agent user", cfg.get("User") in ("agent", "1000", "1000:1000"), f"User={cfg.get('User')}")
-    rep.ok(sec, "user namespace keep-id", "keep-id" in str(hc.get("IDMappings") or hc.get("UsernsMode") or ""),
-           f"UsernsMode={hc.get('UsernsMode')}")
     pid = (c.get("State") or {}).get("Pid") or 0
+    rep.ok(sec, "user namespace keep-id", *keep_id(pid, hc))
     cg = cgroup_of(pid) if pid else None
     rep.ok(sec, "in your systemd tree", cg and f"user@{os.getuid()}.service" in cg, f"cgroup {cg}")
     if cg:
@@ -884,6 +910,8 @@ def check_container(rep: Report, project: str, cpu_ok: bool = True) -> "dict | N
 def check_edge(rep: Report) -> None:
     c = inspect(EDGE)
     if not rep.ok("edge", "running", c and (c.get("State") or {}).get("Running"), EDGE):
+        if c:
+            rep.note(f"{EDGE} is down", why_down(EDGE))
         return
     hc = c.get("HostConfig") or {}
     binds = [(b.get("HostIp"), b.get("HostPort")) for v in (hc.get("PortBindings") or {}).values() for b in v or []]
@@ -1026,6 +1054,13 @@ def handles(project: str) -> "tuple[str | None, list]":
     return hit, [t.get("title") for t in terms]
 
 
+def devices(name: str) -> list:
+    """The ids of the devices paired with the Orca server in a container (`orca-ide pair devices`, 1.4.288 and
+    later; its own CLI is one of them)."""
+    res, _ = orca_in(name, "pair", "devices")
+    return [d.get("deviceId") for d in (res or {}).get("devices") or [] if d.get("deviceId")]
+
+
 def mail(rep: Report, sec: str, A: str, B: str, ha: str, hb: str, wait: int) -> None:
     """Checks 5 and 6: a question from A's coordinator to B's and the reply back; B starting a thread to A."""
     # 5: send and wake
@@ -1128,8 +1163,20 @@ def route1(rep: Report, a_project: str, b_project: str, a) -> None:
         in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "rm", B)
         res8, why8 = orca_in(A, "terminal", "list", "--environment", B)
         rep.ok(sec, "8 revoke (A forgets B)", res8 is None, why8 or "B still answers A after environment rm")
+        # server-side: B revokes A's device (the one that appears in B's list when A pairs), A is shut out
+        before = devices(B)
         cmd_pair(argparse.Namespace(project=a_project, to=b_project))
-        rep.add(sec, "8 server-side revoke", "not on 1.4.286", "headless list and revoke came in 1.4.288")
+        new = [d for d in devices(B) if d not in before]
+        if len(new) == 1:
+            _, whyr = orca_in(B, "pair", "revoke", new[0])
+            res8b, why8b = orca_in(A, "terminal", "list", "--environment", B)
+            rep.ok(sec, "8 server-side revoke (B revokes A)", not whyr and res8b is None,
+                   f"revoke {new[0][:8]}: {whyr or 'ok'}; A to B after: {why8b or 'still answers'}")
+            in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "rm", B)
+            cmd_pair(argparse.Namespace(project=a_project, to=b_project))
+        else:
+            rep.ok(sec, "8 server-side revoke (B revokes A)", False,
+                   f"{len(new)} new devices in B after A paired (want 1): revoke by hand with orca-ide pair devices")
     else:
         rep.add(sec, "8 revoke", "skipped", "run with --revoke")
     # 9: restart

@@ -139,6 +139,10 @@ if kind in ("container", "inspect") and argv[1:2] == ["inspect"]:
         print(f"Error: no such container {argv[2]}", file=sys.stderr)
         sys.exit(125)
     out([c])
+if kind == "logs":  # what a test wrote in logs-<name>.txt
+    f = D / f"logs-{argv[-1]}.txt"
+    print(f.read_text() if f.exists() else "", end="")
+    sys.exit(0)
 if kind in ("start", "restart"):
     s["containers"][argv[-1]]["State"]["Running"] = True
     save(s)
@@ -163,10 +167,26 @@ if kind == "exec":
     name, cmd = pos[0], argv[argv.index(pos[0]) + 1:]
     if cmd[:1] == ["orca-ide"]:
         if cmd[1:2] == ["status"]:
-            out({"ok": True, "result": {"runtime": {"reachable": True, "state": "ready", "appVersion": "1.4.286"}}})
+            out({"ok": True, "result": {"runtime": {"reachable": True, "state": "ready", "appVersion": "1.4.291"}}})
+        if cmd[1:3] == ["pair", "devices"]:  # its own CLI, then one device per server that paired with it
+            ids = ["cli-own"] + s.setdefault("devices", {}).get(name, [])
+            out({"ok": True, "result": {"devices": [{"deviceId": i, "name": i, "scope": "runtime"} for i in ids]}})
+        if cmd[1:3] == ["pair", "revoke"]:
+            have = s.setdefault("devices", {}).get(name, [])
+            if cmd[3] not in have:
+                out({"ok": False, "error": {"code": "device_not_found", "message": "No device"}}, 1)
+            have.remove(cmd[3])
+            s.setdefault("revoked", []).append(cmd[3])
+            s.setdefault("shut", []).append(s.get("owner", {}).get(cmd[3], ""))  # that server is shut out
+            save(s)
+            out({"ok": True, "result": {"revoked": cmd[3]}})
         if cmd[1:2] == ["pair"]:
             out({"ok": True, "result": {"available": True, "scope": "runtime", "pairingUrl": PAIRING_SECRET}})
         if cmd[1:3] == ["terminal", "list"]:
+            if "--environment" in cmd:
+                env = cmd[cmd.index("--environment") + 1]
+                if env not in s["paired"].get(name, []) or f"{name}>{env}" in s.get("shut", []):
+                    out({"ok": False, "error": {"code": "invalid_argument", "message": f"Unknown {env}"}}, 1)
             f = D / "terminals.json"
             out({"ok": True, "result": {"terminals": json.loads(f.read_text()).get(name, []) if f.exists() else []}})
         if cmd[1:3] == ["environment", "list"]:
@@ -183,8 +203,15 @@ if kind == "exec":
                 print("no code on stdin", file=sys.stderr)
                 sys.exit(2)
             s["paired"].setdefault(name, []).append(env)
+            dev = f"dev-{name}-{len(s.get('revoked', [])) + len(s.setdefault('devices', {}).get(env, []))}"
+            s["devices"].setdefault(env, []).append(dev)  # the server it paired with lists a device for it
+            s.setdefault("owner", {})[dev] = f"{name}>{env}"
+            s["shut"] = [x for x in s.get("shut", []) if x != f"{name}>{env}"]
             save(s)
             out("paired")
+        if op == "rm":
+            s["paired"][name] = [e for e in s["paired"].get(name, []) if e != env]
+            save(s)
         out("removed")
     if cmd[:3] == ["python3", "-I", "-"]:
         f = D / "probes.json"

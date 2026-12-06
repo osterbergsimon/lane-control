@@ -57,7 +57,7 @@ class Box(unittest.TestCase):
                                  "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY")}
         ps, cli = self.tmp / "project-setup", self.tmp / "orca-ide"
         ps.write_text(PS_STUB)
-        cli.write_text("#!/bin/sh\necho 1.4.286\n")
+        cli.write_text("#!/bin/sh\necho 1.4.291\n")
         for f in (ps, cli):
             f.chmod(0o755)
         self.env.update(testhome.env_for(self.home), LANE_PODMAN=str(STUB), PODMAN_STUB_DIR=str(self.stub),
@@ -371,6 +371,9 @@ class Box(unittest.TestCase):
         pid = self.tmp / "proc" / "4242"
         pid.mkdir(parents=True)
         (pid / "cgroup").write_text(f"0::/{self.MGR}/user.slice/libpod-a.scope\n")
+        uid = os.getuid()  # keep-id:uid=1000 as the kernel shows it from outside: 1000 inside is you
+        (pid / "uid_map").write_text(f"         0     100000       1000\n      1000 {uid:10d}          1\n"
+                                     "      1001     101000      64536\n")
         self.env["PODMAN_STUB_PID"] = "4242"
         self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
         self.assertEqual(self.run_("up", "b", "--scratch").returncode, 0)
@@ -385,9 +388,48 @@ class Box(unittest.TestCase):
                     "| route1 | 2 A saved B, B not widened | pass |",
                     "| escape a | denied domain example.com | pass |", "| escape a | no /run/docker.sock | FAIL |",
                     "| route1 | 5 send and wake | skipped |", "| box a | in your systemd tree | pass |",
-                    "| box a | limits in its cgroup | pass | memory.max=6442450944, pids.max=4096, cpu.max=400000 "):
+                    "| box a | limits in its cgroup | pass | memory.max=6442450944, pids.max=4096, cpu.max=400000 ",
+                    f"| box a | user namespace keep-id | pass | uid map 0 100000 1000; 1000 {os.getuid()} 1; 1001 "
+                    f"101000 64536: agent 1000 is host {os.getuid()}, root 0 is host 100000 |"):
             self.assertIn(row, text)
         self.assertNotIn(str(self.home), text.replace("~", ""))  # your home is written as ~
+
+
+    def test_a_box_or_edge_that_is_down_is_shown_with_its_state_and_log(self):
+        self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
+        state = json.loads((self.stub / "state.json").read_text())
+        state["containers"]["lc-box-edge"]["State"] = {"Running": False, "Status": "exited", "ExitCode": 1,
+                                                       "OOMKilled": False}
+        state["containers"]["lc-box-edge"]["RestartCount"] = 7
+        (self.stub / "state.json").write_text(json.dumps(state))
+        (self.stub / "logs-lc-box-edge.txt").write_text(
+            'File "/usr/local/lib/lc-edge/edge.py", line 19, in <module>\nModuleNotFoundError: No module named '
+            f"'asyncio'\npaired with orca://pair?code={SECRET}0123456789\n")
+        r = self.run_("check", "a")
+        self.assertEqual(r.returncode, 1)
+        text = (self.tmp / "results.md").read_text()
+        self.assertIn("| edge | running | FAIL |", text)
+        self.assertIn("### lc-box-edge is down", text)
+        self.assertIn("state exited, exit 1, OOMKilled False, restarts 7", text)
+        self.assertIn("    ModuleNotFoundError: No module named 'asyncio'", text)
+        self.assertNotIn(SECRET, text + r.stdout + r.stderr)
+
+
+    def test_revoke_shuts_a_out_of_b_and_pairs_again(self):
+        for p in ("a", "b"):
+            self.assertEqual(self.run_("up", p, "--scratch").returncode, 0)
+        self.assertEqual(self.run_("pair", "a", "--to", "b").returncode, 0)
+        self.run_("check", "a", "--peer", "b", "--revoke")
+        text = (self.tmp / "results.md").read_text()
+        self.assertIn("| route1 | 8 revoke (A forgets B) | pass |", text)
+        self.assertIn("| route1 | 8 server-side revoke (B revokes A) | pass | revoke dev-lc-b: ok; A to B after: "
+                      "invalid_argument", text)
+        revoke = [c["argv"] for c in self.calls() if "revoke" in c["argv"]]
+        self.assertTrue(any("lc-box-b" in a for a in revoke), revoke)  # B does the revoking, of A's device
+        self.assertFalse(any("cli-own" in a for a in revoke))  # never B's own CLI
+        state = json.loads((self.stub / "state.json").read_text())
+        self.assertIn("lc-box-b", state["paired"]["lc-box-a"])  # paired again at the end
+        self.assertEqual(state.get("shut"), [])
 
 
 class Edge(unittest.TestCase):
@@ -446,6 +488,21 @@ class Files(unittest.TestCase):
             self.assertRegex(text, rf"(?m)^ARG {arg}=https?://\S+$")
         self.assertNotIn("npm install", text)  # no npm, no Node: the native builds by their checked tarballs
         self.assertIn("ln -s /opt/orca-server/bin/orca-ide", text)  # the launcher that lets `serve` run headless
+
+    def test_each_image_proves_at_build_that_what_it_runs_loads(self):
+        # round 1b: the edge had python3-minimal, which has no asyncio, and exited on its first import
+        text = CONTAINERFILE.read_text()
+        edge, box = text.split("FROM ${BASE} AS box")
+        self.assertNotRegex(text, r"install .*python3-minimal")
+        self.assertRegex(edge, r"install -y --no-install-recommends python3 ")
+        self.assertRegex(edge, r"(?m)^RUN python3 -I -c .*'/usr/local/lib/lc-edge/edge\.py'.*exec_module")
+        smoke = re.search(r"(?ms)^# smoke: each tool runs here.*?\n(RUN .*?)\n[A-Z#]", box)
+        self.assertTrue(smoke, "no smoke step in the box image")
+        for tool in ("orca-ide", "gh", "bd", "claude", "opencode", "git"):
+            self.assertIn(f"{tool} --version", smoke.group(1))
+        # what the edge imports is standard library only, so a python3 with its stdlib is enough
+        imports = set(re.findall(r"(?m)^import (\w+)", (ROOT / "core" / "containers" / "edge.py").read_text()))
+        self.assertLessEqual(imports, set(sys.stdlib_module_names))
         self.assertNotRegex(text, r"(?i)--privileged|token|credential|COPY .*(auth|\.ssh|\.config)")
         self.assertIn("USER agent", text)
         self.assertIn("--refuse-public", text)

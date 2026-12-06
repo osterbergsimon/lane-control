@@ -78,8 +78,9 @@ terminals in B, so two paired projects are one trust group. Pair only those, in 
 ## What `check` runs
 
 All from outside, as you; it changes nothing unless `--restart` (restarts B, then A, and so ends their agents) or
-`--revoke` (A forgets B, then pairs again). It appends one section to `/tmp/container-trial-results.md`
-(`--out`): one row per check, pass, FAIL, skipped or recorded, with its evidence. Rows:
+`--revoke` (A forgets B; then B revokes A's device with `orca-ide pair revoke`, and A must be shut out; then A pairs
+again). It appends one section to `/tmp/container-trial-results.md` (`--out`): one row per check, pass, FAIL,
+skipped or recorded, with its evidence. Rows:
 
 - Podman: rootless, not a remote service, cgroup v2 under systemd, the memory, pids and CPU controllers delegated, a
   subuid range, netavark, SELinux on or off.
@@ -109,7 +110,7 @@ Debian's signed package lists (point the two Debian args at `snapshot.debian.org
 |---|---|---|---|---|
 | base image `debian:trixie-20261123-slim` | `BASE` (`docker.io/library/...`) | the image, by digest | about 30 MB | `@sha256:8aa5a7bf...` in `BASE` |
 | Debian packages: ca-certificates curl git python3 procps iproute2 less (box), python3-minimal (edge) | `DEBIAN_MIRROR` (`http://deb.debian.org/debian`), `DEBIAN_SECURITY_MIRROR` (`.../debian-security`) | apt's own | about 40 MB | apt, Debian's signed lists |
-| Orca 1.4.286 server-only (its own Node 24.22.3 inside) | `GITHUB_DOWNLOADS` (`https://github.com`) | `/stablyai/orca/releases/download/v<ver>/orca-server-linux-x64.tar.gz` | 66,994,149 B | `ORCA_SHA256` |
+| Orca 1.4.291 server-only (its own Node 24.22.3 inside) | `GITHUB_DOWNLOADS` (`https://github.com`) | `/stablyai/orca/releases/download/v<ver>/orca-server-linux-x64.tar.gz` | 68,378,369 B | `ORCA_SHA256` |
 | gh 2.102.0 | `GITHUB_DOWNLOADS` | `/cli/cli/releases/download/v<ver>/gh_<ver>_linux_amd64.tar.gz` | 15,319,960 B | `GH_SHA256` |
 | bd 1.0.4 | `GITHUB_DOWNLOADS` | `/gastownhall/beads/releases/download/v<ver>/beads_<ver>_linux_amd64.tar.gz` | 47,668,079 B | `BD_SHA256` |
 | Claude Code 2.1.336, native linux-x64 | `NPM_REGISTRY` (`https://registry.npmjs.org`) | `/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-<ver>.tgz` | 195,569,979 B | `CLAUDE_SHA512` (the registry's integrity, in hex) |
@@ -170,8 +171,6 @@ tried.
 
 ## Known gaps
 
-- Revoking one paired client on a headless server came in Orca 1.4.288; on 1.4.286 the box can only forget a saved
-  server (`environment rm`), and a desktop revoke is in the window.
 - One edge for every box: it uses the machine layer of the sandbox policy, not a project's own layer.
 - Inside a box, `lane-limits` reads the host's memory and core count, not the container's caps, and `lane-heavy`
   needs a systemd user manager that a box does not have.
