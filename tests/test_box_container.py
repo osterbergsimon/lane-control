@@ -463,6 +463,35 @@ class Box(unittest.TestCase):
         self.assertNotIn(str(self.home), text.replace("~", ""))  # your home is written as ~
 
 
+    def test_route_one_mail_with_no_reply_ends_at_its_deadline_and_shows_bs_screen(self):
+        self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
+        self.assertEqual(self.run_("up", "b", "--scratch").returncode, 0)
+        self.assertEqual(self.run_("pair", "a", "--to", "b").returncode, 0)
+        (self.stub / "terminals.json").write_text(json.dumps({
+            "lc-box-a": [{"handle": "term_a", "title": "a coordinator"}],
+            "lc-box-b": [{"handle": "term_b", "title": "b coordinator"}]}))
+        r = self.run_("check", "a", "--peer", "b", "--wait", "1")
+        text = (self.tmp / "results.md").read_text()
+        self.assertIn("| route1 | 5 send and wake | FAIL | sent msg_0123abcd; no reply after ", text)
+        self.assertIn("### lc-box-b: its coordinator's screen (no reply)", text)
+        self.assertIn("    2. Yes, I accept", text)  # what held it, in the report, not a hang
+        self.assertIn("route1 5: A's coordinator mails B's (ctr1-", r.stdout)
+
+    def test_a_podman_call_of_a_check_that_takes_too_long_is_a_result_not_the_end(self):
+        from importlib.machinery import SourceFileLoader
+        loader = SourceFileLoader("lc_box_container", str(SCRIPT))
+        spec = importlib.util.spec_from_loader("lc_box_container", loader)
+        m = importlib.util.module_from_spec(spec)
+        loader.exec_module(m)
+        slow = self.tmp / "slow-podman"
+        slow.write_text("#!/bin/sh\nsleep 5\n")
+        slow.chmod(0o755)
+        m.PODMAN = str(slow)
+        r = m.pod("exec", "lc-box-a", "true", check=False, timeout=1)
+        self.assertEqual((r.returncode, r.stderr), (124, "took more than 1s"))
+        with self.assertRaises(m.Fail):  # a step of up or down still stops there
+            m.pod("exec", "lc-box-a", "true", timeout=1)
+
     def test_a_box_or_edge_that_is_down_is_shown_with_its_state_and_log(self):
         self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
         state = json.loads((self.stub / "state.json").read_text())

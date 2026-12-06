@@ -190,6 +190,14 @@ if kind == "exec":
                     out({"ok": False, "error": {"code": "invalid_argument", "message": f"Unknown {env}"}}, 1)
             f = D / "terminals.json"
             out({"ok": True, "result": {"terminals": json.loads(f.read_text()).get(name, []) if f.exists() else []}})
+        if cmd[1:3] == ["orchestration", "send"]:  # accepted; no coordinator here ever answers
+            out({"ok": True, "result": {"messageId": "msg_0123abcd", "status": "queued"}})
+        if cmd[1:3] == ["orchestration", "inbox"]:
+            out({"ok": True, "result": {"messages": []}})
+        if cmd[1:3] == ["terminal", "read"]:  # what a coordinator held by a dialog shows
+            out({"ok": True, "result": {"terminal": {"handle": cmd[cmd.index("--terminal") + 1], "status": "running",
+                                                     "tail": ["Bypass Permissions mode", "1. No, exit",
+                                                              "2. Yes, I accept"]}}})
         if cmd[1:3] == ["environment", "list"]:
             out({"ok": True, "result": {"environments": [{"name": n} for n in s["paired"].get(name, [])]}})
         out({"ok": False, "error": {"code": "stub", "message": "not modelled"}}, 1)

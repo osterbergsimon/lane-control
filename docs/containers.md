@@ -1,7 +1,8 @@
 # Box containers: one rootless container per project (trial)
 
-A trial (CTR-1, owner 2026-12-06), not the default: lanes still run under srt ([sandbox.md](sandbox.md)) until the
-trial's results say otherwise. The idea, from the sandbox research: move the host, not the command. Instead of
+A trial (CTR-1, owner 2026-12-06), not the default: **for scratch projects only, not for real projects yet**; lanes of
+real projects still run under lane-srt ([sandbox.md](sandbox.md)) until the trial's results say otherwise. The idea,
+from the sandbox research: move the host, not the command. Instead of
 wrapping each agent, put a project's Orca server, its coordinator, its lanes, its clones and its agent logins together
 inside one boundary, and let the desktop's Orca drive it as a paired server. Inside the box Orca's CLI, hooks, MCP
 servers and both agents work as designed, so nothing has to be relayed out.
@@ -12,6 +13,27 @@ desktop Orca ──ws 127.0.0.1:<port>──▶ lc-box-edge ──▶ lc-box-<pr
                       allowlisted https ◀┘   └─────────────────┘
 lc-box-A ──Orca peer mail (route 1, A saved B)──▶ lc-box-B        all on lc-box-net, an internal network
 ```
+
+## Where the trial stands
+
+Run by the owner on one NixOS host (rootless Podman 5.8.8, cgroup v2, no SELinux), two scratch boxes, 2026-12-06:
+
+- **Proven there** (`check`, 159 rows, all passing but route-1 row 4 until the coordinators ran): Podman's facts from a
+  terminal outside Orca; each box's hardening (not privileged, every capability dropped, `no-new-privileges`, keep-id:
+  the agent is your uid outside, root inside is not root outside, the internal network only, 6G, 4096 pids and 4 CPUs
+  in its own cgroup under `user@<uid>.service`, the three mounts only, nothing published); the edge (on 127.0.0.1 only,
+  refused on the LAN address, resolving through `lc-box-out`, an allowed name through, every denied name, IP literal,
+  metadata address and other port refused with its reason); every escape probe (no direct way out, no outside DNS, no
+  home, browser profile, keyring, `~/.ssh`, gh, Claude, OpenCode or Orca folder of yours, no Docker or Podman socket,
+  no other project's checkout, no capability, not root, no host process, cgroup files read-only); route 1 rows 1 to 4
+  and 7 (one Orca version, A saved B without widening B, the network path, A finds B's coordinator, what A can run in
+  B) and 8 both ways (A forgets B; B revokes A's device and A is shut out); `project setup` and `coordinator start` in
+  each box made its coordinator's terminal (Claude, the box's own login; that it got past Claude's first-run dialogs
+  is row 5's to show). Measured, idle: the edge about 20 MiB; a box 0.5 to 1 GiB (its Orca server,
+  page cache included), 0 to 0.3% of one core; with a coordinator 0.6 to 1.3 GiB.
+- **Not proven yet**: route 1 rows 5 (mail between the two coordinators and the reply), 6 (B cannot start to A), 9
+  (restart keeps the pairing) and 10 (the desktop's own mail); one real lane from brief to PR inside a box; Fedora with
+  SELinux enforcing on a real Fedora host (lc-vld, the steps below); macOS.
 
 ## What it is
 
@@ -40,11 +62,11 @@ your home into a container). It refuses an agent session. Docker is never used.
 
 ## Your steps
 
-Each line in your own terminal, in this order. `up` says the per-project ones again at its end.
+Each line in your own terminal, outside Orca, in this order. `up` says the per-project ones again at its end.
 
 ```
 lane-control box container check                                    # Podman's facts: rootless, cgroup v2, subuid
-lane-control box container up <project> --repo <checkout> --beads <beads folder>   # or --scratch
+lane-control box container up <project> --scratch                   # the trial: scratch projects only
 podman exec -it lc-box-<project> claude                             # then /login: the box's own Claude login
 podman exec -it lc-box-<project> gh auth login                      # a token for this repo only
 podman exec lc-box-<project> gh auth setup-git
@@ -53,8 +75,12 @@ podman exec -it -w /agent/code/<project> lc-box-<project> lane-control project s
 podman exec -w /agent/code/<project> lc-box-<project> lane-control coordinator start <project>   # if setup did not
 lane-control box container pair <A> --to <B>                        # route 1: A's agents may mail B's
 lane-control box container check <A> --peer <B> [--label "one lane"] [--restart] [--revoke]
-lane-control box container down <project> | --all [--purge] [--images]
 ```
+
+**Teardown**, when the trial is done: `lane-control box container down --all --purge --images` removes every box, the
+edge, both networks, the home volumes (the boxes' logins with them) and the images built here; it never touches a
+checkout or a beads folder. Then, on the desktop, `orca-ide environment rm --environment lc-box-<project>` for each box
+it saved, and `podman rmi docker.io/library/debian:trixie-20261123-slim` for the base image if nothing else uses it.
 
 Use a terminal outside Orca. Orca's own terminals sit in a slice of their own that has only the memory and pids
 controllers (`check` reads the cgroup podman reports and names it), and may run with `no_new_privs`, which stops
@@ -67,6 +93,19 @@ only.
 One sandbox, never two (owner 2026-12-06): in a box the container is the agents' sandbox, so `up` sets the box's own
 policy to `sandbox: container` and lane-srt is not stacked inside; a project that runs under lane-srt on this machine
 gets a box only with `up --box-sandbox`, which marks it in this machine's policy so none of its agents start here.
+
+### Bypass in a box
+
+In `sandbox: container`, and only inside a real box (Podman's `/run/.containerenv`, which a user cannot make on a
+host), coordinators start Claude with `--permission-mode bypassPermissions` (OpenCode: `--auto`), and Orca starts
+its Claude workers bypassed as everywhere; on a host this never happens, whatever the policy file says. `up` answers
+Claude's one-time bypass dialog in the box's own settings (`skipDangerousModePermissionPrompt`): nobody sees a box's
+terminals, so an unanswered dialog would hold the coordinator and every lane. What a bypassed agent can then do, and
+why that is accepted (owner 2026-12-06): anything inside its box, which holds only this project; push to the one repo
+its gh token is scoped to; reach the allowed domains only (github.com among them, so data of this project can still
+leave by the repo or a gist: the token's scope is the limit); and, when its box has saved another (`pair A --to B`),
+run commands in that box, so pair only boxes of one trust group. It cannot reach your home, your logins, the host or
+another project's box it has not saved.
 
 `up` builds the images when missing (a few minutes once), copies this lane-control tree into the box's home, sets
 your git commit identity there (`user.name` and `user.email` as your checkout sees them, nothing else of your git
@@ -118,7 +157,7 @@ Debian's signed package lists (point the two Debian args at `snapshot.debian.org
 | what | build arg (default) | path under it | size | checksum |
 |---|---|---|---|---|
 | base image `debian:trixie-20261123-slim` | `BASE` (`docker.io/library/...`) | the image, by digest | about 30 MB | `@sha256:8aa5a7bf...` in `BASE` |
-| Debian packages: ca-certificates curl git python3 procps iproute2 less (box), python3-minimal (edge) | `DEBIAN_MIRROR` (`http://deb.debian.org/debian`), `DEBIAN_SECURITY_MIRROR` (`.../debian-security`) | apt's own | about 40 MB | apt, Debian's signed lists |
+| Debian packages: ca-certificates curl git python3 procps iproute2 less (box), python3 (edge) | `DEBIAN_MIRROR` (`http://deb.debian.org/debian`), `DEBIAN_SECURITY_MIRROR` (`.../debian-security`) | apt's own | about 40 MB | apt, Debian's signed lists |
 | Orca 1.4.291 server-only (its own Node 24.22.3 inside) | `GITHUB_DOWNLOADS` (`https://github.com`) | `/stablyai/orca/releases/download/v<ver>/orca-server-linux-x64.tar.gz` | 68,378,369 B | `ORCA_SHA256` |
 | gh 2.102.0 | `GITHUB_DOWNLOADS` | `/cli/cli/releases/download/v<ver>/gh_<ver>_linux_amd64.tar.gz` | 15,319,960 B | `GH_SHA256` |
 | bd 1.0.4 | `GITHUB_DOWNLOADS` | `/gastownhall/beads/releases/download/v<ver>/beads_<ver>_linux_amd64.tar.gz` | 47,668,079 B | `BD_SHA256` |
@@ -149,15 +188,17 @@ intent stays, as `check`'s probes.
 
 ## Fedora (SELinux enforcing), lc-vld
 
-Not run on Fedora yet. This machine (NixOS) has no SELinux, so `:z` does nothing here and nothing about labels was
-seen. On a Fedora box with SELinux enforcing, as a user with no Orca desktop (the desktop steps are skipped):
+Not run on Fedora yet. What was checked on the NixOS host applies there unchanged except SELinux: that host has none,
+so `:z` did nothing and nothing about labels was seen. On a Fedora host with SELinux enforcing, as a user with no Orca
+desktop (the desktop steps are skipped), in a plain terminal:
 
 ```
 sudo dnf install -y podman git python3
 getenforce                                    # Enforcing
 grep "^$USER:" /etc/subuid /etc/subgid        # one line each
-podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupVersion}} {{.Host.CgroupManager}} {{.Host.NetworkBackend}}'
-                                              # true v2 systemd netavark
+podman system migrate                         # a pause process from before the subuid range keeps one uid map
+podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupVersion}} {{.Host.CgroupManager}}'
+                                              # true v2 systemd
 git clone https://github.com/<owner>/lane-control ~/code/lane-control && cd ~/code/lane-control
 core/scripts/lane-control box container up scratch --scratch
 core/scripts/lane-control box container up scratch2 --scratch

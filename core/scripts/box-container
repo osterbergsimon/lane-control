@@ -1209,11 +1209,10 @@ def screen(name: str, handle: str) -> str:
     """The last lines of a terminal in a box (redacted): a dialog an agent waits at shows here."""
     r = in_box(name, "orca-ide", "terminal", "read", "--terminal", handle, "--json", timeout=30)
     try:
-        d = json.loads(r.stdout or "")
-        text = json.dumps(d.get("result") or d) if not isinstance((d.get("result") or {}).get("text"), str) \
-            else d["result"]["text"]
-    except ValueError:
-        text = (r.stdout or "") + (r.stderr or "")
+        tail = ((json.loads(r.stdout or "").get("result") or {}).get("terminal") or {}).get("tail")
+    except (ValueError, AttributeError):
+        tail = None
+    text = "\n".join(str(l) for l in tail) if isinstance(tail, list) else (r.stdout or "") + (r.stderr or "")
     lines = [redact(l)[:200] for l in text.splitlines() if l.strip()][-30:]
     return "\n".join(lines) or f"(nothing read: exit {r.returncode})"
 
@@ -1414,7 +1413,9 @@ def cmd_check(a) -> int:
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="lane-control box container", description=__doc__.split("\n\n")[0],
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog="A trial, for scratch projects only. Read docs/containers.md first: what is proven, "
+                                       "your steps in order, bypass in a box, teardown (down --all --purge --images).")
     sub = p.add_subparsers(dest="verb", required=True)
     c = sub.add_parser("check", help="Podman's facts, then every trial check from outside; results to a file")
     c.add_argument("project", nargs="?")

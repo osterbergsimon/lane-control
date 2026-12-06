@@ -2,7 +2,8 @@
 """lane-control's edge (CTR-1, docs/containers.md): the one way out of a project container, and the desktop's way in.
 
 It runs alone in the edge container, the only one on both the internal network (the project containers, which have no
-route out) and Podman's default network. It does two things and nothing else:
+route out) and `lc-box-out`, its own routed network whose DNS is its only resolver. It does two things and nothing
+else:
 
 - an HTTP proxy (CONNECT for https, absolute-form for plain http) on the internal network's address, that lets a
   request through only when its host name is allowed by the sandbox policy's domain lists (the same lists srt uses,
