@@ -247,7 +247,10 @@ def project_start(target: str, force: bool, yes: bool) -> int:
 
 
 def message_id(got) -> "str | None":
-    return (((got or {}).get("result") or {}).get("message") or {}).get("id") if isinstance(got, dict) else None
+    """The sent message's id in any answer of `orchestration send --json`: --full's message.id or relay.messageId, or
+    the compact view's messageId (what Orca's CLI 1.4.291 prints without --full)."""
+    res = (got.get("result") if isinstance(got, dict) else None) or {}
+    return (res.get("message") or {}).get("id") or res.get("messageId") or (res.get("relay") or {}).get("messageId")
 
 
 def reply_to(place, me: str, mid: str, senders: set) -> "dict | None":
@@ -299,7 +302,7 @@ def restart(target: str, wait: float) -> int:
             f"orchestration reply --id <this message's id> --body 'ready to stop {code}') and stop working. Your "
             "terminal is closed only after that reply, and a fresh session resumes from the handover.")
     mid = message_id(place.jrun("orchestration", "send", "--to", f"run:{rid}", "--subject",
-                                RESTART_SUBJECT.format(code=code), "--body", body))
+                                RESTART_SUBJECT.format(code=code), "--body", body, "--full"))
     if not mid:
         raise ps.Fail(f"Orca gave no message id for the order to run:{rid}, so no reply could be matched to it. "
                       "Nothing was stopped")
@@ -309,7 +312,7 @@ def restart(target: str, wait: float) -> int:
         try:
             place.jrun("orchestration", "send", "--to", f"run:{rid}", "--subject", CANCEL_SUBJECT.format(code=code),
                        "--body", f"lane-control restart {code} is called off ({why}). Carry on as before: nothing "
-                       "was stopped, and you are not restarted. If you stopped working for it, resume.")
+                       "was stopped, and you are not restarted. If you stopped working for it, resume.", "--full")
             return f"`carry on {code}` was sent to it"
         except BaseException as e:  # noqa: B036 (a second Ctrl-C here still says what to do)
             return f"the `carry on {code}` message could not be sent ({e or type(e).__name__}): tell it in its " \
@@ -602,7 +605,7 @@ def lane_new(target: str, issue: str, tier: "str | None", note: "str | None") ->
             "terminal first, in one question with the issue, the tier and your recommendation; on their yes, gate "
             "it (lane-room, the budget, the issue open and unclaimed), brief, review and merge it as any lane.")
     mid = message_id(place.jrun("orchestration", "send", "--to", f"run:{rid}", "--subject",
-                                LANE_SUBJECT.format(issue=issue), "--body", body))
+                                LANE_SUBJECT.format(issue=issue), "--body", body, "--full"))
     say("lane new", "sent", f"to {title} (run:{rid}{', ' + mid if mid else ''}): a request for a lane for {issue}"
         + (f" ({tier})" if tier else ""))
     print(f"  it asks you in its terminal {term.get('handle')} ({title}) before it opens the lane, and answers there\n"

@@ -262,7 +262,14 @@ def orca():
                     state["workers"] = state["workers_on_reply"]
                 if state.get("worker_list_fails_on_reply"):  # Orca cannot list the workers after the reply
                     state["worker_list_fails"] = True
-        out({"ok": True, "result": {"message": {"id": mid}}})
+        # Orca 1.4.291's CLI (message-send-handler.js sendFields): without --full a compact view with `messageId` (a
+        # relay's with `dispatchId` too), with --full the whole result. "send_view": "compact" | "relay" is a CLI that
+        # answers that shape even with --full
+        view = state.get("send_view") or ("full" if "--full" in args else "compact")
+        out({"ok": True, "result": {"full": {"message": {"id": mid}}, "compact": {"messageId": mid},
+                                    "relay": ({"relay": {"messageId": mid, "dispatchId": "ctx_1"}} if "--full" in args
+                                              else {"messageId": mid, "dispatchId": "ctx_1", "queuedFor": "worker"}),
+                                    }[view]})
     if cmd == "orchestration inbox":  # a mailbox, read without marking (Orca's --full row fields)
         if state.get("inbox_fails"):
             out({"ok": False, "error": {"message": "stub: inbox failed"}}, 1)

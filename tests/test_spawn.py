@@ -519,6 +519,29 @@ class Restart(Spawn):
     def cancels(self):
         return [m for m in self.sent() if m["subject"].endswith(": carry on")]
 
+    def sends(self):
+        return [c for c in self.e.calls() if c.startswith("orca orchestration send")]
+
+    def test_the_message_id_is_read_from_the_full_and_the_compact_answers(self):
+        # lc-km6p: Orca 1.4.291 prints `messageId` without --full; a relay's whole result has `relay.messageId`
+        sp = load(SPAWN, "spawn_t")
+        for result in ({"message": {"id": "msg_9"}}, {"messageId": "msg_9"},
+                       {"relay": {"messageId": "msg_9", "dispatchId": "ctx_1"}}):
+            self.assertEqual(sp.message_id({"ok": True, "result": result}), "msg_9", result)
+        for got in (None, [], {}, {"result": None}, {"result": {"message": None, "relay": None}},
+                    {"result": {"messageIds": ["msg_9"]}}):
+            self.assertIsNone(sp.message_id(got), got)
+
+    def test_restart_matches_the_reply_whatever_shape_the_send_answers(self):
+        # lc-km6p: the order was delivered and restart said Orca gave no message id
+        self.setup_project()
+        for n, view in enumerate(("compact", "relay"), 2):
+            self.e.set_state(replies=self.READY, send_view=view, sent=[])
+            r = self.restart("--wait", "5")
+            self.assertEqual(r.returncode, 0, view + r.stderr + r.stdout)
+            self.assertIn("msg_1, code", r.stdout, view)
+            self.assertEqual((len(self.started()), self.cancels()), (n, []), view)
+
     def test_restart_closes_it_only_after_its_own_ready_reply_then_starts_it(self):
         self.setup_project()
         run = self.e.settings(self.repo)["runs"]["coordinator"]
@@ -537,6 +560,7 @@ class Restart(Spawn):
         self.assertEqual(steps, ["restart 1/4 asked", "restart 2/4 ready", "restart 3/4 stop", "restart 4/4 start"])
         self.assertEqual(self.closes(), [f"orca terminal close --terminal {old} --json"])
         self.assertEqual((len(self.started()), self.cancels()), (2, []))
+        self.assertTrue(all(" --full" in c for c in self.sends()), self.sends())  # lc-km6p
         self.assertFalse(self.e.settings(self.repo).get("paused"))
 
     def test_a_handover_change_alone_never_closes_it(self):
@@ -748,7 +772,18 @@ class LaneNew(Spawn):
         handle = self.e.settings(self.repo)["terminals"]["coordinator"]
         self.assertIn(f"terminal {handle}", out)  # where it asks
         self.assertIn("lane-control lane list app", out)  # and where the lane shows
+        self.assertIn(f"(run:{run}, msg_1)", out)
+        (call,) = [c for c in self.e.calls() if c.startswith("orca orchestration send")]
+        self.assertIn(" --full", call)
         self.assertEqual(len(self.started()), 1)  # nothing is started by the front door itself
+
+    def test_it_names_the_message_id_of_a_compact_answer(self):
+        # lc-km6p
+        self.setup_project()
+        self.e.set_state(send_view="compact")
+        code, out, err, _ = self.new("app", "app-7")
+        self.assertEqual(code, 0, err + out)
+        self.assertIn(", msg_1)", out)
 
     def test_without_tier_or_note_it_asks_for_the_lane_alone(self):
         self.setup_project()
