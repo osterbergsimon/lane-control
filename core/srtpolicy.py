@@ -484,13 +484,27 @@ def lists(d: dict, side: str) -> dict:
 
 
 CONTAINERENV = Path("/run/.containerenv")  # Podman makes it in every container; a user cannot make it on a host
+# The box image's own mark (core/containers/Containerfile), root's and read-only: a Fedora toolbox, a distrobox or a
+# Podman dev container has /run/.containerenv too, with your whole home mounted, but not this file (CTR-1 r1 m5)
+BOXMARK = Path("/etc/lane-control-box")
+ROOT_UID = 0  # tests: the uid that owns BOXMARK
+
+
+def box_marked() -> bool:
+    """BOXMARK is a plain file of root's that nobody else can write, not a link."""
+    try:
+        st = os.lstat(BOXMARK)
+    except OSError:
+        return False
+    import stat as _stat
+    return _stat.S_ISREG(st.st_mode) and st.st_uid == ROOT_UID and not st.st_mode & 0o022
 
 
 def in_box() -> "str | None":
     """The box container this runs in (`lane-control box container up` names it in LANE_BOX_CONTAINER), only inside a
-    real Podman container; else None."""
+    real box: Podman's /run/.containerenv and the box image's own root-owned mark; else None."""
     name = os.environ.get("LANE_BOX_CONTAINER")
-    return name if name and CONTAINERENV.exists() else None
+    return name if name and CONTAINERENV.exists() and box_marked() else None
 
 
 BOX_MODE = "bypassPermissions"  # owner 2026-12-06: in a box the container is the sandbox, so its agents ask nothing

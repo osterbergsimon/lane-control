@@ -82,7 +82,9 @@ RUN useradd -m -d /agent -u 1000 -U -s /bin/bash agent \
  && mkdir -p /agent/code \
  && chown agent:agent /agent/code \
  && printf '#!/bin/sh\nexec "$HOME/.local/share/lane-control/current/core/scripts/lane-control" "$@"\n' > /usr/local/bin/lane-control \
- && chmod 755 /usr/local/bin/lane-control
+ && chmod 755 /usr/local/bin/lane-control \
+ && printf 'lane-control box\n' > /etc/lane-control-box \
+ && chmod 644 /etc/lane-control-box
 # The agents update themselves from nowhere: the image is the pin (rebuild to move them).
 ENV DISABLE_AUTOUPDATER=1 \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
@@ -90,6 +92,8 @@ ENV DISABLE_AUTOUPDATER=1 \
 USER agent
 WORKDIR /agent
 # Orca's own server, by the tarball's launcher (it sets what `serve` needs to run headless, with no app installed):
-# on every address of this container (its network is the internal one: the peers and the edge), never public, no
-# pairing link printed (box-container mints each one with `orca-ide pair`, read from a pipe).
-CMD ["orca-ide", "serve", "--port", "6768", "--bind", "0.0.0.0", "--refuse-public", "--no-pairing", "--json"]
+# on every address of this container (its networks are internal ones: its own, with the edge, and its pairings'),
+# never public, no pairing link printed (box-container mints each one with `orca-ide pair`, read from a pipe).
+# By its full path: the agent writes ~/.local/bin, first on PATH (CTR-1 r1 m2). /etc/lane-control-box above is root's
+# and read-only: with /run/.containerenv it is what tells lane-control it runs in a real box, not a toolbox (r1 m5).
+CMD ["/usr/local/bin/orca-ide", "serve", "--port", "6768", "--bind", "0.0.0.0", "--refuse-public", "--no-pairing", "--json"]

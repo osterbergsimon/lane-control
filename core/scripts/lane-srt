@@ -770,6 +770,13 @@ def main(argv: list) -> int:
     except P.PolicyError as e:
         return refuse(str(e))
     st, who = P.state(policy, loc["project"])
+    if st == "container":  # CTR-1 r1 M4: one sandbox, never two; its lanes and reviewers start in its box too
+        if P.in_box():
+            return plain(real, args, f"sandbox: container ({who}): {agent} runs in the box, its sandbox; lane-srt is "
+                                     "not stacked")
+        return refuse(f"project {loc['project']} runs in a box ({who}): its agents start there, never also here. "
+                      f"Start it in the box, or give it back to lane-srt here: lane-control sandbox on --project "
+                      f"{loc['project']}")
     if st == "off":
         return plain(real, args, f"sandbox off ({who}, the owner's opt-out; `lane-control sandbox on` undoes it): "
                                  f"{agent} runs unsandboxed")

@@ -864,6 +864,26 @@ class LaneSrtTests(LaneSrtCase):
         self.assertEqual(len(r.stderr.strip().splitlines()), 1)
         self.assertIn("sandbox off (project proj, the owner's opt-out", r.stderr)
 
+    def test_ctr1_m4_a_boxed_projects_lanes_are_refused_here_and_run_plainly_only_in_its_box(self):
+        # CTR-1 r1 M4: one sandbox, never two: lanes and reviewers of a project set to its box never start here
+        pol = P.defaults()
+        P.layer(pol, "proj").update({"sandbox": "container", "container": "lc-box-proj"})
+        P.save(pol)
+        r = self.lane_srt("claude", "--model", "m")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("project proj runs in a box (project proj: agents in container lc-box-proj)", r.stderr)
+        self.assertIn("lane-control sandbox on --project proj", r.stderr)
+        self.assertFalse(self.out.exists())  # srt was never asked
+        self.assertNotIn("PLAIN", r.stdout)
+        mark, env = self.tmp / "boxmark", self.tmp / "containerenv"
+        mark.write_text("lane-control box\n")
+        env.write_text("")
+        with mock.patch.object(P, "CONTAINERENV", env), mock.patch.object(P, "BOXMARK", mark), \
+                mock.patch.object(P, "ROOT_UID", os.getuid()), \
+                mock.patch.dict(os.environ, {"LANE_BOX_CONTAINER": "proj"}):
+            self.assertEqual(P.in_box(), "proj")  # the guard lane-srt asks, in this process
+        self.assertIsNone(P.in_box())
+
     def test_under_srt_with_the_policy_the_hook_and_the_outbox(self):
         self.tools("bwrap", "socat", "rg", "node")
         ud = self.home / ".config" / "orca"

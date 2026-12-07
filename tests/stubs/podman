@@ -78,13 +78,37 @@ if kind == "build":
 if kind == "network":
     if argv[1] == "create":
         o, pos = opts(argv[2:], {"--subnet", "--label"})
+        if pos[0] in s["networks"]:
+            print(f"Error: network name {pos[0]} already used", file=sys.stderr)
+            sys.exit(125)
         s["networks"][pos[0]] = {"name": pos[0], "internal": "--internal" in argv, "dns_enabled": True,
-                                 "subnets": [{"subnet": o["--subnet"][0]}]}
+                                 "subnets": [{"subnet": o["--subnet"][0]}],
+                                 "labels": dict(x.split("=", 1) for x in o.get("--label", []))}
         save(s)
         out(pos[0])
     if argv[1] == "inspect":
         out([s["networks"][argv[2]]])
+    if argv[1] == "ls":
+        out(list(s["networks"].values()))
+    if argv[1] in ("connect", "disconnect"):
+        o, pos = opts(argv[2:], {"--ip"})
+        net, name = pos
+        c = s["containers"].get(name)
+        if not c or net not in s["networks"]:
+            print(f"Error: no such {net} or {name}", file=sys.stderr)
+            sys.exit(125)
+        nets = c["NetworkSettings"]["Networks"]
+        if argv[1] == "connect":
+            nets[net] = {"IPAddress": o.get("--ip", [""])[0]}
+        else:
+            nets.pop(net, None)
+        save(s)
+        out("")
     if argv[1] == "rm":
+        used = [n for n, c in s["containers"].items() if argv[2] in c["NetworkSettings"]["Networks"]]
+        if used:  # as Podman: a network in use is not removed (without -f, which removes the containers)
+            print(f"Error: {argv[2]} is in use by {used}", file=sys.stderr)
+            sys.exit(2)
         s["networks"].pop(argv[2], None)
         save(s)
         out(argv[2])
@@ -164,8 +188,10 @@ if kind == "rmi":
     save(s)
     out(argv[1])
 if kind == "exec":
-    o, pos = opts(argv[1:], {"-w"})
-    name, cmd = pos[0], argv[argv.index(pos[0]) + 1:]
+    o, pos = opts(argv[1:], {"-w", "--env"})
+    name, cmd = pos[0], list(argv[argv.index(pos[0]) + 1:])
+    if cmd and cmd[0].startswith(("/usr/", "/bin/")):  # the host runs each by its full path (r1 m2)
+        cmd[0] = cmd[0].rsplit("/", 1)[1]
     if cmd[:1] == ["orca-ide"]:
         if cmd[1:2] == ["status"]:
             out({"ok": True, "result": {"runtime": {"reachable": True, "state": "ready", "appVersion": "1.4.291"}}})
@@ -182,6 +208,8 @@ if kind == "exec":
             save(s)
             out({"ok": True, "result": {"revoked": cmd[3]}})
         if cmd[1:2] == ["pair"]:
+            if os.environ.get("PODMAN_STUB_MINT_FAIL"):  # a refusal that quotes the link it would not give
+                out({"ok": True, "result": {"available": False, "reason": f"refused {PAIRING_SECRET}\x1b]0;t\x07"}})
             out({"ok": True, "result": {"available": True, "scope": "runtime", "pairingUrl": PAIRING_SECRET}})
         if cmd[1:3] == ["terminal", "list"]:
             if "--environment" in cmd:
@@ -201,9 +229,10 @@ if kind == "exec":
         if cmd[1:3] == ["orchestration", "inbox"]:
             out({"ok": True, "result": {"messages": []}})
         if cmd[1:3] == ["terminal", "read"]:  # what a coordinator held by a dialog shows
+            extra = [os.environ["PODMAN_STUB_SCREEN"]] if os.environ.get("PODMAN_STUB_SCREEN") else []
             out({"ok": True, "result": {"terminal": {"handle": cmd[cmd.index("--terminal") + 1], "status": "running",
                                                      "tail": ["Bypass Permissions mode", "1. No, exit",
-                                                              "2. Yes, I accept"]}}})
+                                                              "2. Yes, I accept", *extra]}}})
         if cmd[1:3] == ["environment", "list"]:
             out({"ok": True, "result": {"environments": [{"name": n} for n in s["paired"].get(name, [])]}})
         out({"ok": False, "error": {"code": "stub", "message": "not modelled"}}, 1)
@@ -228,12 +257,26 @@ if kind == "exec":
             s["paired"][name] = [e for e in s["paired"].get(name, []) if e != env]
             save(s)
         out("removed")
+    if cmd[:3] == ["gh", "auth", "status"]:  # what a test put in gh-<name>.txt; else no login
+        f = D / f"gh-{name}.txt"
+        print(f.read_text() if f.exists() else "You are not logged into any GitHub hosts. To log in, run: gh auth "
+              "login", file=sys.stderr)
+        sys.exit(0 if f.exists() else 1)
+    if cmd[:2] == ["sh", "-c"] and ".beads" in cmd[2]:  # bd init and the checkout's link, made in the box
+        s.setdefault("beads", {})
+        made = []
+        for k in ("init", "link"):
+            if ("bd init" in cmd[2]) == (k == "init") and k not in s["beads"].get(name, []):
+                s["beads"].setdefault(name, []).append(k)
+                made.append(k)
+        save(s)
+        out("made" if made else "have")
     if cmd[:3] == ["lane-control", "coordinator", "start"]:  # the box's own lane-control
         f = D / "terminals.json"
         t = json.loads(f.read_text()) if f.exists() else {}
         t.setdefault(name, []).append({"handle": f"term_new_{cmd[3]}", "title": f"{cmd[3]} coordinator"})
         f.write_text(json.dumps(t))
-        out(f"session coordinator: started (terminal term_new_{cmd[3]})")
+        out(f"session coordinator: started (terminal term_new_{cmd[3]})" + os.environ.get("PODMAN_STUB_SAY", ""))
     if cmd[:3] == ["python3", "-I", "-c"] and "srtpolicy" in cmd[3]:  # the box's own sandbox policy
         if "status_line" in cmd[3]:
             done = s.get('sandbox', {}).get(name) == 'container'
@@ -242,6 +285,12 @@ if kind == "exec":
         s.setdefault("sandbox", {})[name] = "container"
         save(s)
         out("container")
+    if cmd[:3] == ["python3", "-I", "-c"] and "create_connection" in cmd[3]:  # row 3: a network the two share
+        mine = s["containers"][name]["NetworkSettings"]["Networks"]
+        to = cmd[3].split("(('", 1)[1].split("'", 1)[0]
+        hit = any(n in mine and (v or {}).get("IPAddress") == to
+                  for c in s["containers"].values() for n, v in c["NetworkSettings"]["Networks"].items())
+        out("connected" if hit else "")
     if cmd[:3] == ["python3", "-I", "-"]:
         f = D / "probes.json"
         out(f.read_text() if f.exists() else "[]")

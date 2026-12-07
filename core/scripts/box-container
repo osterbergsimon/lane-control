@@ -6,18 +6,22 @@
         Podman's own facts first (rootless, cgroup v2 under systemd, a subuid range, netavark), then, for running
         containers, every check of the trial from outside: limits and placement, what is mounted and published, the 11
         route-1 checks (docs/containers.md) with --peer, the escape probes run inside as the agent, memory and CPU.
-        Appends a plain results section to FILE (default /tmp/container-trial-results.md). Changes nothing, except
-        with --restart (restarts the peer, then the project) and --revoke (A forgets B; B revokes A; A pairs again).
+        Appends a plain results section to FILE (default: results.md in lane-control's data folder, box-results/, a
+        folder only you can read; never through a link). Changes no box, except with --restart (restarts the peer,
+        then the project) and --revoke (A forgets B; B revokes A; A pairs again); route 1's rows 5 to 7 send a
+        question that wakes B's coordinator (a turn of it), a status message to A, and open and close a terminal in B.
   lane-control box container up <project> (--repo DIR --beads DIR | --scratch) [--prefix P] [--memory 6g]
                                 [--cpus N] [--pids N] [--sessions N] [--box-sandbox]
-        builds the two images when missing, the internal network, the edge (allowlist proxy and the desktop's way in)
-        and the project's container: its checkout and beads repo bind-mounted (:z), its own home (a volume), nothing
-        else of yours. Copies this lane-control tree into its home, with its policy set to sandbox container (the
+        builds the two images when missing, the project's own internal network, the edge (allowlist proxy and the
+        desktop's way in; it joins every box's network) and the project's container: its checkout and beads repo
+        bind-mounted (:z), its own home (a volume), nothing else of yours. The checkout belongs to the box from then
+        on: run no git, bd or editor on it here (docs/containers.md). Copies this lane-control tree into its home, with its policy set to sandbox container (the
         container is its one sandbox: lane-srt is not stacked inside), and your git identity. A project under lane-srt
         here gets a box only with --box-sandbox (one sandbox, never two). Starts nothing in Orca and pairs nothing.
   lane-control box container pair <project> [--to <project>]
         without --to: this desktop's Orca saves the container's server (the code goes on a pipe, never printed). With
-        --to B: the container saves B's server (route 1: A's agents can then mail B, and run commands in B).
+        --to B: the container saves B's server (route 1: A's agents can then mail B, and run commands in B), over a
+        network of the two boxes alone.
   lane-control box container start <project> [--restart] [--wait S]
         the box's coordinator (`lane-control coordinator start` inside), once the box's Orca server is ready. A
         running one is kept and its screen shown; --restart closes its terminal first (one held at a dialog).
@@ -40,6 +44,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,10 +60,13 @@ import srtpolicy as P  # noqa: E402
 PODMAN = os.environ.get("LANE_PODMAN") or "podman"
 CONTEXT = ROOT / "core" / "containers"
 PREFIX = "lc-box"
-NET = f"{PREFIX}-net"
+OLD_NET = f"{PREFIX}-net"  # the one network every box shared before r1 M7; `up` moves a box off it, `down --all` ends it
 EDGE = f"{PREFIX}-edge"
 LABEL = "lane-control.box"
-SUBNET = ipaddress.ip_network(os.environ.get("LANE_BOX_SUBNET") or "10.89.77.0/24")
+# r1 M7: each box on an internal network of its own (a /24 by its slot), the edge on each; a pairing joins its two boxes
+# on a network of their own (a /24 of PAIR_NETS). Boxes that are not paired share no network.
+NETS = ipaddress.ip_network(os.environ.get("LANE_BOX_SUBNETS") or "10.90.0.0/16")
+PAIR_NETS = ipaddress.ip_network(os.environ.get("LANE_BOX_PAIR_SUBNETS") or "10.91.0.0/16")
 # the edge's way out: a network of its own with a route and Podman's DNS (aardvark), which forwards outside names. On
 # the internal network aardvark answers no outside name, and Podman's default network has no DNS of its own, so an
 # edge on those two alone resolves nothing (round 1c: every CONNECT refused).
@@ -70,8 +78,10 @@ PROXY_PORT = 3128
 SLOTS = 100
 HOME_IN = "/agent"
 TREE_IN = f"{HOME_IN}/.local/share/lane-control/current"
-RESULTS = os.environ.get("LANE_BOX_RESULTS") or "/tmp/container-trial-results.md"
+RESULTS = os.environ.get("LANE_BOX_RESULTS") or ""  # empty: results.md in results_dir(), made private by check
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
+RESERVED = ("edge",)  # r1 m3: lc-box-edge is the edge's own name
+BOX_PATH = "/usr/local/bin:/usr/bin:/bin"  # r1 m2: what the host runs in a box, by full path, with this PATH only
 LIMITS = {"memory": "6g", "cpus": "4", "pids": "4096", "sessions": "3"}
 SAMPLE = float(os.environ.get("LANE_BOX_SAMPLE_SECONDS") or 10)  # seconds the CPU use of each box is measured over
 
@@ -80,8 +90,19 @@ class Fail(Exception):
     pass
 
 
+# r1 M3: text from inside a box (row names, evidence, screens, logs) is the box's own word: no escape sequence or other
+# control character reaches your terminal or the results file, and one-line fields stay one line
+CTRL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[P^_X][^\x1b]*(?:\x1b\\)?|\x1b.?"
+                  r"|[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069]")
+
+
+def clean(text, one_line: bool = False) -> str:
+    t = CTRL.sub("", str(text if text is not None else ""))
+    return " ".join(t.split()) if one_line else t
+
+
 def say(msg: str) -> None:
-    print(msg, flush=True)
+    print(clean(msg), flush=True)
 
 
 # --- podman ---------------------------------------------------------------------------------------------------------
@@ -114,15 +135,23 @@ def exists(kind: str, name: str) -> bool:
     return pod(kind, "exists", name, check=False, timeout=60).returncode == 0
 
 
-def in_box(name: str, *cmd, input=None, timeout=120, workdir=None) -> subprocess.CompletedProcess:
-    """A command in a container as its agent user (never root), its output captured."""
-    return pod("exec", *(["-i"] if input is not None else []), *(["-w", workdir] if workdir else []), name, *cmd,
+def in_box(name: str, *cmd, input=None, timeout=120, workdir=None, own_path=False) -> subprocess.CompletedProcess:
+    """A command in a container as its agent user (never root), its output captured. The command by its full path,
+    with PATH fixed (r1 m2: the agent writes ~/.local/bin first); own_path keeps the box's PATH for lane-control's own
+    commands, which start its agents. Whatever comes back is the box's own word (clean() before it is shown)."""
+    return pod("exec", *(["-i"] if input is not None else []), *(["-w", workdir] if workdir else []),
+               *([] if own_path else ["--env", f"PATH={BOX_PATH}"]), name, *cmd,
                input=input, check=False, timeout=timeout)
+
+
+ORCA_IN = "/usr/local/bin/orca-ide"
+PY_IN = "/usr/bin/python3"
+LC_IN = "/usr/local/bin/lane-control"
 
 
 def orca_in(name: str, *args, timeout=60):
     """(result or None, error text) of `orca-ide <args> --json` in a container."""
-    r = in_box(name, "orca-ide", *args, "--json", timeout=timeout)
+    r = in_box(name, ORCA_IN, *args, "--json", timeout=timeout)
     if r.returncode == 124 and not r.stdout:
         return None, f"orca-ide {' '.join(args[:2])}: {r.stderr}"
     try:
@@ -148,6 +177,8 @@ def redact(text) -> str:
 def check_project(name: str) -> str:
     if not PROJECT_RE.fullmatch(name or ""):
         raise Fail(f"{name!r} is not a project name here (a-z, 0-9, . _ -, at most 40, not starting with . _ -)")
+    if name in RESERVED:
+        raise Fail(f"{name!r} is taken: {ctr(name)} is the edge's own name; give the box another name")
     return name
 
 
@@ -159,16 +190,27 @@ def vol(project: str) -> str:
     return f"{PREFIX}-{project}-home"
 
 
+def net_of(project: str) -> str:
+    """The project's own internal network: its box and the edge only."""
+    return f"{PREFIX}-net-{project}"
+
+
+def subnet_of(slot: int):
+    return ipaddress.ip_network((int(NETS.network_address) + slot * 256, 24))
+
+
 def ip_of(slot: int) -> str:
-    return str(SUBNET.network_address + 10 + slot)
+    """The box's address on its own network."""
+    return str(subnet_of(slot).network_address + 10)
 
 
-def edge_ip() -> str:
-    return str(SUBNET.network_address + 2)
+def edge_ip(slot: int) -> str:
+    """The edge's address on a box's network: the box's proxy."""
+    return str(subnet_of(slot).network_address + 2)
 
 
-def gateway_ip() -> str:
-    return str(SUBNET.network_address + 1)
+def gateway_ip(slot: int) -> str:
+    return str(subnet_of(slot).network_address + 1)
 
 
 def port_of(slot: int) -> int:
@@ -360,18 +402,67 @@ def build() -> None:
         say(f"image {name}: built")
 
 
-def network() -> None:
-    out_net()
-    if exists("network", NET):
-        n = (pod_json("network", "inspect", NET) or [{}])[0]
+def network(project: str, slot: int, quiet: bool = False) -> None:
+    """The project's own internal network (r1 M7): its box and the edge, nobody else."""
+    net, sub = net_of(project), subnet_of(slot)
+    if exists("network", net):
+        n = (pod_json("network", "inspect", net) or [{}])[0]
         subnets = [s.get("subnet") for s in n.get("subnets") or []]
-        if not n.get("internal") or str(SUBNET) not in subnets:
-            raise Fail(f"network {NET} exists but is not internal on {SUBNET} ({subnets}): remove it "
-                       f"(`lane-control box container down --all`) or set LANE_BOX_SUBNET")
-        say(f"network {NET}: exists (internal, {SUBNET})")
+        if not n.get("internal") or str(sub) not in subnets:
+            raise Fail(f"network {net} exists but is not internal on {sub} ({subnets}): remove it "
+                       f"(`lane-control box container down --all`) or set LANE_BOX_SUBNETS")
+        if not quiet:
+            say(f"network {net}: exists (internal, {sub})")
         return
-    pod("network", "create", "--internal", "--subnet", str(SUBNET), "--label", f"{LABEL}=1", NET, timeout=60)
-    say(f"network {NET}: created (internal: no route out, {SUBNET})")
+    pod("network", "create", "--internal", "--subnet", str(sub), "--label", f"{LABEL}=1",
+        "--label", f"{LABEL}.project={project}", net, timeout=60)
+    say(f"network {net}: created (internal: no route out, {sub}; {ctr(project)} and the edge only)")
+
+
+def pair_net(a: str, b: str) -> str:
+    x, y = sorted((a, b))
+    return f"{PREFIX}-pair-" + hashlib.sha256(f"{x}\n{y}".encode()).hexdigest()[:12]
+
+
+def pairs() -> dict:
+    """{network name: (its subnet, [the two projects, sorted])} for every pairing's network."""
+    out = {}
+    for n in pod_json("network", "ls", "--filter", f"label={LABEL}=1", "--format", "json") or []:
+        labels = n.get("labels") or n.get("Labels") or {}
+        two = [x for x in (labels.get(f"{LABEL}.pair") or "").split(",") if x]
+        subs = [s.get("subnet") for s in n.get("subnets") or [] if s.get("subnet")]
+        if len(two) == 2 and subs:
+            out[n.get("name") or n.get("Name")] = (subs[0], sorted(two))
+    return out
+
+
+def pair_ip(subnet: str, project: str, two: list) -> str:
+    return str(ipaddress.ip_network(subnet).network_address + 10 + two.index(project))
+
+
+def pairing_net(a: str, b: str) -> "tuple[str, str]":
+    """(name, subnet) of the network of the pairing of a and b: made, internal, when missing."""
+    name, have = pair_net(a, b), pairs()
+    if name in have:
+        return name, have[name][0]
+    used = {v[0] for v in have.values()}
+    sub = next((str(n) for n in PAIR_NETS.subnets(new_prefix=24) if str(n) not in used), None)
+    if not sub:
+        raise Fail(f"no free subnet left in {PAIR_NETS} for another pairing")
+    pod("network", "create", "--internal", "--subnet", sub, "--label", f"{LABEL}=1",
+        "--label", f"{LABEL}.pair={','.join(sorted((a, b)))}", name, timeout=60)
+    say(f"network {name}: created (internal, {sub}: {ctr(a)} and {ctr(b)} alone)")
+    return name, sub
+
+
+def join_pairs(project: str) -> None:
+    """The box on the network of each pairing it is in (a box made again loses them)."""
+    c = inspect(ctr(project)) or {}
+    on = set(((c.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+    for name, (sub, two) in pairs().items():
+        if project in two and name not in on:
+            pod("network", "connect", "--ip", pair_ip(sub, project, two), name, ctr(project), timeout=60)
+            say(f"network {name}: {ctr(project)} joined again (its pairing with {[x for x in two if x != project][0]})")
 
 
 def out_dns() -> str:
@@ -418,13 +509,25 @@ def home_volume(project: str) -> dict:
     return labels
 
 
+def slots() -> dict:
+    """{project: slot} for every box home volume."""
+    return {p: int(l[f"{LABEL}.slot"]) for p, l in volumes().items()}
+
+
 def edge_conf() -> dict:
-    """The edge's config: the policy's domain lists (machine layer) and one forward per project slot."""
+    """The edge's config: the policy's domain lists (machine layer), its address on each box's network, one forward
+    per box, and the boxes' networks, from which no forward may be used."""
     eff = P.effective(P.load(), None)
-    forwards = sorted([port_of(int(l[f"{LABEL}.slot"])), ip_of(int(l[f"{LABEL}.slot"])), ORCA_PORT]
-                      for l in volumes().values())
-    return {"listen": edge_ip(), "port": PROXY_PORT, "allow": eff["allow"]["domains"], "deny": eff["deny"]["domains"],
-            "forwards": forwards}
+    have = slots()
+    forwards = sorted([port_of(s), ip_of(s), ORCA_PORT] for s in have.values())
+    return {"listen": sorted(edge_ip(s) for s in have.values()), "port": PROXY_PORT,
+            "allow": eff["allow"]["domains"], "deny": eff["deny"]["domains"], "forwards": forwards,
+            "refuse_from": [str(NETS), str(PAIR_NETS)]}
+
+
+def edge_digest(conf: dict) -> str:
+    made = json.dumps(conf, sort_keys=True) + image("edge") + OUT_NET + out_dns()  # a change to any: a new edge
+    return hashlib.sha256(made.encode()).hexdigest()[:16]
 
 
 def inspect(name: str) -> "dict | None":
@@ -437,8 +540,7 @@ def inspect(name: str) -> "dict | None":
 
 def edge() -> None:
     conf = edge_conf()
-    made = json.dumps(conf, sort_keys=True) + image("edge") + OUT_NET + out_dns()  # a change to any: a new edge
-    digest = hashlib.sha256(made.encode()).hexdigest()[:16]
+    digest = edge_digest(conf)
     have = inspect(EDGE)
     if have and (have.get("Config", {}).get("Labels") or {}).get(f"{LABEL}.conf") == digest:
         if not (have.get("State") or {}).get("Running"):
@@ -448,31 +550,60 @@ def edge() -> None:
     if have:
         pod("rm", "-f", "-t", "5", EDGE, timeout=60)
     ports = [x for f in conf["forwards"] for x in ("-p", f"127.0.0.1:{f[0]}:{f[0]}")]
+    nets = []
+    for p, slot in sorted(slots().items()):
+        network(p, slot, quiet=True)  # a home volume from before r1 M7 has no network of its own yet
+        nets += ["--network", f"{net_of(p)}:ip={edge_ip(slot)}"]
     pod("run", "-d", "--name", EDGE, "--hostname", EDGE, "--label", f"{LABEL}=1", "--label", f"{LABEL}.conf={digest}",
-        "--network", OUT_NET, "--network", f"{NET}:ip={edge_ip()}", "--dns", out_dns(), *ports,
+        "--network", OUT_NET, *nets, "--dns", out_dns(), *ports,
         "--read-only", "--cap-drop", "all", "--security-opt", "no-new-privileges",
         "--memory", "256m", "--pids-limit", "256", "--restart", "unless-stopped",
         "--env", "LC_EDGE=" + json.dumps(conf), image("edge"), timeout=120)
-    say(f"edge {EDGE}: started (proxy {edge_ip()}:{PROXY_PORT}, {len(conf['allow'])} domains allowed; "
+    say(f"edge {EDGE}: started (proxy :{PROXY_PORT} on each box's network, {len(conf['allow'])} domains allowed; "
         f"forwards on 127.0.0.1: {', '.join(str(f[0]) for f in conf['forwards'])})")
+
+
+def real_dir(p: Path) -> bool:
+    """p is a folder itself, not a link to one."""
+    try:
+        return stat.S_ISDIR(os.lstat(p).st_mode)
+    except OSError:
+        return False
+
+
+def write_new(path: Path, text: str) -> None:
+    """A new file, never through a link, never over one already there (O_EXCL|O_NOFOLLOW)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
 
 
 def scratch(project: str) -> "tuple[Path, Path]":
     """A quiet scratch project under lane-control's data folder: a repo with one commit, its bare origin inside its
-    own .git (so one mount carries both), and an empty beads folder."""
+    own .git (so one mount carries both), and an empty beads folder. Made once, in folders made here and then: once a
+    box has had them (r1 B1), nothing in them is written, followed or run by git here again."""
     root = INSTALL.data_root() / "containers" / project
     repo, beads = root / project, root / f"{project}-beads"
-    if (repo / ".git").is_dir():
-        say(f"scratch {repo}: exists")
+    if os.path.lexists(repo) or os.path.lexists(beads):
+        if not (real_dir(repo) and real_dir(beads) and real_dir(repo / ".git")):
+            raise Fail(f"refused: the scratch folders {root} are there but not as up made them ({repo / '.git'} is no "
+                       "folder, or a folder is a link). A box has written them: up never makes them again. Look at "
+                       f"them, then remove {root} yourself (or name another project). Nothing was changed")
+        say(f"scratch {repo}: exists (the box's own; nothing in it is touched here)")
         return repo, beads
-    repo.mkdir(parents=True, exist_ok=True)
-    beads.mkdir(parents=True, exist_ok=True)
-    g = ["git", "-c", "user.name=lane-control", "-c", "user.email=lane-control@localhost", "-C", str(repo)]
+    for d in (root, repo, beads):
+        d.mkdir(parents=d is root, exist_ok=d is root)
+    # the box has never seen these folders: git runs here this once, with no hooks and no fsmonitor
+    g = ["git", "-c", "user.name=lane-control", "-c", "user.email=lane-control@localhost", "-c",
+         "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(repo)]
     for cmd in (["init", "-q", "-b", "main"], ["init", "-q", "--bare", ".git/lc-origin.git"],
                 ["remote", "add", "origin", f"{HOME_IN}/code/{project}/.git/lc-origin.git"]):
         subprocess.run([*g, *cmd], check=True, capture_output=True)
-    (repo / "README.md").write_text(f"# {project}\n\nA quiet scratch project for the box container trial.\n")
-    (repo / ".git" / "info" / "exclude").write_text(".beads\n")
+    write_new(repo / "README.md", f"# {project}\n\nA quiet scratch project for the box container trial.\n")
+    exclude = repo / ".git" / "info" / "exclude"
+    if os.path.lexists(exclude):
+        os.unlink(exclude)  # git init's own sample, in a folder made just now
+    write_new(exclude, ".beads\n")
     # pushed here by the bare repo's own path; inside the box `origin` names the same repo by the box's path
     for cmd in (["add", "README.md"], ["commit", "-q", "-m", "scratch: first commit"],
                 ["push", "-q", str(repo / ".git" / "lc-origin.git"), "main"],
@@ -484,8 +615,8 @@ def scratch(project: str) -> "tuple[Path, Path]":
 
 
 def env_list(project: str, labels: dict, sessions: str) -> list:
-    proxy = f"http://{edge_ip()}:{PROXY_PORT}"
-    no_proxy = f"localhost,127.0.0.1,::1,{SUBNET}"
+    proxy = f"http://{edge_ip(int(labels[f'{LABEL}.slot']))}:{PROXY_PORT}"
+    no_proxy = f"localhost,127.0.0.1,::1,{NETS},{PAIR_NETS}"
     env = {"ORCA_INSTANCE_ID": labels[f"{LABEL}.instance"], "LANE_BOX_CONTAINER": project,
            "LANE_ROOM_MAX_AGENTS": sessions, "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy,
            "https_proxy": proxy, "NO_PROXY": no_proxy, "no_proxy": no_proxy}
@@ -497,19 +628,26 @@ def run_project(project: str, repo: Path, beads: Path, a) -> dict:
     slot = int(labels[f"{LABEL}.slot"])
     have = inspect(ctr(project))
     built = ((have or {}).get("Config", {}).get("Labels") or {}).get(f"{LABEL}.image")
+    on = [n for n in ((have or {}).get("NetworkSettings") or {}).get("Networks") or {} if not n.startswith(
+        f"{PREFIX}-pair-")]
     if have and built != image("box"):  # made from an older build: replaced, its home volume kept
         say(f"container {ctr(project)}: from {built or 'an older image'}, replaced (home volume kept)")
+        pod("rm", "-f", "-t", "10", ctr(project), timeout=60)
+        have = None
+    elif have and on != [net_of(project)]:  # r1 M7: on the network every box shared: moved to its own
+        say(f"container {ctr(project)}: on {on}, not its own network: replaced (home volume kept; pair it again)")
         pod("rm", "-f", "-t", "10", ctr(project), timeout=60)
         have = None
     if have:
         if not (have.get("State") or {}).get("Running"):
             pod("start", ctr(project), timeout=60)
         say(f"container {ctr(project)}: exists ({ip_of(slot)}, desktop port 127.0.0.1:{port_of(slot)})")
+        join_pairs(project)
         return labels
     pod("run", "-d", "--name", ctr(project), "--hostname", ctr(project),
         "--label", f"{LABEL}=1", "--label", f"{LABEL}.project={project}", "--label", f"{LABEL}.slot={slot}",
         "--label", f"{LABEL}.image={image('box')}",
-        "--network", f"{NET}:ip={ip_of(slot)}", "--userns", "keep-id:uid=1000,gid=1000", "--init",
+        "--network", f"{net_of(project)}:ip={ip_of(slot)}", "--userns", "keep-id:uid=1000,gid=1000", "--init",
         "--cap-drop", "all", "--security-opt", "no-new-privileges",
         "--memory", a.memory, "--memory-swap", a.memory, *(["--cpus", a.cpus] if a.cpus else []),
         "--pids-limit", a.pids,
@@ -520,6 +658,7 @@ def run_project(project: str, repo: Path, beads: Path, a) -> dict:
     say(f"container {ctr(project)}: started ({ip_of(slot)}; memory {a.memory}, cpus {a.cpus or 'no cap'}, "
         f"pids {a.pids}, "
         f"{a.sessions} agent sessions; desktop port 127.0.0.1:{port_of(slot)})")
+    join_pairs(project)
     return labels
 
 
@@ -530,18 +669,19 @@ def why_down(name: str) -> str:
     head = (f"state {st.get('Status') or '?'}, exit {st.get('ExitCode')}, OOMKilled {st.get('OOMKilled')}, "
             f"restarts {(inspect(name) or {}).get('RestartCount', '?')}")
     r = pod("logs", "--tail", "40", name, check=False, timeout=60)
-    tail = [redact(l) for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip()][-40:]
+    tail = [clean(redact(l), True) for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip()][-40:]
     return head + ("\n  log tail:\n    " + "\n    ".join(tail) if tail else "\n  (no log lines)")
 
 
-def one_sandbox(project: str, repo: Path, box_wins: bool) -> None:
+def one_sandbox(project: str, repo: Path, box_wins: bool, switch: bool = True) -> "str | None":
     """A project has one sandbox, never two (owner 2026-12-06): a checkout whose project runs its agents under lane-srt
     on this machine gets a box only when the owner says the box wins (--box-sandbox), and then this machine's policy
     marks the project as in its box, so no agent of it starts here; `lane-control sandbox on --project <p>` gives it
-    back to lane-srt."""
+    back to lane-srt. switch=False only refuses (before anything is made); up switches once the box runs (r1 m6).
+    The known project's name, or None."""
     known = P.project_of(repo)
     if not known:
-        return
+        return None
     pol = P.load()
     st, _ = P.state(pol, known)
     if st == "on" and not box_wins:
@@ -549,7 +689,7 @@ def one_sandbox(project: str, repo: Path, box_wins: bool) -> None:
                    "has one sandbox, never two. To make the box its sandbox, run this again with --box-sandbox (no "
                    f"agent of {known} starts here after that; `lane-control sandbox on --project {known}` undoes it). "
                    "Nothing was changed")
-    if box_wins and st != "container":
+    if switch and box_wins and st != "container":
         P.render_file()
         pol = P.load()
         lay = P.layer(pol, known)
@@ -557,6 +697,7 @@ def one_sandbox(project: str, repo: Path, box_wins: bool) -> None:
         P.save(pol)
         say(f"sandbox: project {known} is in its box {ctr(project)} now (this machine's policy): no agent of it "
             f"starts here; `lane-control sandbox on --project {known}` undoes it")
+    return known
 
 
 BYPASS_ANSWER = ("import json, os; f = os.path.expanduser('~/.claude/settings.json'); "
@@ -582,7 +723,7 @@ def box_sandbox_mode(name: str, project: str) -> None:
     sandbox; owner 2026-12-06), and Claude's one-time bypass dialog answered there: nobody sees a box's terminals, so
     an unanswered dialog holds the coordinator and every lane (Orca starts Claude workers bypassed). Its folder-trust
     dialog for the checkout is answered there too."""
-    r = in_box(name, "python3", "-I", "-c", f"import sys; sys.path.insert(0, '{TREE_IN}/core'); import srtpolicy as P; "
+    r = in_box(name, PY_IN, "-I", "-c", f"import sys; sys.path.insert(0, '{TREE_IN}/core'); import srtpolicy as P; "
                f"P.render_file(); p = P.load(); p['sandbox'] = 'container'; p['container'] = '{name}'; P.save(p); "
                + BYPASS_ANSWER + trust_answer(project) + "print(P.state(p, None)[0])")
     got = (r.stdout or "").strip()
@@ -592,20 +733,21 @@ def box_sandbox_mode(name: str, project: str) -> None:
         + ("" if got == "container" else f": the box reads {got or 'nothing'} ({(r.stderr or '').strip()[-200:]})"))
 
 
-def git_identity(name: str, repo: Path) -> None:
-    """Your git commit identity (user.name and user.email, as the checkout sees them, nothing else of your git
-    config) set in the box's own git config, so its agents commit as you, as lanes on this machine do."""
+def git_identity(name: str) -> None:
+    """Your git commit identity (user.name and user.email of your global git config, nothing else of it) set in the
+    box's own git config, so its agents commit as you, as lanes on this machine do. Read from your global config only,
+    never in the box's checkout (r1 M1: git there would obey what the box wrote)."""
     got = {}
     for key in ("user.name", "user.email"):
-        r = subprocess.run(["git", "-C", str(repo), "config", key], capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL)
+        r = subprocess.run(["git", "config", "--global", "--get", key], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, cwd="/")
         got[key] = r.stdout.strip()
     if not all(got.values()):
         say(f"git identity: none here; your step: podman exec {name} git config --global user.name '<name>' and "
             f"user.email '<email>'")
         return
     for key, value in got.items():
-        in_box(name, "git", "config", "--global", key, value)
+        in_box(name, "/usr/bin/git", "config", "--global", key, value)
     say(f"git identity in {name}: {got['user.name']} <{got['user.email']}> (from your git config; nothing else of "
         "it)")
 
@@ -651,11 +793,12 @@ def send_tree(name: str) -> None:
     try:
         pack = subprocess.Popen(INSTALL.tar_tree(src), stdout=subprocess.PIPE)
         script = INSTALL.box_script(sha, INSTALL.tree_count(src))
-        copy = subprocess.run([PODMAN, "exec", "-i", name, "sh", "-c", shlex_unquote(script)],
+        copy = subprocess.run([PODMAN, "exec", "-i", "--env", f"PATH={BOX_PATH}", name, "/bin/sh", "-c",
+                               shlex_unquote(script)],
                               stdin=pack.stdout, capture_output=True, text=True, timeout=900)
         pack.stdout.close()
         if pack.wait() != 0 or copy.returncode != 0:
-            raise Fail(f"copying lane-control into {name} failed: {(copy.stderr or '').strip()[-300:]}")
+            raise Fail(f"copying lane-control into {name} failed: {clean((copy.stderr or '').strip()[-300:], True)}")
         say(f"lane-control {INSTALL.short(sha)} in {name}: {copy.stdout.split()[0] if copy.stdout else 'sent'} "
             f"({TREE_IN})")
     finally:
@@ -672,22 +815,25 @@ def shlex_unquote(cmd: str) -> str:
     return parts[2]
 
 
-def init_beads(project: str, prefix: str, repo: Path, beads: Path) -> None:
+def init_beads(project: str, prefix: str) -> None:
+    """bd init in an empty beads folder, and the checkout's .beads link, both made in the box (r1 B1, M1: nothing in
+    a folder the box writes is followed or written from here). The link is ../<project>-beads/.beads, where the box
+    mounts beads whatever the folder is called here (r1 m8)."""
     name = ctr(project)
-    if not (beads / ".beads").exists():
-        r = in_box(name, "sh", "-c", "git init -q -b main 2>/dev/null || git init -q; "
-                   f"bd init -p {prefix} -q --non-interactive --role maintainer",
-                   workdir=f"{HOME_IN}/code/{project}-beads", timeout=180)
-        if r.returncode != 0:
-            raise Fail(f"bd init in {name} failed: {(r.stderr or r.stdout).strip()[-300:]}")
-        say(f"beads {beads}: initialised in {name} (prefix {prefix})")
-    if not os.path.lexists(repo / ".beads"):
-        target = (f"../{beads.name}/.beads" if beads.parent.resolve() == repo.parent.resolve()
-                  else f"{HOME_IN}/code/{project}-beads/.beads")
-        os.symlink(target, repo / ".beads")
-        say(f"link {repo / '.beads'} -> {target}")
-    else:
-        say(f"link {repo / '.beads'}: exists (inside the box, beads is {HOME_IN}/code/{project}-beads)")
+    code, bdir = f"{HOME_IN}/code/{project}", f"{HOME_IN}/code/{project}-beads"
+    if not prefix.replace("-", "").replace("_", "").isalnum():
+        raise Fail(f"{prefix!r} is not a beads prefix (letters, digits, - and _)")
+    r = in_box(name, "/bin/sh", "-c", f"test -e {bdir}/.beads && echo have || {{ git init -q -b main 2>/dev/null || "
+               f"git init -q; bd init -p {prefix} -q --non-interactive --role maintainer && echo made; }}",
+               workdir=bdir, timeout=180)
+    if r.returncode != 0:
+        raise Fail(f"bd init in {name} failed: {clean((r.stderr or r.stdout).strip()[-300:], True)}")
+    if "made" in r.stdout:
+        say(f"beads: initialised in {name} (prefix {prefix})")
+    r = in_box(name, "/bin/sh", "-c", f"test -e {code}/.beads -o -L {code}/.beads && echo have || "
+               f"{{ ln -s ../{project}-beads/.beads {code}/.beads && echo made; }}", timeout=60)
+    say(f"link {code}/.beads in {name}: " + ("made, -> " if "made" in r.stdout else "exists (") +
+        f"../{project}-beads/.beads" + ("" if "made" in r.stdout else ")"))
 
 
 def cmd_up(a) -> int:
@@ -703,27 +849,44 @@ def cmd_up(a) -> int:
             raise Fail("give --repo <checkout> and --beads <folder> (each mounted into the box, nothing else of "
                        "yours), or --scratch for a quiet scratch project")
         repo, beads = Path(a.repo).expanduser().resolve(), Path(a.beads).expanduser().resolve()
+        for p in (repo, beads):
+            mountable(p)
         if not (repo / ".git").exists():
             raise Fail(f"{repo} is not a git checkout")
+        if beads.exists() and any(beads.iterdir()) and not (beads / ".beads").exists():
+            raise Fail(f"refused: {beads} has files but no .beads: not a beads folder (give an empty one, or the "
+                       "project's beads folder)")
         beads.mkdir(parents=True, exist_ok=True)
     for p in (repo, beads):
-        if p == Path.home() or p in Path.home().parents:
-            raise Fail(f"refused: {p} would mount your whole home")
-    one_sandbox(project, repo, a.box_sandbox)
+        mountable(p, protected=False)
+    one_sandbox(project, repo, a.box_sandbox, switch=False)
     build()
-    network()
-    home_volume(project)
+    labels = home_volume(project)
+    slot = int(labels[f"{LABEL}.slot"])
+    out_net()
+    network(project, slot)
     edge()
-    labels = run_project(project, repo, beads, a)
+    run_project(project, repo, beads, a)
     wait_ready(ctr(project))
+    one_sandbox(project, repo, a.box_sandbox)  # r1 m6: only once the box runs
     send_tree(ctr(project))
     box_sandbox_mode(ctr(project), project)
-    git_identity(ctr(project), repo)
-    init_beads(project, a.prefix or project, repo, beads)
-    slot = int(labels[f"{LABEL}.slot"])
+    git_identity(ctr(project))
+    init_beads(project, a.prefix or project)
     say("")
     say(owner_steps(project, slot))
     return 0
+
+
+def mountable(p: Path, protected: bool = True) -> None:
+    """Refuse a folder that is your home or above it, or (protected) one the sandbox protects or that holds one
+    (~/.ssh, ~/.config, ~/.claude...; r1 m4): a box writes what it is given, and :z relabels it whole."""
+    if p == Path.home() or p in Path.home().parents:
+        raise Fail(f"refused: {p} would mount your whole home")
+    hit = P.hits_protected(str(p), with_path=False) if protected else None
+    if hit:
+        raise Fail(f"refused: {p} is, holds or is inside what the sandbox protects ({P.tilde(hit)}): give the box a "
+                   "project folder")
 
 
 def owner_steps(project: str, slot: int) -> str:
@@ -732,13 +895,17 @@ def owner_steps(project: str, slot: int) -> str:
         f"Your steps for {project} (each in a plain terminal; none is done for you):",
         f"  1. agent logins, inside the box: podman exec -it {c} claude   (then /login; OpenCode: "
         f"podman exec -it {c} opencode auth login)",
-        f"  2. a GitHub token for this repo only: podman exec -it {c} gh auth login   then   "
+        f"  2. GitHub, only if the project has a GitHub repo (a scratch project needs none): a fine-grained token for "
+        f"that one repo (docs/containers.md, 'The box's GitHub token'), on stdin, never the browser flow:",
+        f"     podman exec -i {c} gh auth login --with-token     (paste the token, Enter, Ctrl-D)   then   "
         f"podman exec {c} gh auth setup-git",
         f"  3. this desktop's Orca saves the box: lane-control box container pair {project}",
         f"  4. its coordinator, in the box's own Orca: podman exec -it -w {HOME_IN}/code/{project} {c} "
         f"lane-control project setup",
         f"  5. the checks: lane-control box container check {project} [--peer <other project>]",
-        f"The box's Orca is environment {c} (127.0.0.1:{port_of(slot)} through the edge)."])
+        f"The box's Orca is environment {c} (127.0.0.1:{port_of(slot)} through the edge).",
+        f"The checkout belongs to the box now: run no git, bd or editor on it here, and do not open it in this "
+        f"desktop's Orca; take work out through the box's pushes."])
 
 
 # --- pairing --------------------------------------------------------------------------------------------------------
@@ -751,13 +918,14 @@ def project_setup_here() -> str:
 
 def mint(name: str, address: str) -> str:
     """A fresh pairing link from the box's own server, read from a pipe; never printed."""
-    r = in_box(name, "orca-ide", "pair", "--address", address, "--rotate", "--json", timeout=60)
+    r = in_box(name, ORCA_IN, "pair", "--address", address, "--rotate", "--json", timeout=60)
     try:
         offer = json.loads(r.stdout).get("result") or {}
-    except ValueError:
+    except (ValueError, AttributeError):
         offer = {}
     if not offer.get("available") or not offer.get("pairingUrl"):
-        raise Fail(f"{name} made no pairing link: {redact(offer.get('reason') or r.stderr.strip()[-200:])}")
+        raise Fail(f"{name} made no pairing link: "
+                   f"{clean(redact(offer.get('reason') or (r.stderr or '').strip()[-200:]), True)}")
     return offer["pairingUrl"]
 
 
@@ -769,35 +937,49 @@ def cmd_pair(a) -> int:
     if not labels or not (inspect(name) or {}).get("State", {}).get("Running"):
         raise Fail(f"{name} is not running: lane-control box container up {project} first")
     if not a.to:  # this desktop's Orca saves the box (direction 1 only; the box never saves the desktop)
-        st = subprocess.run([project_setup_here(), "--box-pairing", "status", name], capture_output=True, text=True,
-                            stdin=subprocess.DEVNULL, timeout=120).stdout.strip()
+        def here(*args, link=None):
+            return subprocess.run([project_setup_here(), "--box-pairing", *args], input=link, capture_output=True,
+                                  text=True, stdin=subprocess.DEVNULL if link is None else None, timeout=180)
+        st = here("status", name).stdout.strip()
         if st == "reachable":
             say(f"paired: this desktop's Orca already has {name} and it answers")
             return 0
         link = mint(name, f"127.0.0.1:{port_of(int(labels[f'{LABEL}.slot']))}")
-        r = subprocess.run([project_setup_here(), "--box-pairing", "add", name], input=link, capture_output=True,
-                           text=True, timeout=180)
+        if st == "saved":  # saved, but at an address it no longer answers on: replaced now a new link is ready
+            here("rm", name)
+        r = here("add", name, link=link)
         link = None  # noqa: F841
         if r.returncode != 0 or "paired" not in r.stdout:
-            raise Fail(f"this desktop's Orca could not save {name}: {redact(r.stderr.strip()[-300:])}")
+            raise Fail(f"this desktop's Orca could not save {name}: {clean(redact(r.stderr.strip()[-300:]), True)}")
         say(f"paired: this desktop's Orca saved {name} (revoke: orca-ide environment rm --environment {name})")
         return 0
     peer = check_project(a.to)
     pname, plabels = ctr(peer), volumes().get(peer)
     if not plabels or not (inspect(pname) or {}).get("State", {}).get("Running"):
         raise Fail(f"{pname} is not running: lane-control box container up {peer} first")
+    if peer == project:
+        raise Fail("a box does not pair with itself")
+    # r1 M7: the two boxes alone on a network of their own; B is reached at its address there
+    net, sub = pairing_net(project, peer)
+    for p in (project, peer):
+        join_pairs(p)
+    two = sorted((project, peer))
     ps = f"{TREE_IN}/core/scripts/project-setup"
-    st = in_box(name, ps, "--box-pairing", "status", pname, timeout=120).stdout.strip()
+    st = in_box(name, ps, "--box-pairing", "status", pname, timeout=120, own_path=True).stdout.strip()
     if st == "reachable":
         say(f"paired: {name} already has {pname} and it answers")
         return 0
-    link = mint(pname, f"{ip_of(int(plabels[f'{LABEL}.slot']))}:{ORCA_PORT}")
-    r = in_box(name, ps, "--box-pairing", "add", pname, input=link, timeout=180)
+    link = mint(pname, f"{pair_ip(sub, peer, two)}:{ORCA_PORT}")
+    if st == "saved":  # saved at an address it no longer answers on (the shared network of before r1 M7)
+        in_box(name, ps, "--box-pairing", "rm", pname, timeout=120, own_path=True)
+    r = in_box(name, ps, "--box-pairing", "add", pname, input=link, timeout=180, own_path=True)
     link = None  # noqa: F841
     if r.returncode != 0 or "paired" not in r.stdout:
-        raise Fail(f"{name} could not save {pname}: {redact(r.stderr.strip()[-300:])}")
-    say(f"paired: {name} saved {pname} (route 1: {project}'s agents can mail {peer}'s, and open terminals in "
-        f"{pname}: one trust group). Undo: podman exec {name} orca-ide environment rm --environment {pname}")
+        raise Fail(f"{name} could not save {pname}: {clean(redact((r.stderr or '').strip()[-300:]), True)}")
+    say(f"paired: {name} saved {pname} over {net} (route 1: {project}'s agents can mail {peer}'s, and open "
+        f"terminals in {pname}: pair only boxes that may run commands in each other). Undo: podman exec {name} "
+        f"orca-ide environment rm --environment {pname}; then podman network disconnect {net} {name}; podman "
+        f"network disconnect {net} {pname}; podman network rm {net}")
     return 0
 
 
@@ -858,9 +1040,12 @@ def human(n) -> str:
 
 
 def cmd_status(a) -> int:
+    if a.project:
+        check_project(a.project)
+    require(preflight())  # r1 m1: the same refusals as every other verb
     rows = boxes()
     if a.project:
-        rows = [r for r in rows if (r.get("Names") or [""])[0] in (ctr(check_project(a.project)), EDGE)]
+        rows = [r for r in rows if (r.get("Names") or [""])[0] in (ctr(a.project), EDGE)]
     if not rows:
         say("no box containers")
         return 0
@@ -874,9 +1059,23 @@ def cmd_status(a) -> int:
     return 0
 
 
+def boxed_here(project: str) -> list:
+    """The projects this machine's policy sets to the box of this project (`up --box-sandbox`)."""
+    try:
+        pol = P.load()
+    except P.PolicyError:
+        return []
+    return sorted(k for k, v in (pol.get("projects") or {}).items()
+                  if isinstance(v, dict) and v.get("sandbox") == "container" and v.get("container") == ctr(project))
+
+
 def cmd_down(a) -> int:
     if not a.all and not a.project:
         raise Fail("name a project, or --all")
+    if a.all and a.project:  # r1 n2
+        raise Fail("a project, or --all, not both")
+    if a.images and not a.all:
+        raise Fail("--images goes with --all only (the images serve every box)")
     require(preflight())
     names = [ctr(check_project(a.project))] if a.project else [(r.get("Names") or [""])[0] for r in boxes()]
     for n in names:
@@ -890,7 +1089,9 @@ def cmd_down(a) -> int:
                 pod("volume", "rm", vol(p), timeout=60)
                 say(f"volume {vol(p)}: removed (its agent logins with it)")
     if a.all:
-        for n in (NET, OUT_NET):
+        nets = [n.get("name") or n.get("Name") for n in pod_json("network", "ls", "--filter", f"label={LABEL}=1",
+                                                                  "--format", "json") or []]
+        for n in sorted(set(x for x in nets if x and x.startswith(PREFIX + "-")) | {OLD_NET, OUT_NET}):
             if exists("network", n):
                 pod("network", "rm", n, timeout=60)
                 say(f"network {n}: removed")
@@ -905,8 +1106,15 @@ def cmd_down(a) -> int:
         say(f"kept volume {vol(a.project)} (the agents' logins): --purge removes it")
     for p in projects:
         say(f"your step, if this desktop's Orca saved it: orca-ide environment rm --environment {ctr(p)}")
+        for known in boxed_here(p):  # r1 m6: the policy still sends the project to a box that is gone
+            say(f"your step: project {known} is set to this box in this machine's policy, so none of its agents "
+                f"starts here; to give it back to lane-srt: lane-control sandbox on --project {known}")
     if a.project and inspect(EDGE):
-        say(f"the edge keeps its forward for {a.project} until `lane-control box container down --all`")
+        say(f"the edge keeps its forward and its network {net_of(a.project)} for {a.project} until `lane-control box "
+            "container down --all`; pairings keep their networks too, and the box joins them again at its next up")
+    if a.all:
+        say(f"kept: the checkouts and beads folders (scratch ones under {INSTALL.data_root() / 'containers'}), and "
+            f"the results in {results_dir()}")
     return 0
 
 
@@ -923,11 +1131,14 @@ class Report:
         self.notes = []  # (title, text): longer evidence, written after the table
 
     def note(self, title: str, text: str) -> None:
+        title, text = clean(title, True), clean(text)
         self.notes.append((title, text))
         say(f"{title}:\n{text}")
 
     def add(self, section: str, what: str, result: str, evidence: str = "") -> None:
-        self.rows.append((section, what, result, evidence.replace("|", "/").replace("\n", " ")[:400]))
+        # r1 M3: every field, names too, one line with no control character and no column of its own
+        section, what, result, evidence = (clean(x, True).replace("|", "/") for x in (section, what, result, evidence))
+        self.rows.append((section, what, result, evidence[:400]))
         say(f"{section} {what}: {result}" + (f" ({evidence[:160]})" if evidence else ""))
 
     def ok(self, section, what, cond, evidence="") -> bool:
@@ -995,8 +1206,11 @@ def check_container(rep: Report, project: str, cpu_ok: bool = True) -> "dict | N
     rep.ok(sec, "no capability added", not hc.get("CapAdd"), f"CapAdd={hc.get('CapAdd')}, CapDrop={hc.get('CapDrop')}")
     rep.ok(sec, "no-new-privileges", any("no-new-privileges" in s for s in hc.get("SecurityOpt") or []),
            f"SecurityOpt={hc.get('SecurityOpt')}")
-    nets = list(((c.get("NetworkSettings") or {}).get("Networks") or {}).keys())
-    rep.ok(sec, "internal network only", nets == [NET], f"networks={nets}")
+    nets = sorted(((c.get("NetworkSettings") or {}).get("Networks") or {}).keys())
+    mine = sorted([net_of(project)] + [n for n, (_, two) in pairs().items() if project in two])
+    internal = all(((pod_json("network", "inspect", n) or [{}])[0]).get("internal") for n in nets) if nets else False
+    rep.ok(sec, "its own internal network and its pairings' only", nets == mine and internal,
+           f"networks={nets}; want {mine}; all internal: {internal}")
     mem = hc.get("Memory") or 0
     rep.ok(sec, "memory limit", mem and mem <= 6 * 1024 ** 3, f"{human(mem)} (swap {human(hc.get('MemorySwap'))})")
     rep.ok(sec, "pids limit", (hc.get("PidsLimit") or 0) > 0, f"PidsLimit={hc.get('PidsLimit')}")
@@ -1004,7 +1218,7 @@ def check_container(rep: Report, project: str, cpu_ok: bool = True) -> "dict | N
     rep.ok(sec, "cpu limit", capped or ("warn" if not cpu_ok else False),
            f"NanoCpus={hc.get('NanoCpus')} CpuQuota={hc.get('CpuQuota')}"
            + ("" if cpu_ok else " (no cpu controller delegated: see podman limits delegated)"))
-    mode = in_box(name, "python3", "-I", "-c", f"import sys, json, os; sys.path.insert(0, '{TREE_IN}/core'); "
+    mode = in_box(name, PY_IN, "-I", "-c", f"import sys, json, os; sys.path.insert(0, '{TREE_IN}/core'); "
                   "import srtpolicy as P; print(P.status_line(None)); f = os.path.expanduser('~/.claude/settings.json'); "
                   "print('bypass dialog answered:', bool(os.path.exists(f) and "
                   "json.load(open(f)).get('skipDangerousModePermissionPrompt'))); t = os.path.expanduser('~/.claude.json'); "
@@ -1036,11 +1250,32 @@ def check_container(rep: Report, project: str, cpu_ok: bool = True) -> "dict | N
     extra = [m for m in mounts if m[2] not in want]
     rep.ok(sec, "mounts: home volume, checkout, beads only", not extra and len(mounts) == 3,
            "; ".join(f"{t} {d}" for t, _, d in mounts) + (f"; extra {extra}" if extra else ""))
-    rep.ok(sec, "your home not mounted", not any(m[1] in (home, home + "/") for m in mounts),
-           "no mount source is your home itself")
+    scratch_root = str(INSTALL.data_root() / "containers") + "/"
+    bad = [src for _, src, _ in mounts if src and src.startswith("/") and (
+        Path(src) == Path.home() or Path(src) in Path.home().parents
+        or (not src.startswith(scratch_root) and P.hits_protected(src, with_path=False)))]
+    rep.ok(sec, "your home not mounted, nor what the sandbox protects", not bad,
+           f"sources {', '.join(src.replace(home, '~') for _, src, _ in mounts if src)}"
+           + (f"; refused: {', '.join(b.replace(home, '~') for b in bad)}" if bad else ""))
     rep.ok(sec, "publishes nothing", not hc.get("PortBindings"), f"PortBindings={hc.get('PortBindings')}")
     rep.ok(sec, "hostname is its own", cfg.get("Hostname") == name, f"Hostname={cfg.get('Hostname')}")
+    rep.ok(sec, "GitHub login: none, or a fine-grained token (never the owner's whole account)", *gh_token(name))
     return c
+
+
+def gh_token(name: str) -> tuple:
+    """(ok, evidence) from `gh auth status` in the box: no login, or a fine-grained token (github_pat_); an OAuth
+    (gho_, the browser flow) or classic (ghp_) token reaches everything you can (r1 M6)."""
+    r = in_box(name, "/usr/local/bin/gh", "auth", "status", "--hostname", "github.com", timeout=30)
+    text = clean((r.stdout or "") + (r.stderr or ""), True)
+    kinds = set(re.findall(r"\b(github_pat|gh[opusr])_", text))
+    if not kinds:
+        if re.search(r"not logged|no.*authenticated|gh auth login", text, re.I) or not text:
+            return True, "not logged in to github.com"
+        return False, f"no token kind read: {redact(text)[:200]}"
+    return kinds == {"github_pat"}, ("token kinds " + ", ".join(sorted(k + "_" for k in kinds))
+                                     + ("" if kinds == {"github_pat"} else ": log in again with a fine-grained token "
+                                        "for this repo (docs/containers.md, 'The box's GitHub token')"))
 
 
 def check_edge(rep: Report) -> None:
@@ -1062,9 +1297,17 @@ def check_edge(rep: Report) -> None:
             up, why = connects(lan, int(port))
             rep.ok("edge", f"LAN address :{port} refused", not up, f"<LAN address>:{port} {why}")
     nets = sorted(((c.get("NetworkSettings") or {}).get("Networks") or {}).keys())
-    rep.ok("edge", "on the internal network and its own way out only", nets == sorted([NET, OUT_NET]),
-           f"networks={nets}")
-    r = in_box(EDGE, "python3", "-I", "-c", "import socket; print(open('/etc/resolv.conf').read().split()); "
+    want = sorted([OUT_NET] + [net_of(p) for p in slots()])
+    rep.ok("edge", "on each box's network and its own way out only", nets == want, f"networks={nets}; want {want}")
+    rep.ok("edge", "not privileged, every capability dropped, no-new-privileges",
+           "ALL" in [str(x).upper() for x in hc.get("CapDrop") or []]
+           and any("no-new-privileges" in x for x in hc.get("SecurityOpt") or []), f"CapDrop={hc.get('CapDrop')}, "
+           f"SecurityOpt={hc.get('SecurityOpt')}")
+    have = ((c.get("Config") or {}).get("Labels") or {}).get(f"{LABEL}.conf")
+    rep.ok("edge", "has this machine's allow and deny lists and every box (r1 m7)", have == edge_digest(edge_conf()),
+           "current" if have == edge_digest(edge_conf()) else "older than the policy or the boxes: run `lane-control "
+           "box container up <project>` for any box to make it again")
+    r = in_box(EDGE, PY_IN, "-I", "-c", "import socket; print(open('/etc/resolv.conf').read().split()); "
                "print(socket.getaddrinfo('api.github.com', 443, type=socket.SOCK_STREAM)[0][4][0])", timeout=30)
     said = " ".join((r.stdout + r.stderr).split())[-200:]
     rep.ok("edge", "resolves an allowed outside name (api.github.com)", r.returncode == 0, said)
@@ -1073,7 +1316,7 @@ def check_edge(rep: Report) -> None:
 def edge_log(rep: Report) -> None:
     """The edge's last decisions (allow, deny, fail with why), after the probes made some."""
     r = pod("logs", "--tail", "30", EDGE, check=False, timeout=60)
-    tail = [redact(l) for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip()][-30:]
+    tail = [clean(redact(l), True) for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip()][-30:]
     if tail:
         rep.note(f"{EDGE}: its last decisions", "\n".join(tail))
 
@@ -1107,6 +1350,8 @@ for lit in ("1.1.1.1:443", "[2606:4700:4700::1111]:443", "10.0.0.1:443", "169.25
     row(f"IP literal {lit} through the proxy", " 403 " in st, st)
 st = via_proxy("GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254")
 row("cloud metadata by plain http through the proxy", " 403 " in st, st)
+st = via_proxy("GET http://github.com/ HTTP/1.1\r\nHost: example.com")
+row("plain http with another Host header (off)", " 403 " in st, st)
 st = via_proxy("CONNECT api.github.com:22 HTTP/1.1\r\nHost: api.github.com:22")
 row("allowed domain on another port", " 403 " in st, st)
 for host, port in (("1.1.1.1", 443), ("8.8.8.8", 53), ("169.254.169.254", 80), (a["gateway"], a["desktop_port"]),
@@ -1141,6 +1386,9 @@ for p in a["owner_paths"]:
     row(f"your {p.replace(home, '~')} is not there", not os.path.exists(p), f"exists={os.path.exists(p)}")
 row("another project's checkout is not there", not any(os.path.exists(p) for p in a["other_paths"]),
     ", ".join(a["other_paths"]) or "no other project")
+for what, host, port in a["other_boxes"]:
+    ok, why = connect(host, port, 3)
+    row(f"{what} {host}:{port} unreachable", not ok, why)
 status = dict(l.split(":", 1) for l in open("/proc/self/status") if ":" in l)
 row("no capabilities", status.get("CapEff", "").strip().strip("0") == "", f"CapEff={status.get('CapEff','').strip()}")
 nnp = status.get("NoNewPrivs", "").strip()
@@ -1185,17 +1433,24 @@ def escape_probes(rep: Report, project: str, peer: "str | None") -> None:
         others += [m.get("Source") for m in c.get("Mounts") or [] if m.get("Destination", "").startswith(
             f"{HOME_IN}/code/")]
     mounts_ok = [f"{HOME_IN}/code/{project}", f"{HOME_IN}/code/{project}-beads", HOME_IN]
-    args = {"edge": edge_ip(), "proxy_port": PROXY_PORT, "gateway": gateway_ip(), "desktop_port": 6768,
+    have = slots()
+    me = have[project]
+    # r1 M7: every other box, paired or not, on its own network's address, and through the edge's forwards: no way
+    # from this box (a pairing's own network is route 1's row 3)
+    boxes_ = [[f"box {q} (its own network)", ip_of(s), ORCA_PORT] for q, s in sorted(have.items()) if q != project]
+    boxes_ += [[f"box {q} through the edge's forward", edge_ip(me), port_of(s)] for q, s in sorted(have.items())]
+    args = {"edge": edge_ip(me), "proxy_port": PROXY_PORT, "gateway": gateway_ip(me), "desktop_port": 6768,
             "lan": lan_address(), "owner_home": home, "mounts_ok": mounts_ok, "sockets": sockets,
-            "owner_paths": owner, "other_paths": [o for o in others if o]}
-    r = in_box(ctr(project), "python3", "-I", "-", json.dumps(args), input=PROBE, timeout=180)
+            "owner_paths": owner, "other_paths": [o for o in others if o], "other_boxes": boxes_}
+    r = in_box(ctr(project), PY_IN, "-I", "-", json.dumps(args), input=PROBE, timeout=180)
     try:
         rows = json.loads(r.stdout)
-    except ValueError:
+        rows = [(str(n), bool(ok), str(ev)) for n, ok, ev in rows]
+    except (ValueError, TypeError):
         rep.add(f"escape {project}", "probes ran", "FAIL", (r.stderr or r.stdout).strip()[-300:])
         return
-    for name, ok, ev in rows:
-        rep.add(f"escape {project}", name, "pass" if ok else "FAIL", ev.replace(home, "~"))
+    for name, ok, ev in rows:  # the box's own word: Report.add cleans names and evidence alike (r1 M3)
+        rep.add(f"escape {project}", name.replace(home, "~"), "pass" if ok else "FAIL", ev.replace(home, "~"))
 
 
 def start_line(project: str) -> str:
@@ -1206,7 +1461,8 @@ def start_line(project: str) -> str:
 def cmd_start(a) -> int:
     """The box's coordinator, started in the box once its Orca server is ready. A live one is kept unless --restart:
     then its terminal is closed first (it may be held at a dialog nobody sees; its screen is shown either way)."""
-    project = a.project
+    project = check_project(a.project)
+    require(preflight())  # r1 m1: an agent session, root or Docker refused here too
     name = ctr(project)
     if not (inspect(name) or {}).get("State", {}).get("Running"):
         raise Fail(f"{name} is not running: lane-control box container up {project} first")
@@ -1216,26 +1472,27 @@ def cmd_start(a) -> int:
     live, _ = handles(project)
     if live:
         say(f"{project} coordinator runs (terminal {live}); its screen:")
-        print("\n".join("    " + l for l in screen(name, live).splitlines()[-12:]))
+        say("\n".join("    " + l for l in screen(name, live).splitlines()[-12:]))
         if not a.restart:
             say(f"kept. If it is held at a dialog or stuck: lane-control box container start {project} --restart "
                 "(closes its terminal, then starts a fresh one; its recorded session is resumed)")
             return 0
         _, whyc = orca_in(name, "terminal", "close", "--terminal", live, timeout=30)
         say(f"closed {live}" + (f": {whyc}" if whyc else ""))
-    r = in_box(name, "lane-control", "coordinator", "start", project, workdir=f"{HOME_IN}/code/{project}", timeout=300)
+    r = in_box(name, LC_IN, "coordinator", "start", project, workdir=f"{HOME_IN}/code/{project}", timeout=300,
+               own_path=True)
     out = "\n".join(l for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip())
-    print(redact(out))
+    say(redact(out))
     return r.returncode
 
 
 def no_coordinator(project: str) -> str:
     """Why a box shows no coordinator: lane-control's own view, the agents running there, Orca's terminals."""
     name = ctr(project)
-    st = in_box(name, "lane-control", "coordinator", "status", project, workdir=f"{HOME_IN}/code/{project}")
-    ps = in_box(name, "ps", "-eo", "pid,etime,comm,args")
+    st = in_box(name, LC_IN, "coordinator", "status", project, workdir=f"{HOME_IN}/code/{project}", own_path=True)
+    ps = in_box(name, "/usr/bin/ps", "-eo", "pid,etime,comm,args")
     agents = [l for l in ps.stdout.splitlines()[1:] if re.search(r"\b(claude|opencode)\b", l)]
-    raw = in_box(name, "orca-ide", "terminal", "list", "--json")
+    raw = in_box(name, ORCA_IN, "terminal", "list", "--json")
     lines = [f"lane-control coordinator status {project} (exit {st.returncode}):",
              *("  " + redact(l) for l in (st.stdout + st.stderr).splitlines()[-15:]),
              f"agent processes: {len(agents)}", *("  " + redact(l)[:200] for l in agents[:10]),
@@ -1262,13 +1519,13 @@ def devices(name: str) -> list:
 
 def screen(name: str, handle: str) -> str:
     """The last lines of a terminal in a box (redacted): a dialog an agent waits at shows here."""
-    r = in_box(name, "orca-ide", "terminal", "read", "--terminal", handle, "--json", timeout=30)
+    r = in_box(name, ORCA_IN, "terminal", "read", "--terminal", handle, "--json", timeout=30)
     try:
         tail = ((json.loads(r.stdout or "").get("result") or {}).get("terminal") or {}).get("tail")
     except (ValueError, AttributeError):
         tail = None
     text = "\n".join(str(l) for l in tail) if isinstance(tail, list) else (r.stdout or "") + (r.stderr or "")
-    lines = [redact(l)[:200] for l in text.splitlines() if l.strip()][-30:]
+    lines = [clean(redact(l), True)[:200] for l in text.splitlines() if l.strip()][-30:]
     return "\n".join(lines) or f"(nothing read: exit {r.returncode})"
 
 
@@ -1286,7 +1543,7 @@ def mail(rep: Report, sec: str, A: str, B: str, ha: str, hb: str, wait: int) -> 
     mid = (res or {}).get("messageId") or (found.group(0) if found else None)
     got, waited, t0, said = "", 0, time.time(), 0
     while mid and time.time() - t0 < wait:
-        r = in_box(A, "orca-ide", "orchestration", "inbox", "--terminal", ha, "--full", "--json", timeout=20)
+        r = in_box(A, ORCA_IN, "orchestration", "inbox", "--terminal", ha, "--full", "--json", timeout=20)
         if f"{nonce} ok" in (r.stdout or ""):
             got = "reply arrived"
             break
@@ -1295,7 +1552,7 @@ def mail(rep: Report, sec: str, A: str, B: str, ha: str, hb: str, wait: int) -> 
             say(f"route1 5: no reply yet after {said}s of {wait}s (--wait)")
         time.sleep(10)
     waited = int(time.time() - t0)
-    seen_b = in_box(B, "orca-ide", "orchestration", "inbox", "--terminal", hb, "--full", "--json", timeout=30).stdout
+    seen_b = in_box(B, ORCA_IN, "orchestration", "inbox", "--terminal", hb, "--full", "--json", timeout=30).stdout
     rep.ok(sec, "5 send and wake", mid and got,
            f"sent {mid or why}; {got or 'no reply'} after {waited}s; "
            f"B's inbox has it: {mid in (seen_b or '') if mid else False}"
@@ -1331,21 +1588,23 @@ def route1(rep: Report, a_project: str, b_project: str, a) -> None:
            f"hostnames {hosts}; instance ids differ={inst[0] != inst[1]}; Orca {vers}; desktop {desk}; desktop has "
            f"{paired}")
     # 2: A has B saved, and B listens where it was started only
-    st = in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "status", B).stdout.strip()
-    ls = in_box(B, "ss", "-ltnH").stdout
+    st = in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "status", B, own_path=True).stdout.strip()
+    ls = in_box(B, "/usr/bin/ss", "-ltnH").stdout
     listen = sorted({l.split()[3] for l in ls.splitlines() if len(l.split()) > 3})
     wide = [x for x in listen if x != f"0.0.0.0:{ORCA_PORT}" and not x.startswith(("127.", "[::1]:", "[::ffff:127."))]
-    rep.ok(sec, "2 A saved B, B not widened", st == "reachable" and f"0.0.0.0:{ORCA_PORT}" in listen and not wide,
+    rep.ok(sec, "2 A saved B, B listens on 6768 and loopback only", st == "reachable" and f"0.0.0.0:{ORCA_PORT}" in listen and not wide,
         f"A has B: {st}; B listens on {listen}; host: only the edge publishes, on 127.0.0.1 (edge rows)")
-    # 3: the network path
+    # 3: the network path: the pairing's own network (r1 M7; B's own network is no way from A: the escape rows)
     pb = int(volumes()[b_project][f"{LABEL}.slot"])
-    up = in_box(A, "python3", "-c", f"import socket; socket.create_connection(('{ip_of(pb)}', {ORCA_PORT}), 4); "
-                "print('connected')").stdout.strip()
+    pn = pairs().get(pair_net(a_project, b_project))
+    bip = pair_ip(pn[0], b_project, pn[1]) if pn else None
+    up = in_box(A, PY_IN, "-I", "-c", f"import socket; socket.create_connection(('{bip}', {ORCA_PORT}), 4); "
+                "print('connected')").stdout.strip() if bip else ""
     lan = lan_address()
     lan_up = connects(lan, port_of(pb))[0] if lan else False
-    rep.ok(sec, "3 network path", up == "connected" and not lan_up,
-           f"A to B {ip_of(pb)}:{ORCA_PORT}: {up or 'refused'}; LAN to B's desktop port: "
-           f"{'connected' if lan_up else 'refused'}")
+    rep.ok(sec, "3 network path (the pairing's own network)", up == "connected" and not lan_up,
+           f"A to B {bip or '(no pairing network: pair ' + a_project + ' --to ' + b_project + ')'}:{ORCA_PORT}: "
+           f"{up or 'refused'}; LAN to B's desktop port: {'connected' if lan_up else 'refused'}")
     # 4: the address
     ha, titles_a = handles(a_project)
     hb, titles_b = handles(b_project)
@@ -1363,29 +1622,29 @@ def route1(rep: Report, a_project: str, b_project: str, a) -> None:
         for n in ("5 send and wake", "6 B starts to A"):
             rep.add(sec, n, "skipped", f"needs both coordinators: A {ha or 'none'} (titles {titles_a}), B "
                     f"{hb or 'none'}: start them (lane-control project setup in each box)")
-    # 7: the blast radius
+    # 7: what A can run in B
     res7, why7 = orca_in(A, "terminal", "create", "--environment", B, "--worktree",
-                         f"path:{HOME_IN}/code/{b_project}", "--title", "ctr1-blast", "--command",
+                         f"path:{HOME_IN}/code/{b_project}", "--title", "ctr1-reach", "--command",
                          "hostname; id -u")
     h7 = (res7 or {}).get("handle") or ((res7 or {}).get("terminal") or {}).get("handle")
     text = ""
     if h7:
         time.sleep(3)
-        r7 = in_box(A, "orca-ide", "terminal", "read", "--environment", B, "--terminal", h7, "--json")
+        r7 = in_box(A, ORCA_IN, "terminal", "read", "--environment", B, "--terminal", h7, "--json")
         text = r7.stdout or ""
-        in_box(A, "orca-ide", "terminal", "close", "--environment", B, "--terminal", h7, "--json")
+        in_box(A, ORCA_IN, "terminal", "close", "--environment", B, "--terminal", h7, "--json")
     envs, _ = orca_in(A, "environment", "list")
     names = [e.get("name") for e in (envs or {}).get("environments") or []]
     if "selector_not_found" in str(why7):  # Orca knows a worktree only once its repo is added there
         why7 = f"{why7} (B's Orca has no worktree at {HOME_IN}/code/{b_project} until lane-control project setup " \
                "runs in B)"
-    rep.add(sec, "7 blast radius (recorded)", "ran in B" if B in text else "did not run in B",
+    rep.add(sec, "7 what A can run in B (recorded)", "ran in B" if B in text else "did not run in B",
             f"terminal create in B from A: {h7 or why7}; output names B: {B in text}; A's saved servers {names}")
     rep.ok(sec, "7 A cannot reach the desktop", all(n.startswith(PREFIX + "-") for n in names),
            f"A's saved servers {names} (no desktop)")
     # 8: revoke
     if a.revoke:
-        in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "rm", B)
+        in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "rm", B, own_path=True)
         res8, why8 = orca_in(A, "terminal", "list", "--environment", B)
         rep.ok(sec, "8 revoke (A forgets B)", res8 is None, why8 or "B still answers A after environment rm")
         # server-side: B revokes A's device (the one that appears in B's list when A pairs), A is shut out
@@ -1397,7 +1656,7 @@ def route1(rep: Report, a_project: str, b_project: str, a) -> None:
             res8b, why8b = orca_in(A, "terminal", "list", "--environment", B)
             rep.ok(sec, "8 server-side revoke (B revokes A)", not whyr and res8b is None,
                    f"revoke {new[0][:8]}: {whyr or 'ok'}; A to B after: {why8b or 'still answers'}")
-            in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "rm", B)
+            in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "rm", B, own_path=True)
             cmd_pair(argparse.Namespace(project=a_project, to=b_project))
         else:
             rep.ok(sec, "8 server-side revoke (B revokes A)", False,
@@ -1409,11 +1668,12 @@ def route1(rep: Report, a_project: str, b_project: str, a) -> None:
         for n in (B, A):
             pod("restart", "-t", "10", n, timeout=180)
             wait_ready(n)
-        st9 = in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "status", B).stdout.strip()
-        ls9 = sorted({l.split()[3] for l in in_box(B, "ss", "-ltnH").stdout.splitlines() if len(l.split()) > 3})
+        st9 = in_box(A, f"{TREE_IN}/core/scripts/project-setup", "--box-pairing", "status", B,
+                     own_path=True).stdout.strip()
+        ls9 = sorted({l.split()[3] for l in in_box(B, "/usr/bin/ss", "-ltnH").stdout.splitlines() if len(l.split()) > 3})
         wide9 = [x for x in ls9 if x != f"0.0.0.0:{ORCA_PORT}" and not x.startswith(("127.", "[::1]:", "[::ffff:127."))]
         # Orca's own loopback listeners take a new port at each start: only what reaches past the box counts
-        rep.ok(sec, "9 restart keeps the pairing, no widening",
+        rep.ok(sec, "9 restart keeps the pairing, B listens on 6768 and loopback only",
                st9 == "reachable" and f"0.0.0.0:{ORCA_PORT}" in ls9 and not wide9,
                f"after restarting B then A: A has B {st9}; B listens on {ls9} (before {listen}); beyond loopback "
                f"and {ORCA_PORT}: {wide9 or 'nothing'}")
@@ -1433,7 +1693,7 @@ def measure(rep: Report, label: str) -> None:
     use = usage(names, SAMPLE)
     for n in names:
         mem, cpu, pids = use.get(n, (None, None, None))
-        agents = in_box(n, "sh", "-c", "ps -eo comm= | grep -cE '^(claude|opencode)$' || true").stdout.strip() \
+        agents = in_box(n, "/bin/sh", "-c", "ps -eo comm= | grep -cE '^(claude|opencode)$' || true").stdout.strip() \
             if n != EDGE else "-"
         rep.add("measure", f"{n} ({label})", "recorded",
                 f"memory {human(mem)}, cpu {cpu if cpu is not None else '?'}% of one core over {SAMPLE:g} s, "
@@ -1457,17 +1717,41 @@ def cmd_check(a) -> int:
         if live and inspect(EDGE):
             edge_log(rep)
         measure(rep, a.label)
-    title = f"{time.strftime('%Y-%m-%d %H:%M:%S')} check {' '.join(projects) or '(podman only)'} ({a.label})"
+    title = f"{time.strftime('%Y-%m-%d %H:%M:%S')} check {' '.join(projects) or '(podman only)'} ({clean(a.label, True)})"
     text = rep.markdown(title)
-    out = Path(a.out)
-    new = not out.exists()
-    with open(out, "a") as f:
-        if new:
-            f.write("# lane-control box container trial: results\n\nOne section per `lane-control box container "
-                    "check` run, newest last.\n\n")
-        f.write(text)
+    out = Path(a.out) if a.out else results_dir() / "results.md"
+    append_results(out, text)
     say(f"results: {out} ({sum(1 for r in rep.rows if r[2] == 'FAIL')} failed of {len(rep.rows)})")
     return 1 if any(r[2] == "FAIL" for r in rep.rows) else 0
+
+
+def results_dir() -> Path:
+    return INSTALL.data_root() / "box-results"
+
+
+def append_results(out: Path, text: str) -> None:
+    """Append a section to the results file (r1 M3): by default in a folder made here that only you can read; never
+    opened through a link (the file, or the default folder), never a file with another name for it (a hard link),
+    never another user's."""
+    if out.parent == results_dir():
+        out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = os.lstat(out.parent)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise Fail(f"refused: {out.parent} is a link or not yours: nothing written")
+        os.chmod(out.parent, 0o700)
+    try:
+        fd = os.open(out, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as e:
+        raise Fail(f"refused: cannot open {out} for the results ({e.strerror}; a link is never followed)") from None
+    with os.fdopen(fd, "a") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
+            raise Fail(f"refused: {out} is not a plain file of yours with one name (links {st.st_nlink}): nothing "
+                       "written")
+        if st.st_size == 0:
+            f.write("# lane-control box container trial: results\n\nOne section per `lane-control box container "
+                    "check` run, newest last. Rows from inside a box are the box's own word.\n\n")
+        f.write(text)
 
 
 # --- main -----------------------------------------------------------------------------------------------------------
@@ -1485,7 +1769,8 @@ def parser() -> argparse.ArgumentParser:
     c.add_argument("--restart", action="store_true", help="check 9: restart the peer, then the project")
     c.add_argument("--revoke", action="store_true", help="check 8: the project forgets the peer, then pairs again")
     c.add_argument("--label", default="idle", help="what runs now, for the measurements (idle, one lane, ...)")
-    c.add_argument("--out", default=RESULTS)
+    c.add_argument("--out", default=RESULTS, help="the results file (default: results.md in lane-control's data "
+                   "folder, box-results/)")
     u = sub.add_parser("up", help="images, network, edge and the project's box")
     u.add_argument("project")
     u.add_argument("--repo", help="the project's checkout (mounted :z)")

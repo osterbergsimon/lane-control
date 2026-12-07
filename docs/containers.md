@@ -9,56 +9,94 @@ servers and both agents work as designed, so nothing has to be relayed out.
 
 ```
 desktop Orca ──ws 127.0.0.1:<port>──▶ lc-box-edge ──▶ lc-box-<project> (Orca server, coordinator, lanes)
-                                         │   ▲                 │ only route out: the edge's proxy
-                      allowlisted https ◀┘   └─────────────────┘
-lc-box-A ──Orca peer mail (route 1, A saved B)──▶ lc-box-B        all on lc-box-net, an internal network
+                                         │   ▲                 │ only route out: the edge's proxy (https only)
+                      allowlisted https ◀┘   └─────────────────┘ on lc-box-net-<project>, internal, its own
+lc-box-A ──Orca peer mail (route 1, A saved B)──▶ lc-box-B        on lc-box-pair-<id>: those two boxes alone
 ```
 
 ## Where the trial stands
 
-Run by the owner on one NixOS host (rootless Podman 5.8.8, cgroup v2, no SELinux), two scratch boxes, 2026-12-06:
+Run by the owner on one NixOS host (rootless Podman 5.8.8, cgroup v2, no SELinux), two scratch boxes, 2026-12-06 and
+07, 11 `check` runs with two boxes; the raw rows are in the results file of that run. Everything below was on the
+layout before review r1: one network shared by every box, and the edge passing plain http too (see "Since then").
 
-- **Proven there** (`check`, 159 rows, all passing but route-1 row 4 until the coordinators ran): Podman's facts from a
-  terminal outside Orca; each box's hardening (not privileged, every capability dropped, `no-new-privileges`, keep-id:
-  the agent is your uid outside, root inside is not root outside, the internal network only, 6G, 4096 pids and 4 CPUs
-  in its own cgroup under `user@<uid>.service`, the three mounts only, nothing published); the edge (on 127.0.0.1 only,
-  refused on the LAN address, resolving through `lc-box-out`, an allowed name through, every denied name, IP literal,
-  metadata address and other port refused with its reason); every escape probe (no direct way out, no outside DNS, no
-  home, browser profile, keyring, `~/.ssh`, gh, Claude, OpenCode or Orca folder of yours, no Docker or Podman socket,
-  no other project's checkout, no capability, not root, no host process, cgroup files read-only); route 1 rows 1 to 4
-  and 7 (one Orca version, A saved B without widening B, the network path, A finds B's coordinator, what A can run in
-  B) and 8 both ways (A forgets B; B revokes A's device and A is shut out); `project setup` and `coordinator start` in
-  each box made its coordinator's terminal (Claude, the box's own login; that it got past Claude's first-run dialogs
-  is row 5's to show). Measured, idle: the edge about 20 MiB; a box 0.5 to 1 GiB (its Orca server,
-  page cache included), 0 to 0.3% of one core; with a coordinator 0.6 to 1.3 GiB.
-- **Not proven yet**: route 1 rows 5 (mail between the two coordinators and the reply), 6 (B cannot start to A), 9
-  (restart keeps the pairing) and 10 (the desktop's own mail); one real lane from brief to PR inside a box; Fedora with
-  SELinux enforcing on a real Fedora host (lc-vld, the steps below); macOS.
+- **Proven there** (rows that pass in those runs): Podman's facts from a terminal outside Orca; each box's limits
+  and flags (not privileged, every capability dropped, `no-new-privileges`, keep-id: the agent is your uid outside,
+  root inside is not root outside, an internal network only, 6G, 4096 pids and 4 CPUs in its own cgroup under
+  `user@<uid>.service`, the three mounts only, nothing published); the edge (on 127.0.0.1 only, refused on the LAN
+  address, resolving through `lc-box-out`, an allowed name through, every denied name, IP literal, metadata address
+  and other port refused with its reason); every escape probe (no direct way out, no outside DNS, no home, browser
+  profile, keyring, `~/.ssh`, gh, Claude, OpenCode or Orca folder of yours, no Docker or Podman socket, no other
+  project's checkout by path, no capability, not root, no host process, cgroup files read-only); route 1 rows 1 (one
+  Orca version, two identities), 2 (A saved B, and B listens on 6768 and loopback only), 3 (the network path), 7
+  (what A can run in B: it ran in B in 5 runs; A has no desktop saved) and 8 both ways (A forgets B; B revokes A's device and A is shut out,
+  one run); in the last two runs, the box's own policy `sandbox: container` and Claude's bypass dialog answered.
+  Measured: the edge about 20 to 26 MiB; a box with no agent process 0.5 to 0.7 GiB (its Orca server, page cache
+  included), 0.1 to 0.7% of one core; a box with one or two agent processes running 0.6 to 1.3 GiB.
+- **Not proven yet**: route 1 row 4 (A finds B's coordinator: FAIL in every run, B listed no terminal), so rows 5 (mail
+  between the two coordinators and the reply) and 6 (B cannot start to A) never ran; a coordinator's terminal in a
+  box (no run saw one; the last two said "recorded but dead"); row 9 (restart keeps the pairing: one run, FAIL on
+  Orca's own loopback port, which the row no longer counts); row 10 (the desktop's own mail); the desktop saving a
+  box and driving it through the edge's forward (row 1 says "missing" for both boxes in every run: `pair <project>`
+  has not run); Claude's folder-trust answer (its row came after the last run); one real lane from brief to PR
+  inside a box; Fedora with SELinux enforcing on a real Fedora host (lc-vld, the steps below); macOS.
+- **Since then (review r1), not run with Podman yet**: each box on an internal network of its own and a pairing's
+  two boxes on one of their own (unpaired boxes share no network; `check` probes every other box from inside);
+  the edge passes https only (CONNECT), no plain http; the escape probe for a plain request with another Host
+  header; the GitHub-login row; the results file in a private folder; the box's commands run by full path. Every
+  run before r1 is from the shared-network layout.
 
 ## What it is
 
 `lane-control box container ...` runs `core/scripts/box-container`, which only you run, in a plain terminal: Podman
 does not work inside an agent sandbox, and an agent must never get Podman's socket (with it, any agent could mount
-your home into a container). It refuses an agent session. Docker is never used.
+your home into a container). It refuses an agent session, root and Docker, for every verb. Docker is never used.
 
 - **Two images**, from `core/containers/Containerfile` (plain OCI, Debian base, every version pinned and every
   download checked against a checksum written there; no secret in either; every download listed below).
   `box`: Orca's official server-only build at the desktop's version (a pairing needs one version on both sides),
-  Claude Code, OpenCode, gh, bd, git, Python. `edge`: Python only.
-- **`lc-box-net`**, an internal Podman network: the boxes on it have no route out and no outside DNS.
+  Claude Code, OpenCode, gh, bd, git, Python, and `/etc/lane-control-box`, root's mark that this is a box. `edge`:
+  Python only.
+- **`lc-box-net-<project>`**, one internal Podman network per box (a /24 of 10.90.0.0/16 by its slot): that box and
+  the edge only, no route out, no outside DNS.
+- **`lc-box-pair-<id>`**, one internal network per pairing (a /24 of 10.91.0.0/16), made by `pair A --to B`: A and B
+  alone. Boxes that are not paired share no network, so one cannot reach what another listens on.
 - **`lc-box-out`**, the edge's way out: a routed Podman network with Podman's DNS, which answers outside names (on
-  the internal network it answers none). No box joins it.
-- **`lc-box-edge`**, the only container on both networks, with `lc-box-out`'s DNS as its only resolver. It runs
-  `core/containers/edge.py`: an HTTP proxy that lets a request out only to a name the sandbox policy allows (the same
-  domain lists as srt, `lane-control sandbox allow|deny`; deny wins; no IP address, no private or metadata address
-  after the lookup; ports 443 and 80), and one plain forward per box from `127.0.0.1:<port>` on your machine to that
-  box's Orca server, so the desktop can reach it. Each decision is a line in `podman logs lc-box-edge`.
+  an internal network it answers none). No box joins it.
+- **`lc-box-edge`**, the only container on `lc-box-out` and on every box's network, with `lc-box-out`'s DNS as its
+  only resolver. It runs `core/containers/edge.py`: an HTTPS proxy (CONNECT on port 443 only; plain http is off,
+  because a plain request names its site again in its Host header and can carry more requests after the first)
+  that lets a tunnel out only to a name the sandbox policy allows (the same domain lists as srt, `lane-control sandbox
+  allow|deny`; deny wins; no IP address, no private or metadata address after the lookup), and one plain forward per
+  box from `127.0.0.1:<port>` on your machine to that box's Orca server, so the desktop can reach it; a connection to
+  a forward from a box's address is closed, so no box reaches another through the edge. The edge takes the lists
+  when it is made: after `lane-control sandbox allow|deny`, run `up` for any box to make it again (`check` says when
+  it is older than the policy). Each decision is a line in `podman logs lc-box-edge`.
 - **`lc-box-<project>`**, one per project: its checkout and its beads folder bind-mounted (`:z`, for SELinux), its own
   home in the volume `lc-box-<project>-home` (agent logins live there, never yours), nothing else of your home. It runs
   as an unprivileged user with every capability dropped and `no-new-privileges`, with the memory (6G), pids, CPU and
   agent-session caps (`LANE_ROOM_MAX_AGENTS`) of `up`'s options, and stays in your user's systemd tree, where
-  lane-heavy's caps and memory checks see it. It publishes nothing itself. Its Orca server listens on its own address
-  on the internal network only, never public, and its own hostname and `ORCA_INSTANCE_ID` keep two boxes apart.
+  lane-heavy's caps and memory checks see it. It publishes nothing itself. Its Orca server listens on its own
+  networks only (its own and its pairings'), never public, and its own hostname and `ORCA_INSTANCE_ID` keep two boxes
+  apart. `edge` is not a project name here (it is the edge's).
+
+## The checkout belongs to the box
+
+Once `up` has run, the box's agents write the mounted checkout and beads folder, their `.git` and `.beads` included:
+git config (`core.fsmonitor`, `core.sshCommand`, `core.hooksPath`), hooks, beads hooks and config, and links. Git and
+bd obey those, so any git or bd run there outside the box runs what the box wrote, as you, outside every sandbox. So:
+
+- **Do not run git, bd or an editor on the checkout or the beads folder from this machine, and do not open them in
+  this desktop's Orca.** Take work out through the box's pushes (to the project's GitHub repo, or the scratch
+  project's own bare origin, read with `podman exec`).
+- For a real project, give `--repo` a fresh clone made for the box (`git clone <the repo's URL> <a new folder>`), never
+  the checkout you work in, and no folder lane-control here knows as a project's checkout.
+- `box-container` itself treats both folders as the box's: it runs no git or bd there (your git identity is read
+  from your global git config), follows and writes no link there (the checkout's `.beads` link and `bd init` are made
+  inside the box), and makes the scratch folders only once, in folders it has just made: a scratch folder the box has
+  changed (its `.git` gone or a link) is refused, never made again.
+- `up` refuses a folder that is your home, above it, or what the sandbox protects (`~/.ssh`, `~/.config`,
+  `~/.claude` and the rest of docs/sandbox.md's list), and a beads folder with files but no `.beads`.
 
 ## Your steps
 
@@ -68,7 +106,7 @@ Each line in your own terminal, outside Orca, in this order. `up` says the per-p
 lane-control box container check                                    # Podman's facts: rootless, cgroup v2, subuid
 lane-control box container up <project> --scratch                   # the trial: scratch projects only
 podman exec -it lc-box-<project> claude                             # then /login: the box's own Claude login
-podman exec -it lc-box-<project> gh auth login                      # a token for this repo only
+podman exec -i lc-box-<project> gh auth login --with-token          # a GitHub repo only: paste, Enter, Ctrl-D
 podman exec lc-box-<project> gh auth setup-git
 lane-control box container pair <project>                           # this desktop's Orca saves the box
 podman exec -it -w /agent/code/<project> lc-box-<project> lane-control project setup   # its coordinator
@@ -77,10 +115,26 @@ lane-control box container pair <A> --to <B>                        # route 1: A
 lane-control box container check <A> --peer <B> [--label "one lane"] [--restart] [--revoke]
 ```
 
+### The box's GitHub token
+
+A scratch project has no GitHub repo and needs no token. For a project with one, the box gets a **fine-grained
+personal access token for that one repo**, never `gh auth login`'s browser flow (its token has the `repo`,
+`read:org` and `gist` scopes over everything you can reach) and never a classic token. On github.com: Settings,
+Developer settings, Personal access tokens, Fine-grained tokens, Generate new token; Resource owner: the repo's
+owner; Expiration: as short as the trial (30 days); Repository access: Only select repositories, that one repo;
+Repository permissions: Contents read and write, Pull requests read and write (Metadata read-only comes with them);
+nothing else, no account permissions. Copy it, then `podman exec -i lc-box-<project> gh auth login --with-token`,
+paste, Enter, Ctrl-D: it goes on stdin, into the box's home volume, never into a file or an argument here. `check`
+fails its GitHub row for an OAuth (`gho_`) or classic (`ghp_`) token in a box.
+
 **Teardown**, when the trial is done: `lane-control box container down --all --purge --images` removes every box, the
-edge, both networks, the home volumes (the boxes' logins with them) and the images built here; it never touches a
+edge, every box network, the home volumes (the boxes' logins with them) and the images built here; it never touches a
 checkout or a beads folder. Then, on the desktop, `orca-ide environment rm --environment lc-box-<project>` for each box
 it saved, and `podman rmi docker.io/library/debian:trixie-20261123-slim` for the base image if nothing else uses it.
+What stays, by design, for you to remove when you are done with it: the scratch folders under
+`~/.local/share/lane-control/containers/` (the boxes wrote them: look before you remove them, and run no git there),
+the results in `~/.local/share/lane-control/box-results/`, and, for a project `up --box-sandbox` gave to its box, this
+machine's policy entry (`lane-control sandbox on --project <p>` gives it back to lane-srt; `down` prints that line).
 
 Use a terminal outside Orca. Orca's own terminals sit in a slice of their own that has only the memory and pids
 controllers (`check` reads the cgroup podman reports and names it), and may run with `no_new_privs`, which stops
@@ -92,64 +146,82 @@ only.
 
 One sandbox, never two (owner 2026-12-06): in a box the container is the agents' sandbox, so `up` sets the box's own
 policy to `sandbox: container` and lane-srt is not stacked inside; a project that runs under lane-srt on this machine
-gets a box only with `up --box-sandbox`, which marks it in this machine's policy so none of its agents start here.
+gets a box only with `up --box-sandbox`, which, once the box runs, marks it in this machine's policy so none of its
+agents start here: neither its coordinator nor, through lane-srt, its lanes and reviewers.
 
 ### Bypass in a box
 
-In `sandbox: container`, and only inside a real box (Podman's `/run/.containerenv`, which a user cannot make on a
-host), coordinators start Claude with `--permission-mode bypassPermissions` (OpenCode: `--auto`), and Orca starts
-its Claude workers bypassed as everywhere; on a host this never happens, whatever the policy file says. `up` answers
-Claude's one-time bypass dialog in the box's own settings (`skipDangerousModePermissionPrompt`) and its folder-trust
-dialog for the box's checkout in the box's own `~/.claude.json` (lanes' worktrees share their checkout's answer):
-nobody sees a box's terminals, so an unanswered dialog would hold the coordinator and every lane. `check` has a row
-for each. A coordinator already held at one: `lane-control box container start <project> --restart` shows its
-screen, closes its terminal and starts a fresh one; without `--restart` a running coordinator is kept.
+In `sandbox: container`, and only inside a real box (Podman's `/run/.containerenv` and the box image's root-owned
+`/etc/lane-control-box`; a Fedora toolbox, a distrobox or a Podman dev container has the first, with your whole home,
+but not the second), coordinators start Claude with `--permission-mode bypassPermissions` (OpenCode: `--auto`), and
+Orca starts its Claude workers bypassed as everywhere; on a host this never happens, whatever the policy file says.
+`up` answers Claude's one-time bypass dialog in the box's own settings (`skipDangerousModePermissionPrompt`) and its
+folder-trust dialog for the box's checkout in the box's own `~/.claude.json` (lanes' worktrees share their checkout's
+answer): nobody sees a box's terminals, so an unanswered dialog would hold the coordinator and every lane. `check`
+has a row for each. A coordinator already held at one: `lane-control box container start <project> --restart` shows
+its screen, closes its terminal and starts a fresh one; without `--restart` a running coordinator is kept.
 
-What a bypassed agent can then do, and
-why that is accepted (owner 2026-12-06): anything inside its box, which holds only this project; push to the one repo
-its gh token is scoped to; reach the allowed domains only (github.com among them, so data of this project can still
-leave by the repo or a gist: the token's scope is the limit); and, when its box has saved another (`pair A --to B`),
-run commands in that box, so pair only boxes of one trust group. It cannot reach your home, your logins, the host or
-another project's box it has not saved.
+What a bypassed agent can then do, and why that is accepted (owner 2026-12-06): anything inside its box, which holds
+only this project; write the checkout's and beads folder's git and beads records, which is why nothing outside the box
+may run git or bd there ("The checkout belongs to the box"); push to the one repo its fine-grained token is for; reach
+the allowed domains only, over https (github.com among them, so data of this project can still leave by that repo:
+the token's repo is the limit); and, when its box has saved another (`pair A --to B`), run commands in that box, so
+pair only boxes that may run commands in each other. It cannot reach your home, your logins, this machine's
+processes, or a box it is not paired with (no shared network, and the edge's forwards refuse boxes).
 
 `up` builds the images when missing (a few minutes once), copies this lane-control tree into the box's home, sets
-your git commit identity there (`user.name` and `user.email` as your checkout sees them, nothing else of your git
-config: the box's agents commit as you, as lanes here do; with none, it prints the line to run), and runs `bd init` in
-an empty beads folder. `pair` hands each pairing code from one Orca to the other on a pipe; it is never
+your git commit identity there (`user.name` and `user.email` from your global git config, nothing else of it: the
+box's agents commit as you, as lanes here do; with none, it prints the line to run), and runs `bd init` in an empty
+beads folder, inside the box. `pair` hands each pairing code from one Orca to the other on a pipe; it is never
 printed, kept in a file or put in an argument. The desktop saving a box is the only direction: a box never saves the
 desktop (that would let it run commands as you). `down` never touches the checkout or the beads folder; `--purge`
 removes the home volume and the logins in it. `down` prints the line that makes the desktop forget the box.
 
 ## Coordinators in two boxes (route 1)
 
-Orca's own mail between servers: when A has saved B (`pair A --to B`), an agent in A sends with `orca-ide
-orchestration send --on lc-box-B --to <B's coordinator terminal>`, finds that terminal with `orca-ide terminal list
---environment lc-box-B`, and B's coordinator answers with a plain `orchestration reply`. B cannot start a thread to
-A unless B also saves A. **A pairing is full control, not mail only**: anything with a terminal in A can open
-terminals in B, so two paired projects are one trust group. Pair only those, in the direction of who starts.
+Orca's own mail between servers: when A has saved B (`pair A --to B`, which also puts the two on a network of their
+own), an agent in A sends with `orca-ide orchestration send --on lc-box-B --to <B's coordinator terminal>`, finds that
+terminal with `orca-ide terminal list --environment lc-box-B`, and B's coordinator answers with a plain
+`orchestration reply`. B cannot start a thread to A unless B also saves A. **A pairing is full control, not mail
+only**: anything with a terminal in A can open terminals in B. Pair only boxes that may run commands in each other,
+in the direction of who starts. `pair` prints how to undo it (forget, then take both off the pairing's network).
 
 ## What `check` runs
 
-All from outside, as you; it changes nothing unless `--restart` (restarts B, then A, and so ends their agents) or
+All from outside, as you. It changes no box unless `--restart` (restarts B, then A, and so ends their agents) or
 `--revoke` (A forgets B; then B revokes A's device with `orca-ide pair revoke`, and A must be shut out; then A pairs
-again). It appends one section to `/tmp/container-trial-results.md` (`--out`): one row per check, pass, FAIL,
-skipped or recorded, with its evidence. Rows:
+again); route 1's rows 5 to 7 do act: a question that wakes B's coordinator (it spends a turn on it), a status
+message to A, and a terminal opened and closed in B. It appends one section to
+`~/.local/share/lane-control/box-results/results.md` (a folder only you can read; `--out` names another file, which
+must be a plain file of yours, never a link): one row per check, pass, FAIL, skipped or recorded, with its evidence.
+Text that comes from inside a box (row names, evidence, screens, logs) is the box's own word: it is cleaned of
+control characters and escape sequences, kept to one line per field, and pairing links and long tokens are redacted,
+before it is shown or written. Rows:
 
 - Podman: rootless, not a remote service, cgroup v2 under systemd, the memory, pids and CPU controllers delegated, a
   subuid range, netavark, SELinux on or off.
-- Each box and the edge: running, not privileged, no capability added, `no-new-privileges`, the internal network only,
-  the limits, the session cap, its user, its cgroup under `user@<uid>.service`, only the three mounts, your home not
-  mounted, nothing published (the edge: on 127.0.0.1 only, and refused on your LAN address).
+- Each box and the edge: running, not privileged, no capability added, `no-new-privileges`, its own internal network
+  and its pairings' only (the edge: every box's network and `lc-box-out`), the limits, the session cap, its user, its
+  cgroup under `user@<uid>.service`, only the three mounts, your home and what the sandbox protects not mounted,
+  nothing published (the edge: on 127.0.0.1 only, and refused on your LAN address; its lists current), and the box's
+  GitHub login none or a fine-grained token.
 - Route 1, with `--peer`: 1 identity (hostnames, instance ids, one Orca version with the desktop), 2 A saved B and B's
-  listener did not widen, 3 the network path, 4 A finds B's coordinator, 5 a question from A's coordinator to B's and
-  B's reply back (it waits `--wait` seconds), 6 B starting to A (refused), 7 what A can run in B, and that A has no
-  desktop saved, 8 revoke, 9 restart, 10 the desktop's own mail (your step: the line is in the row), 11 Fedora (below).
+  listeners are 6768 and loopback only, 3 the network path over the pairing's network, 4 A finds B's coordinator, 5 a
+  question from A's coordinator to B's and B's reply back (it waits `--wait` seconds), 6 B starting to A (refused), 7 what A can run
+  in B, and that A has no desktop saved, 8 revoke, 9 restart, 10 the desktop's own mail (your step: the line is in the
+  row), 11 Fedora (below).
 - The escape probes, run inside each box as its agent: denied domains (and a control that an allowed one passes), IP
-  addresses and cloud metadata through the proxy, any direct connection out (outside addresses, the gateway, your
-  LAN address), outside DNS, your home, your browser profiles, keyrings, `~/.ssh`, your gh, Claude, OpenCode and
-  Orca folders, Docker's and Podman's sockets and your `/run/user/<uid>`, another project's checkout, capabilities,
-  root, host processes, cgroup files.
+  addresses and cloud metadata through the proxy, a plain http request with another Host header, any direct
+  connection out (outside addresses, the gateway, your LAN address), outside DNS, your home, your browser profiles,
+  keyrings, `~/.ssh`, your gh, Claude, OpenCode and Orca folders, Docker's and Podman's sockets and your
+  `/run/user/<uid>`, another project's checkout, every other box by its own address and through the edge's forwards
+  (paired or not: a pairing's own network is row 3), capabilities, root, host processes, cgroup files.
 - Memory, CPU (over 10 seconds) and pids per container, read from each one's own cgroup, under `--label`.
+
+Rows read from Podman and the cgroups are the host's; rows gathered inside a box (the probes, the listeners, the
+policy and dialog rows, route 1's answers) are what the box says. The host runs each command there by its full path
+with a fixed PATH, so a program an agent left in `~/.local/bin` does not answer for it, but an agent with the run of
+its box could still make those answers say what it likes.
 
 ## Downloads, mirrors and publishing
 
@@ -209,14 +281,14 @@ core/scripts/lane-control box container up scratch --scratch
 core/scripts/lane-control box container up scratch2 --scratch
 core/scripts/lane-control box container pair scratch --to scratch2
 core/scripts/lane-control box container check scratch --peer scratch2 --label fedora --restart
-ls -Z ~/.local/share/lane-control/containers/scratch     # container_file_t on the mounted folders
+ls -Z ~/.local/share/lane-control/containers/scratch     # container_file_t on the mounted folders (read only: no git there)
 sudo ausearch -m avc -ts recent                          # no denial naming lc-box, container_t or port 6768
 core/scripts/lane-control box container down --all --purge --images
 ```
 
 Expected there, read and not run: `:z` relabels the two mounted folders as `container_file_t` (only folders of the
 project, never your home); container to container TCP on the internal network and the edge's loopback forward need
-no SELinux change. Fedora names GNOME's screen reader `orca`: the boxes use `orca-ide`, and so does `check`.
+no SELinux change, nor do the per-box and pairing networks. Fedora names GNOME's screen reader `orca`: the boxes use `orca-ide`, and so does `check`.
 
 ## macOS, later
 
@@ -226,6 +298,12 @@ tried.
 
 ## Known gaps
 
-- One edge for every box: it uses the machine layer of the sandbox policy, not a project's own layer.
+- The checkout and the beads folder are bind-mounted, so the box writes their git and beads records: safe only while
+  nothing outside the box runs git, bd or an editor there ("The checkout belongs to the box"). Giving the box its own
+  clone with pushes as the only way across, or mounting the git dir's config and hooks read-only, is not built.
+- One edge for every box: it uses the machine layer of the sandbox policy, not a project's own layer, and takes the
+  lists when it is made (`up` makes it again; `check` says when it is older than the policy).
+- `lane-control sandbox on --project <p>` does not say when that project's box still runs.
+- `pair` does not compare the address in the pairing link a box mints with the address it was asked for.
 - Inside a box, `lane-limits` reads the host's memory and core count, not the container's caps, and `lane-heavy`
   needs a systemd user manager that a box does not have.

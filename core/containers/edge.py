@@ -5,18 +5,21 @@ It runs alone in the edge container, the only one on both the internal network (
 route out) and `lc-box-out`, its own routed network whose DNS is its only resolver. It does two things and nothing
 else:
 
-- an HTTP proxy (CONNECT for https, absolute-form for plain http) on the internal network's address, that lets a
-  request through only when its host name is allowed by the sandbox policy's domain lists (the same lists srt uses,
+- an HTTPS proxy (CONNECT only; plain http is off, CTR-1 r1 M2: a plain request names its site again in its Host
+  header and can carry more requests after it, which a proxy deciding on the URL does not see) on its address on each
+  box's own internal network, that lets a tunnel through only when its host name is allowed by the sandbox policy's
+  domain lists (the same lists srt uses,
   `lane-control sandbox allow|deny`): deny beats allow, `*.d` takes the subdomains of d (not d), a denied d takes its
   subdomains with it. A literal IP address is never allowed. An allowed name is resolved once here, every address that
   is not global (private ranges, loopback, link-local, cloud metadata, 100.64/10) is dropped, and the first one left is
-  the one dialed: no second lookup. Ports 443 (CONNECT) and 80 (plain http) only.
+  the one dialed: no second lookup. Port 443 only.
 - a plain TCP forward per project, from a port Podman publishes on the host's 127.0.0.1 to that project's Orca server,
-  so the desktop's Orca can reach it (the project containers publish nothing themselves).
+  so the desktop's Orca can reach it (the project containers publish nothing themselves). A connection from a box's
+  address (`refuse_from`) is closed: a box never reaches another box through the edge (CTR-1 r1 M7).
 
 Every decision is one line on stderr (`podman logs lc-box-edge`): `allow|deny <host>:<port> (<why>)`. The config is one
-JSON object in LC_EDGE: {"listen": "<ip>", "port": 3128, "allow": [...], "deny": [...], "forwards": [[<port>, "<ip>",
-<port>], ...]}. Standard library only; python3 -I."""
+JSON object in LC_EDGE: {"listen": ["<ip>", ...], "port": 3128, "allow": [...], "deny": [...], "forwards": [[<port>,
+"<ip>", <port>], ...], "refuse_from": ["<cidr>", ...]}. Standard library only; python3 -I."""
 import asyncio
 import ipaddress
 import json
@@ -145,19 +148,15 @@ class Proxy:
             writer.close()
             return
         method, target, version = parts
-        if method.upper() == "CONNECT":
-            host, _, port = target.rpartition(":")
-            want = 443
-        else:
-            m = re.match(r"^http://([^/:]+)(?::(\d+))?(/.*)?$", target, re.I)
-            if not m:
-                refuse(writer, 400, "only CONNECT and absolute http:// requests")
-                writer.close()
-                return
-            host, port, path = m.group(1), m.group(2) or "80", m.group(3) or "/"
-            want = 80
-        if not port.isdigit() or int(port) != want:
-            log(f"deny {host}:{port} (port {port}; only {want} for {method.upper()}) from {peer}")
+        if method.upper() != "CONNECT":  # r1 M2: plain http is off; https goes by CONNECT, one site per tunnel
+            log(f"deny {method[:16]} {target[:80]} (plain http is off) from {peer}")
+            refuse(writer, 403, "plain http is off: https only (CONNECT)")
+            writer.close()
+            return
+        host, _, port = target.rpartition(":")
+        want = 443
+        if not (port.isascii() and port.isdigit()) or int(port) != want:  # n1: "44²" is a digit to isdigit
+            log(f"deny {host}:{port} (port {port}; only {want}) from {peer}")
             refuse(writer, 403, f"port {port} is not allowed")
             writer.close()
             return
@@ -174,18 +173,31 @@ class Proxy:
             writer.close()
             return
         log(f"allow {norm(host)}:{port} from {peer}")
-        if method.upper() == "CONNECT":
-            writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            await writer.drain()
-        else:  # origin-form, one request per connection
-            keep = [h for h in lines[1:] if h and not re.match(r"(?i)^(proxy-connection|connection|keep-alive):", h)]
-            up_writer.write("\r\n".join([f"{method} {path} {version}", *keep, "Connection: close", "", ""])
-                            .encode("latin-1"))
+        writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        await writer.drain()
         await splice(reader, writer, up_reader, up_writer)
 
 
-async def forward(port: int, ip: str, to: int) -> None:
+def from_box(peer, nets: list) -> bool:
+    """Whether a connection's source address is in one of the boxes' networks (or cannot be read: refused too)."""
+    try:
+        ip = ipaddress.ip_address(str((peer or ("",))[0]).split("%")[0])
+    except ValueError:
+        return True
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    return any(ip in n for n in nets if n.version == ip.version)
+
+
+async def forward(port: int, ip: str, to: int, refuse_from: list = ()) -> None:
+    nets = [ipaddress.ip_network(n) for n in refuse_from]
+
     async def one(reader, writer):
+        peer = writer.get_extra_info("peername")
+        if from_box(peer, nets):  # r1 M7: the desktop's way in, never a box's way to another box
+            log(f"deny forward {port} from {peer} (a box)")
+            writer.close()
+            return
         try:
             up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(ip, to), 15)
         except (OSError, asyncio.TimeoutError):
@@ -203,11 +215,16 @@ async def main() -> int:
         log("lane-control edge: LC_EDGE is not JSON")
         return 2
     proxy = Proxy(conf)
-    server = await asyncio.start_server(proxy.handle, conf.get("listen") or "0.0.0.0", int(conf.get("port") or 3128),
-                                        limit=HEAD_MAX)
-    log(f"proxy {conf.get('listen')}:{conf.get('port') or 3128}: {len(proxy.allow)} allowed, {len(proxy.deny)} denied")
-    for port, ip, to in conf.get("forwards") or []:
-        await forward(int(port), str(ip), int(to))
+    listen = conf.get("listen") or []
+    listen = [listen] if isinstance(listen, str) else list(listen)
+    if not listen:
+        log("lane-control edge: no address to listen on")
+        return 2
+    port = int(conf.get("port") or 3128)
+    server = await asyncio.start_server(proxy.handle, listen, port, limit=HEAD_MAX)
+    log(f"proxy {', '.join(listen)} :{port}: {len(proxy.allow)} allowed, {len(proxy.deny)} denied")
+    for fport, ip, to in conf.get("forwards") or []:
+        await forward(int(fport), str(ip), int(to), conf.get("refuse_from") or [])
     async with server:
         await server.serve_forever()
     return 0

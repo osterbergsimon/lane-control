@@ -66,7 +66,7 @@ ROUTES = {
     ("box", "setup"): ("project-setup", ["--box"], "<repo> <host> [options]", "set a project up there"),
     ("box", "check"): ("project-setup", ["--box", "--check"], "<repo> <host>", "what box setup needs; reads only"),
     ("box", "remove"): ("project-setup", ["--box", "--remove-host"], "<host>", "undo its desktop lanes"),
-    ("box", "container"): ("box-container", [], "up|pair|check|status|down <p>", "one rootless container per project"),
+    ("box", "container"): ("box-container", [], "up|pair|start|check|status|down <p>", "one rootless container per project"),
     ("coordinator", "start"): ("lane-spawn", ["coordinator", "start"], "<project>|machine [--force]",
                                "start it unless it runs"),
     ("coordinator", "restart"): ("lane-spawn", ["coordinator", "restart"], "<project> [--wait S]",
@@ -197,7 +197,7 @@ SCREEN = {"lane": ((("list", "status"), "<project>", "lane, PR, CI, idle; status
           "project": ((("rest", "wake"), "<project>", "leave it alone; wake: undo"),
                       (("start", "status"), "<project>", "start missing agents; status: say"),),
           "box": ((("setup", "check"), "<repo> <host> [options]", "set one up there; check: read only"),
-                  (("remove", "container"), "<host> | up|pair|check|down <p>", "undo; or a container per project")),
+                  (("remove", "container"), "<host> | up|pair|start|check|status|down <p>", "undo; or a container per project")),
           "lessons": ((("search", "read"), "<words...>|<path>", "notes in the store; one note"),),
           "budget": ((("state", "steps"), "[--project <name>]", "each step now; the thresholds"),),
           "sandbox": ((("selftest", "inspect", "close"), "[<lane>]", "the bwrap lanes: suite, clone, end"),
@@ -377,7 +377,7 @@ PERSON_ONLY = (
     (("lane-control box setup <repo> <host>",),
      "asks you what project setup asks, and whether this machine's Orca may pair with the box; like project setup, "
      "agents print it for you"),
-    (("lane-control box container up|pair|check|down <project>",),
+    (("lane-control box container up|pair|start|check|status|down <project>",),
      "runs Podman, which works only outside an agent sandbox, and never hands an agent its socket (that would let it "
      "mount your home); it refuses an agent session"),
     (("lane-control machine setup",),
