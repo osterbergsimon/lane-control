@@ -380,6 +380,9 @@ PERSON_ONLY = (
     (("lane-control box container up|pair|start|check|status|down <project>",),
      "runs Podman, which works only outside an agent sandbox, and never hands an agent its socket (that would let it "
      "mount your home); it refuses an agent session"),
+    (("lane-control box container runner install|uninstall",),
+     "the trial runner: once installed, a request the coordinator writes (`runner request`) runs a fixed plan of the "
+     "verbs above for two scratch boxes, from a pushed branch head, as you, with Podman; it refuses an agent session"),
     (("lane-control machine setup",),
      "asks you for the machine coordinator's model and Claude's folder question; like project setup, agents print it "
      "for you"),

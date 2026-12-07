@@ -30,6 +30,9 @@
   lane-control box container down (<project> | --all) [--purge] [--images]
         stops and removes the container (--all: every one, the edge and the network); --purge also its home volume
         (the agents' logins), --images the images built here. Never touches the checkout or the beads repo.
+  lane-control box container runner install|uninstall|status|request ...
+        the trial runner (core/scripts/box-runner): installed once by you, it runs a fixed plan of these verbs for two
+        scratch boxes from a pushed branch head when the coordinator asks, so the coordinator never runs Podman.
 
 A person's command, run in a plain terminal outside any agent sandbox: Podman does not work inside one, and the
 Podman socket must never be handed to an agent (it would let one mount your home). Never root, never --privileged,
@@ -342,9 +345,72 @@ def subuid_row(uidmap: list) -> tuple:
     elif no_new_privs():
         cause = f"this terminal runs with no_new_privs, so newuidmap cannot work: {OUTSIDE}"
     else:
-        cause = ("a Podman pause process from before the range keeps the old map: run `podman system migrate` "
-                 "(it stops running containers), then this again")
+        pid, seen = pause_map()
+        cause = ("a Podman pause process from before the range keeps the old map" +
+                 (f" (pause process {pid}: uid map {seen})" if pid else "") +
+                 ": run `podman system migrate` (it stops running containers), then this again; the steps below")
+        RECOVERY.append("stale pause")
     return ("subuid range", False, f"{ev}. Fix: {cause}")
+
+
+# lc-fwgx: what preflight found that only the owner's own steps undo; printed whole after the rows, never done here
+RECOVERY = []
+
+
+def pause_map() -> "tuple[int | None, str]":
+    """(the pid of rootless Podman's pause process, its uid map in one line), from its pid file; (None, "") without."""
+    run = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    try:
+        pid = int((Path(run) / "libpod" / "tmp" / "pause.pid").read_text().strip())
+        rows = (PROC / str(pid) / "uid_map").read_text().splitlines()
+    except (OSError, ValueError):
+        return None, ""
+    return pid, "; ".join(" ".join(l.split()) for l in rows if l.strip())
+
+
+def stuck_row() -> tuple:
+    """(what, ok, evidence): no box container stuck in Stopping (lc-fwgx: one started under an earlier user namespace
+    that `podman system migrate` could not stop)."""
+    r = pod("ps", "-a", "--filter", f"label={LABEL}=1", "--format", "json", check=False, timeout=60)
+    try:
+        rows = json.loads(r.stdout or "null") or [] if r.returncode == 0 else None
+    except ValueError:
+        rows = None
+    if not isinstance(rows, list):
+        said = clean((r.stderr or "").strip()[-200:], True)
+        return ("no box stuck stopping", "warn", f"podman ps did not answer ({r.returncode}{': ' + said if said else ''})")
+    stuck = sorted((r.get("Names") or [""])[0] for r in rows if str(r.get("State") or "").lower() == "stopping")
+    stuck = [n for n in stuck if n.startswith(PREFIX + "-")]
+    for n in stuck:
+        RECOVERY.append(("stuck", n, ((inspect(n) or {}).get("State") or {}).get("Pid") or 0))
+    return ("no box stuck stopping", not stuck, f"stopping: {', '.join(stuck)}; the steps below" if stuck else
+            f"{len(rows)} box containers, none stopping")
+
+
+def recovery_text() -> str:
+    """The owner's steps for what preflight found (lc-fwgx: what worked on the owner's host), each a line that runs
+    as it is in bash and in fish (no VAR=$(...)). Nothing here is run for you."""
+    if not RECOVERY:
+        return ""
+    out = ["Your steps (in a plain terminal of yours, outside Orca: your login shell owns the old user namespace; "
+           "nothing here was done for you):",
+           "  1. podman system migrate        (stops the running boxes; Podman's next command starts a new pause "
+           "process, with your subuid range)"]
+    n = 2
+    for item in RECOVERY:
+        if item == "stale pause":
+            continue
+        _, name, pid = item
+        out += [f"  {n}. {name} is stuck stopping (migrate cannot stop a container of the old user namespace, and as "
+                "pid 1 of its own it ignores a plain kill):",
+                f"       podman inspect --format '{{{{.State.Pid}}}}' {name}" + (f"      (it was {pid} just now)"
+                                                                               if pid else ""),
+                "       kill -9 <the number it printed>",
+                f"       podman rm -f {name}"]
+        n += 1
+    out.append(f"  {n}. lane-control box container check      (podman subuid range and no box stuck stopping: pass), "
+               "then up each box again")
+    return "\n".join(out)
 
 
 def preflight() -> list:
@@ -360,6 +426,7 @@ def preflight() -> list:
     v = pod("--version", timeout=30)
     if not v.stdout.lower().startswith("podman"):
         raise Fail(f"{PODMAN} is not Podman ({v.stdout.strip()})")
+    RECOVERY.clear()
     info = pod_json("info", "--format", "json")
     host = info.get("host") or {}
     sec = host.get("security") or {}
@@ -376,6 +443,7 @@ def preflight() -> list:
         subuid_row(uidmap),
         ("netavark", host.get("networkBackend") == "netavark", f"networkBackend={host.get('networkBackend')}"),
         ("selinux", True, f"selinuxEnabled={sec.get('selinuxEnabled')} (mounts carry :z either way)"),
+        stuck_row(),
     ]
     return rows
 
@@ -388,7 +456,9 @@ def cpu_capped(rows: list) -> bool:
 def require(rows: list) -> None:
     bad = [f"{w} ({e})" for w, ok, e in rows if not ok]
     if bad:
-        raise Fail("Podman is not ready for boxes here: " + "; ".join(bad) + ". Nothing was changed")
+        steps = recovery_text()
+        raise Fail("Podman is not ready for boxes here: " + "; ".join(bad) + ". Nothing was changed"
+                   + (f"\n{steps}" if steps else ""))
     for w, ok, e in rows:
         if ok == "warn":
             say(f"warning: {w}: {e}")
@@ -448,13 +518,15 @@ def pair_ip(subnet: str, project: str, two: list) -> str:
     return str(ipaddress.ip_network(subnet).network_address + 10 + two.index(project))
 
 
-def pairing_net(a: str, b: str) -> "tuple[str, str]":
-    """(name, subnet) of the network of the pairing of a and b: made, internal, when missing."""
+def pairing_net(a: str, b: str, want: "str | None" = None) -> "tuple[str, str]":
+    """(name, subnet) of the network of the pairing of a and b: made, internal, when missing (on `want`, the subnet
+    it had, when that is free: the address the pairing saved is on it)."""
     name, have = pair_net(a, b), pairs()
     if name in have:
         return name, have[name][0]
     used = {v[0] for v in have.values()}
-    sub = next((str(n) for n in PAIR_NETS.subnets(new_prefix=24) if str(n) not in used), None)
+    free = [str(n) for n in PAIR_NETS.subnets(new_prefix=24) if str(n) not in used]
+    sub = want if want in free else next(iter(free), None)
     if not sub:
         raise Fail(f"no free subnet left in {PAIR_NETS} for another pairing")
     pod("network", "create", "--internal", "--subnet", sub, "--label", f"{LABEL}=1",
@@ -463,14 +535,98 @@ def pairing_net(a: str, b: str) -> "tuple[str, str]":
     return name, sub
 
 
+# r3: each pairing (`pair A --to B`) is recorded here, on the host, in a file only you write: a network goes with
+# `down --all` while A's Orca still has B saved, and the next `up` makes it again from this record. Never from what a
+# box says it saved: a box's word never joins it to another box.
+def pair_file() -> Path:
+    return INSTALL.data_root() / "box-pairings.json"
+
+
+def recorded_pairs() -> dict:
+    """{network name: {"two": [the two projects, sorted], "subnet": its subnet, "saved_by": the project that saved
+    the other}} of every recorded pairing; an entry that does not hold together is left out."""
+    f = pair_file()
+    try:
+        fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise Fail(f"refused: cannot read {f} ({e.strerror}; a link is never followed)") from None
+    with os.fdopen(fd) as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise Fail(f"refused: {f} is not a plain file only you can write: look at it, then remove it")
+        try:
+            d = json.load(fh)
+        except ValueError:
+            raise Fail(f"{f} is not JSON: look at it, then remove it (pair the boxes again after)") from None
+    out = {}
+    for name, v in ((d or {}).get("pairs") or {}).items() if isinstance(d, dict) else ():
+        two = sorted(v.get("two") or []) if isinstance(v, dict) else []
+        if len(two) != 2 or not all(isinstance(x, str) and PROJECT_RE.fullmatch(x) for x in two) or \
+                name != pair_net(*two) or v.get("saved_by") not in two:
+            continue
+        try:
+            sub = ipaddress.ip_network(str(v.get("subnet")))
+        except ValueError:
+            continue
+        if sub.prefixlen == 24 and sub.subnet_of(PAIR_NETS):
+            out[name] = {"two": two, "subnet": str(sub), "saved_by": v["saved_by"]}
+    return out
+
+
+def save_pairs(have: dict) -> None:
+    f = pair_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_name(f".{f.name}.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(json.dumps({"pairs": have}, indent=1, sort_keys=True) + "\n")
+    os.replace(tmp, f)
+
+
+def record_pair(saver: str, other: str, net: str, sub: str) -> None:
+    have = recorded_pairs()
+    if have.get(net) != {"two": sorted((saver, other)), "subnet": sub, "saved_by": saver}:
+        have[net] = {"two": sorted((saver, other)), "subnet": sub, "saved_by": saver}
+        save_pairs(have)
+
+
+def forget_pairs(project: str) -> None:
+    have = recorded_pairs()
+    keep = {n: v for n, v in have.items() if project not in v["two"]}
+    if keep != have:
+        save_pairs(keep)
+
+
 def join_pairs(project: str) -> None:
-    """The box on the network of each pairing it is in (a box made again loses them)."""
-    c = inspect(ctr(project)) or {}
-    on = set(((c.get("NetworkSettings") or {}).get("Networks") or {}).keys())
-    for name, (sub, two) in pairs().items():
-        if project in two and name not in on:
-            pod("network", "connect", "--ip", pair_ip(sub, project, two), name, ctr(project), timeout=60)
-            say(f"network {name}: {ctr(project)} joined again (its pairing with {[x for x in two if x != project][0]})")
+    """The box on the network of each pairing it is in, and its partner too when its box exists (a box made again
+    loses them; `down --all` removes the networks: a recorded pairing's is made again, on its old subnet when free)."""
+    live, homes = pairs(), volumes()
+    for name, v in recorded_pairs().items():
+        if project not in v["two"] or name in live:
+            continue
+        other = [x for x in v["two"] if x != project][0]
+        if other not in homes:  # its partner's home is gone (down --purge): nothing to pair with
+            forget_pairs(other)
+            say(f"pairing {project} and {other}: forgotten ({vol(other)} is gone; pair again after its up)")
+            continue
+        _, sub = pairing_net(*v["two"], want=v["subnet"])
+        if sub != v["subnet"]:
+            say(f"pairing {project} and {other}: its old subnet {v['subnet']} is taken, so {ctr(v['saved_by'])} has "
+                f"the other at an address that is gone: lane-control box container pair {v['saved_by']} --to "
+                f"{[x for x in v['two'] if x != v['saved_by']][0]}")
+            record_pair(v["saved_by"], [x for x in v["two"] if x != v["saved_by"]][0], name, sub)
+        live = pairs()
+    for name, (sub, two) in live.items():
+        if project not in two:
+            continue
+        for q in two:
+            c = inspect(ctr(q))
+            if c is None or name in ((c.get("NetworkSettings") or {}).get("Networks") or {}):
+                continue
+            pod("network", "connect", "--ip", pair_ip(sub, q, two), name, ctr(q), timeout=60)
+            say(f"network {name}: {ctr(q)} joined again (its pairing with {[x for x in two if x != q][0]})")
 
 
 def out_dns() -> str:
@@ -920,6 +1076,7 @@ def cmd_up(a) -> int:
     require(rows)
     if not cpu_capped(rows):
         a.cpus = ""
+    recorded_pairs()  # r3: a record that is not yours alone refuses up before anything is made
     had = volumes().get(project)
     if a.scratch:
         repo, beads = (p.resolve() for p in scratch(project))
@@ -1029,7 +1186,8 @@ def cmd_pair(a) -> int:
     if peer == project:
         raise Fail("a box does not pair with itself")
     # r1 M7: the two boxes alone on a network of their own; B is reached at its address there
-    net, sub = pairing_net(project, peer)
+    net, sub = pairing_net(project, peer, (recorded_pairs().get(pair_net(project, peer)) or {}).get("subnet"))
+    record_pair(project, peer, net, sub)  # r3: up makes it again from this, should the network go
     for p in (project, peer):
         join_pairs(p)
     two = sorted((project, peer))
@@ -1154,6 +1312,7 @@ def cmd_down(a) -> int:
     projects = [a.project] if a.project else list(volumes())
     if a.purge:
         for p in projects:
+            forget_pairs(p)  # r3: with its home gone, so are its pairings
             if exists("volume", vol(p)):
                 pod("volume", "rm", vol(p), timeout=60)
                 say(f"volume {vol(p)}: removed (its agent logins with it)")
@@ -1184,6 +1343,8 @@ def cmd_down(a) -> int:
         say(f"the edge keeps its forward and its network {net_of(a.project)} for {a.project} until `lane-control box "
             "container down --all` (or down --purge); pairings keep their networks too, and the box joins them again "
             "at its next up")
+    if a.all and not a.purge and recorded_pairs():
+        say(f"kept: the record of each pairing ({pair_file()}): the next up of a paired box makes its network again")
     if a.all:
         say(f"kept: the checkouts and beads folders (scratch ones under {INSTALL.data_root() / 'containers'}), and "
             f"the results in {results_dir()}")
@@ -1201,6 +1362,7 @@ def purge_networks(project: str) -> None:
         pod("network", "rm", net, timeout=60)
         say(f"network {net}: removed (its slot is free; the edge drops its forward when it is made again at the next "
             "up)")
+    forget_pairs(project)
     for name, (_, two) in pairs().items():
         if project in two:
             for q in two:
@@ -1407,6 +1569,35 @@ def gh_token(name: str) -> tuple:
                                         "for this repo (docs/containers.md, 'The box's GitHub token')"))
 
 
+# Podman's default capabilities (containers.conf default_capabilities): `--cap-drop all` shows in inspect as these,
+# one by one, not as ALL (the owner's run r2: the edge row failed on a list that was every one of them)
+PODMAN_CAPS = {"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "NET_BIND_SERVICE", "SETFCAP", "SETGID", "SETPCAP",
+               "SETUID", "SYS_CHROOT"}
+
+
+def all_caps_dropped(c: dict) -> tuple:
+    """(ok, evidence): no capability is left to the container. Its main process's own sets first (CapEff and CapBnd,
+    read from /proc as the kernel has them: the proof); without them, inspect: CapDrop is ALL, or every capability
+    Podman grants by default, and nothing in CapAdd."""
+    hc = c.get("HostConfig") or {}
+    pid = (c.get("State") or {}).get("Pid") or 0
+    try:
+        st = dict(l.split(":", 1) for l in (PROC / str(pid) / "status").read_text().splitlines() if ":" in l) \
+            if pid else {}
+    except OSError:
+        st = {}
+    eff, bnd = st.get("CapEff", "").strip(), st.get("CapBnd", "").strip()
+    if eff and bnd:
+        return (not hc.get("CapAdd") and not eff.strip("0") and not bnd.strip("0"),
+                f"its process {pid}: CapEff={eff} CapBnd={bnd}; CapAdd={hc.get('CapAdd') or []}")
+    drop = {str(x).upper().removeprefix("CAP_") for x in hc.get("CapDrop") or []}
+    left = sorted(PODMAN_CAPS - drop)
+    ok = not hc.get("CapAdd") and ("ALL" in drop or not left)
+    return ok, (f"CapAdd={hc.get('CapAdd') or []}; CapDrop " + ("ALL" if "ALL" in drop else
+                "has every one Podman grants" if not left else f"lacks {', '.join(left)}")
+                + " (no process status read)")
+
+
 def check_edge(rep: Report) -> None:
     c = inspect(EDGE)
     if not rep.ok("edge", "running", c and (c.get("State") or {}).get("Running"), EDGE):
@@ -1427,10 +1618,10 @@ def check_edge(rep: Report) -> None:
     nets = sorted(((c.get("NetworkSettings") or {}).get("Networks") or {}).keys())
     want = sorted([OUT_NET] + [net_of(p) for p in slots()])
     rep.ok("edge", "on each box's network and its own way out only", nets == want, f"networks={nets}; want {want}")
+    dropped, why = all_caps_dropped(c)
+    nnp = any("no-new-privileges" in str(x) for x in hc.get("SecurityOpt") or [])
     rep.ok("edge", "not privileged, every capability dropped, no-new-privileges",
-           "ALL" in [str(x).upper() for x in hc.get("CapDrop") or []]
-           and any("no-new-privileges" in x for x in hc.get("SecurityOpt") or []), f"CapDrop={hc.get('CapDrop')}, "
-           f"SecurityOpt={hc.get('SecurityOpt')}")
+           not hc.get("Privileged") and dropped and nnp, f"{why}; SecurityOpt={hc.get('SecurityOpt')}")
     have = ((c.get("Config") or {}).get("Labels") or {}).get(f"{LABEL}.conf")
     rep.ok("edge", "has this machine's allow and deny lists and every box (r1 m7)", have == edge_digest(edge_conf()),
            "current" if have == edge_digest(edge_conf()) else "older than the policy or the boxes: run `lane-control "
@@ -1677,6 +1868,25 @@ def screen(name: str, handle: str) -> str:
     return "\n".join(lines) or f"(nothing read: exit {r.returncode})"
 
 
+def mailboxes(name: str) -> "tuple[list, str]":
+    """(every message on the Orca server in a container, newest first, as rows; its error). Every mailbox, not one
+    terminal's: a coordinator bound to a Run gets its mail in that Run's mailbox (run:<id>), so mail addressed to its
+    terminal handle is not under that handle (the owner's run r2: B's reply came back and check looked elsewhere)."""
+    res, why = orca_in(name, "orchestration", "inbox", "--limit", "200", "--full", timeout=20)
+    return [m for m in (res or {}).get("messages") or [] if isinstance(m, dict)], why
+
+
+def replies(name: str, mid: str, nonce: str, asker: str) -> list:
+    """The ids of the replies to check 5's question on a server: a message that carries "<nonce> ok", is not the
+    question itself (nor a copy of it the sender's server keeps) and does not come from the asker's terminal."""
+    rows, _ = mailboxes(name)
+    return [str(m.get("id")) for m in rows if f"{nonce} ok" in str(m.get("body") or "") and m.get("id") != mid
+            and m.get("from_handle") != asker and QUESTION5 not in str(m.get("body") or "")]
+
+
+QUESTION5 = "CTR-1 container trial, check 5 (mail between boxes)."
+
+
 def mail(rep: Report, sec: str, A: str, B: str, ha: str, hb: str, wait: int) -> None:
     """Checks 5 and 6: a question from A's coordinator to B's and the reply back; B starting a thread to A."""
     # 5: send and wake
@@ -1685,26 +1895,28 @@ def mail(rep: Report, sec: str, A: str, B: str, ha: str, hb: str, wait: int) -> 
     say(f"route1 5: A's coordinator mails B's ({nonce})")
     res, why = orca_in(A, "orchestration", "send", "--on", B, "--from", ha, "--to", hb, "--type", "question",
                        "--subject", f"CTR-1 container trial {nonce}",
-                       "--body", f"CTR-1 container trial, check 5 (mail between boxes). Reply to this message with "
-                       f"the body: {nonce} ok. Do nothing else.", timeout=30)
+                       "--body", f"{QUESTION5} Reply to this message with the body: {nonce} ok. Do nothing else.",
+                       timeout=30)
     found = re.search(r"msg_[0-9a-f]+", json.dumps(res)) if res else None
     mid = (res or {}).get("messageId") or (found.group(0) if found else None)
     got, waited, t0, said = "", 0, time.time(), 0
     while mid and time.time() - t0 < wait:
-        r = in_box(A, ORCA_IN, "orchestration", "inbox", "--terminal", ha, "--full", "--json", timeout=20)
-        if f"{nonce} ok" in (r.stdout or ""):
-            got = "reply arrived"
+        hit = replies(A, mid, nonce, ha)
+        if hit:
+            got = f"reply {hit[0]} arrived in A"
             break
         if time.time() - t0 >= said + 30:
             said = int(time.time() - t0)
             say(f"route1 5: no reply yet after {said}s of {wait}s (--wait)")
         time.sleep(10)
     waited = int(time.time() - t0)
-    seen_b = in_box(B, ORCA_IN, "orchestration", "inbox", "--terminal", hb, "--full", "--json", timeout=30).stdout
+    in_b, _ = mailboxes(B)
+    stayed = replies(B, mid, nonce, ha) if mid and not got else []
     rep.ok(sec, "5 send and wake", mid and got,
-           f"sent {mid or why}; {got or 'no reply'} after {waited}s; "
-           f"B's inbox has it: {mid in (seen_b or '') if mid else False}"
-           "; busy and OpenCode variants: by hand")
+           f"sent {mid or why}; {got or 'no reply in A'} after {waited}s; "
+           f"B's server has it: {any(m.get('id') == mid for m in in_b) if mid else False}"
+           + (f"; a reply {stayed[0]} is on B's server, not A's" if stayed else "")
+           + "; busy and OpenCode variants: by hand")
     if not got:
         rep.note(f"{B}: its coordinator's screen (no reply)", screen(B, hb))
     # 6: the other direction
@@ -1854,6 +2066,8 @@ def cmd_check(a) -> int:
     rows = preflight()
     for w, ok, e in rows:
         rep.ok("podman", w, ok, e)
+    if recovery_text():
+        rep.note("podman: your steps", recovery_text())
     projects = [check_project(p) for p in (a.project, a.peer) if p]
     if projects and not any(r == "FAIL" for _, _, r, _ in rep.rows):
         check_edge(rep)
@@ -1946,10 +2160,15 @@ def parser() -> argparse.ArgumentParser:
     d.add_argument("--all", action="store_true", help="every box, the edge and the network")
     d.add_argument("--purge", action="store_true", help="also the home volumes (the agents' logins)")
     d.add_argument("--images", action="store_true", help="with --all: also the images built here")
+    sub.add_parser("runner", add_help=False, help="install|uninstall|status|request: the trial runner, which lets the "
+                   "coordinator ask for a trial run (docs/containers.md, 'The trial runner')")
     return p
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["runner"]:  # the trial runner (owner 2026-12-07): its own script, which install copies whole
+        os.execv(sys.executable, [sys.executable, "-I", str(HERE / "box-runner"), *argv[1:]])
     a = parser().parse_args(argv)
     try:
         return {"check": cmd_check, "up": cmd_up, "pair": cmd_pair, "start": cmd_start, "status": cmd_status, "down": cmd_down}[a.verb](a)

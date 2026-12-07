@@ -3914,6 +3914,8 @@ class PersonOnlyCommandsTests(unittest.TestCase):
                   "--force": ("test_spawn.py", "def test_force_is_refused_when_an_agent_may_run_it"),
                   "--skip-hook": ("test_hooks.py", "def test_an_agent_cannot_skip"),
                   "sandbox off": ("test_lane_srt.py", "def test_off_is_a_persons_only_and_shown"),
+                  "container runner": ("test_box_runner.py",
+                                       "def test_install_and_uninstall_refuse_an_agent_session"),
                   "box container": ("test_box_container.py",
                                     "def test_an_agent_session_is_refused_before_podman_is_asked")}
         rows = [ln for ln in s.splitlines() if ln.startswith("| `") and "refuses an agent" in ln]

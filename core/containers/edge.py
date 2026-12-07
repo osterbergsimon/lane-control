@@ -20,12 +20,15 @@ else:
 
 Every decision is one line on stderr (`podman logs lc-box-edge`): `allow|deny <host>:<port> (<why>)`. The config is one
 JSON object in LC_EDGE: {"listen": ["<ip>", ...], "port": 3128, "allow": [...], "deny": [...], "forwards": [[<port>,
-"<ip>", <port>], ...], "refuse_from": ["<cidr>", ...], "let_from": ["<ip>", ...]}. Standard library only; python3 -I."""
+"<ip>", <port>], ...], "refuse_from": ["<cidr>", ...], "let_from": ["<ip>", ...]}. Standard library only; python3 -I.
+It runs as pid 1 of its container, where a signal with no handler is ignored: SIGTERM and SIGINT end it (lc-fwgx), so
+`podman stop` takes it at once instead of waiting for its timeout."""
 import asyncio
 import ipaddress
 import json
 import os
 import re
+import signal
 import socket
 import sys
 
@@ -240,8 +243,13 @@ async def main() -> int:
     log(f"proxy {', '.join(listen)} :{port}: {len(proxy.allow)} allowed, {len(proxy.deny)} denied")
     for fport, ip, to in conf.get("forwards") or []:
         await forward(int(fport), str(ip), int(to), conf.get("refuse_from") or [], conf.get("let_from") or [])
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):  # lc-fwgx: pid 1 ignores a signal it has no handler for
+        loop.add_signal_handler(sig, stop.set)
     async with server:
-        await server.serve_forever()
+        await stop.wait()
+    log("lane-control edge: stopped by a signal")
     return 0
 
 

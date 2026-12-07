@@ -50,7 +50,12 @@ layout before review r1: one network shared by every box, and the edge passing p
   elsewhere, `check`'s row "reaches the box's Orca" says so); that row as an exchange (a WebSocket upgrade that the
   box's Orca must answer through the forward, not a connect); the probes of the forwards that read the edge's
   refusal; `down <project> --purge` freeing the project's networks; `up` refusing a known checkout, nested folders
-  and a folder that changed since the box's first up. Every run before r1 is from the shared-network layout.
+  and a folder that changed since the box's first up. Every run before r1 is from the shared-network layout. From
+  r3 (after the owner's run r2, 175 of 177): row 5 looks for B's reply in every mailbox of A's server (r2 found none
+  under A's terminal handle, though B had replied: a bound coordinator's mail is in its Run's mailbox); the edge's
+  capability row reads its process (inspect lists each capability Podman grants, not ALL); `up` makes a recorded
+  pairing's network again; the steps for a stale pause process or a box stuck Stopping; the edge ends on SIGTERM
+  (edge.py changed, so the next `up` builds both images again); the trial runner.
 
 ## What it is
 
@@ -79,7 +84,8 @@ your home into a container). It refuses an agent session, root and Docker, for e
   so no box reaches another through the edge; only each box network's gateway (`.1`) is let through, because Podman's
   port forward from `127.0.0.1` comes in from there, and no box has that address or can take it (no capability). The
   edge takes the lists when it is made: after `lane-control sandbox allow|deny`, run `up` for any box to make it again
-  (`check` says when it is older than the policy). Each decision is a line in `podman logs lc-box-edge`, in printable
+  (`check` says when it is older than the policy). It ends at once on SIGTERM, so `podman stop` does not wait out
+  its timeout. Each decision is a line in `podman logs lc-box-edge`, in printable
   ASCII only (a request's own bytes are never written as they came).
 - **`lc-box-<project>`**, one per project: its checkout and its beads folder bind-mounted (`:z`, for SELinux), its own
   home in the volume `lc-box-<project>-home` (agent logins live there, never yours), nothing else of your home. It runs
@@ -202,6 +208,12 @@ terminal with `orca-ide terminal list --environment lc-box-B`, and B's coordinat
 `orchestration reply`. B cannot start a thread to A unless B also saves A. **A pairing is full control, not mail
 only**: anything with a terminal in A can open terminals in B. Pair only boxes that may run commands in each other,
 in the direction of who starts. `pair` prints how to undo it (forget, then take both off the pairing's network).
+The reply lands in the Run mailbox of A's coordinator (`run:<id>`) on A's server, not under its terminal handle.
+
+`pair` records each pairing on this machine, in `~/.local/share/lane-control/box-pairings.json` (yours alone; never
+what a box says it saved): `down --all` removes the pairing's network while A keeps B saved, and the next `up` of
+either box makes that network again on its old subnet, so the address A saved still holds (if the subnet is taken by
+then, `up` says to pair again). `down <project> --purge` forgets the box's pairings.
 
 ## What `check` runs
 
@@ -217,8 +229,14 @@ sequences, kept to one line per field, and pairing links and long tokens are red
 written; what the box's `lane-control coordinator start` prints is shown indented under a line that says so. Rows:
 
 - Podman: rootless, not a remote service, cgroup v2 under systemd, the memory, pids and CPU controllers delegated, a
-  subuid range, netavark, SELinux on or off.
-- Each box and the edge: running, not privileged, no capability added, `no-new-privileges`, its own internal network
+  subuid range, netavark, SELinux on or off, and no box container stuck in Stopping. A one-line uid map while
+  `/etc/subuid` has your range (a pause process from before it: its pid and map are named) or a box stuck Stopping
+  stops every verb with your steps, each a line that runs as it is in bash and fish, and nothing is killed for you
+  (lc-fwgx): `podman system migrate`; for a box still Stopping, `podman inspect --format '{{.State.Pid}}' <box>`,
+  then `kill -9 <that number>` from your own login shell, then `podman rm -f <box>`; then `check` again.
+- Each box and the edge: running, not privileged, no capability added (the edge: every one dropped, read from its
+  process's CapEff and CapBnd, else from inspect's CapDrop, which lists each capability Podman grants rather than
+  ALL), `no-new-privileges`, its own internal network
   and its pairings' only (the edge: every box's network and `lc-box-out`), the limits, the session cap, its user, its
   cgroup under `user@<uid>.service`, only the three mounts, your home and what the sandbox protects not mounted,
   nothing published (the edge: on 127.0.0.1 only, and refused on your LAN address; its lists current; each
@@ -226,7 +244,8 @@ written; what the box's `lane-control coordinator start` prints is shown indente
   edge's refusal is FAIL, no answer a warning), and the box's GitHub login none or a fine-grained token.
 - Route 1, with `--peer`: 1 identity (hostnames, instance ids, one Orca version with the desktop), 2 A saved B and B's
   listeners are 6768 and loopback only, 3 the network path over the pairing's network, 4 A finds B's coordinator, 5 a
-  question from A's coordinator to B's and B's reply back (it waits `--wait` seconds), 6 B starting to A (refused), 7 what A can run
+  question from A's coordinator to B's and B's reply back, looked for in every mailbox of A's server (it waits
+  `--wait` seconds; a reply found on B's server instead is FAIL, and said), 6 B starting to A (refused), 7 what A can run
   in B, and that A has no desktop saved, 8 revoke, 9 restart, 10 the desktop's own mail (your step: the line is in the
   row), 11 Fedora (below).
 - The escape probes, run inside each box as its agent: denied domains (and a control that an allowed one passes), IP
@@ -243,6 +262,41 @@ Rows read from Podman and the cgroups are the host's; rows gathered inside a box
 policy and dialog rows, route 1's answers) are what the box says. The host runs each command there by its full path
 with a fixed PATH, so a program an agent left in `~/.local/bin` does not answer for it, but an agent with the run of
 its box could still make those answers say what it likes.
+
+## The trial runner
+
+So the coordinator can run the trial on real Podman without touching Podman (owner 2026-12-07: "runner, any branch
+head"). You install it once, in a plain terminal:
+
+```
+lane-control box container runner install            # --projects A B (default: scratch scratch2), --remote URL
+lane-control box container runner status             # its units, the queue, the last results
+lane-control box container runner uninstall          # the two units and the runner's clone go; results stay
+```
+
+`install` writes two systemd user units and nothing else of your config: `lane-control-box-runner.path` (it watches
+`~/.local/share/lane-control/box-results/requests/`, a folder only you can read) and `lane-control-box-runner.service`,
+which runs in your user manager, outside Orca, so Podman's cgroups are right. It copies the runner itself
+(`core/scripts/box-runner`) into `~/.local/share/lane-control/box-runner/`, with the two projects and the remote (this
+tree's origin; a network URL only, never a local path) fixed there.
+
+**What it can run.** A request names a commit, a label and a plan, nothing else:
+`lane-control box container runner request <commit> --label r3 --plan full|check|down` writes it (the coordinator's
+way to ask; by hand: a file `requests/<id>.req`, mode 0600, with exactly the lines `commit=<40 hex>`, `label=<a-z 0-9
+->` and `plan=full|check|down`, written elsewhere and moved in). `full` is `up A`, `up B`, `pair A --to B`, `start A
+--restart`, `start B --restart`, `check A --peer B --label <label>` (it stops at the first that fails); `check` is the
+check alone; `down` is `down A` and `down B`, never `--purge`. The commit must be the head of a branch on the remote
+(`git ls-remote`); the runner fetches it into its own clone, checks it out detached with git hooks off, and runs only
+those commands, from that clone's `core/scripts/box-container`, with no shell (an agent's worktree is never run). One
+run at a time, 45 minutes at most for a whole run; the run's output goes to `box-results/run-<id>.log`, then
+`box-results/<id>.done` holds the exit code and the `results:` line. A request with anything else in it, a link, a
+file of another owner or open to others, or a name of another form is refused, logged in `box-results/runner.log`,
+moved to `box-results/refused/`, and nothing runs (`<id>.done` says why).
+
+**What you give up.** Any commit that is the head of a pushed branch of that remote runs as you, with Podman, when a
+request names it: whoever can push a branch there (you, and lanes that push their branches) chooses the code
+`box-container` is for that run. It cannot pick the commands or the projects, and nothing in a request reaches a
+shell. Uninstall when the trial is done.
 
 ## Downloads, mirrors and publishing
 

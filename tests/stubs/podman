@@ -182,7 +182,7 @@ if kind == "rm":
     save(s)
     out(argv[-1])
 if kind == "ps":
-    out([{"Names": [n], "State": "running" if c["State"]["Running"] else "exited",
+    out([{"Names": [n], "State": c["State"].get("Status") or ("running" if c["State"]["Running"] else "exited"),
           "Ports": [{"host_ip": b["HostIp"], "host_port": b["HostPort"]}
                     for v in c["HostConfig"]["PortBindings"].values() for b in v]}
          for n, c in s["containers"].items()])
@@ -231,10 +231,30 @@ if kind == "exec":
             t[name] = [x for x in t.get(name, []) if x.get("handle") != cmd[cmd.index("--terminal") + 1]]
             f.write_text(json.dumps(t))
             out({"ok": True, "result": {"closed": True}})
-        if cmd[1:3] == ["orchestration", "send"]:  # accepted; no coordinator here ever answers
+        if cmd[1:3] == ["orchestration", "send"]:
+            # kept on the server --on names, in its coordinator's Run mailbox (run:<id>, as a bound coordinator's mail
+            # is), and a copy on the sender's; PODMAN_STUB_REPLY: B's coordinator replies with that body ({nonce} is
+            # the question's), into the asker's Run mailbox on its own server (PODMAN_STUB_REPLY_ON=to: on B's)
+            def arg(k):
+                return cmd[cmd.index(k) + 1] if k in cmd else ""
+            to, nonce = arg("--on") or name, arg("--subject").rsplit(" ", 1)[-1]
+            mail = s.setdefault("mail", {})
+            mail.setdefault(to, []).insert(0, {"id": "msg_0123abcd", "from_handle": arg("--from"),
+                                               "to_handle": f"run:run_{to}", "body": arg("--body")})
+            mail.setdefault(name, []).insert(0, {"id": "msg_sentcopy", "from_handle": arg("--from"),
+                                                 "to_handle": arg("--to"), "body": arg("--body")})
+            if os.environ.get("PODMAN_STUB_REPLY"):
+                where = to if os.environ.get("PODMAN_STUB_REPLY_ON") == "to" else name
+                mail.setdefault(where, []).insert(0, {
+                    "id": "msg_reply5", "from_handle": arg("--to"), "to_handle": f"run:run_{name}",
+                    "body": os.environ["PODMAN_STUB_REPLY"].replace("{nonce}", nonce)})
+            save(s)
             out({"ok": True, "result": {"messageId": "msg_0123abcd", "status": "queued"}})
-        if cmd[1:3] == ["orchestration", "inbox"]:
-            out({"ok": True, "result": {"messages": []}})
+        if cmd[1:3] == ["orchestration", "inbox"]:  # --terminal keeps the mail addressed to that handle only
+            rows = s.get("mail", {}).get(name, [])
+            if "--terminal" in cmd:
+                rows = [m for m in rows if m["to_handle"] == cmd[cmd.index("--terminal") + 1]]
+            out({"ok": True, "result": {"messages": rows, "count": len(rows)}})
         if cmd[1:3] == ["terminal", "read"]:  # what a coordinator held by a dialog shows
             extra = [os.environ["PODMAN_STUB_SCREEN"]] if os.environ.get("PODMAN_STUB_SCREEN") else []
             out({"ok": True, "result": {"terminal": {"handle": cmd[cmd.index("--terminal") + 1], "status": "running",

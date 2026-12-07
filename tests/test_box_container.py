@@ -9,9 +9,11 @@ import io
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -183,7 +185,7 @@ class Box(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stdout)
             self.assertIn(word, r.stderr)
             self.assertIn("Nothing was changed", r.stderr)
-        self.assertEqual({c["argv"][0] for c in self.calls()}, {"--version", "info"})
+        self.assertEqual({c["argv"][0] for c in self.calls()}, {"--version", "info", "ps"})  # ps: read only (lc-fwgx)
 
     def test_an_orca_terminal_is_named_with_its_fix(self):
         # Orca's terminals sit in its own slice with memory and pids only; podman reports that cgroup's controllers
@@ -246,11 +248,24 @@ class Box(unittest.TestCase):
         self.run_("check", env=env)
         self.assertIn("no_new_privs", (self.tmp / "results.md").read_text())
         self.terminal("app.slice/app-term.scope", "cpu io memory pids")
-        r = self.run_("check", env=env)
+        # lc-fwgx: the pause process named by its pid file, its one-line map read from /proc
+        run = self.tmp / "run"
+        (run / "libpod" / "tmp").mkdir(parents=True)
+        (run / "libpod" / "tmp" / "pause.pid").write_text("5151\n")
+        (self.tmp / "proc" / "5151").mkdir(parents=True)
+        (self.tmp / "proc" / "5151" / "uid_map").write_text(f"         0 {os.getuid():10d}          1\n")
+        r = self.run_("check", env={**env, "XDG_RUNTIME_DIR": str(run)})
         self.assertEqual(r.returncode, 1)
         text = (self.tmp / "results.md").read_text()
         self.assertIn(f"{os.getuid()}:100000:65536", text)
         self.assertIn("podman system migrate", text)
+        self.assertIn(f"(pause process 5151: uid map 0 {os.getuid()} 1)", text)
+        self.assertIn("### podman: your steps", text)
+        self.assertIn("    Your steps (in a plain terminal of yours, outside Orca", text)
+        self.assertIn("      1. podman system migrate ", text)
+        r = self.run_("up", "a", "--scratch", env={**env, "XDG_RUNTIME_DIR": str(run)})
+        self.assertIn("\n  1. podman system migrate ", r.stderr)  # the steps whole, after the refusal
+        self.assertNotIn("$(", r.stderr)
 
     def test_docker_is_never_used(self):
         docker = self.tmp / "docker"
@@ -512,10 +527,132 @@ class Box(unittest.TestCase):
             "lc-box-b": [{"handle": "term_b", "title": "b coordinator"}]}))
         r = self.run_("check", "a", "--peer", "b", "--wait", "1")
         text = (self.tmp / "results.md").read_text()
-        self.assertIn("| route1 | 5 send and wake | FAIL | sent msg_0123abcd; no reply after ", text)
+        self.assertIn("| route1 | 5 send and wake | FAIL | sent msg_0123abcd; no reply in A after ", text)
         self.assertIn("### lc-box-b: its coordinator's screen (no reply)", text)
         self.assertIn("    2. Yes, I accept", text)  # what held it, in the report, not a hang
         self.assertIn("route1 5: A's coordinator mails B's (ctr1-", r.stdout)
+
+    def test_r3_route_one_mail_finds_bs_reply_in_as_run_mailbox_and_fails_without_one(self):
+        # the owner's run r2: B's coordinator replied within seconds; the reply went to the Run mailbox (run:<id>) of
+        # A's coordinator on A's server, and check looked only under A's terminal handle
+        self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
+        self.assertEqual(self.run_("up", "b", "--scratch").returncode, 0)
+        self.assertEqual(self.run_("pair", "a", "--to", "b").returncode, 0)
+        (self.stub / "terminals.json").write_text(json.dumps({
+            "lc-box-a": [{"handle": "term_a", "title": "a coordinator"}],
+            "lc-box-b": [{"handle": "term_b", "title": "b coordinator"}]}))
+        self.run_("check", "a", "--peer", "b", "--wait", "30", env={"PODMAN_STUB_REPLY": "{nonce} ok"})
+        text = (self.tmp / "results.md").read_text().split("\n## ")[-1]
+        self.assertIn("| route1 | 5 send and wake | pass | sent msg_0123abcd; reply msg_reply5 arrived in A after ", text)
+        self.assertIn("B's server has it: True", text)
+        self.assertNotIn("its coordinator's screen (no reply)", text)
+        inbox = [c for c, _ in self.execs("lc-box-a") if c[1:3] == ["orchestration", "inbox"]]
+        self.assertTrue(inbox and all("--terminal" not in c for c in inbox), inbox)  # every mailbox, not one handle
+        # a reply that stays on B's server is no pass, and says so
+        self.run_("check", "a", "--peer", "b", "--wait", "1",
+                  env={"PODMAN_STUB_REPLY": "{nonce} ok", "PODMAN_STUB_REPLY_ON": "to"})
+        text = (self.tmp / "results.md").read_text().split("\n## ")[-1]
+        self.assertIn("| route1 | 5 send and wake | FAIL | sent msg_0123abcd; no reply in A after ", text)
+        self.assertIn("a reply msg_reply5 is on B's server, not A's", text)
+        # a reply without this run's nonce, the question itself and A's own copy of it are no reply
+        self.run_("check", "a", "--peer", "b", "--wait", "1", env={"PODMAN_STUB_REPLY": "ok"})
+        text = (self.tmp / "results.md").read_text().split("\n## ")[-1]
+        self.assertIn("| route1 | 5 send and wake | FAIL | sent msg_0123abcd; no reply in A after ", text)
+        self.assertIn("### lc-box-b: its coordinator's screen (no reply)", text)
+
+    def test_r3_the_edge_row_takes_podmans_own_list_of_dropped_capabilities_and_the_process_has_the_last_word(self):
+        self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
+        podman = ["CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_NET_BIND_SERVICE",
+                  "CAP_SETFCAP", "CAP_SETGID", "CAP_SETPCAP", "CAP_SETUID", "CAP_SYS_CHROOT"]
+        row = "| edge | not privileged, every capability dropped, no-new-privileges |"
+
+        def edge_row(**hc):
+            st = self.state()
+            st["containers"]["lc-box-edge"]["HostConfig"].update(hc)
+            self.set_state(st)
+            self.run_("check", "a")
+            return next(l for l in (self.tmp / "results.md").read_text().split("\n## ")[-1].splitlines()
+                        if l.startswith(row))
+        self.assertIn("| pass | CapAdd=[]; CapDrop has every one Podman grants", edge_row(CapDrop=podman))  # run r2
+        self.assertIn("| FAIL | CapAdd=[]; CapDrop lacks KILL", edge_row(CapDrop=[c for c in podman if c != "CAP_KILL"]))
+        self.assertIn("| FAIL |", edge_row(CapDrop=["ALL"], CapAdd=["CAP_NET_RAW"]))
+        self.assertIn("| FAIL |", edge_row(CapAdd=[], Privileged=True))
+        self.assertIn("| FAIL |", edge_row(Privileged=False, SecurityOpt=[]))
+        # the edge's own process, as the kernel has it, beats what inspect lists
+        st = self.state()
+        st["containers"]["lc-box-edge"]["State"]["Pid"] = 4343
+        st["containers"]["lc-box-edge"]["HostConfig"]["SecurityOpt"] = ["no-new-privileges"]
+        self.set_state(st)
+        proc = self.tmp / "proc" / "4343"
+        proc.mkdir(parents=True)
+        (proc / "status").write_text("Name:\tpython3\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\n")
+        self.assertIn("| pass | its process 4343: CapEff=0000000000000000 CapBnd=0000000000000000", edge_row())
+        (proc / "status").write_text("Name:\tpython3\nCapEff:\t0000000000000000\nCapBnd:\t00000000a80425fb\n")
+        self.assertIn("| FAIL | its process 4343: CapEff=0000000000000000 CapBnd=00000000a80425fb", edge_row())
+
+    def test_r3_up_makes_a_recorded_pairing_network_again_after_down_all(self):
+        # the owner's run: up without pair after the network had gone; A still had B saved, route1 3 found no network
+        for p in ("a", "b"):
+            self.assertEqual(self.run_("up", p, "--scratch").returncode, 0)
+        self.assertEqual(self.run_("pair", "a", "--to", "b").returncode, 0)
+        net = next(n for n in self.state()["networks"] if n.startswith("lc-box-pair-"))
+        rec = self.home / ".local" / "share" / "lane-control" / "box-pairings.json"
+        self.assertEqual(json.loads(rec.read_text())["pairs"],
+                         {net: {"two": ["a", "b"], "subnet": "10.91.0.0/24", "saved_by": "a"}})
+        self.assertEqual(stat.S_IMODE(os.lstat(rec).st_mode), 0o600)
+        r = self.run_("down", "--all")
+        self.assertIn("kept: the record of each pairing", r.stdout)
+        self.assertEqual(self.state()["networks"], {})
+        r = self.run_("up", "a", "--scratch")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"network {net}: created (internal, 10.91.0.0/24: lc-box-a and lc-box-b alone)", r.stdout)
+        self.assertEqual(self.run_("up", "b", "--scratch").returncode, 0)
+        st = self.state()
+        self.assertEqual(st["containers"]["lc-box-a"]["NetworkSettings"]["Networks"][net], {"IPAddress": "10.91.0.10"})
+        self.assertEqual(st["containers"]["lc-box-b"]["NetworkSettings"]["Networks"][net], {"IPAddress": "10.91.0.11"})
+        self.run_("check", "a", "--peer", "b")
+        self.assertIn("| route1 | 3 network path (the pairing's own network) | pass | A to B 10.91.0.11:6768: connected",
+                      (self.tmp / "results.md").read_text())
+        # its old subnet taken by then: made on another, and the line that pairs again is said
+        self.run_("down", "--all")
+        st = self.state()
+        st["networks"]["lc-box-pair-other"] = {"name": "lc-box-pair-other", "internal": True, "dns_enabled": True,
+                                               "subnets": [{"subnet": "10.91.0.0/24"}],
+                                               "labels": {"lane-control.box": "1", "lane-control.box.pair": "x,y"}}
+        self.set_state(st)
+        r = self.run_("up", "b", "--scratch")
+        self.assertIn(f"network {net}: created (internal, 10.91.1.0/24", r.stdout)
+        self.assertIn("its old subnet 10.91.0.0/24 is taken", r.stdout)
+        self.assertIn("lane-control box container pair a --to b", r.stdout)
+        self.assertEqual(json.loads(rec.read_text())["pairs"][net]["subnet"], "10.91.1.0/24")
+        # a record others can write is never read; down --purge forgets the pairings of the box it ends
+        os.chmod(rec, 0o666)
+        r = self.run_("up", "a", "--scratch")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not a plain file only you can write", r.stderr)
+        os.chmod(rec, 0o600)
+        self.assertEqual(self.run_("down", "a", "--purge").returncode, 0)
+        self.assertEqual(json.loads(rec.read_text())["pairs"], {})
+
+    def test_lc_fwgx_a_box_stuck_stopping_stops_up_with_the_owners_steps_and_nothing_is_killed(self):
+        self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
+        st = self.state()
+        st["containers"]["lc-box-edge"]["State"].update(Status="stopping", Pid=4242)
+        self.set_state(st)
+        n = len(self.calls())
+        r = self.run_("up", "a", "--scratch")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no box stuck stopping (stopping: lc-box-edge; the steps below)", r.stderr)
+        for line in ("  1. podman system migrate ", "     podman inspect --format '{{.State.Pid}}' lc-box-edge      "
+                     "(it was 4242 just now)", "     kill -9 <the number it printed>", "     podman rm -f lc-box-edge",
+                     "  3. lane-control box container check "):
+            self.assertIn(line, r.stderr)
+        self.assertNotIn("$(", r.stderr)  # each line runs as it is in fish too
+        self.assertEqual({c["argv"][0] for c in self.calls()[n:]}, {"--version", "info", "ps", "container"})
+        self.run_("check")
+        text = (self.tmp / "results.md").read_text()
+        self.assertIn("| podman | no box stuck stopping | FAIL | stopping: lc-box-edge", text)
+        self.assertIn("### podman: your steps", text)
 
     def test_restart_row_is_the_pairing_and_the_listeners_and_coordinators_are_their_own_row(self):
         for p in ("a", "b"):
@@ -1150,6 +1287,33 @@ class Edge(unittest.TestCase):
                   "a.bad.example", "1.1.1.1", "[::1]", "10.0.0.1", "github.com.evil.net", "a b", "",
                   "githubusercontent.com.evil.net"):
             self.assertFalse(d(h), h)
+
+    def test_lc_fwgx_sigterm_ends_the_edge_at_once(self):
+        # pid 1 of its container ignores a signal it has no handler for: podman stop waited its whole timeout
+        import signal
+        import socket
+        with tempfile.TemporaryDirectory() as tmp, socket.socket() as sk:
+            sk.bind(("127.0.0.1", 0))
+            port = sk.getsockname()[1]
+            sk.close()
+            conf = {"listen": ["127.0.0.1"], "port": port, "allow": [], "deny": [], "forwards": []}
+            env = {**os.environ, **testhome.env_for(tmp), "LC_EDGE": json.dumps(conf)}
+            p = subprocess.Popen([sys.executable, "-I", str(ROOT / "core" / "containers" / "edge.py")],
+                                 stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, env=env)
+            try:
+                for _ in range(100):
+                    try:
+                        socket.create_connection(("127.0.0.1", port), 0.2).close()
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                p.send_signal(signal.SIGTERM)
+                self.assertEqual(p.wait(10), 0)
+            finally:
+                p.kill()
+                p.wait()
+            self.assertIn("lane-control edge: stopped by a signal", p.stderr.read())
+            p.stderr.close()
 
     def test_only_global_addresses_are_dialed(self):
         infos = [(0, 0, 0, "", (a, 443)) for a in ("10.0.0.1", "127.0.0.1", "169.254.169.254", "100.64.0.1",
