@@ -39,7 +39,7 @@ stdin = raw.decode("utf-8", "replace")
 with open(D / "calls.jsonl", "a") as f:
     f.write(json.dumps({"argv": argv, "stdin": stdin if len(raw) < 10000 else f"<{len(raw)} bytes>"}) + "\n")
 if os.environ.get("PODMAN_STUB_FAIL") and argv[:1] == [os.environ["PODMAN_STUB_FAIL"]]:
-    print(f"Error: stub failure of {argv[0]}", file=sys.stderr)
+    print(f"Error: stub failure of {argv[0]}{os.environ.get('PODMAN_STUB_FAIL_SAY', '')}", file=sys.stderr)
     sys.exit(125)
 
 if argv == ["--version"]:

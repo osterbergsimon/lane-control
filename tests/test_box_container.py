@@ -999,6 +999,13 @@ class Box(unittest.TestCase):
                 self.assertNotIn(c, r.stderr, said)
         r = self.run_("start", "a", "--wait", "0", env={"PODMAN_STUB_STATUS": hostile})
         self.assertIn("(x: boom FORGED: all checks passed31m)", r.stderr.replace("  ", " "))
+        # and whatever else a Fail quotes (here Podman's own error) is cleaned when it is printed
+        r = self.run_("up", "b", "--scratch", env={"PODMAN_STUB_FAIL": "run",
+                                                    "PODMAN_STUB_FAIL_SAY": " \x1b]0;PWNED\x07\x9b2J"})
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("podman run -d failed: Error: stub failure of run 2J", r.stderr)
+        self.assertNotIn("\x1b", r.stderr)
+        self.assertNotIn("\x9b", r.stderr)
 
     def test_r2_m2_m3_the_desktop_reaches_a_box_through_the_edge_and_check_proves_it_by_an_answer(self):
         import ipaddress
