@@ -81,6 +81,11 @@ if kind == "network":
         if pos[0] in s["networks"]:
             print(f"Error: network name {pos[0]} already used", file=sys.stderr)
             sys.exit(125)
+        taken = [n for n, v in s["networks"].items() if o["--subnet"][0] in [x["subnet"] for x in v["subnets"]]]
+        if taken:  # as Podman: a subnet in use by another network is refused
+            print(f"Error: subnet {o['--subnet'][0]} is already used on the host or by another config ({taken[0]})",
+                  file=sys.stderr)
+            sys.exit(125)
         s["networks"][pos[0]] = {"name": pos[0], "internal": "--internal" in argv, "dns_enabled": True,
                                  "subnets": [{"subnet": o["--subnet"][0]}],
                                  "labels": dict(x.split("=", 1) for x in o.get("--label", []))}
@@ -193,6 +198,8 @@ if kind == "exec":
     if cmd and cmd[0].startswith(("/usr/", "/bin/")):  # the host runs each by its full path (r1 m2)
         cmd[0] = cmd[0].rsplit("/", 1)[1]
     if cmd[:1] == ["orca-ide"]:
+        if cmd[1:2] == ["status"] and os.environ.get("PODMAN_STUB_STATUS"):  # a box answering as it likes
+            out(os.environ["PODMAN_STUB_STATUS"], 1)
         if cmd[1:2] == ["status"]:
             out({"ok": True, "result": {"runtime": {"reachable": True, "state": "ready", "appVersion": "1.4.291"}}})
         if cmd[1:3] == ["pair", "devices"]:  # its own CLI, then one device per server that paired with it
@@ -242,6 +249,9 @@ if kind == "exec":
         op, env = cmd[cmd.index("--box-pairing") + 1:cmd.index("--box-pairing") + 3]
         if op == "status":
             out("reachable" if env in s["paired"].get(name, []) else "missing")
+        if op == "add" and os.environ.get("PODMAN_STUB_ADD_FAIL"):  # a refusal that quotes the link it was given
+            print(f"could not add: {stdin.strip()} \x1b]0;t\x07", file=sys.stderr)
+            sys.exit(1)
         if op == "add":
             if not stdin.strip().startswith("orca://"):
                 print("no code on stdin", file=sys.stderr)

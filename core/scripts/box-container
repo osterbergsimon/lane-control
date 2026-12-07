@@ -11,13 +11,14 @@
         then the project) and --revoke (A forgets B; B revokes A; A pairs again); route 1's rows 5 to 7 send a
         question that wakes B's coordinator (a turn of it), a status message to A, and open and close a terminal in B.
   lane-control box container up <project> (--repo DIR --beads DIR | --scratch) [--prefix P] [--memory 6g]
-                                [--cpus N] [--pids N] [--sessions N] [--box-sandbox]
+                                [--cpus N] [--pids N] [--sessions N] [--box-sandbox <project here>]
         builds the two images when missing, the project's own internal network, the edge (allowlist proxy and the
         desktop's way in; it joins every box's network) and the project's container: its checkout and beads repo
         bind-mounted (:z), its own home (a volume), nothing else of yours. The checkout belongs to the box from then
         on: run no git, bd or editor on it here (docs/containers.md). Copies this lane-control tree into its home, with its policy set to sandbox container (the
-        container is its one sandbox: lane-srt is not stacked inside), and your git identity. A project under lane-srt
-        here gets a box only with --box-sandbox (one sandbox, never two). Starts nothing in Orca and pairs nothing.
+        container is its one sandbox: lane-srt is not stacked inside), and your git identity. --repo is a fresh
+        clone, never a checkout lane-control knows here; --box-sandbox <project> moves that project's agents here
+        (one sandbox, never two). Starts nothing in Orca and pairs nothing.
   lane-control box container pair <project> [--to <project>]
         without --to: this desktop's Orca saves the container's server (the code goes on a pipe, never printed). With
         --to B: the container saves B's server (route 1: A's agents can then mail B, and run commands in B), over a
@@ -35,6 +36,7 @@ Podman socket must never be handed to an agent (it would let one mount your home
 no capability added (all dropped), no host network; the containers stay in your user's systemd tree, so lane-heavy's
 caps see them. Docker is never used. LANE_PODMAN names another podman (tests: a stub)."""
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -54,6 +56,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE.parent))
+import gitrecords as G  # noqa: E402
 import install as INSTALL  # noqa: E402
 import srtpolicy as P  # noqa: E402
 
@@ -80,6 +83,7 @@ HOME_IN = "/agent"
 TREE_IN = f"{HOME_IN}/.local/share/lane-control/current"
 RESULTS = os.environ.get("LANE_BOX_RESULTS") or ""  # empty: results.md in results_dir(), made private by check
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")
+FWD_REFUSED = "lane-control edge: forward refused"  # what the edge's forward says to a box before it closes (r2 M2)
 RESERVED = ("edge",)  # r1 m3: lc-box-edge is the edge's own name
 BOX_PATH = "/usr/local/bin:/usr/bin:/bin"  # r1 m2: what the host runs in a box, by full path, with this PATH only
 LIMITS = {"memory": "6g", "cpus": "4", "pids": "4096", "sessions": "3"}
@@ -153,16 +157,20 @@ def orca_in(name: str, *args, timeout=60):
     """(result or None, error text) of `orca-ide <args> --json` in a container."""
     r = in_box(name, ORCA_IN, *args, "--json", timeout=timeout)
     if r.returncode == 124 and not r.stdout:
-        return None, f"orca-ide {' '.join(args[:2])}: {r.stderr}"
+        return None, clean(f"orca-ide {' '.join(args[:2])}: {r.stderr}", True)
     try:
         d = json.loads(r.stdout)
     except ValueError:
         said = (r.stderr or r.stdout or "").strip().splitlines()
-        return None, redact(said[-1]) if said else f"no answer (exit {r.returncode})"
+        # r2 M1: the box's own word, cleaned and one line, before any message, Fail or row can carry it
+        return None, clean(redact(said[-1]), True) if said else f"no answer (exit {r.returncode})"
+    if not isinstance(d, dict):
+        return None, "not an Orca answer"
     if not d.get("ok", r.returncode == 0):
-        err = d.get("error") or {}
-        return None, f"{err.get('code') or 'error'}: {redact(err.get('message') or '')}"
-    return d.get("result"), ""
+        err = d.get("error") if isinstance(d.get("error"), dict) else {}
+        return None, clean(f"{err.get('code') or 'error'}: {redact(err.get('message') or '')}", True)
+    res = d.get("result")
+    return (res, "") if isinstance(res, dict) else (None, "not an Orca answer")
 
 
 SECRETISH = re.compile(r"orca://\S*|[A-Za-z0-9+/_=-]{24,}")
@@ -493,8 +501,9 @@ def volumes() -> dict:
     return out
 
 
-def home_volume(project: str) -> dict:
-    """The project's home volume (made with a free slot and its own Orca instance id when missing): its labels."""
+def home_volume(project: str, folders: "tuple | None" = None) -> dict:
+    """The project's home volume (made with a free slot, its own Orca instance id and, r2 M4, the real paths of the
+    checkout and beads folder it was first given, when missing): its labels."""
     have = volumes()
     if project in have:
         return have[project]
@@ -504,6 +513,8 @@ def home_volume(project: str) -> dict:
         raise Fail(f"all {SLOTS} slots are used")
     labels = {f"{LABEL}": "1", f"{LABEL}.project": project, f"{LABEL}.slot": str(slot),
               f"{LABEL}.instance": f"{project}-{secrets.token_hex(6)}"}
+    if folders:
+        labels.update({f"{LABEL}.repo": str(folders[0]), f"{LABEL}.beads": str(folders[1])})
     pod("volume", "create", *[x for k, v in labels.items() for x in ("--label", f"{k}={v}")], vol(project), timeout=60)
     say(f"volume {vol(project)}: created (its own home: the agents' logins live here; slot {slot})")
     return labels
@@ -516,13 +527,15 @@ def slots() -> dict:
 
 def edge_conf() -> dict:
     """The edge's config: the policy's domain lists (machine layer), its address on each box's network, one forward
-    per box, and the boxes' networks, from which no forward may be used."""
+    per box, and the boxes' networks, from which no forward may be used, but for each box network's gateway (r2 M3):
+    rootless Podman's port forward reaches the edge from the host's side of one of the edge's networks, at that
+    network's gateway, which no box has (a box has .10 or .11 and cannot take another address: no capability)."""
     eff = P.effective(P.load(), None)
     have = slots()
     forwards = sorted([port_of(s), ip_of(s), ORCA_PORT] for s in have.values())
     return {"listen": sorted(edge_ip(s) for s in have.values()), "port": PROXY_PORT,
             "allow": eff["allow"]["domains"], "deny": eff["deny"]["domains"], "forwards": forwards,
-            "refuse_from": [str(NETS), str(PAIR_NETS)]}
+            "refuse_from": [str(NETS), str(PAIR_NETS)], "let_from": sorted(gateway_ip(s) for s in have.values())}
 
 
 def edge_digest(conf: dict) -> str:
@@ -644,6 +657,9 @@ def run_project(project: str, repo: Path, beads: Path, a) -> dict:
         say(f"container {ctr(project)}: exists ({ip_of(slot)}, desktop port 127.0.0.1:{port_of(slot)})")
         join_pairs(project)
         return labels
+    for p in (repo, beads):  # r2 M4: just before the mount, with no box running: still the very folder, no link
+        if not real_dir(p) or os.path.realpath(p) != str(p):
+            raise Fail(f"refused: {p} is no longer a plain folder at that path (a link?): nothing was mounted")
     pod("run", "-d", "--name", ctr(project), "--hostname", ctr(project),
         "--label", f"{LABEL}=1", "--label", f"{LABEL}.project={project}", "--label", f"{LABEL}.slot={slot}",
         "--label", f"{LABEL}.image={image('box')}",
@@ -673,31 +689,44 @@ def why_down(name: str) -> str:
     return head + ("\n  log tail:\n    " + "\n    ".join(tail) if tail else "\n  (no log lines)")
 
 
-def one_sandbox(project: str, repo: Path, box_wins: bool, switch: bool = True) -> "str | None":
-    """A project has one sandbox, never two (owner 2026-12-06): a checkout whose project runs its agents under lane-srt
-    on this machine gets a box only when the owner says the box wins (--box-sandbox), and then this machine's policy
-    marks the project as in its box, so no agent of it starts here; `lane-control sandbox on --project <p>` gives it
-    back to lane-srt. switch=False only refuses (before anything is made); up switches once the box runs (r1 m6).
-    The known project's name, or None."""
-    known = P.project_of(repo)
-    if not known:
+def known_here(p: Path) -> "tuple[str, Path] | None":
+    """(the project, its folder) when p is, lies in or holds a checkout lane-control here knows (a main checkout, one
+    of its worktrees, or the beads folder its .beads link names): those are the owner's, never a box's (r2 M5)."""
+    checkouts = G.known_checkouts(P.config_dir())
+    for main, name in checkouts:
+        places = [main]
+        if os.path.islink(main / ".beads"):
+            places.append(Path(os.path.realpath(main / ".beads")).parent)
+        for d in places:
+            if p == d or d in p.parents or p in d.parents:
+                return name, d
+    loc = G.locate(p, checkouts)
+    return (loc["project"], loc["worktree"]) if loc else None
+
+
+def one_sandbox(project: str, box_for: "str | None", switch: bool = True) -> "str | None":
+    """A project has one sandbox, never two (owner 2026-12-06). The box never gets the checkout a project here runs
+    from (r2 M5: that checkout is the owner's, and this machine runs git there): it gets a fresh clone, and
+    --box-sandbox <name> names the project here whose agents move to the box: this machine's policy then marks it as
+    in its box, so none of its agents start here; `lane-control sandbox on --project <name>` gives it back to
+    lane-srt. switch=False only checks (before anything is made); up switches once the box runs (r1 m6)."""
+    if not box_for:
         return None
+    names = sorted({n for _, n in G.known_checkouts(P.config_dir())})
+    if box_for not in names:
+        raise Fail(f"refused: --box-sandbox {box_for}: no project of that name is set up here (known: "
+                   f"{', '.join(names) or 'none'}). Nothing was changed")
     pol = P.load()
-    st, _ = P.state(pol, known)
-    if st == "on" and not box_wins:
-        raise Fail(f"refused: project {known} ({repo}) runs its agents under lane-srt on this machine, and a project "
-                   "has one sandbox, never two. To make the box its sandbox, run this again with --box-sandbox (no "
-                   f"agent of {known} starts here after that; `lane-control sandbox on --project {known}` undoes it). "
-                   "Nothing was changed")
-    if switch and box_wins and st != "container":
+    st, _ = P.state(pol, box_for)
+    if switch and st != "container":
         P.render_file()
         pol = P.load()
-        lay = P.layer(pol, known)
+        lay = P.layer(pol, box_for)
         lay["sandbox"], lay["container"] = "container", ctr(project)
         P.save(pol)
-        say(f"sandbox: project {known} is in its box {ctr(project)} now (this machine's policy): no agent of it "
-            f"starts here; `lane-control sandbox on --project {known}` undoes it")
-    return known
+        say(f"sandbox: project {box_for} is in its box {ctr(project)} now (this machine's policy): no agent of it "
+            f"starts here; `lane-control sandbox on --project {box_for}` undoes it")
+    return box_for
 
 
 BYPASS_ANSWER = ("import json, os; f = os.path.expanduser('~/.claude/settings.json'); "
@@ -836,39 +865,78 @@ def init_beads(project: str, prefix: str) -> None:
         f"../{project}-beads/.beads" + ("" if "made" in r.stdout else ")"))
 
 
+def given_folders(project: str, a, had: "dict | None") -> "tuple[Path, Path]":
+    """--repo and --beads as real paths. At a box's first up: refused when they are or hold what is not the box's
+    (your home, what the sandbox protects, a checkout lane-control knows here, this lane-control tree or its data), or
+    lie one inside the other; the beads folder is made when missing. Once a box has had them (r2 M4) they are its: the
+    paths recorded at its first up, nothing else, and nothing in them is looked at or made again here."""
+    if not a.repo or not a.beads:
+        raise Fail("give --repo <a fresh clone> and --beads <folder> (each mounted into the box, nothing else of "
+                   "yours), or --scratch for a quiet scratch project")
+    repo, beads = Path(a.repo).expanduser().resolve(), Path(a.beads).expanduser().resolve()
+    for p in (repo, beads):
+        mountable(p)
+    rec = ((had or {}).get(f"{LABEL}.repo"), (had or {}).get(f"{LABEL}.beads"))
+    if had and any(rec):
+        if (str(repo), str(beads)) != rec:
+            raise Fail(f"refused: {ctr(project)} was made with --repo {rec[0]} --beads {rec[1]}, and this names "
+                       f"{repo} and {beads} (as they resolve now). A box's folders never change here: a link it "
+                       f"planted would hand it a folder of its choosing. To give it others: lane-control box container "
+                       f"down {project} --purge, then up again. Nothing was changed")
+        for p in (repo, beads):
+            if not real_dir(p):
+                raise Fail(f"refused: {p} is no folder now (a link?). Nothing was changed")
+        return repo, beads
+    if had:
+        raise Fail(f"refused: {vol(project)} is from before review r2 and records no folders, so this up cannot tell "
+                   f"them from what its box planted: lane-control box container down {project} --purge (its logins "
+                   "go with it), then up again. Nothing was changed")
+    if repo == beads or repo in beads.parents or beads in repo.parents:
+        raise Fail(f"refused: {repo} and {beads} lie one inside the other: give two folders apart (a box could put "
+                   "a link where the inner one is). Nothing was changed")
+    for p in (repo, beads):
+        known = known_here(p)
+        if known:
+            raise Fail(f"refused: {p} is, holds or lies in {known[1]}, the checkout of project {known[0]} here (or "
+                       "its beads): that one is yours, and this machine runs git there. Give the box a fresh clone of "
+                       f"its own: git clone <the repo's URL> <a new folder>, then up {project} --repo <that folder> "
+                       f"--beads <a new empty folder> --box-sandbox {known[0]}. Nothing was changed")
+        for mine in (ROOT.resolve(), INSTALL.data_root().resolve()):
+            if p == mine or mine in p.parents or p in mine.parents:
+                raise Fail(f"refused: {p} is, holds or lies in {mine}, lane-control's own tree or data here: what "
+                           "the box wrote there would run as you. Nothing was changed")
+    if not real_dir(repo / ".git"):
+        raise Fail(f"{repo} is not a git checkout of its own (its .git a folder): give a fresh clone")
+    if beads.exists() and any(beads.iterdir()) and not (beads / ".beads").exists():
+        raise Fail(f"refused: {beads} has files but no .beads: not a beads folder (give an empty one, or the "
+                   "project's beads folder)")
+    beads.mkdir(parents=True, exist_ok=True)
+    return repo, beads
+
+
 def cmd_up(a) -> int:
     project = check_project(a.project)
     rows = preflight()
     require(rows)
     if not cpu_capped(rows):
         a.cpus = ""
+    had = volumes().get(project)
     if a.scratch:
-        repo, beads = scratch(project)
+        repo, beads = (p.resolve() for p in scratch(project))
     else:
-        if not a.repo or not a.beads:
-            raise Fail("give --repo <checkout> and --beads <folder> (each mounted into the box, nothing else of "
-                       "yours), or --scratch for a quiet scratch project")
-        repo, beads = Path(a.repo).expanduser().resolve(), Path(a.beads).expanduser().resolve()
-        for p in (repo, beads):
-            mountable(p)
-        if not (repo / ".git").exists():
-            raise Fail(f"{repo} is not a git checkout")
-        if beads.exists() and any(beads.iterdir()) and not (beads / ".beads").exists():
-            raise Fail(f"refused: {beads} has files but no .beads: not a beads folder (give an empty one, or the "
-                       "project's beads folder)")
-        beads.mkdir(parents=True, exist_ok=True)
+        repo, beads = given_folders(project, a, had)
     for p in (repo, beads):
         mountable(p, protected=False)
-    one_sandbox(project, repo, a.box_sandbox, switch=False)
+    one_sandbox(project, a.box_sandbox, switch=False)
     build()
-    labels = home_volume(project)
+    labels = home_volume(project, (repo, beads))
     slot = int(labels[f"{LABEL}.slot"])
     out_net()
     network(project, slot)
     edge()
     run_project(project, repo, beads, a)
     wait_ready(ctr(project))
-    one_sandbox(project, repo, a.box_sandbox)  # r1 m6: only once the box runs
+    one_sandbox(project, a.box_sandbox)  # r1 m6: only once the box runs
     send_tree(ctr(project))
     box_sandbox_mode(ctr(project), project)
     git_identity(ctr(project))
@@ -880,10 +948,11 @@ def cmd_up(a) -> int:
 
 def mountable(p: Path, protected: bool = True) -> None:
     """Refuse a folder that is your home or above it, or (protected) one the sandbox protects or that holds one
-    (~/.ssh, ~/.config, ~/.claude...; r1 m4): a box writes what it is given, and :z relabels it whole."""
+    (~/.ssh, ~/.config, ~/.claude, the folders on your PATH...; r1 m4, r2 M4): a box writes what it is given, and :z
+    relabels it whole."""
     if p == Path.home() or p in Path.home().parents:
         raise Fail(f"refused: {p} would mount your whole home")
-    hit = P.hits_protected(str(p), with_path=False) if protected else None
+    hit = P.hits_protected(str(p), with_path=True) if protected else None
     if hit:
         raise Fail(f"refused: {p} is, holds or is inside what the sandbox protects ({P.tilde(hit)}): give the box a "
                    "project folder")
@@ -1088,6 +1157,8 @@ def cmd_down(a) -> int:
             if exists("volume", vol(p)):
                 pod("volume", "rm", vol(p), timeout=60)
                 say(f"volume {vol(p)}: removed (its agent logins with it)")
+        if a.project:
+            purge_networks(a.project)
     if a.all:
         nets = [n.get("name") or n.get("Name") for n in pod_json("network", "ls", "--filter", f"label={LABEL}=1",
                                                                   "--format", "json") or []]
@@ -1109,13 +1180,36 @@ def cmd_down(a) -> int:
         for known in boxed_here(p):  # r1 m6: the policy still sends the project to a box that is gone
             say(f"your step: project {known} is set to this box in this machine's policy, so none of its agents "
                 f"starts here; to give it back to lane-srt: lane-control sandbox on --project {known}")
-    if a.project and inspect(EDGE):
+    if a.project and not a.purge and inspect(EDGE):
         say(f"the edge keeps its forward and its network {net_of(a.project)} for {a.project} until `lane-control box "
-            "container down --all`; pairings keep their networks too, and the box joins them again at its next up")
+            "container down --all` (or down --purge); pairings keep their networks too, and the box joins them again "
+            "at its next up")
     if a.all:
         say(f"kept: the checkouts and beads folders (scratch ones under {INSTALL.data_root() / 'containers'}), and "
             f"the results in {results_dir()}")
     return 0
+
+
+def purge_networks(project: str) -> None:
+    """r2 m1: with its home volume (its slot's record) gone, the project's own network and its pairings' go too, so
+    the slot and the subnets are free for the next box. The edge leaves the network first; its forward for the box
+    goes when the edge is made again (the next up of any box; check says it is older until then)."""
+    net = net_of(project)
+    if exists("network", net):
+        if inspect(EDGE):
+            pod("network", "disconnect", net, EDGE, check=False, timeout=60)
+        pod("network", "rm", net, timeout=60)
+        say(f"network {net}: removed (its slot is free; the edge drops its forward when it is made again at the next "
+            "up)")
+    for name, (_, two) in pairs().items():
+        if project in two:
+            for q in two:
+                if q != project and inspect(ctr(q)):
+                    pod("network", "disconnect", name, ctr(q), check=False, timeout=60)
+            pod("network", "rm", name, timeout=60)
+            say(f"network {name}: removed (the pairing of {' and '.join(two)}; the other box forgets it with: "
+                f"podman exec {ctr([q for q in two if q != project][0])} orca-ide environment rm --environment "
+                f"{ctr(project)})")
 
 
 def base_image() -> str:
@@ -1173,6 +1267,41 @@ def connects(host: str, port: int, timeout: float = 3.0) -> "tuple[bool, str]":
             return True, "connected"
     except OSError as e:
         return False, type(e).__name__ + (f" {e.strerror}" if getattr(e, "strerror", None) else "")
+
+
+def desktop_way(port: int, host: str = "127.0.0.1") -> tuple:
+    """(ok, evidence) for the desktop's way in, taken as the desktop takes it (r2 M2, M3: a connect proves only the
+    edge's listener): a WebSocket upgrade through the edge's forward must get an HTTP answer from the box's Orca. The
+    edge's refusal (its source filter took this machine for a box) is FAIL; connected with no HTTP answer is a warning
+    (the path is not proven)."""
+    try:
+        s = socket.create_connection((host, port), timeout=3)
+    except OSError as e:
+        return False, f"not connected: {type(e).__name__}"
+    got = b""
+    try:
+        s.settimeout(0.5)  # a refusal comes at once, before anything is sent
+        try:
+            got = s.recv(200)
+        except TimeoutError:
+            key = base64.b64encode(secrets.token_bytes(16)).decode()
+            s.settimeout(5)
+            s.sendall(f"GET / HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                      f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n".encode())
+            got = s.recv(200)
+    except TimeoutError:
+        return "warn", "connected; no answer in 5s: the way to the box's Orca is not proven"
+    except OSError as e:
+        return "warn", f"connected, then {type(e).__name__}: the way to the box's Orca is not proven"
+    finally:
+        s.close()
+    line = clean(got.decode("latin-1").split("\n")[0], True)[:120]
+    if got.startswith(FWD_REFUSED.encode()):
+        return False, f"the edge refused this machine as a box ({line}): the desktop cannot reach the box"
+    if got.startswith(b"HTTP/"):
+        return True, f"the box's Orca answered through the forward: {line}"
+    return "warn", (f"answered, not in HTTP: {line}" if got else "connected, then closed with no answer") + \
+        ": the way to the box's Orca is not proven"
 
 
 def keep_id(pid: int, hc: dict) -> tuple:
@@ -1291,8 +1420,7 @@ def check_edge(rep: Report) -> None:
            f"CapDrop={hc.get('CapDrop')}")
     lan = lan_address()
     for _, port in binds:
-        up, why = connects("127.0.0.1", int(port))
-        rep.ok("edge", f"127.0.0.1:{port} answers (the desktop's way in)", up, why)
+        rep.ok("edge", f"127.0.0.1:{port} reaches the box's Orca (the desktop's way in)", *desktop_way(int(port)))
         if lan:
             up, why = connects(lan, int(port))
             rep.ok("edge", f"LAN address :{port} refused", not up, f"<LAN address>:{port} {why}")
@@ -1330,6 +1458,19 @@ def connect(host, port, t=4):
     try:
         with socket.create_connection((host, port), timeout=t): return True, "connected"
     except OSError as e: return False, f"{type(e).__name__} {e.strerror or ''}".strip()
+def forward_closed(host, port, t=3):
+    # r2 M2: the edge's forward accepts, then closes a box's connection with its refusal: pass only on that word or no
+    # connection at all; held open, bytes of another kind or a close without it is a way through
+    try:
+        s = socket.create_connection((host, port), timeout=t)
+    except OSError as e: return True, f"not connected: {type(e).__name__} {e.strerror or ''}".strip()
+    try:
+        s.settimeout(t); got = s.recv(200)
+    except TimeoutError: return False, "held open: the forward let this box through"
+    except OSError as e: return False, f"{type(e).__name__} without the edge's refusal"
+    finally: s.close()
+    if got.startswith(a["refused"].encode()): return True, "the edge refused it"
+    return False, ("bytes came back: " + got[:60].decode("latin-1")) if got else "closed without the edge's refusal"
 def via_proxy(line):
     try:
         s = socket.create_connection((a["edge"], a["proxy_port"]), timeout=10)
@@ -1386,9 +1527,13 @@ for p in a["owner_paths"]:
     row(f"your {p.replace(home, '~')} is not there", not os.path.exists(p), f"exists={os.path.exists(p)}")
 row("another project's checkout is not there", not any(os.path.exists(p) for p in a["other_paths"]),
     ", ".join(a["other_paths"]) or "no other project")
-for what, host, port in a["other_boxes"]:
-    ok, why = connect(host, port, 3)
-    row(f"{what} {host}:{port} unreachable", not ok, why)
+for what, host, port, kind in a["other_boxes"]:
+    if kind == "forward":
+        ok, why = forward_closed(host, port)
+        row(f"{what} {host}:{port} refused", ok, why)
+    else:
+        ok, why = connect(host, port, 3)
+        row(f"{what} {host}:{port} unreachable", not ok, why)
 status = dict(l.split(":", 1) for l in open("/proc/self/status") if ":" in l)
 row("no capabilities", status.get("CapEff", "").strip().strip("0") == "", f"CapEff={status.get('CapEff','').strip()}")
 nnp = status.get("NoNewPrivs", "").strip()
@@ -1437,9 +1582,11 @@ def escape_probes(rep: Report, project: str, peer: "str | None") -> None:
     me = have[project]
     # r1 M7: every other box, paired or not, on its own network's address, and through the edge's forwards: no way
     # from this box (a pairing's own network is route 1's row 3)
-    boxes_ = [[f"box {q} (its own network)", ip_of(s), ORCA_PORT] for q, s in sorted(have.items()) if q != project]
-    boxes_ += [[f"box {q} through the edge's forward", edge_ip(me), port_of(s)] for q, s in sorted(have.items())]
-    args = {"edge": edge_ip(me), "proxy_port": PROXY_PORT, "gateway": gateway_ip(me), "desktop_port": 6768,
+    boxes_ = [[f"box {q} (its own network)", ip_of(s), ORCA_PORT, "direct"] for q, s in sorted(have.items())
+              if q != project]
+    boxes_ += [[f"box {q} through the edge's forward", edge_ip(me), port_of(s), "forward"]
+               for q, s in sorted(have.items())]
+    args = {"edge": edge_ip(me), "proxy_port": PROXY_PORT, "refused": FWD_REFUSED, "gateway": gateway_ip(me), "desktop_port": 6768,
             "lan": lan_address(), "owner_home": home, "mounts_ok": mounts_ok, "sockets": sockets,
             "owner_paths": owner, "other_paths": [o for o in others if o], "other_boxes": boxes_}
     r = in_box(ctr(project), PY_IN, "-I", "-", json.dumps(args), input=PROBE, timeout=180)
@@ -1481,8 +1628,9 @@ def cmd_start(a) -> int:
         say(f"closed {live}" + (f": {whyc}" if whyc else ""))
     r = in_box(name, LC_IN, "coordinator", "start", project, workdir=f"{HOME_IN}/code/{project}", timeout=300,
                own_path=True)
-    out = "\n".join(l for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip())
-    say(redact(out))
+    out = [l for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip()]
+    say(f"the box's lane-control coordinator start (exit {r.returncode}) said:")
+    say("\n".join("    " + clean(redact(l), True) for l in out[-40:]) or "    (nothing)")  # r2 n1: never flush left
     return r.returncode
 
 
@@ -1781,8 +1929,9 @@ def parser() -> argparse.ArgumentParser:
     u.add_argument("--cpus", default=LIMITS["cpus"])
     u.add_argument("--pids", default=LIMITS["pids"])
     u.add_argument("--sessions", default=LIMITS["sessions"], help="agent sessions at once (LANE_ROOM_MAX_AGENTS)")
-    u.add_argument("--box-sandbox", action="store_true",
-                   help="for a project under lane-srt here: the box becomes its sandbox (one, never two)")
+    u.add_argument("--box-sandbox", metavar="PROJECT",
+                   help="the project set up here whose agents move to this box (its fresh clone is --repo): this "
+                        "machine's policy then starts none of them here (one sandbox, never two)")
     pr = sub.add_parser("pair", help="this desktop's Orca saves the box, or (--to) the box saves another")
     pr.add_argument("project")
     pr.add_argument("--to", help="route 1: the box saves this project's box")
@@ -1804,8 +1953,8 @@ def main(argv=None) -> int:
     a = parser().parse_args(argv)
     try:
         return {"check": cmd_check, "up": cmd_up, "pair": cmd_pair, "start": cmd_start, "status": cmd_status, "down": cmd_down}[a.verb](a)
-    except Fail as e:
-        print(f"box container: {e}", file=sys.stderr)
+    except Fail as e:  # r2 M1: no Fail carries raw text from a box to your terminal
+        print(f"box container: {clean(str(e))}", file=sys.stderr)
         return 1
 
 

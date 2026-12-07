@@ -15,11 +15,12 @@ else:
   the one dialed: no second lookup. Port 443 only.
 - a plain TCP forward per project, from a port Podman publishes on the host's 127.0.0.1 to that project's Orca server,
   so the desktop's Orca can reach it (the project containers publish nothing themselves). A connection from a box's
-  address (`refuse_from`) is closed: a box never reaches another box through the edge (CTR-1 r1 M7).
+  address (`refuse_from`, but for the networks' gateways in `let_from`: the way Podman's port forward comes in, r2
+  M3) gets REFUSED and is closed: a box never reaches another box through the edge (CTR-1 r1 M7).
 
 Every decision is one line on stderr (`podman logs lc-box-edge`): `allow|deny <host>:<port> (<why>)`. The config is one
 JSON object in LC_EDGE: {"listen": ["<ip>", ...], "port": 3128, "allow": [...], "deny": [...], "forwards": [[<port>,
-"<ip>", <port>], ...], "refuse_from": ["<cidr>", ...]}. Standard library only; python3 -I."""
+"<ip>", <port>], ...], "refuse_from": ["<cidr>", ...], "let_from": ["<ip>", ...]}. Standard library only; python3 -I."""
 import asyncio
 import ipaddress
 import json
@@ -34,7 +35,9 @@ NAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9]
 
 
 def log(line: str) -> None:
-    print(line, file=sys.stderr, flush=True)
+    """One line on stderr, printable ASCII only (r2 m2: a request's own bytes, an escape sequence among them, never
+    reach `podman logs` as they came)."""
+    print("".join(c if " " <= c <= "~" else "?" for c in str(line)), file=sys.stderr, flush=True)
 
 
 def norm(host: str) -> str:
@@ -178,24 +181,36 @@ class Proxy:
         await splice(reader, writer, up_reader, up_writer)
 
 
-def from_box(peer, nets: list) -> bool:
-    """Whether a connection's source address is in one of the boxes' networks (or cannot be read: refused too)."""
+REFUSED = b"lane-control edge: forward refused (a box)\n"  # box-container's check reads it (r2 M2)
+
+
+def from_box(peer, nets: list, let: "list | tuple" = ()) -> bool:
+    """Whether a connection's source address is in one of the boxes' networks (or cannot be read: refused too), but
+    for the gateways in let (r2 M3): rootless Podman's port forward reaches the edge from a network's gateway, which
+    no box has."""
     try:
         ip = ipaddress.ip_address(str((peer or ("",))[0]).split("%")[0])
     except ValueError:
         return True
     if getattr(ip, "ipv4_mapped", None):
         ip = ip.ipv4_mapped
+    if any(ip == ipaddress.ip_address(g) for g in let):
+        return False
     return any(ip in n for n in nets if n.version == ip.version)
 
 
-async def forward(port: int, ip: str, to: int, refuse_from: list = ()) -> None:
+async def forward(port: int, ip: str, to: int, refuse_from: list = (), let_from: list = ()) -> None:
     nets = [ipaddress.ip_network(n) for n in refuse_from]
 
     async def one(reader, writer):
         peer = writer.get_extra_info("peername")
-        if from_box(peer, nets):  # r1 M7: the desktop's way in, never a box's way to another box
+        if from_box(peer, nets, let_from):  # r1 M7: the desktop's way in, never a box's way to another box
             log(f"deny forward {port} from {peer} (a box)")
+            try:
+                writer.write(REFUSED)  # the accept is done; this says it was the edge that refused (r2 M2)
+                await writer.drain()
+            except (ConnectionError, OSError):
+                pass
             writer.close()
             return
         try:
@@ -224,7 +239,7 @@ async def main() -> int:
     server = await asyncio.start_server(proxy.handle, listen, port, limit=HEAD_MAX)
     log(f"proxy {', '.join(listen)} :{port}: {len(proxy.allow)} allowed, {len(proxy.deny)} denied")
     for fport, ip, to in conf.get("forwards") or []:
-        await forward(int(fport), str(ip), int(to), conf.get("refuse_from") or [])
+        await forward(int(fport), str(ip), int(to), conf.get("refuse_from") or [], conf.get("let_from") or [])
     async with server:
         await server.serve_forever()
     return 0

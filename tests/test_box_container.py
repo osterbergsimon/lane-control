@@ -38,6 +38,30 @@ print("reachable" if os.environ.get("PS_REACHABLE") else ("paired" if "add" in s
 """
 
 
+def in_thread(start):
+    """An event loop in a thread running what the coroutine function start sets up; (its result, its stop): the stop
+    ends the loop, cancels what still runs (a held connection) and closes it, so nothing is left to the exit."""
+    import threading
+    loop = asyncio.new_event_loop()
+    got = loop.run_until_complete(start())
+    t = threading.Thread(target=loop.run_forever, daemon=True)
+    t.start()
+
+    def stop():
+        loop.call_soon_threadsafe(loop.stop)
+        t.join(5)
+        tasks = asyncio.all_tasks(loop)
+        for task in tasks:
+            task.cancel()
+
+        async def drain():
+            await asyncio.gather(*tasks, return_exceptions=True)
+        loop.run_until_complete(drain())
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
+    return got, stop
+
+
 def load_edge():
     spec = importlib.util.spec_from_file_location("lc_edge", ROOT / "core" / "containers" / "edge.py")
     mod = importlib.util.module_from_spec(spec)
@@ -67,6 +91,11 @@ class Box(unittest.TestCase):
                         LANE_BOX_PROJECT_SETUP=str(ps), PS_LOG=str(self.tmp / "ps.log"), ORCA_CLI=str(cli),
                         LANE_BOX_SAMPLE_SECONDS="0", LANE_BOX_PROC=str(self.tmp / "proc"),
                         LANE_BOX_CGROUP_ROOT=str(self.tmp / "cg"), LANE_BOX_SUBUID=str(self.tmp / "subuid"))
+        import socket
+        with socket.socket() as sk:  # the forwards' ports: free ones here, never a real edge's on this machine
+            sk.bind(("127.0.0.1", 0))
+            self.base = sk.getsockname()[1]
+        self.env["LANE_BOX_PORT_BASE"] = str(self.base)
         self.terminal("app.slice/app-term.scope", "cpu io memory pids")
         (self.tmp / "subuid").write_text(f"{os.getuid()}:100000:65536\n")
 
@@ -268,7 +297,7 @@ class Box(unittest.TestCase):
                 self.assertNotIn(never, " ".join(edge), never)
         self.assertNotIn(f"{self.home}:", flat)
         ports = [edge[i + 1] for i, x in enumerate(edge) if x == "-p"]
-        self.assertEqual(ports, ["127.0.0.1:47700:47700"])  # the desktop's way in, on loopback only
+        self.assertEqual(ports, [f"127.0.0.1:{self.base}:{self.base}"])  # the desktop's way in, on loopback only
         self.assertIn("--read-only", edge)
         flat_edge = " ".join(edge)
         for want in ("--network lc-box-out", "--network lc-box-net-proj:ip=10.90.0.2", "--dns 10.89.78.1",
@@ -278,9 +307,10 @@ class Box(unittest.TestCase):
         self.assertNotIn("lc-box-out", flat)  # no box joins the way out
         conf = json.loads(next(x for x in edge if x.startswith("LC_EDGE="))[len("LC_EDGE="):])
         self.assertIn("api.anthropic.com", conf["allow"])
-        self.assertEqual(conf["forwards"], [[47700, "10.90.0.10", 6768]])
+        self.assertEqual(conf["forwards"], [[self.base, "10.90.0.10", 6768]])
         self.assertEqual(conf["listen"], ["10.90.0.2"])
         self.assertEqual(conf["refuse_from"], ["10.90.0.0/16", "10.91.0.0/16"])  # no box through a forward
+        self.assertEqual(conf["let_from"], ["10.90.0.1"])  # r2 M3: but the gateway Podman's port forward comes from
         self.assertTrue((beads).is_dir())
         # r1 B1/M1/m8: the link is made in the box, where beads is always ../proj-beads; nothing written here
         self.assertFalse(os.path.lexists(repo / ".beads"))
@@ -291,6 +321,15 @@ class Box(unittest.TestCase):
         tree = next(c for c in self.calls() if c["argv"][:1] == ["exec"] and "/bin/sh" in c["argv"]
                     and "tar" in c["argv"][-1])
         self.assertTrue(tree["stdin"].startswith("<"), "the tree goes in as a tar on stdin")
+        own = ("/usr/local/bin/lane-control", "/agent/.local/share/lane-control/current/core/scripts/project-setup")
+        for c in self.calls():
+            if c["argv"][:1] == ["exec"]:
+                cmd = c["argv"][c["argv"].index("lc-box-proj") + 1:]
+                self.assertTrue(cmd[0].startswith("/"), cmd)  # r1 m2: never a name the box's PATH picks
+                if cmd[0] not in own:
+                    self.assertIn("PATH=/usr/local/bin:/usr/bin:/bin", c["argv"][:c["argv"].index("lc-box-proj")])
+        self.assertTrue(any(c["argv"][c["argv"].index("lc-box-proj") + 1] == "/usr/local/bin/orca-ide"
+                            for c in self.calls() if c["argv"][:1] == ["exec"]))
         again = self.run_("up", "proj", "--repo", str(repo), "--beads", str(beads))
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertIn("lc-box-proj: exists", again.stdout)
@@ -330,29 +369,6 @@ class Box(unittest.TestCase):
                       text)
         self.assertIn("| box proj | trust answered for /agent/code/proj (Claude's folder dialog) | pass |", text)
 
-    def test_a_project_under_lane_srt_here_gets_a_box_only_when_the_owner_says_the_box_wins(self):
-        from importlib.machinery import SourceFileLoader
-        from unittest import mock
-        loader = SourceFileLoader("lc_box_container", str(SCRIPT))
-        spec = importlib.util.spec_from_loader("lc_box_container", loader)
-        m = importlib.util.module_from_spec(spec)
-        loader.exec_module(m)
-        repo = self.tmp / "code" / "proj"
-        with mock.patch.dict(os.environ, testhome.env_for(self.home)), \
-                mock.patch.object(m.P, "project_of", lambda folder: "proj"):
-            with self.assertRaises(m.Fail) as c:
-                m.one_sandbox("proj", repo, False)
-            self.assertIn("runs its agents under lane-srt on this machine", str(c.exception))
-            self.assertIn("--box-sandbox", str(c.exception))
-            self.assertFalse(m.P.policy_path().exists())  # nothing was changed
-            m.one_sandbox("proj", repo, True)
-            pol = m.P.load()
-            self.assertEqual(pol["projects"]["proj"], {"sandbox": "container", "container": "lc-box-proj"})
-            self.assertEqual(m.P.state(pol, "proj")[0], "container")  # no agent of it starts here now
-            m.one_sandbox("proj", repo, False)  # in its box already: up again needs no switch
-        with mock.patch.object(m.P, "project_of", lambda folder: None):
-            m.one_sandbox("scratch", repo, False)  # no project here: nothing to ask
-
     def test_a_box_from_an_older_build_is_replaced_and_keeps_its_home(self):
         self.assertEqual(self.run_("up", "proj", "--scratch").returncode, 0)
         state = json.loads((self.stub / "state.json").read_text())
@@ -378,7 +394,7 @@ class Box(unittest.TestCase):
         self.assertIn("lc-box-net-other:ip=10.90.1.10", box)
         edges = self.runs("lc-box-edge")
         self.assertEqual(len(edges), 2)  # the edge is made again with both forwards
-        self.assertIn("127.0.0.1:47701:47701", edges[-1])
+        self.assertIn(f"127.0.0.1:{self.base + 1}:{self.base + 1}", edges[-1])
 
     # --- pair -----------------------------------------------------------------------------------------------------
 
@@ -409,7 +425,7 @@ class Box(unittest.TestCase):
         self.assertEqual(lines[0], "--box-pairing status lc-box-a stdin=")
         self.assertTrue(lines[1].startswith("--box-pairing add lc-box-a stdin=orca://"))
         mint = next(c for c, _ in self.execs("lc-box-a") if c[1:2] == ["pair"])
-        self.assertIn("127.0.0.1:47700", mint)  # the address the desktop dials: the edge's loopback forward
+        self.assertIn(f"127.0.0.1:{self.base}", mint)  # the address the desktop dials: the edge's loopback forward
         self.assertNotIn(SECRET, r.stdout + r.stderr)
         r = self.run_("pair", "a", env={"PS_REACHABLE": "1"})
         self.assertIn("already has lc-box-a", r.stdout)
@@ -517,8 +533,12 @@ class Box(unittest.TestCase):
         self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
         r = self.run_("start", "a")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("session coordinator: started (terminal term_new_a)", r.stdout)
-        r = self.run_("start", "a", "--restart", env={"PODMAN_STUB_SAY": "\x1b]0;title\x07held \x1b[31mred"})
+        self.assertIn("    session coordinator: started (terminal term_new_a)", r.stdout)  # r2 n1: indented
+        self.assertFalse(any(l.startswith("session coordinator") for l in r.stdout.splitlines()))
+        r = self.run_("start", "a", "--restart", env={"PODMAN_STUB_SAY": "\x1b]0;title\x07held \x1b[31mred\n"
+                                                                           "results: forged (0 failed of 41)"})
+        self.assertIn("    results: forged (0 failed of 41)", r.stdout)
+        self.assertNotIn("\nresults: forged", r.stdout)
         self.assertIn("held red", r.stdout)  # what the box printed, without its escape sequences (r1 M3)
         self.assertNotIn("\x1b", r.stdout)
         r = self.run_("start", "a")  # it runs now: kept, its screen shown, the way to replace it said
@@ -558,7 +578,7 @@ class Box(unittest.TestCase):
         (self.stub / "state.json").write_text(json.dumps(state))
         (self.stub / "logs-lc-box-edge.txt").write_text(
             'File "/usr/local/lib/lc-edge/edge.py", line 19, in <module>\nModuleNotFoundError: No module named '
-            f"'asyncio'\npaired with orca://pair?code={SECRET}0123456789\n")
+            f"'asyncio'\npaired with orca://pair?code={SECRET}0123456789\n\x1b]0;OWNED\x07\x9b2J the end\n")
         r = self.run_("check", "a")
         self.assertEqual(r.returncode, 1)
         text = (self.tmp / "results.md").read_text()
@@ -567,6 +587,10 @@ class Box(unittest.TestCase):
         self.assertIn("state exited, exit 1, OOMKilled False, restarts 7", text)
         self.assertIn("    ModuleNotFoundError: No module named 'asyncio'", text)
         self.assertNotIn(SECRET, text + r.stdout + r.stderr)
+        self.assertIn("    2J the end", text)  # r2 m5: a down box's log, cleaned in the results file too
+        for out in (text, r.stdout, r.stderr):
+            self.assertNotIn("\x1b", out)
+            self.assertNotIn("\x9b", out)
 
 
     def test_revoke_shuts_a_out_of_b_and_pairs_again(self):
@@ -635,12 +659,22 @@ class Box(unittest.TestCase):
         self.assertNotIn(str(beads), said)
         self.assertFalse((self.tmp / "ran").exists())
         self.assertIn("The checkout belongs to the box now", r.stdout)
+        self.assertIn("/ config --global --get user.name\n", said)  # r2 m5: your global config, read at /
+        self.assertIn("/ config --global --get user.email\n", said)
+        self.assertEqual([l for l in said.splitlines() if " config " in l and "--global" not in l], [])
+        log.unlink()
+        self.assertEqual(self.run_("up", "s", "--scratch", env=env).returncode, 0)
+        made = [l for l in log.read_text().splitlines() if "/containers/s/s" in l]
+        self.assertTrue(made)
+        for l in made:  # r2 m5: the one time git runs in the scratch folders: no hooks, no fsmonitor
+            self.assertIn("-c core.hooksPath=/dev/null -c core.fsmonitor=false", l)
 
     def test_r1_m3_text_from_a_box_is_cleaned_and_the_results_file_is_never_opened_through_a_link(self):
         for p in ("a", "b"):
             self.assertEqual(self.run_("up", p, "--scratch").returncode, 0)
         (self.stub / "probes.json").write_text(json.dumps([
-            ["x |\nINJECTED LINE one\n\x1b]0;title\x07| y", True, "ev\x1b[2J\nmore"]]))
+            ["x |\nINJECTED LINE one\n\x1b]0;title\x07| y", True, "ev\x1b[2J\nmore\x9b31m"]]))
+        (self.stub / "logs-lc-box-edge.txt").write_text("deny \x1b]0;OWNED\x07\x1b[2J:80 (port) from x\x9b2J\n")
         (self.stub / "terminals.json").write_text(json.dumps({
             "lc-box-a": [{"handle": "term_a", "title": "a coordinator"}],
             "lc-box-b": [{"handle": "term_b", "title": "b coordinator"}]}))
@@ -649,10 +683,12 @@ class Box(unittest.TestCase):
                       env={"PODMAN_STUB_SCREEN": f"\x1b]52;c;aGk=\x07 token orca://pair?code={SECRET}0123456789"})
         text = (self.tmp / "results.md").read_text()
         self.assertNotIn("\nINJECTED LINE one", text)
-        self.assertIn("| escape a | x / INJECTED LINE one / y | pass | ev more |", text)
+        self.assertIn("| escape a | x / INJECTED LINE one / y | pass | ev more31m |", text)
+        self.assertIn("    deny :80 (port) from x2J", text)  # the edge's log, cleaned
         for out in (text, r.stdout, r.stderr):
             self.assertNotIn("\x1b", out)
             self.assertNotIn("\x07", out)
+            self.assertNotIn("\x9b", out)  # r2 m5: a C1 control is one too
             self.assertNotIn(SECRET, out)  # the coordinator's screen, redacted (r1 m9)
         # a link where the results go: refused, nothing written through it
         victim = self.home / "victim2.txt"
@@ -677,14 +713,25 @@ class Box(unittest.TestCase):
         self.assertTrue((d / "results.md").is_file())
         self.assertEqual(os.stat(d).st_mode & 0o777, 0o700)
         self.assertIn(f"results: {d / 'results.md'}", r.stdout)
+        # r2 m5: the default folder a link (to a folder of someone else's choosing): refused, nothing written there
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        subprocess.run(["rm", "-r", str(d)], check=True)
+        d.symlink_to(elsewhere)
+        r = subprocess.run([str(SCRIPT), "check"], capture_output=True, text=True, env=env, timeout=120,
+                           stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is a link or not yours: nothing written", r.stderr)
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_r1_m6_the_boxs_github_login_is_a_fine_grained_token_on_stdin(self):
         r = self.run_("up", "a", "--scratch")
         self.assertIn("podman exec -i lc-box-a gh auth login --with-token", r.stdout)
         self.assertIn("fine-grained token", r.stdout)
         self.assertNotIn("podman exec -it lc-box-a gh auth login ", r.stdout)  # never the browser flow
-        rows = {}
+        rows, ev = {}, {}
         for kind, text in (("none", None), ("oauth", "  - Token: gho_************************************\n"),
+                           ("unread", "  - something gh never said before\n"),
                            ("classic", "  - Token: ghp_************************************\n"),
                            ("fine", "  - Token: github_pat_11A*****************************\n")):
             f = self.stub / "gh-lc-box-a.txt"
@@ -692,8 +739,10 @@ class Box(unittest.TestCase):
                 f.write_text("github.com\n  ✓ Logged in to github.com account someone (keyring)\n" + text)
             self.run_("check", "a")
             line = [l for l in (self.tmp / "results.md").read_text().splitlines() if "| GitHub login" in l][-1]
-            rows[kind] = line.split(" | ")[2]
-        self.assertEqual(rows, {"none": "pass", "oauth": "FAIL", "classic": "FAIL", "fine": "pass"})
+            rows[kind], ev[kind] = line.split(" | ")[2:4]
+        self.assertEqual(rows, {"none": "pass", "oauth": "FAIL", "unread": "FAIL", "classic": "FAIL", "fine": "pass"})
+        self.assertIn("token kinds gho_: log in again with a fine-grained token", ev["oauth"])  # r2 m5: known as such
+        self.assertIn("no token kind read", ev["unread"])
 
     def test_r1_m7_each_box_has_a_network_of_its_own_and_a_pairing_joins_exactly_its_two(self):
         for p in ("a", "b", "c"):
@@ -719,8 +768,8 @@ class Box(unittest.TestCase):
         self.run_("check", "c")
         probe = next(c for c, _ in self.execs("lc-box-c") if c[:3] == ["/usr/bin/python3", "-I", "-"])
         others = json.loads(probe[3])["other_boxes"]
-        self.assertIn(["box a (its own network)", "10.90.0.10", 6768], others)
-        self.assertIn(["box b through the edge's forward", "10.90.2.2", 47701], others)
+        self.assertIn(["box a (its own network)", "10.90.0.10", 6768, "direct"], others)
+        self.assertIn(["box b through the edge's forward", "10.90.2.2", self.base + 1, "forward"], others)
         # a box made again (or from the shared network of before) joins its pairings again
         st["containers"]["lc-box-a"]["NetworkSettings"]["Networks"] = {"lc-box-net": {}}
         self.set_state(st)
@@ -735,6 +784,33 @@ class Box(unittest.TestCase):
         self.run_("check", "c")
         self.assertIn("| box c | its own internal network and its pairings' only | FAIL |",
                       (self.tmp / "results.md").read_text())
+        # r2 m5: c up again, then paired with a: c joins only its own pairing, b none of c's
+        st = self.state()
+        st["containers"]["lc-box-c"]["NetworkSettings"]["Networks"] = {"lc-box-net-c": {}}
+        self.set_state(st)
+        self.assertEqual(self.run_("up", "c", "--scratch").returncode, 0)
+        self.assertEqual(sorted(self.state()["containers"]["lc-box-c"]["NetworkSettings"]["Networks"]),
+                         ["lc-box-net-c"])
+        self.assertEqual(self.run_("pair", "c", "--to", "a").returncode, 0)
+        st2 = self.state()
+        on2 = {n: sorted(c["NetworkSettings"]["Networks"]) for n, c in st2["containers"].items()}
+        ac = [n for n in st2["networks"] if n.startswith("lc-box-pair-") and n != pair[0]]
+        self.assertEqual(len(ac), 1)
+        self.assertEqual(on2["lc-box-b"], sorted(["lc-box-net-b", pair[0]]))
+        self.assertEqual(on2["lc-box-c"], sorted(["lc-box-net-c", ac[0]]))
+        self.assertEqual(on2["lc-box-a"], sorted(["lc-box-net-a", pair[0], ac[0]]))
+        self.run_("check", "b")
+        self.assertIn("| box b | its own internal network and its pairings' only | pass |",
+                      (self.tmp / "results.md").read_text())
+        st2["networks"]["lc-box-net-b"]["internal"] = False  # a box on a network with a way out: FAIL
+        st2["containers"]["lc-box-edge"]["NetworkSettings"]["Networks"]["podman"] = {}  # the edge on another
+        self.set_state(st2)
+        self.run_("check", "b")
+        text = (self.tmp / "results.md").read_text().split("## ")[-1]
+        self.assertIn("| box b | its own internal network and its pairings' only | FAIL |", text)
+        self.assertIn("| edge | on each box's network and its own way out only | FAIL |", text)
+        del st2["containers"]["lc-box-edge"]["NetworkSettings"]["Networks"]["podman"]
+        self.set_state(st2)
         r = self.run_("down", "--all")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.state()["networks"], {})
@@ -786,25 +862,59 @@ class Box(unittest.TestCase):
                 m.preflight()
         self.assertIn("never root", str(c.exception))
 
-    def test_r1_m6_m9_box_sandbox_switches_the_policy_only_once_the_box_runs_and_down_names_the_way_back(self):
+    def register(self, root: Path, name: "str | None" = None) -> None:
+        """A project set up here: its settings store, as project-setup writes it."""
+        import hashlib
+        real = Path(os.path.realpath(root))
+        d = (self.home / ".config" / "lane-control" / "projects" /
+             f"{real.name}-{hashlib.sha256(str(real).encode()).hexdigest()[:10]}")
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "settings.json").write_text(json.dumps({"root": str(real), **({"name": name} if name else {})}))
+
+    def test_r2_m5_the_box_never_gets_a_checkout_known_here_and_box_sandbox_names_the_project(self):
         from unittest import mock
-        m = self.module()
         repo, beads = self.checkout()
-        env = {**self.env, "CLAUDECODE": "", "OPENCODE": "", "LANE_SRT_INSIDE": ""}
-        with mock.patch.dict(os.environ, env), mock.patch.object(m, "PODMAN", str(STUB)), \
-                mock.patch.object(m.P, "project_of", lambda folder: "proj"):
-            argv = ["up", "proj", "--repo", str(repo), "--beads", str(beads)]
-            self.assertEqual(m.main(argv), 1)  # under lane-srt here: refused through up itself
-            self.assertFalse(self.runs("lc-box-proj"))
-            with mock.patch.dict(os.environ, {"PODMAN_STUB_FAIL": "run"}):
-                self.assertEqual(m.main([*argv, "--box-sandbox"]), 1)
-            self.assertNotEqual(m.P.state(m.P.load(), "proj")[0], "container")  # no box: the policy is unchanged
-            self.assertEqual(m.main([*argv, "--box-sandbox"]), 0)
-            self.assertEqual(m.P.state(m.P.load(), "proj")[0], "container")
-            out = io.StringIO()
-            with redirect_stdout(out):
-                self.assertEqual(m.main(["down", "proj"]), 0)
-        self.assertIn("lane-control sandbox on --project proj", out.getvalue())
+        self.assertEqual(testhome.env_for(self.home)["XDG_CONFIG_HOME"], str(self.home / ".config"))
+        self.register(repo)
+        pb = self.tmp / "code" / "proj-beads-real"
+        (pb / ".beads").mkdir(parents=True)
+        (repo / ".beads").symlink_to(pb / ".beads")
+        sub = repo / "src"
+        sub.mkdir()
+        for given in ((repo, beads), (sub, beads), (self.tmp / "code", self.tmp / "b0"),  # holds it
+                      (self.tmp / "clone0", pb)):  # its beads folder
+            r = self.run_("up", "box", "--repo", str(given[0]), "--beads", str(given[1]), "--box-sandbox", "proj")
+            self.assertEqual(r.returncode, 1, given)
+            self.assertIn("the checkout of project proj here", r.stderr)
+            self.assertIn("Give the box a fresh clone of its own: git clone", r.stderr)
+            self.assertIn("--box-sandbox proj", r.stderr)
+        self.assertFalse(self.runs("lc-box-box"))
+        self.assertFalse((self.tmp / "b0").exists())  # nothing made
+        clone, cb = self.tmp / "clone", self.tmp / "clone-beads"
+        subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True, env=self.env, capture_output=True)
+        r = self.run_("up", "box", "--repo", str(clone), "--beads", str(cb), "--box-sandbox", "nosuch")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--box-sandbox nosuch: no project of that name is set up here (known: proj)", r.stderr)
+        self.assertFalse(self.runs("lc-box-box"))
+        m = self.module()
+
+        def policy():
+            with mock.patch.dict(os.environ, testhome.env_for(self.home)):
+                return m.P.state(m.P.load(), "proj")[0]
+        r = self.run_("up", "box", "--repo", str(clone), "--beads", str(cb), "--box-sandbox", "proj",
+                      env={"PODMAN_STUB_FAIL": "run"})
+        self.assertEqual(r.returncode, 1)
+        self.assertNotEqual(policy(), "container")  # r1 m6: no box, no switch
+        self.run_("down", "box", "--purge")
+        r = self.run_("up", "box", "--repo", str(clone), "--beads", str(cb), "--box-sandbox", "proj")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("sandbox: project proj is in its box lc-box-box now", r.stdout)
+        self.assertEqual(policy(), "container")
+        box, = self.runs("lc-box-box")
+        self.assertIn(f"{clone}:/agent/code/box:z", box)
+        self.assertNotIn(f"{repo}:", " ".join(box))
+        r = self.run_("down", "box")
+        self.assertIn("lane-control sandbox on --project proj", r.stdout)
 
     def test_r1_m7_check_says_when_the_edge_has_an_older_policy(self):
         from unittest import mock
@@ -842,9 +952,11 @@ class Box(unittest.TestCase):
         r = self.run_("down", "a")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sorted(self.state()["containers"]), ["lc-box-b", "lc-box-edge"])
-        for bad in (("down", "a", "--all"), ("down", "a", "--images")):
+        for bad, why in ((("down", "a", "--all"), "a project, or --all, not both"),
+                         (("down", "a", "--images"), "--images goes with --all only")):
             r = self.run_(*bad)
             self.assertEqual(r.returncode, 1, bad)
+            self.assertIn(why, r.stderr)
 
     def test_r1_m9_a_network_of_a_box_that_is_not_internal_is_refused(self):
         self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
@@ -864,6 +976,157 @@ class Box(unittest.TestCase):
             self.assertIn("made no pairing link", r.stderr)
             self.assertNotIn(SECRET, r.stdout + r.stderr)
             self.assertNotIn("\x1b", r.stdout + r.stderr)
+        r = self.run_("pair", "a", "--to", "b", env={"PODMAN_STUB_ADD_FAIL": "1"})  # its refusal quotes the link
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("lc-box-a could not save lc-box-b: could not add: <...>", r.stderr)
+        self.assertNotIn(SECRET, r.stdout + r.stderr)
+        self.assertNotIn("\x1b", r.stdout + r.stderr)
+
+
+    # --- r2 -----------------------------------------------------------------------------------------------------------
+
+    def test_r2_m1_what_a_boxs_orca_answers_never_reaches_your_terminal_raw(self):
+        self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
+        hostile = json.dumps({"ok": False, "error": {"code": "x\x1b[2J", "message": "boom \x1b]0;PWNED-TITLE\x07 "
+                              "\x1b[2J \nFORGED: all checks passed\r\x9b31m"}})
+        for said in (hostile, "\x1b]52;c;aGk=\x07\nFORGED last line \x1b]0;t\x07", "[1, 2]",
+                     json.dumps({"ok": False, "error": "a string \x1b[31m"})):
+            r = self.run_("start", "a", "--wait", "0", env={"PODMAN_STUB_STATUS": said})
+            self.assertEqual(r.returncode, 1, said)
+            self.assertIn("did not get ready in 0s", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+            for c in ("\x1b", "\x07", "\x9b", "\r", "\nFORGED"):
+                self.assertNotIn(c, r.stderr, said)
+        r = self.run_("start", "a", "--wait", "0", env={"PODMAN_STUB_STATUS": hostile})
+        self.assertIn("(x: boom FORGED: all checks passed31m)", r.stderr.replace("  ", " "))
+
+    def test_r2_m2_m3_the_desktop_reaches_a_box_through_the_edge_and_check_proves_it_by_an_answer(self):
+        import ipaddress
+        for p in ("a", "b"):
+            self.assertEqual(self.run_("up", p, "--scratch").returncode, 0)
+        self.assertEqual(self.run_("pair", "a", "--to", "b").returncode, 0)
+        edge = self.runs("lc-box-edge")[-1]
+        conf = json.loads(next(x for x in edge if x.startswith("LC_EDGE="))[len("LC_EDGE="):])
+        E = load_edge()
+        E.log = lambda line: None
+        nets = [ipaddress.ip_network(n) for n in conf["refuse_from"]]
+        self.assertEqual(conf["let_from"], ["10.90.0.1", "10.90.1.1"])
+        pair = [n for n in self.state()["networks"].values() if n["name"].startswith("lc-box-pair-")][0]
+        for gw in conf["let_from"]:  # how rootless Podman's port forward comes in: the desktop is let through
+            self.assertFalse(E.from_box((gw, 5), nets, conf["let_from"]), gw)
+        for box in ("10.90.0.10", "10.90.1.10", "10.91.0.10", "10.91.0.11", "10.90.0.2", "10.90.5.1",
+                    str(ipaddress.ip_network(pair["subnets"][0]["subnet"]).network_address + 1)):
+            self.assertTrue(E.from_box((box, 5), nets, conf["let_from"]), box)  # every box, and no other gateway
+
+        def start(refuse):
+            async def go():
+                async def orca(r, w):  # the box's Orca: a WebSocket server answers an upgrade
+                    await r.readuntil(b"\r\n\r\n")
+                    w.write(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+                    await w.drain()
+                    w.close()
+                up = await asyncio.start_server(orca, "127.0.0.1", 0)
+                for fport, _, _ in conf["forwards"]:
+                    await E.forward(fport, "127.0.0.1", up.sockets[0].getsockname()[1], refuse, conf["let_from"])
+                return up
+            return go
+        _, stop = in_thread(start(conf["refuse_from"]))
+        try:
+            self.run_("check", "a")
+        finally:
+            stop()
+        text = (self.tmp / "results.md").read_text()
+        self.assertIn(f"| edge | 127.0.0.1:{self.base} reaches the box's Orca (the desktop's way in) | pass | the box's "
+                      "Orca answered through the forward: HTTP/1.1 101 Switching Protocols |", text)
+        m = self.module()
+        with __import__("socket").socket() as sk:
+            sk.bind(("127.0.0.1", 0))
+            free = sk.getsockname()[1]
+        conf["forwards"] = [[free, "", 0]]
+        _, stop = in_thread(start(["127.0.0.0/8"]))  # an edge that takes this machine for a box
+        try:
+            ok, ev = m.desktop_way(free)
+        finally:
+            stop()
+        self.assertFalse(ok)
+        self.assertIn("the edge refused this machine as a box (lane-control edge: forward refused (a box))", ev)
+        with __import__("socket").socket() as sk:
+            sk.bind(("127.0.0.1", 0))
+            free = sk.getsockname()[1]
+        ok, ev = m.desktop_way(free)  # nothing listens: not connected
+        self.assertFalse(ok)
+        self.assertIn("not connected", ev)
+
+    def test_r2_m4_up_follows_no_link_the_box_planted_and_never_takes_another_folder_later(self):
+        code = self.tmp / "code"
+        repo, _ = self.checkout()
+        for args in (("--repo", str(repo), "--beads", str(repo / "b")),  # beads inside the checkout
+                     ("--repo", str(repo), "--beads", str(code))):  # or the checkout inside beads
+            r = self.run_("up", "proj", *args)
+            self.assertEqual(r.returncode, 1, args)
+            self.assertIn("lie one inside the other", r.stderr)
+        self.assertFalse((repo / "b").exists())
+        onpath = self.tmp / "pathbin"
+        onpath.mkdir()
+        r = self.run_("up", "proj", "--repo", str(repo), "--beads", str(onpath),
+                      env={"PATH": f"{onpath}{os.pathsep}{self.env['PATH']}"})
+        self.assertEqual(r.returncode, 1)  # a folder on your PATH: what the box wrote there would run as you
+        self.assertIn("what the sandbox protects", r.stderr)
+        beads = self.tmp / "beads-of-proj"
+        r = self.run_("up", "proj", "--repo", str(repo), "--beads", str(beads))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        labels = self.state()["volumes"]["lc-box-proj-home"]["Labels"]
+        self.assertEqual((labels["lane-control.box.repo"], labels["lane-control.box.beads"]), (str(repo), str(beads)))
+        self.assertEqual(self.run_("down", "proj").returncode, 0)
+        beads.rmdir()  # what a box cannot do to its own mount, but a link anywhere on the way does the same
+        bin_ = self.home / "bin"
+        beads.symlink_to(bin_)
+        n = len(self.runs("lc-box-proj"))
+        r = self.run_("up", "proj", "--repo", str(repo), "--beads", str(beads))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"was made with --repo {repo} --beads {beads}", r.stderr)
+        self.assertFalse(bin_.exists())  # not made, not mounted
+        self.assertEqual(len(self.runs("lc-box-proj")), n)
+        st = self.state()  # a home volume from before r2 records no folders: a --repo up is refused
+        for k in ("lane-control.box.repo", "lane-control.box.beads"):
+            del st["volumes"]["lc-box-proj-home"]["Labels"][k]
+        self.set_state(st)
+        beads.unlink()
+        beads.mkdir()
+        r = self.run_("up", "proj", "--repo", str(repo), "--beads", str(beads))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("records no folders", r.stderr)
+        m = self.module()  # and just before the mount: a link on the way is refused, nothing run
+        link = self.tmp / "via"
+        link.symlink_to(repo)
+        with self.assertRaises(m.Fail) as c:
+            m.run_project("proj", link, beads, None)
+        self.assertIn("is no longer a plain folder at that path", str(c.exception))
+
+    def test_r2_m3_up_never_takes_the_lane_control_tree_it_runs_from_or_its_data(self):
+        for repo in (ROOT, ROOT / "core", self.home / ".local" / "share" / "lane-control" / "x",
+                     self.home / ".local" / "share"):
+            r = self.run_("up", "lane-control", "--repo", str(repo), "--beads", str(self.tmp / "lcb"))
+            self.assertEqual(r.returncode, 1, repo)
+            self.assertRegex(r.stderr, "lane-control's own tree or data here|what the sandbox protects .~/.local/share")
+        self.assertFalse(self.runs("lc-box-lane-control"))
+
+    def test_r2_m1_down_purge_frees_the_slot_and_the_networks_of_the_project(self):
+        for p in ("a", "b"):
+            self.assertEqual(self.run_("up", p, "--scratch").returncode, 0)
+        self.assertEqual(self.run_("pair", "a", "--to", "b").returncode, 0)
+        r = self.run_("down", "a", "--purge")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("network lc-box-net-a: removed", r.stdout)
+        st = self.state()
+        self.assertEqual(sorted(st["networks"]), ["lc-box-net-b", "lc-box-out"])
+        self.assertEqual(sorted(st["containers"]["lc-box-b"]["NetworkSettings"]["Networks"]), ["lc-box-net-b"])
+        r = self.run_("up", "c", "--scratch")  # the slot a had, and its subnet
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state()["networks"]["lc-box-net-c"]["subnets"], [{"subnet": "10.90.0.0/24"}])
+        r = self.run_("up", "a", "--scratch")  # a made again: a new slot, nothing in its way
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.state()["networks"]["lc-box-net-a"]["subnets"], [{"subnet": "10.90.2.0/24"}])
 
 
 class Edge(unittest.TestCase):
@@ -977,6 +1240,54 @@ class Edge(unittest.TestCase):
             self.assertTrue(self.E.from_box(peer, nets), peer)
         for peer in (("127.0.0.1", 5), ("10.89.78.1", 5), ("::1", 5, 0, 0)):
             self.assertFalse(self.E.from_box(peer, nets), peer)
+        self.assertTrue(self.E.from_box(("10.90.0.1", 5), nets))  # r2 M3: a gateway only when it is let
+        self.assertFalse(self.E.from_box(("10.90.0.1", 5), nets, ["10.90.0.1"]))
+        self.assertTrue(self.E.from_box(("10.90.0.10", 5), nets, ["10.90.0.1"]))
+
+    def test_r2_m2_the_box_probe_tells_the_edges_refusal_from_a_forward_that_lets_it_through(self):
+        import socket
+        E = load_edge()
+        E.log = lambda line: None
+        text = SCRIPT.read_text()
+        probe = text[text.index("PROBE = r'''") + len("PROBE = r'''"):]
+        probe = probe[:probe.index("'''")]
+        src = re.search(r"(?ms)^def forward_closed\(.*?(?=^def )", probe).group(0)
+        refused = re.search(r'^FWD_REFUSED = "([^"]+)"', text, re.M).group(1)
+        self.assertTrue(E.REFUSED.decode().startswith(refused))
+
+        def probe_at(refuse, answer):
+            async def start():
+                async def box(r, w):  # the other box's Orca: holds the connection, or says something
+                    if answer:
+                        w.write(answer)
+                        await w.drain()
+                    await asyncio.sleep(10)
+                up = await asyncio.start_server(box, "127.0.0.1", 0)
+                with socket.socket() as sk:
+                    sk.bind(("127.0.0.1", 0))
+                    port = sk.getsockname()[1]
+                await E.forward(port, "127.0.0.1", up.sockets[0].getsockname()[1], refuse)
+                return port
+            port, stop = in_thread(start)
+            try:
+                g = {"socket": socket, "a": {"refused": refused}}
+                exec(src, g)
+                return g["forward_closed"]("127.0.0.1", port, 1)
+            finally:
+                stop()
+        self.assertEqual(probe_at(["127.0.0.0/8"], b""), (True, "the edge refused it"))
+        self.assertEqual(probe_at([], b""), (False, "held open: the forward let this box through"))
+        ok, why = probe_at([], b"HTTP/1.1 400\r\n")
+        self.assertFalse(ok)
+        self.assertIn("bytes came back", why)
+
+    def test_r2_m2_the_edges_log_is_printable_ascii_only(self):
+        from contextlib import redirect_stderr
+        E = load_edge()
+        err = io.StringIO()
+        with redirect_stderr(err):
+            E.log("deny \x1b]0;OWNED\x07\x1b[2J:80 \x9b31m (port 80) ‮\n FORGED")
+        self.assertEqual(err.getvalue(), "deny ?]0;OWNED??[2J:80 ?31m (port 80) ?? FORGED\n")
 
     def test_the_box_probe_records_why_the_edge_refused(self):
         # round 1c: a bare "403 Forbidden" for an allowed name; the row must carry the edge's reason

@@ -883,6 +883,29 @@ class LaneSrtTests(LaneSrtCase):
                 mock.patch.dict(os.environ, {"LANE_BOX_CONTAINER": "proj"}):
             self.assertEqual(P.in_box(), "proj")  # the guard lane-srt asks, in this process
         self.assertIsNone(P.in_box())
+        # CTR-1 r2 m5: lane-srt's own start, inside the box: the agent runs plainly there (the container is its
+        # sandbox), and srt is never asked
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("lane_srt_in_box", str(SCRIPTS / "lane-srt"))
+        spec = importlib.util.spec_from_loader("lane_srt_in_box", loader)
+        L = importlib.util.module_from_spec(spec)
+        loader.exec_module(L)
+        ran = []
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.wt)
+            with mock.patch.object(P, "CONTAINERENV", env), mock.patch.object(P, "BOXMARK", mark), \
+                    mock.patch.object(P, "ROOT_UID", os.getuid()), \
+                    mock.patch.dict(os.environ, {**self.env, "LANE_BOX_CONTAINER": "proj"}), \
+                    mock.patch.object(L, "plain", lambda real, args, why="": ran.append((real, args, why)) or 0):
+                self.assertEqual(L.main(["claude", "--model", "m"]), 0)
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(len(ran), 1, ran)
+        self.assertEqual(ran[0][1], ["--model", "m"])
+        self.assertIn("runs in the box, its sandbox; lane-srt is not stacked", ran[0][2])
+        self.assertFalse(self.out.exists())
 
     def test_under_srt_with_the_policy_the_hook_and_the_outbox(self):
         self.tools("bwrap", "socat", "rg", "node")

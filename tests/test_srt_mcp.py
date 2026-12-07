@@ -839,6 +839,8 @@ class CoordinatorStartTests(T.LaneSrtCase):
         with mock.patch.object(P, "CONTAINERENV", envfile), mock.patch.object(P, "BOXMARK", self.wt.parent / "none"), \
                 mock.patch.dict(os.environ, box):
             self.assertIsNone(P.in_box())
+        with boxed(self.wt.parent / "no-containerenv"), mock.patch.dict(os.environ, box):
+            self.assertIsNone(P.in_box())  # CTR-1 r2 m5: the mark alone is no box either (Podman's file is not there)
         with boxed(envfile), mock.patch.dict(os.environ, box):
             self.assertEqual(P.in_box(), "proj")
             P.BOXMARK.chmod(0o666)  # anyone could have written it
