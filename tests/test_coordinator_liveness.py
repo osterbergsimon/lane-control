@@ -341,6 +341,47 @@ class Restored(Case):
         self.assertIn("recorded but dead", r.stdout, r.stderr)
         self.assertEqual(len(self.started()), 2)
 
+    def status(self, pid, ppid):
+        (self.e.proc / str(pid) / "status").write_text(f"Name:\tx\nPPid:\t{ppid}\n")
+
+    def test_another_tools_agent_whose_environment_cannot_be_read_is_ruled_out(self):
+        # lc-iwh1, field 2026-12-07: a Claude under a 5-day-old herdr server blocked every start from an Orca tab
+        for case in ("prompt file", "herdr", "tmux", "cwd"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.setup_project()
+                self.restart_server()
+                if case == "prompt file":
+                    rules = self.e.home / ".herdr-projects" / "other" / "agent" / "rules.md"
+                    self.unreadable(4201, ["claude", "--append-system-prompt-file", str(rules)])
+                elif case == "cwd":
+                    (self.e.home / "shop").mkdir()
+                    self.process(4201, ["claude"], {}, cwd=self.e.home / "shop")
+                    (self.e.proc / "4201" / "environ").chmod(0)
+                else:  # nothing in its own command line says so: the tree above it does
+                    self.unreadable(4201, ["claude"])
+                    self.status(4201, 4200)
+                    self.process(4200, ["/x/bin/zsh"], {})
+                    self.status(4200, 4199)
+                    self.process(4199, ["/x/bin/herdr", "server"] if case == "herdr" else ["tmux", "new"], {})
+                    self.status(4199, 1)
+                r = self.e.pause("start", str(self.repo))
+                self.assertIn("recorded but dead", r.stdout, r.stderr + r.stdout)
+                self.assertEqual((r.returncode, len(self.started())), (0, 2))
+
+    def test_an_agent_that_may_be_it_is_named_with_the_way_past_it(self):
+        # a restored coordinator, under Orca, in this folder: nothing read rules it out
+        self.restore()
+        self.status(4101, 4100)
+        self.process(4100, ["/x/orca-app/orca", "--type=pty-host"], {})
+        self.status(4100, 1)
+        r = self.e.pause("start", str(self.repo))
+        line = next(l for l in r.stdout.splitlines() if l.startswith("session coordinator: cannot tell"))
+        for needed in ("pid 4101", "parent orca", f"cwd {self.repo}", "argv: claude --plugin-dir",
+                       "lane-control coordinator start app --force", "from any terminal you type in"):
+            self.assertIn(needed, line)
+        self.assertEqual(len(self.started()), 1)
+
     def test_after_the_owner_closes_the_empty_shell_it_starts(self):
         # the way out of a doubt that is wrong: no terminal of Orca's can hold the coordinator any more
         self.restore()

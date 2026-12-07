@@ -25,8 +25,8 @@ new Run; the older ones stay in Orca and are never used again. Nothing is typed 
 it shows what the check found (the terminals and the process it could not place), asks once (--yes: not asked) and
 starts the coordinator, recording in the settings store (forced_starts) how it was confirmed, from which terminal and
 whether it started. It refuses when an agent may run it (project-setup's agent_caller: an agent's marker, no terminal,
-an agent parent, a worker's terminal) and never overrides a coordinator proven to run: that is a restart
-(lane-control coordinator restart).
+an agent parent, an unfinished worker's terminal; not Orca's agent mark on the tab, so any terminal a person types in
+does) and never overrides a coordinator proven to run: that is a restart (lane-control coordinator restart).
 
 An attached repo (project-setup --with) has no session of its own: run project-pause on its project's repo. Orca + Cotal
 is gone (2026-12-03); its verbs' Cotal form is in git history (fefffa6).
