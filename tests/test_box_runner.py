@@ -1,12 +1,16 @@
 """core/scripts/box-runner (CTR-1, lc-2h6n; docs/containers.md, "The trial runner"): the systemd user units it
-installs and nothing else, the request it takes and every one it refuses, the lock, the whole run's timeout, and the
-runner's own clone. systemctl, git and the clone's box-container are stubs here: nothing is installed in a real user
-manager, nothing is cloned, no Podman runs."""
+installs and nothing else, the request it takes and every one it refuses, the lock, the whole run's timeout, SIGTERM, and
+the new folder each run fetches into. systemctl, git and the run's box-container are stubs here (nothing is installed
+in a real user manager, no Podman runs), but for the tests marked real git, which fetch from a local repo in a temp
+folder: a replace ref and a smudge filter are not obeyed, and only https is fetched."""
 import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
+import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -24,52 +28,76 @@ REMOTE = "https://example.invalid/owner/lane-control.git"
 HEAD = "a" * 40  # the head of a branch on the remote
 OTHER = "b" * 40  # a commit that is no branch's head
 
+# The stubs take their orders from <tmp>/stub.json and log beside it: the service gives a run's children only its
+# allow list of variables (m4), so an order in the environment would not reach them.
 SYSTEMCTL = f"""#!{sys.executable}
-import os, sys
-open(os.environ["SYSTEMCTL_LOG"], "a").write(" ".join(sys.argv[1:]) + "\\n")
+import json, os, sys
+top = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ctl = json.load(open(os.path.join(top, "stub.json")))
+open(os.path.join(top, "systemctl.log"), "a").write(" ".join(sys.argv[1:]) + "\\n")
+if sys.argv[2:3] and sys.argv[2] in ctl.get("systemctl_fail", []):
+    print("Failed to stop: stub", file=sys.stderr); sys.exit(1)
 if "is-enabled" in sys.argv: print("enabled")
-elif "is-active" in sys.argv: print("active" if sys.argv[-1].endswith(".path") else "inactive")
+elif "is-active" in sys.argv: print(ctl.get("active", "active") if sys.argv[-1].endswith(".path") else "inactive")
 """
 
-# git: ls-remote answers the heads below; clone makes a folder with .git; checkout lays the commit out as a tree whose
-# box-container records each call (its path, its cwd, its argv) and prints check's results line
+# git: ls-remote answers the heads below; init makes a folder with .git; fetch notes what FETCH_HEAD is; checkout lays
+# the commit out as a tree whose box-container records each call (its path, its cwd, its argv) and prints check's
+# results line; in the installing tree, rev-parse and status answer for a clean checkout
 GIT = f"""#!{sys.executable}
 import json, os, sys
+top = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ctl = json.load(open(os.path.join(top, "stub.json")))
 argv = sys.argv[1:]
-open(os.environ["GIT_LOG"], "a").write(json.dumps(argv) + "\\n")
+open(os.path.join(top, "git.log"), "a").write(json.dumps({{"argv": argv, "cwd": os.getcwd(),
+    "env": {{k: v for k, v in os.environ.items() if k.startswith(("GIT_", "LANE_", "SSH_")) or k == "PATH"}}}}) + "\\n")
 args = [a for i, a in enumerate(argv) if a != "-c" and (i == 0 or argv[i - 1] != "-c")]
-where = None
+where = os.getcwd()
 if args[:1] == ["-C"]:
     where, args = args[1], args[2:]
 if args[:2] == ["remote", "get-url"]:
-    print(os.environ.get("STUB_ORIGIN", "")); sys.exit(0 if os.environ.get("STUB_ORIGIN") else 2)
-if args[:1] == ["ls-remote"]:
-    if os.environ.get("STUB_LS_FAIL"): print("fatal: unreachable", file=sys.stderr); sys.exit(128)
-    print("{HEAD}\\trefs/heads/osterbergsimon/container-trial\\n{"c" * 40}\\trefs/heads/main"); sys.exit(0)
-if args[:1] == ["clone"]:
+    print(ctl.get("origin", "")); sys.exit(0 if ctl.get("origin") else 2)
+if args[:1] == ["status"]:
+    print(ctl.get("dirty", "")); sys.exit(0)
+if args[:3] == ["rev-parse", "--verify", "--quiet"] and args[3] == "HEAD^{{commit}}":
+    print("{"d" * 40}"); sys.exit(0)
+if args[:1] == ["init"]:
     os.makedirs(os.path.join(args[-1], ".git")); sys.exit(0)
+if args[:1] == ["ls-remote"]:
+    if ctl.get("ls_fail"): print("fatal: unreachable", file=sys.stderr); sys.exit(128)
+    print("{HEAD}\\trefs/heads/osterbergsimon/container-trial\\n{"c" * 40}\\trefs/heads/main"); sys.exit(0)
+if args[:1] == ["fetch"]:
+    open(os.path.join(where, ".git", "FETCH"), "w").write(ctl.get("moved") or "{HEAD}"); sys.exit(0)
+if args[:3] == ["rev-parse", "--verify", "--quiet"]:
+    print(open(os.path.join(where, ".git", "FETCH")).read()); sys.exit(0)
 if args[:1] == ["checkout"]:
     sha = args[-1]
-    d = os.path.join(where, "core", "scripts"); os.makedirs(d, exist_ok=True)
-    f = os.path.join(d, "box-container")
-    open(f, "w").write(os.environ["STUB_BOX"]); os.chmod(f, 0o755)
+    if not ctl.get("no_script"):
+        d = os.path.join(where, "core", "scripts"); os.makedirs(d, exist_ok=True)
+        f = os.path.join(d, "box-container")
+        open(f, "w").write(open(os.path.join(top, "box-stub")).read()); os.chmod(f, 0o755)
     open(os.path.join(where, ".git", "HEAD_SHA"), "w").write(sha); sys.exit(0)
 if args[:2] == ["rev-parse", "HEAD"]:
     print(open(os.path.join(where, ".git", "HEAD_SHA")).read()); sys.exit(0)
 sys.exit(0)
 """
 
-BOX = f"""#!{sys.executable}
-import json, os, sys, time
+BOX = """import json, os, signal, sys, time
+top = os.path.dirname(os.environ["HOME"])
+ctl = json.load(open(os.path.join(top, "stub.json")))
 argv = sys.argv[1:]
-open(os.environ["BOX_LOG"], "a").write(json.dumps({{"script": os.path.abspath(__file__), "cwd": os.getcwd(),
-                                                    "argv": argv}}) + "\\n")
-if argv[0] == os.environ.get("STEP_SLEEP"):
+open(os.path.join(top, "box.log"), "a").write(json.dumps({"script": os.path.abspath(__file__), "cwd": os.getcwd(),
+    "argv": argv, "pid": os.getpid(), "env": sorted(os.environ)}) + "\\n")
+if argv[0] == ctl.get("sleep"):
+    if ctl.get("ignore_term"):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     time.sleep(60)
-if argv[0] == os.environ.get("STEP_FAIL"):
+if argv[0] == ctl.get("fail"):
     print("box container: stub failure", file=sys.stderr); sys.exit(3)
 if argv[0] == "check":
-    print("route1 5 send and wake: pass"); print("results: /x/box-results/results.md (0 failed of 178)")
+    if ctl.get("mkdir_done"):
+        os.mkdir(ctl["mkdir_done"])
+    print("route1 5 send and wake: pass"); print(ctl.get("results", "results: /x/box-results/results.md (0 failed of 178)"))
 """
 
 
@@ -87,17 +115,19 @@ class Runner(unittest.TestCase):
         self.tmp = Path(self._tmp.name)
         self.home = self.tmp / "home"
         self.home.mkdir()
-        bin_ = self.tmp / "bin"
-        bin_.mkdir()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
         for name, text in (("systemctl", SYSTEMCTL), ("git", GIT)):
-            (bin_ / name).write_text(text)
-            (bin_ / name).chmod(0o755)
+            (self.bin / name).write_text(text)
+            (self.bin / name).chmod(0o755)
+        (self.tmp / "box-stub").write_text(BOX)
+        self.ctl = {"origin": REMOTE}
+        self.stub()
         self.env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "OPENCODE", "LANE_SRT_INSIDE",
                                                                     "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY",
-                                                                    "LANE_CONTROL_FRONT_DOOR")}
-        self.env.update(testhome.env_for(self.home), LANE_SYSTEMCTL=str(bin_ / "systemctl"), LANE_GIT=str(bin_ / "git"),
-                        SYSTEMCTL_LOG=str(self.tmp / "systemctl.log"), GIT_LOG=str(self.tmp / "git.log"),
-                        BOX_LOG=str(self.tmp / "box.log"), STUB_BOX=BOX, STUB_ORIGIN=REMOTE)
+                                                                    "LANE_CONTROL_FRONT_DOOR", "LANE_BOX_RUNNER_TIMEOUT")}
+        self.env.update(testhome.env_for(self.home), LANE_SYSTEMCTL=str(self.bin / "systemctl"),
+                        LANE_GIT=str(self.bin / "git"))
         self.data = self.home / ".local" / "share" / "lane-control"
         self.results = self.data / "box-results"
         self.queue = self.results / "requests"
@@ -107,14 +137,18 @@ class Runner(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
+    def stub(self, **orders):
+        self.ctl.update(orders)
+        (self.tmp / "stub.json").write_text(json.dumps(self.ctl))
+
     def run_(self, *args, env=None, front=False, script=None, timeout=120):
         argv = [str(FRONT), "box", "container", "runner", *args] if front else \
             [sys.executable, "-I", str(script or RUNNER), *args]
         return subprocess.run(argv, capture_output=True, text=True, env={**self.env, **(env or {})}, timeout=timeout,
                               stdin=subprocess.DEVNULL)
 
-    def install(self, *extra):
-        r = self.run_("install", *extra)
+    def install(self, *extra, env=None):
+        r = self.run_("install", *extra, env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
 
@@ -135,6 +169,10 @@ class Runner(unittest.TestCase):
         f = self.tmp / "box.log"
         return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
 
+    def git_calls(self):
+        f = self.tmp / "git.log"
+        return [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
+
     def done(self, rid):
         return dict(l.split("=", 1) for l in (self.results / f"{rid}.done").read_text().splitlines())
 
@@ -143,7 +181,7 @@ class Runner(unittest.TestCase):
 
     # --- install and uninstall --------------------------------------------------------------------------------------
 
-    def test_install_writes_only_the_two_units_and_uninstall_takes_them_and_the_clone(self):
+    def test_install_writes_only_the_two_units_and_uninstall_takes_them_and_the_runners_folder(self):
         r = self.install()
         self.assertEqual(sorted(os.listdir(self.units)), ["lane-control-box-runner.path",
                                                           "lane-control-box-runner.service"])
@@ -154,17 +192,26 @@ class Runner(unittest.TestCase):
         self.assertIn(f" -I {self.mine / 'runner.py'} serve\n", svc)
         self.assertIn("Type=oneshot", svc)
         self.assertIn("Delegate=yes", svc)
+        self.assertIn("TimeoutStartSec=2880\n", svc)  # the run's 45 minutes and the grace: systemd ends the cgroup
+        self.assertNotIn("infinity", svc)
         self.assertNotIn("NoNewPrivileges", svc.split("[Service]")[1])  # newuidmap's setuid bit must work
         # the runner runs its own copy (an agent's worktree is never what the service runs)
         self.assertEqual((self.mine / "runner.py").read_text(), RUNNER.read_text())
         conf = json.loads((self.mine / "config.json").read_text())
-        self.assertEqual((conf["projects"], conf["remote"]), (["scratch", "scratch2"], REMOTE))
+        self.assertEqual((conf["projects"], conf["remote"], conf["timeout"]), (["scratch", "scratch2"], REMOTE, 2700))
+        self.assertEqual(conf["git"], str(self.bin / "git"))
+        self.assertEqual(conf["env"]["HOME"], str(self.home))
         for d in (self.results, self.queue, self.mine):
             self.assertEqual(stat.S_IMODE(os.lstat(d).st_mode), 0o700, d)
         log = (self.tmp / "systemctl.log").read_text().splitlines()
         self.assertEqual(log, ["--user daemon-reload", "--user enable --now lane-control-box-runner.path"])
-        self.assertIn("what you give up: code from any pushed branch head of that remote runs as you, with Podman",
-                      r.stdout)
+        self.assertIn("what you give up: code from any pushed branch head of that remote runs as you, with rootless "
+                      "Podman", r.stdout)
+        self.assertIn("A convenience, not a wall", r.stdout)
+        # m8: the copied file's sha256 and the commit it came from
+        self.assertIn(f"sha256 {hashlib.sha256(RUNNER.read_bytes()).hexdigest()}, from {ROOT} at {'d' * 40}", r.stdout)
+        self.assertIn("default.target.wants", r.stdout)  # N2
+        self.assertIn("PATH kept: ", r.stdout)
         # nothing else of the home is written: the two units, the results folders and the runner's own folder
         written = self.files(self.home)
         self.assertEqual([f for f in written if not f.startswith((".local/share/lane-control/box-results",
@@ -179,13 +226,19 @@ class Runner(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(os.listdir(self.units), [])
         self.assertFalse(os.path.lexists(self.mine))
-        self.assertTrue((self.results / "results.md").exists())  # results, logs and requests stay
-        self.assertTrue((self.queue / "left.req").exists())
+        self.assertTrue((self.results / "results.md").exists())  # results and logs stay
+        # m6: a waiting request is refused (it would run at the next install), and what stays is named
+        self.assertEqual(os.listdir(self.queue), [])
+        self.assertEqual(self.done("left")["exit"], "refused")
+        self.assertIn("uninstalled", self.done("left")["why"])
+        self.assertIn("left: refused waiting request 'left.req'", r.stdout)
+        self.assertIn("box container down --all --purge", r.stdout)
         log = (self.tmp / "systemctl.log").read_text().splitlines()
         self.assertIn("--user disable --now lane-control-box-runner.path", log)
+        self.assertIn("--user reset-failed lane-control-box-runner.path lane-control-box-runner.service", log)
         self.assertEqual(log[-1], "--user daemon-reload")
 
-    def test_install_and_uninstall_refuse_an_agent_session_and_a_remote_that_is_no_url(self):
+    def test_install_and_uninstall_refuse_an_agent_session_and_a_remote_that_is_no_public_https_url(self):
         for verb in ("install", "uninstall"):
             for var in ("CLAUDECODE", "OPENCODE", "LANE_SRT_INSIDE"):
                 r = self.run_(verb, env={var: "1"})
@@ -194,31 +247,67 @@ class Runner(unittest.TestCase):
         r = self.run_("install", front=True, env={"CLAUDECODE": "1"})  # through the front door and box-container
         self.assertEqual(r.returncode, 1)
         self.assertIn("is the owner's", r.stderr)
-        for remote in ("/home/someone/code/lane-control", "file:///tmp/x", "../lane-control", "-oProxy=x"):
+        for remote in ("/home/u/code/lane-control", "file:///tmp/x", "../lane-control", "-oProxy=x",
+                       "ssh://git@example.invalid/x.git", "git@example.invalid:x.git", "http://example.invalid/x.git",
+                       "https://u:secret@example.invalid/x.git", "https://u@example.invalid/x.git",
+                       "https://example.invalid/x.git?x=1", "https://example.invalid/x\x1b[2J"):
             r = self.run_("install", f"--remote={remote}")
             self.assertEqual(r.returncode, 1, remote)
-            self.assertIn("is not a network URL", r.stderr)
-        r = self.run_("install", env={"STUB_ORIGIN": ""})
+            self.assertIn("is not a public https URL", r.stderr)
+            self.assertNotIn("\x1b", r.stderr)
+            self.assertNotIn("secret", r.stderr)  # N4: a password is never printed back
+        self.stub(origin="")
+        r = self.run_("install")
         self.assertIn("(none found)", r.stderr)
+        self.stub(origin=REMOTE)
         r = self.run_("install", "--projects", "scratch", "scratch")
         self.assertIn("two different projects", r.stderr)
         r = self.run_("install", "--projects", "Bad", "scratch2")
         self.assertIn("is not a project name", r.stderr)
+        for t in ("nan", "inf", "-inf", "0", "-5", "abc", "1e9"):  # M3: a time that ends
+            r = self.run_("install", env={"LANE_BOX_RUNNER_TIMEOUT": t})
+            self.assertEqual(r.returncode, 1, t)
+            self.assertIn("the run's time", r.stderr)
+        self.stub(dirty=" M core/scripts/box-runner")  # m8: never a tree with changes not committed
+        r = self.run_("install")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("has changes not committed: install from a clean checkout of the reviewed head", r.stderr)
         self.assertFalse(os.path.lexists(self.units))
         self.assertFalse(os.path.lexists(self.mine))
         self.assertFalse((self.tmp / "systemctl.log").exists())
 
-    def test_the_serve_of_an_agent_session_is_refused(self):
+    def test_uninstall_refuses_a_linked_runner_folder_and_keeps_everything_when_systemctl_fails(self):
+        self.install()
+        self.stub(systemctl_fail=["stop"])
+        r = self.run_("uninstall")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("systemctl --user stop lane-control-box-runner.service failed", r.stderr)
+        self.assertIn("nothing was removed", r.stderr)
+        self.assertTrue((self.mine / "runner.py").exists())
+        self.assertEqual(len(os.listdir(self.units)), 2)
+        self.stub(systemctl_fail=[])
+        os.rename(self.mine, self.tmp / "elsewhere")
+        self.mine.symlink_to(self.tmp / "elsewhere")
+        r = self.run_("uninstall")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is a link or no folder", r.stderr)
+        self.assertTrue((self.tmp / "elsewhere" / "runner.py").exists())
+        self.assertEqual(len(os.listdir(self.units)), 2)
+
+    def test_the_serve_of_an_agent_session_or_of_a_runner_not_installed_is_refused(self):
         self.install()
         self.request("r3", self.good())
         r = self.serve(env={"CLAUDECODE": "1"})
         self.assertEqual(r.returncode, 1)
+        r = self.run_("serve")  # the tree's own copy: only the installed runner serves
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("serve is the installed runner's", r.stderr)
         self.assertEqual(self.box_calls(), [])
         self.assertTrue((self.queue / "r3.req").exists())
 
     # --- the plans --------------------------------------------------------------------------------------------------
 
-    def test_full_runs_the_fixed_commands_from_the_runners_own_clone_at_the_commit(self):
+    def test_full_runs_the_fixed_commands_from_a_new_folder_at_the_commit_with_gits_config_off(self):
         self.install("--projects", "pa", "pb")
         self.request("r3-full", self.good(label="r3-x"))
         r = self.serve()
@@ -228,48 +317,98 @@ class Runner(unittest.TestCase):
             ["up", "pa", "--scratch"], ["up", "pb", "--scratch"], ["pair", "pa", "--to", "pb"],
             ["start", "pa", "--restart"], ["start", "pb", "--restart"],
             ["check", "pa", "--peer", "pb", "--label", "r3-x"]])
-        clone = self.mine / "clone"
-        self.assertTrue(all(c["script"] == str(clone / "core" / "scripts" / "box-container") for c in calls))
-        self.assertTrue(all(not c["script"].startswith(str(ROOT)) for c in calls))
-        git = [json.loads(l) for l in (self.tmp / "git.log").read_text().splitlines()]
-        self.assertIn(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "ls-remote", "--heads", REMOTE],
-                      git)
-        checkout = next(g for g in git if "checkout" in g)
-        self.assertEqual(checkout[:4], ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"])
-        self.assertEqual(checkout[-3:], ["--force", "--detach", HEAD])
-        runs = [g for g in git if g[:1] != ["-C"]]  # but install's `remote get-url origin` of this tree
-        self.assertEqual(len(runs), len(git) - 1)
-        self.assertTrue(all(g[:2] == ["-c", "core.hooksPath=/dev/null"] for g in runs), git)
+        scripts = {c["script"] for c in calls}
+        self.assertEqual(len(scripts), 1)
+        work = Path(scripts.pop()).parent.parent.parent
+        self.assertEqual(work.parent, self.mine)
+        self.assertTrue(work.name.startswith("run-r3-full."))
+        self.assertFalse(os.path.lexists(work))  # M2: the run's folder is removed after
+        self.assertTrue(all(c["cwd"] == str(self.mine) for c in calls))
+        git = self.git_calls()
+        runs = [g for g in git if "-C" not in g["argv"]]  # but install's own looks at this tree
+        self.assertEqual([g for g in git if g not in runs and str(ROOT) not in g["argv"]], [])
+        for g in runs:
+            a = g["argv"]
+            for kv in ("core.hooksPath=/dev/null", "core.fsmonitor=false", "core.attributesFile=/dev/null",
+                       "protocol.allow=never", "protocol.https.allow=always", "maintenance.auto=false"):
+                self.assertIn(kv, a, a)
+            self.assertNotIn("protocol.file.allow=always", a)
+            e = g["env"]
+            self.assertEqual((e["GIT_CONFIG_GLOBAL"], e["GIT_CONFIG_NOSYSTEM"], e["GIT_NO_REPLACE_OBJECTS"],
+                              e["GIT_ATTR_NOSYSTEM"], e["GIT_CEILING_DIRECTORIES"], e["GIT_TERMINAL_PROMPT"]),
+                             (os.devnull, "1", "1", "1", str(self.mine), "0"))
+        verbs = [[a for i, a in enumerate(g["argv"]) if a != "-c" and g["argv"][i - 1] != "-c"][0] for g in runs]
+        self.assertEqual(verbs, ["init", "config", "config", "config", "config", "config", "ls-remote", "fetch",
+                                 "rev-parse", "checkout", "rev-parse"])
+        fetch = runs[verbs.index("fetch")]["argv"]
+        self.assertEqual(fetch[-4:], ["--no-tags", "--depth=1", REMOTE, "refs/heads/osterbergsimon/container-trial"])
+        self.assertEqual(runs[verbs.index("checkout")]["argv"][-3:], ["--force", "--detach", HEAD])
         d = self.done("r3-full")
         self.assertEqual(d["exit"], "0")
         self.assertEqual(d["results"], "results: /x/box-results/results.md (0 failed of 178)")
-        self.assertEqual((d["commit"], d["plan"], d["label"]), (HEAD, "full", "r3-x"))
+        self.assertEqual((d["commit"], d["plan"], d["label"], d["branch"]),
+                         (HEAD, "full", "r3-x", "osterbergsimon/container-trial"))
         log = self.results / "run-r3-full.log"
         self.assertEqual(stat.S_IMODE(os.lstat(log).st_mode), 0o600)
         self.assertIn("route1 5 send and wake: pass", log.read_text())
         self.assertIn(f"=== run r3-full: plan full, commit {HEAD}", log.read_text())
         self.assertEqual(os.listdir(self.queue), [])
         self.assertIn("run r3-full: exit 0", (self.results / "runner.log").read_text())
-        # a second run fetches into the same clone: it is cloned once
+        # a second run starts from a new folder again: nothing of the first carries over
         self.request("r3-again", self.good(plan="check"))
         self.serve()
-        git = [json.loads(l) for l in (self.tmp / "git.log").read_text().splitlines()]
-        self.assertEqual(sum(1 for g in git if "clone" in g), 1)
+        self.assertEqual(sum(1 for g in self.git_calls() if "init" in g["argv"]), 2)
         self.assertEqual(self.box_calls()[-1]["argv"], ["check", "pa", "--peer", "pb", "--label", "r3"])
+        self.assertEqual(sorted(os.listdir(self.mine)), ["config.json", "lock", "runner.py"])
+
+    def test_a_run_takes_its_environment_from_an_allow_list_and_the_service_reads_no_seam(self):
+        self.install()
+        self.request("env", self.good(plan="check"))
+        hostile = {"LANE_GIT": "/nonexistent/git", "LANE_PODMAN": "/nonexistent/podman", "LANE_BOX_RESULTS": "/x",
+                   "LANE_BOX_RUNNER_TIMEOUT": "nan", "GIT_SSH_COMMAND": "touch /x", "SSH_ASKPASS": "/x",
+                   "GIT_ASKPASS": "/x", "GIT_CONFIG_COUNT": "1", "GIT_EXEC_PATH": "/x", "PYTHONUSERBASE": "/x",
+                   "PYTHONPATH": "/x", "GIT_DIR": "/x", "XDG_RUNTIME_DIR": str(self.tmp / "rt")}
+        r = self.serve(env=hostile)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.done("env")["exit"], "0")  # the stub git of config.json ran, not LANE_GIT's
+        allowed = {"HOME", "PATH", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+                   "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME",
+                   "GIT_TERMINAL_PROMPT", "GIT_NO_REPLACE_OBJECTS", "GIT_ATTR_NOSYSTEM", "GIT_CEILING_DIRECTORIES"}
+        box_env = set(self.box_calls()[0]["env"]) - {"LC_CTYPE"}  # python's own locale coercion may add it
+        self.assertLessEqual(box_env, allowed)
+        self.assertIn("XDG_RUNTIME_DIR", box_env)
+        for g in self.git_calls():
+            if "-C" not in g["argv"]:
+                self.assertEqual({k for k in g["env"] if k.startswith(("LANE_", "SSH_"))}, set())
+                self.assertNotIn("GIT_SSH_COMMAND", g["env"])
+                self.assertNotIn("GIT_DIR", g["env"])
 
     def test_full_stops_at_the_first_step_that_fails_and_down_takes_both_without_purge(self):
         self.install()
         self.request("one", self.good())
-        self.serve(env={"STEP_FAIL": "pair"})
+        self.stub(fail="pair")
+        self.serve()
         self.assertEqual([c["argv"][0] for c in self.box_calls()], ["up", "up", "pair"])
         self.assertEqual(self.done("one")["exit"], "3")
         self.assertEqual(self.done("one")["results"], "none")
         self.request("two", self.good(plan="down"))
-        self.serve(env={"STEP_FAIL": "down"})
+        self.stub(fail="down")
+        self.serve()
         self.assertEqual([c["argv"] for c in self.box_calls()[3:]], [["down", "scratch"], ["down", "scratch2"]])
         self.assertEqual(self.done("two")["exit"], "3")
 
-    def test_a_commit_that_is_no_branch_head_runs_nothing(self):
+    def test_one_request_per_start_of_the_service(self):
+        self.install()
+        self.request("first", self.good(plan="check"))
+        self.request("second", self.good(plan="check"))
+        self.serve()
+        self.assertEqual(len(self.box_calls()), 1)
+        self.assertEqual(os.listdir(self.queue), ["second.req"])  # the path unit starts the service again for it
+        self.serve()
+        self.assertEqual(len(self.box_calls()), 2)
+        self.assertEqual(os.listdir(self.queue), [])
+
+    def test_a_commit_that_is_no_branch_head_a_moved_branch_or_no_script_runs_nothing(self):
         self.install()
         self.request("nohead", self.good(commit=OTHER))
         self.serve()
@@ -277,23 +416,107 @@ class Runner(unittest.TestCase):
         self.assertEqual(self.done("nohead")["exit"], "2")
         self.assertIn(f"refused: {OTHER} is not the head of a branch on {REMOTE}",
                       (self.results / "run-nohead.log").read_text())
-        git = [json.loads(l) for l in (self.tmp / "git.log").read_text().splitlines()]
-        self.assertFalse(any("checkout" in g or "clone" in g for g in git))
+        self.assertFalse(any("checkout" in g["argv"] or "fetch" in g["argv"] for g in self.git_calls()))
         self.request("lsfail", self.good())
-        self.serve(env={"STUB_LS_FAIL": "1"})
-        self.assertEqual(self.box_calls(), [])
+        self.stub(ls_fail=True)
+        self.serve()
         self.assertIn("git ls-remote", (self.results / "run-lsfail.log").read_text())
+        self.stub(ls_fail=False, moved=OTHER)
+        self.request("moved", self.good())
+        self.serve()
+        self.assertIn(f"moved to {OTHER} before the fetch", (self.results / "run-moved.log").read_text())
+        self.stub(moved="", no_script=True)
+        self.request("noscript", self.good())
+        self.serve()
+        self.assertIn("has no core/scripts/box-container", (self.results / "run-noscript.log").read_text())
+        self.assertEqual(self.box_calls(), [])
+        for rid in ("lsfail", "moved", "noscript"):
+            self.assertEqual(self.done(rid)["exit"], "2", rid)
+        self.assertEqual(sorted(os.listdir(self.mine)), ["config.json", "lock", "runner.py"])
+
+    def test_an_edited_config_is_refused_and_empties_the_queue(self):
+        self.install()
+        good = json.loads((self.mine / "config.json").read_text())
+        for what, change in (("path", {"path": f"{self.tmp}:/usr/bin"}), ("projects", {"projects": ["lane-control",
+                                                                                                   "lane-control"]}),
+                             ("remote", {"remote": "git@example.invalid:x.git"}), ("timeout", {"timeout": "nan"}),
+                             ("git", {"git": "git"}), ("env", {"env": {"HOME": "rel"}}),
+                             ("its set of keys", {"extra": 1})):
+            if what == "path":
+                os.chmod(self.tmp, 0o777)  # a folder others can write
+            (self.mine / "config.json").write_text(json.dumps({**good, **change}))
+            rid = f"cfg-{what.split()[0]}"
+            self.request(rid, self.good())
+            r = self.serve()
+            os.chmod(self.tmp, 0o700)
+            self.assertEqual(r.returncode, 1, what)
+            self.assertIn(f"config.json: {what} is not of its form", r.stderr)
+            self.assertEqual(os.listdir(self.queue), [], what)  # the path unit does not start the service for ever
+            self.assertEqual(self.done(rid)["exit"], "refused")
+        (self.mine / "config.json").write_text(json.dumps({**good, "timeout": float("inf")}).replace("Infinity", "1e999"))
+        self.request("cfg-inf", self.good())
+        self.assertEqual(self.serve().returncode, 1)
+        self.assertEqual(self.box_calls(), [])
 
     def test_a_whole_run_has_its_timeout_and_its_process_group_is_stopped(self):
-        self.install()
+        self.install(env={"LANE_BOX_RUNNER_TIMEOUT": "3"})
+        self.assertIn("TimeoutStartSec=183\n", (self.units / "lane-control-box-runner.service").read_text())
         self.request("slow", self.good(plan="full"))
+        self.stub(sleep="up")
         t0 = time.monotonic()
-        r = self.serve(env={"LANE_BOX_RUNNER_TIMEOUT": "3", "STEP_SLEEP": "up"})
+        r = self.serve()
         self.assertLess(time.monotonic() - t0, 40)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.done("slow")["exit"], "124")
         self.assertIn("=== timeout: the whole run may take 3s", (self.results / "run-slow.log").read_text())
         self.assertEqual([c["argv"][0] for c in self.box_calls()], ["up"])  # nothing after the time is up
+
+    def test_a_step_that_ignores_sigterm_is_killed(self):
+        mod = load_runner()
+        p = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, "
+                              "signal.SIG_IGN); print('up', flush=True); time.sleep(60)"], start_new_session=True,
+                             stdout=subprocess.PIPE)
+        p.stdout.readline()
+        with mock.patch.object(mod, "KILL_GRACE", 1):
+            t0 = time.monotonic()
+            mod.stop_group(p)
+        self.assertEqual(p.returncode, -9)
+        self.assertLess(time.monotonic() - t0, 10)
+        p.stdout.close()
+
+    def test_sigterm_during_a_run_writes_143_and_an_unfinished_log_is_marked_interrupted(self):
+        self.install()
+        self.request("cut", self.good(plan="full"))
+        self.stub(sleep="up")
+        p = subprocess.Popen([sys.executable, "-I", str(self.mine / "runner.py"), "serve"], env=self.env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            for _ in range(300):
+                if self.box_calls():
+                    break
+                time.sleep(0.1)
+            pid = self.box_calls()[0]["pid"]
+            p.send_signal(signal.SIGTERM)
+            out, err = p.communicate(timeout=60)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.communicate()
+        self.assertEqual(p.returncode, 143, err)
+        self.assertEqual(self.done("cut")["exit"], "143")
+        self.assertIn("=== stopped: SIGTERM", (self.results / "run-cut.log").read_text())
+        with self.assertRaises(ProcessLookupError):  # the step's process group went with it
+            for _ in range(50):
+                os.kill(pid, 0)
+                time.sleep(0.1)
+        self.assertEqual(sorted(os.listdir(self.mine)), ["config.json", "lock", "runner.py"])
+        # a log with no result (SIGKILL, the machine off) is marked at the next start
+        fd = os.open(self.results / "run-gone.log", os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(fd)
+        self.stub(sleep="")
+        self.serve()
+        self.assertEqual(self.done("gone")["exit"], "interrupted")
+        self.assertEqual(self.done("cut")["exit"], "143")  # a finished one is left as it is
 
     def test_one_run_at_a_time(self):
         self.install()
@@ -305,12 +528,25 @@ class Runner(unittest.TestCase):
             self.assertEqual(r.returncode, 0)
             self.assertIn("another run holds the lock", r.stdout)
             self.assertEqual(self.box_calls(), [])
-            self.assertTrue((self.queue / "queued.req").exists())  # left for the run that holds the lock
+            self.assertTrue((self.queue / "queued.req").exists())  # left for the next start
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
         self.serve()
         self.assertEqual(len(self.box_calls()), 1)
+
+    def test_the_results_line_is_read_from_the_open_log_and_a_result_that_cannot_be_written_ends_well(self):
+        self.install()
+        self.request("swap", self.good(plan="check"))
+        done = self.results / "swap.done"
+        self.stub(mkdir_done=str(done), results="results: " + "\x1b[2J" + "/x/r.md (0 failed of 1)")
+        r = self.serve()
+        self.assertEqual(r.returncode, 0, r.stderr)  # m7: no traceback, the queue goes on
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertTrue(done.is_dir())
+        self.assertIn("could not write swap.done", (self.results / "runner.log").read_text())
+        self.assertIn("run swap: exit 0; results: /x/r.md (0 failed of 1)", r.stdout)  # cleaned
+        self.assertEqual(os.listdir(self.queue), [])
 
     # --- refusals ---------------------------------------------------------------------------------------------------
 
@@ -328,6 +564,7 @@ class Runner(unittest.TestCase):
             "label-long": self.good(label="a" * 21),
             "label-shell": self.good(label="r3;rm"),
             "label-space": f"commit={HEAD}\nlabel=r 3\nplan=full\n",
+            "label-dash": self.good(label="--purge"),  # N1: never an option at the check's argv
             "plan": self.good(plan="purge"),
             "blank": self.good() + "\n",
             "cr": self.good().replace("\n", "\r\n"),
@@ -346,26 +583,29 @@ class Runner(unittest.TestCase):
         self.request("hard", self.good())
         os.link(self.queue / "hard.req", self.tmp / "hard-other")
         (self.queue / "dir.req").mkdir()
-        for odd in ("noext", "UPPER.req", ".hidden.req", "a b.req", "x" * 41 + ".req"):
-            (self.queue / odd).write_text(self.good())
-            os.chmod(self.queue / odd, 0o600)
+        odd = ("noext", "UPPER.req", ".hidden.req", "a b.req", "x" * 41 + ".req", "y" * 240 + ".req")
+        for name in odd:  # m7: a name too long to take a suffix is still taken out of the queue
+            (self.queue / name).write_text(self.good())
+            os.chmod(self.queue / name, 0o600)
         r = self.serve()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.box_calls(), [])
         self.assertEqual(os.listdir(self.queue), [])  # every one left the queue: the path unit does not spin
         moved = os.listdir(self.results / "refused")
-        self.assertEqual(len(moved), len(bad) + 11)
+        self.assertEqual(len(moved), len(bad) + 6 + len(odd))
+        self.assertTrue(all(len(m) < 60 for m in moved))
         log = (self.results / "runner.log").read_text()
         for rid in list(bad) + ["nonascii", "open", "group", "link", "hard", "dir"]:
             self.assertEqual(self.done(rid)["exit"], "refused", rid)
             self.assertIn(f"refused '{rid}.req'", log)
         why = {rid: self.done(rid)["why"] for rid in ("extra", "key", "twice", "short", "label-shell", "open", "link",
-                                                      "hard", "dir", "big", "nonascii", "cr")}
+                                                      "hard", "dir", "big", "nonascii", "cr", "label-dash")}
         self.assertEqual(why["extra"], "4 lines, not 3 (commit=, label=, plan=)")
         self.assertIn("a line that is not commit=, label= or plan=", why["key"])
         self.assertIn("commit= twice", why["twice"])
         self.assertIn("commit= is not of its form", why["short"])
         self.assertIn("label= is not of its form", why["label-shell"])
+        self.assertIn("label= is not of its form", why["label-dash"])
         self.assertIn("mode 644", why["open"])
         self.assertEqual(why["link"], "a link")
         self.assertIn("2 names for one file", why["hard"])
@@ -404,9 +644,121 @@ class Runner(unittest.TestCase):
         self.assertEqual(mod.parse(f"plan=check\nlabel=r3\ncommit={HEAD}\n".encode()), want)
         for raw in (b"", b"\n\n\n", f"commit={HEAD}\nlabel=r3\nplan=check\n\n".encode(),
                     f"commit={HEAD}=x\nlabel=r3\nplan=check".encode(), f"commit={HEAD}\nlabel=\nplan=check".encode(),
-                    f" commit={HEAD}\nlabel=r3\nplan=check".encode(), f"commit={HEAD}\nlabel=r3\nplan=check ".encode()):
+                    f" commit={HEAD}\nlabel=r3\nplan=check".encode(), f"commit={HEAD}\nlabel=r3\nplan=check ".encode(),
+                    f"commit={HEAD}\nlabel=-x\nplan=check".encode()):
             with self.assertRaises(mod.Fail, msg=raw):
                 mod.parse(raw)
+
+    def test_the_path_kept_drops_folders_others_can_write_and_folders_in_a_git_work_tree(self):
+        mod = load_runner()
+        ok, shared, tree = self.tmp / "ok", self.tmp / "shared", self.tmp / "tree"
+        for d in (ok, shared, tree / "bin"):
+            d.mkdir(parents=True)
+        os.chmod(shared, 0o777)
+        (tree / ".git").mkdir()
+        with mock.patch.dict(os.environ, {"PATH": f"{ok}:{shared}:{tree / 'bin'}:relative:{self.tmp}/missing:{ok}"}):
+            path, dropped = mod.kept_path()
+        self.assertEqual(path, str(ok))
+        self.assertEqual(dropped, [str(shared), str(tree / "bin"), "relative", f"{self.tmp}/missing"])
+
+    def test_the_runners_clean_is_box_containers(self):
+        def ctrl(f):
+            t = f.read_text()
+            return t[t.index("CTRL = re.compile("):].split("\n\n")[0].strip()
+        self.assertEqual(ctrl(RUNNER), ctrl(ROOT / "core" / "scripts" / "box-container"))
+
+    # --- real git: what a run's folder obeys -------------------------------------------------------------------------
+
+    def real_git_run(self, mod, plant=None):
+        """A Run of `real` (the head of main in a local repo, served as the remote) with real git; plant(work) runs
+        after the fetch, as a writer of the runner's folder would. (the box-container it checked out, the run)."""
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("no git here")
+        src = self.tmp / "src"
+        g = [git, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(src)]
+        env = {**os.environ, **testhome.env_for(self.tmp / "src-home"), **testhome.git_env()}  # not the run's home
+        sh = lambda *a: subprocess.run([*g, *a], check=True, capture_output=True, text=True, env=env).stdout.strip()
+        subprocess.run([git, "init", "-q", "-b", "main", str(src)], check=True, env=env)
+        (src / "core" / "scripts").mkdir(parents=True)
+        (src / "core" / "scripts" / "box-container").write_text("real\n")
+        (src / ".gitattributes").write_text("* filter=x\n")
+        sh("add", "-A")
+        sh("commit", "-qm", "real")
+        real = sh("rev-parse", "HEAD")
+        sh("checkout", "-qb", "fake")
+        (src / "core" / "scripts" / "box-container").write_text("fake\n")
+        sh("commit", "-qam", "fake")
+        fake = sh("rev-parse", "HEAD")
+        sh("checkout", "-q", "main")
+        conf = {"projects": ["scratch", "scratch2"], "remote": str(src), "path": os.environ["PATH"], "git": git,
+                "python": sys.executable, "env": testhome.env_for(self.home), "timeout": 120}
+        for d in (self.results, self.mine):
+            d.mkdir(parents=True, exist_ok=True)
+        orig = mod.Run.git
+
+        def spy(run, *args, **kw):
+            out = orig(run, *args, **kw)
+            if "fetch" in args and plant:
+                plant(run.work, src, real, fake, env)
+            return out
+        with mock.patch.dict(os.environ, testhome.env_for(self.home)), \
+                mock.patch.object(mod, "PROTOCOLS", ("https", "file")), mock.patch.object(mod.Run, "git", spy):
+            run = mod.Run("real-git", {"commit": real, "label": "r3", "plan": "check"}, conf)
+            try:
+                script = run.checkout()
+                got = script.read_text() if script else (self.results / "run-real-git.log").read_text()
+            finally:
+                work = run.work
+                run.close()
+        self.assertFalse(os.path.lexists(work))  # removed after
+        return got, work
+
+    def test_real_git_a_replace_ref_in_the_runs_folder_is_not_obeyed(self):
+        def plant(work, src, real, fake, env):
+            subprocess.run(["git", "-C", str(work), "fetch", "-q", "--no-write-fetch-head", str(src),
+                            "fake:refs/planted"], check=True, env=env)
+            subprocess.run(["git", "-C", str(work), "update-ref", f"refs/replace/{real}", fake], check=True, env=env)
+            shown = subprocess.run(["git", "-C", str(work), "cat-file", "-p", f"{real}:core/scripts/box-container"],
+                                   capture_output=True, text=True, env=env).stdout
+            self.assertEqual(shown, "fake\n")  # the plant works for a git that obeys replace refs
+        got, _ = self.real_git_run(load_runner(), plant)
+        self.assertEqual(got, "real\n")
+
+    def test_real_git_a_smudge_filter_in_your_git_config_does_not_run(self):
+        marker = self.tmp / "smudged"
+        smudge = self.tmp / "smudge.sh"
+        smudge.write_text(f"#!/bin/sh\ntouch {marker}\ncat\n")
+        smudge.chmod(0o755)
+        (self.home / ".gitconfig").write_text(f'[filter "x"]\n\tsmudge = {smudge}\n\tclean = cat\n')
+        attrs = self.home / ".config" / "git" / "attributes"
+        attrs.parent.mkdir(parents=True)
+        attrs.write_text("* filter=x\n")
+        got, _ = self.real_git_run(load_runner())
+        self.assertEqual(got, "real\n")
+        self.assertFalse(marker.exists())
+        # the same home makes a plain git clone run it: the filter was live
+        env = {**os.environ, **testhome.env_for(self.home), **testhome.git_env()}
+        subprocess.run(["git", "clone", "-q", str(self.tmp / "src"), str(self.tmp / "plain")], check=True, env=env,
+                       capture_output=True)
+        self.assertTrue(marker.exists())
+
+    def test_real_git_only_https_is_fetched(self):
+        mod = load_runner()
+        git = shutil.which("git") or self.skipTest("no git here")
+        (self.tmp / "src").mkdir()
+        subprocess.run([git, "init", "-q", str(self.tmp / "src")], check=True)
+        conf = {"projects": ["scratch", "scratch2"], "remote": str(self.tmp / "src"), "path": os.environ["PATH"],
+                "git": git, "python": sys.executable, "env": testhome.env_for(self.home), "timeout": 60}
+        for d in (self.results, self.mine):
+            d.mkdir(parents=True, exist_ok=True)
+        with mock.patch.dict(os.environ, testhome.env_for(self.home)):
+            run = mod.Run("file", {"commit": HEAD, "label": "r3", "plan": "check"}, conf)
+            try:
+                self.assertIsNone(run.checkout())
+            finally:
+                run.close()
+        self.assertIn("transport 'file' not allowed", (self.results / "run-file.log").read_text())
 
     # --- status and request -----------------------------------------------------------------------------------------
 
@@ -424,16 +776,42 @@ class Runner(unittest.TestCase):
         r = self.run_("request", HEAD, "--label", "r3", "--plan", "full", "--id", "r3-one")
         self.assertIn("id r3-one is taken", r.stderr)
         for args in ((HEAD[:10], "--label", "r3", "--plan", "full"), (HEAD, "--label", "R3", "--plan", "full"),
+                     (HEAD, "--label=-x", "--plan", "full"),
                      (HEAD, "--label", "r3", "--plan", "full", "--id", "Bad Id")):
             self.assertEqual(self.run_("request", *args).returncode, 1, args)
         r = self.run_("status", front=True)
         self.assertIn("lane-control-box-runner.path enabled, active", r.stdout)
         self.assertIn("projects: scratch and scratch2", r.stdout)
-        self.assertIn("queued: r3-one.req", r.stdout)
+        self.assertIn("queued: 'r3-one.req'", r.stdout)
         self.serve()
         r = self.run_("status")
         self.assertIn("queued: none", r.stdout)
         self.assertIn("r3-one.done: exit=0 results=results: /x/box-results/results.md (0 failed of 178)", r.stdout)
+        self.stub(active="failed")
+        r = self.run_("status")
+        self.assertIn("a unit has failed", r.stdout)
+        self.assertIn("systemctl --user reset-failed lane-control-box-runner.path", r.stdout)
+
+    def test_status_prints_hostile_names_and_results_cleaned_and_follows_no_link(self):
+        self.install()
+        secret = self.tmp / "secret"
+        secret.write_text("the secret text\n")
+        (self.queue / "x\x1b]0;title\x07\nrunner: not installed.req").write_text("x")
+        os.close(os.open(os.fsencode(self.queue) + b"/\xff\xfe.req", os.O_WRONLY | os.O_CREAT, 0o600))
+        (self.results / "forged.done").write_text("exit=0\x1b[2J\nresults=results: forged\n")
+        (self.results / "dangling.done").symlink_to(self.tmp / "nothing")
+        (self.results / "linked.done").symlink_to(secret)
+        (self.results / "big.done").write_text("x" * 10000)
+        r = self.run_("status")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertNotIn("\x1b", r.stdout)
+        self.assertNotIn("\x07", r.stdout)
+        self.assertNotIn("\nrunner: not installed", r.stdout)
+        self.assertIn("forged.done: exit=0 results=results: forged", r.stdout)
+        self.assertNotIn("the secret text", r.stdout)
+        self.assertIn("big.done: (not a plain file of yours, or too big)", r.stdout)
+        self.assertIn("\\udcff\\udcfe.req", r.stdout)
 
     def test_box_containers_help_names_the_runner(self):
         r = subprocess.run([str(ROOT / "core" / "scripts" / "box-container"), "--help"], capture_output=True,

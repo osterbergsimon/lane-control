@@ -266,37 +266,68 @@ its box could still make those answers say what it likes.
 ## The trial runner
 
 So the coordinator can run the trial on real Podman without touching Podman (owner 2026-12-07: "runner, any branch
-head"). You install it once, in a plain terminal:
+head"). It is a convenience, not a wall: read "What it does not stop" before you install it. You install it once, in a
+plain terminal, from a clean checkout of the head that was reviewed (install refuses a tree with changes not
+committed, and prints the sha256 of the runner it copied and the commit it came from: check both against the review):
 
 ```
 lane-control box container runner install            # --projects A B (default: scratch scratch2), --remote URL
 lane-control box container runner status             # its units, the queue, the last results
-lane-control box container runner uninstall          # the two units and the runner's clone go; results stay
+lane-control box container runner uninstall          # the two units and the runner's folder go; results stay
 ```
 
-`install` writes two systemd user units and nothing else of your config: `lane-control-box-runner.path` (it watches
-`~/.local/share/lane-control/box-results/requests/`, a folder only you can read) and `lane-control-box-runner.service`,
-which runs in your user manager, outside Orca, so Podman's cgroups are right. It copies the runner itself
-(`core/scripts/box-runner`) into `~/.local/share/lane-control/box-runner/`, with the two projects and the remote (this
-tree's origin; a network URL only, never a local path) fixed there.
+`install` writes two systemd user units, and `enable` adds their link in `default.target.wants`; nothing else of your
+config: `lane-control-box-runner.path` (it watches `~/.local/share/lane-control/box-results/requests/`, a folder only
+you can read) and `lane-control-box-runner.service`, which runs in your user manager, outside Orca, so Podman's cgroups
+are right. It copies the runner itself (`core/scripts/box-runner`) into `~/.local/share/lane-control/box-runner/`,
+with what it fixes there in `config.json`: the two projects, the remote (this tree's origin; a public `https://` URL
+with no user or password in it, never a local path or ssh), the full paths of git and python3, the PATH the runs get
+(only folders that others cannot write and that are not inside a git work tree; install prints what it kept and what
+it dropped), your home and XDG folders, and the run's time. The service reads no `LANE_*` variable; each run's
+commands get a short allow list of variables (the folders above, `XDG_RUNTIME_DIR`, the user bus, the locale), never
+the rest of your user manager's. `config.json` is checked on every read; a wrong one refuses the waiting requests
+(`install again`).
 
 **What it can run.** A request names a commit, a label and a plan, nothing else:
 `lane-control box container runner request <commit> --label r3 --plan full|check|down` writes it (the coordinator's
 way to ask; by hand: a file `requests/<id>.req`, mode 0600, with exactly the lines `commit=<40 hex>`, `label=<a-z 0-9
-->` and `plan=full|check|down`, written elsewhere and moved in). `full` is `up A`, `up B`, `pair A --to B`, `start A
---restart`, `start B --restart`, `check A --peer B --label <label>` (it stops at the first that fails); `check` is the
-check alone; `down` is `down A` and `down B`, never `--purge`. The commit must be the head of a branch on the remote
-(`git ls-remote`); the runner fetches it into its own clone, checks it out detached with git hooks off, and runs only
-those commands, from that clone's `core/scripts/box-container`, with no shell (an agent's worktree is never run). One
-run at a time, 45 minutes at most for a whole run; the run's output goes to `box-results/run-<id>.log`, then
-`box-results/<id>.done` holds the exit code and the `results:` line. A request with anything else in it, a link, a
-file of another owner or open to others, or a name of another form is refused, logged in `box-results/runner.log`,
-moved to `box-results/refused/`, and nothing runs (`<id>.done` says why).
+->` (a letter or digit first) and `plan=full|check|down`, written elsewhere and moved in). `full` is `up A`, `up B`,
+`pair A --to B`, `start A --restart`, `start B --restart`, `check A --peer B --label <label>` (it stops at the first
+that fails); `check` is the check alone; `down` is `down A` and `down B`, never `--purge`. The commit must be the head
+of a branch on the remote (`git ls-remote`, 60 seconds at most). Each run fetches it into a new folder of its own
+under `box-runner/` (`git init`, then that branch's head, checked as the commit, checked out detached) and removes the
+folder after, so no config, index, refs or attributes carry over from one run to the next. The runner's git reads
+none of your git config (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`: the remote is public), no replace
+refs, no attribute file, no hooks or fsmonitor, takes no protocol but https, and looks for no repository above the
+runner's folder. Only the plan's commands run, by `python3 -I` from that folder's `core/scripts/box-container`, with
+no shell (an agent's worktree is never run).
 
-**What you give up.** Any commit that is the head of a pushed branch of that remote runs as you, with Podman, when a
-request names it: whoever can push a branch there (you, and lanes that push their branches) chooses the code
-`box-container` is for that run. It cannot pick the commands or the projects, and nothing in a request reaches a
-shell. Uninstall when the trial is done.
+One request per start of the service, one run at a time (a lock); the path unit starts the service again while
+requests wait. A run has 45 minutes; the unit's `TimeoutStartSec` is that and 3 minutes more, so systemd ends the
+service's whole cgroup, with whatever left the run's process group, and the next request starts clean. The run's
+output goes to `box-results/run-<id>.log`, then `box-results/<id>.done` holds the exit code (`124`: the time was up;
+`143`: stopped by SIGTERM, as uninstall, logout or shutdown do; `interrupted`: the runner was killed, found at its
+next start), the `results:` line (read from the run's own open log) and the branch the commit was the head of. A
+request with anything else in it, a link, a file of another owner or open to others, or a name of another form is
+refused, logged in `box-results/runner.log`, moved to `box-results/refused/` (or removed), and nothing runs
+(`<id>.done` says why). `runner status` names a failed unit and the `reset-failed` line.
+
+**What you give up.** Any commit that is the head of a pushed branch of that remote runs as you, with rootless
+Podman, when a request names it: whoever can push a branch there (you, and lanes that push their branches) chooses the
+code `box-container` is for that run. The result names the commit and its branch; a branch deleted later can take
+that commit off the remote. Uninstall when the trial is done: `uninstall` refuses the requests still waiting (they
+would run at the next install) and says that the trial's boxes, networks, volumes, images and scratch projects stay
+(`lane-control box container down --all --purge`, and `--images`, takes them).
+
+**What it does not stop.** The request checks bind only a requester that can write the queue and nothing else of the
+runner, and today no such requester exists. An agent in the lane-srt sandbox cannot write a request at all:
+`~/.local/share/lane-control` is read only for every sandboxed agent and the policy will not open it. An agent outside
+the sandbox runs as you and can write the queue, and just as well `box-runner/runner.py`, its `config.json`, a run's
+folder while it runs, the pairings file `up` applies, your git config and the unit files. So the folder to protect is
+`~/.local/share/lane-control/box-runner/`; only a queue folder of its own, writable by the coordinator's policy and
+nothing else, would make the checks a limit, and this trial does not build one. On the first real run, check with
+`systemd-cgls --user-unit lane-control-box-runner.service` that Podman's helpers (pasta, aardvark-dns, the pause
+process) and the boxes are in scopes of their own: systemd ends what is left in the service's cgroup when a run ends.
 
 ## Downloads, mirrors and publishing
 
