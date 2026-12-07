@@ -197,7 +197,7 @@ SCREEN = {"lane": ((("list", "status"), "<project>", "lane, PR, CI, idle; status
           "project": ((("rest", "wake"), "<project>", "leave it alone; wake: undo"),
                       (("start", "status"), "<project>", "start missing agents; status: say"),),
           "box": ((("setup", "check"), "<repo> <host> [options]", "set one up there; check: read only"),
-                  (("remove", "container"), "<host> | up|pair|start|check|status|down <p>", "undo; or a container per project")),
+                  (("remove", "container"), "<host> | <verb> <p>", "undo; container: --help")),
           "lessons": ((("search", "read"), "<words...>|<path>", "notes in the store; one note"),),
           "budget": ((("state", "steps"), "[--project <name>]", "each step now; the thresholds"),),
           "sandbox": ((("selftest", "inspect", "close"), "[<lane>]", "the bwrap lanes: suite, clone, end"),
