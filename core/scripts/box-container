@@ -37,7 +37,9 @@
 A person's command, run in a plain terminal outside any agent sandbox: Podman does not work inside one, and the
 Podman socket must never be handed to an agent (it would let one mount your home). Never root, never --privileged,
 no capability added (all dropped), no host network; the containers stay in your user's systemd tree, so lane-heavy's
-caps see them. Docker is never used. LANE_PODMAN names another podman (tests: a stub)."""
+caps see them. Docker is never used. Under no_new_privs (an agent, a sandbox, some terminals) it runs no Podman at
+all: Podman would start a pause process with one uid map there, and every later podman call joins it. LANE_PODMAN
+names another podman (tests: a stub)."""
 import argparse
 import base64
 import hashlib
@@ -114,7 +116,13 @@ def say(msg: str) -> None:
 
 # --- podman ---------------------------------------------------------------------------------------------------------
 
+NNP_REFUSED = ("Podman here would start a broken pause process (no newuidmap under no_new_privs); run it from a plain "
+               "terminal or the runner.")
+
+
 def pod(*args, input=None, check=True, timeout=600, capture=True) -> subprocess.CompletedProcess:
+    if no_new_privs():  # every podman call of lane-control's: a pause process started here breaks every later one
+        raise Fail(NNP_REFUSED)
     try:
         r = subprocess.run([PODMAN, *args], input=input, text=True, timeout=timeout,
                            capture_output=capture, stdin=None if input is not None else subprocess.DEVNULL)
@@ -342,9 +350,7 @@ def subuid_row(uidmap: list) -> tuple:
         cause = "newuidmap is not on your PATH (package shadow-utils / uidmap)"
     elif not setuid_or_caps(newuidmap):
         cause = f"{newuidmap} is neither setuid nor given capabilities: put the system's one first on PATH"
-    elif no_new_privs():
-        cause = f"this terminal runs with no_new_privs, so newuidmap cannot work: {OUTSIDE}"
-    else:
+    else:  # no_new_privs never gets here: pod() refuses before Podman is asked
         pid, seen = pause_map()
         cause = ("a Podman pause process from before the range keeps the old map" +
                  (f" (pause process {pid}: uid map {seen})" if pid else "") +
@@ -2170,6 +2176,9 @@ def main(argv=None) -> int:
     if argv[:1] == ["runner"]:  # the trial runner (owner 2026-12-07): its own script, which install copies whole
         os.execv(sys.executable, [sys.executable, "-I", str(HERE / "box-runner"), *argv[1:]])
     a = parser().parse_args(argv)
+    if no_new_privs():  # before anything is made or asked: under no_new_privs Podman's setuid newuidmap cannot run
+        print(f"box container: {NNP_REFUSED}", file=sys.stderr)
+        return 1
     try:
         return {"check": cmd_check, "up": cmd_up, "pair": cmd_pair, "start": cmd_start, "status": cmd_status, "down": cmd_down}[a.verb](a)
     except Fail as e:  # r2 M1: no Fail carries raw text from a box to your terminal

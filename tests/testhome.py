@@ -26,6 +26,12 @@ beside it.
   sessions write there all the time), ms-playwright/ (the opt-in real browser test), appimage-run/ (only read).
 Package stores outside ~/.cache (~/.npm, ~/.cargo, ~/.bun, ~/go) are not watched.
 
+No test reaches the real podman (CTR-1, 2026-12-07): one run under an agent's no_new_privs started a Podman pause
+process with one uid map, and every podman call of the owner's joined it after. `podman` resolves to a guard first on
+PATH, and LANE_PODMAN names it (box-container reads that first): it runs nothing, records the call and says so, and
+the process that imported this exits 1 at its end when anything called it, LANE_TEST_HOME_GUARD=warn or not, run by
+tests/run.py or not. A test uses tests/stubs/podman (LANE_PODMAN=its path).
+
 On a busy machine its own services write some of these folders too, and the watch cannot tell. For a local run,
 LANE_TEST_HOME_GUARD=warn prints the changed paths and does not fail. It is ignored when CI is set.
 """
@@ -33,6 +39,7 @@ import atexit
 import contextlib
 import os
 import pwd
+import shlex
 import shutil
 import stat
 import sys
@@ -191,13 +198,42 @@ for _key in (*FILE_OVERRIDES, GIT_NO_SYSTEM):
     os.environ.pop(_key, None)
 os.environ.update(env_for(DEFAULT / "home"), LANE_STATE_DIR=str(DEFAULT / "slots"), **git_env())
 (DEFAULT / "home").mkdir()
+GUARD_BIN = DEFAULT / "guard-bin"  # the real podman, never: see the module's docstring
+REAL_PODMAN_CALLS = DEFAULT / "real-podman-calls"
+GUARD_BIN.mkdir()
+(GUARD_BIN / "podman").write_text(
+    "#!/bin/sh\n"
+    f"printf '%s\\n' \"podman $*\" >>{shlex.quote(str(REAL_PODMAN_CALLS))}\n"
+    "echo \"testhome: a test called the real podman (podman $*): nothing was run; tests use tests/stubs/podman "
+    "(LANE_PODMAN)\" >&2\n"
+    "exit 125\n")
+(GUARD_BIN / "podman").chmod(0o755)
+os.environ["PATH"] = os.pathsep.join([str(GUARD_BIN), *(os.environ.get("PATH") or os.defpath).split(os.pathsep)])
+os.environ["LANE_PODMAN"] = str(GUARD_BIN / "podman")
 _owner = os.getpid()
+
+
+def real_podman_calls() -> list:
+    """The podman calls that reached the guard in this process's run, one line each."""
+    try:
+        return REAL_PODMAN_CALLS.read_text().splitlines()
+    except OSError:
+        return []
 
 
 def _at_exit():
     if os.getpid() != _owner:  # a fork of the run
         return
+    podman = real_podman_calls()  # read before the temp dir goes; strict always: never the machine's own doing
     shutil.rmtree(DEFAULT, ignore_errors=True)
+    if podman:
+        print("\nFAILED: a test called the real podman (the guard ran nothing):", *(f"  {c}" for c in podman),
+              "Under an agent's no_new_privs a real podman starts a broken pause process that every later podman call "
+              "of the owner joins (docs/containers.md). Give the test tests/stubs/podman: LANE_PODMAN=<its path> in "
+              "the child's env, or the module's PODMAN.", sep="\n", file=sys.stderr)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
     if GUARDED_BY_RUNNER:  # tests/run.py checks after its last file; a check here would blame every file running at once
         return
     changed = check()

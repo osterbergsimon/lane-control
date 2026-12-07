@@ -152,7 +152,19 @@ class Runner(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r
 
+    def as_service(self, nnp=False):
+        """The installed runner reads this test's /proc/self/status, as the service's own would read 0 (the unit sets
+        no NoNewPrivileges), while the test itself may run under an agent's no_new_privs. The one line that differs."""
+        status = self.tmp / "status"
+        status.write_text(f"Name:\tpython3\nNoNewPrivs:\t{1 if nnp else 0}\n")
+        f = self.mine / "runner.py"
+        old = 'PROC_STATUS = "/proc/self/status"\n'
+        text = f.read_text()
+        if old in text:
+            f.write_text(text.replace(old, f"PROC_STATUS = {str(status)!r}\n", 1))
+
     def serve(self, env=None, timeout=120):
+        self.as_service()
         return self.run_("serve", env=env, script=self.mine / "runner.py", timeout=timeout)
 
     def request(self, rid, text, mode=0o600):
@@ -305,6 +317,27 @@ class Runner(unittest.TestCase):
         self.assertEqual(self.box_calls(), [])
         self.assertTrue((self.queue / "r3.req").exists())
 
+    def test_under_no_new_privs_serve_runs_no_plan_and_refuses_the_queue(self):
+        """2026-12-07: a podman call under no_new_privs started a pause process with one uid map on the owner's host,
+        and the runner's first run joined it and stopped at preflight. A serve there runs nothing."""
+        self.install()
+        self.request("r3", self.good())
+        self.request("r4", self.good(label="r4"))
+        self.as_service(nnp=True)
+        gits = len(self.git_calls())
+        r = self.run_("serve", script=self.mine / "runner.py")
+        line = ("Podman here would start a broken pause process (no newuidmap under no_new_privs); run it from a plain "
+                "terminal or the runner.")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr, f"box runner: {line}\n")
+        self.assertEqual((self.box_calls(), len(self.git_calls())), ([], gits))  # not even the ls-remote
+        self.assertEqual(os.listdir(self.queue), [])  # out of the queue: the path unit does not start it for ever
+        for rid in ("r3", "r4"):
+            self.assertEqual(self.done(rid), {"exit": "refused", "why": line})
+        self.assertIn(f"no run: {line}", (self.results / "runner.log").read_text())
+        self.assertNotIn("PROC_STATUS = '/proc", RUNNER.read_text())  # the real runner reads the real one
+        self.assertIn('\nPROC_STATUS = "/proc/self/status"\n', RUNNER.read_text())
+
     # --- the plans --------------------------------------------------------------------------------------------------
 
     def test_full_runs_the_fixed_commands_from_a_new_folder_at_the_commit_with_gits_config_off(self):
@@ -334,7 +367,7 @@ class Runner(unittest.TestCase):
                 self.assertIn(kv, a, a)
             self.assertNotIn("protocol.file.allow=always", a)
             e = g["env"]
-            self.assertEqual((e["GIT_CONFIG_GLOBAL"], e["GIT_CONFIG_NOSYSTEM"], e["GIT_NO_REPLACE_OBJECTS"],
+            self.assertEqual((e["GIT_CONFIG_GLOBAL"], e["GIT_CONFIG_" + "NOSYSTEM"], e["GIT_NO_REPLACE_OBJECTS"],
                               e["GIT_ATTR_NOSYSTEM"], e["GIT_CEILING_DIRECTORIES"], e["GIT_TERMINAL_PROMPT"]),
                              (os.devnull, "1", "1", "1", str(self.mine), "0"))
         verbs = [[a for i, a in enumerate(g["argv"]) if a != "-c" and g["argv"][i - 1] != "-c"][0] for g in runs]
@@ -488,6 +521,7 @@ class Runner(unittest.TestCase):
         self.install()
         self.request("cut", self.good(plan="full"))
         self.stub(sleep="up")
+        self.as_service()
         p = subprocess.Popen([sys.executable, "-I", str(self.mine / "runner.py"), "serve"], env=self.env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:

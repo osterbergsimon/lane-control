@@ -32,7 +32,8 @@ global and system config, hooks, replace refs and attribute files off; removed a
 commands run, from that folder's core/scripts/box-container, by python3 -I, with no shell. One request per start of
 the service, one at a time (a lock); the run's time (45 minutes) bounds it and systemd ends the service's whole cgroup
 a little after. Its output in box-results/run-<id>.log, then box-results/<id>.done: the exit code (143: stopped by
-SIGTERM; interrupted: found unfinished at the next start) and the results summary line. LANE_SYSTEMCTL (install,
+SIGTERM; interrupted: found unfinished at the next start) and the results summary line. Under no_new_privs serve runs
+no plan and refuses the waiting requests (Podman there starts a broken pause process). LANE_SYSTEMCTL (install,
 uninstall, status), LANE_GIT and LANE_BOX_RUNNER_TIMEOUT (install, into config.json) name other commands and another
 time (tests: stubs); the service reads none of them."""
 import argparse
@@ -77,6 +78,12 @@ CTRL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|
                   r"|[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069]")
 
 SERVE_ROOT = None  # serve: the data folder the installed runner.py lives in (never HOME or XDG_* read at run time)
+# 2026-12-07: a podman call under no_new_privs starts a pause process with one uid map (Podman's setuid newuidmap
+# cannot run there), and every later podman call of yours joins it. serve runs no plan there. A fixed path, never a
+# variable (the service reads none); the tests' copy of the installed runner is the one place it is another.
+PROC_STATUS = "/proc/self/status"
+NNP_REFUSED = ("Podman here would start a broken pause process (no newuidmap under no_new_privs); run it from a plain "
+               "terminal or the runner.")
 
 
 class Fail(Exception):
@@ -174,6 +181,14 @@ def read_small(path: Path, limit: int) -> "str | None":
 
 def agent_session() -> bool:
     return any(os.environ.get(k) for k in AGENT_VARS)
+
+
+def no_new_privs() -> bool:
+    try:
+        with open(PROC_STATUS) as f:
+            return bool(re.search(r"^NoNewPrivs:\s*1", f.read(), re.M))
+    except OSError:
+        return False
 
 
 def refuse_agent(verb: str) -> None:
@@ -619,6 +634,11 @@ def serve(_a) -> int:
                 for entry in sorted(os.listdir(requests_dir())):
                     refuse(entry, why)  # out of the queue, so the path unit does not start the service for ever
                 raise Fail(why) from None
+            if no_new_privs():  # the unit sets no NoNewPrivileges; something else ran this: no plan runs
+                log(f"no run: {NNP_REFUSED}")
+                for entry in sorted(os.listdir(requests_dir())):
+                    refuse(entry, NNP_REFUSED)  # out of the queue, so the path unit does not start it for ever
+                raise Fail(NNP_REFUSED)
             tried = set()
             while True:
                 entries = sorted(e for e in os.listdir(requests_dir()) if e not in tried)

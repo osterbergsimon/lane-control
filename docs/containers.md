@@ -165,6 +165,21 @@ means a Podman pause process from before the range: `podman system migrate` (it 
 `check` again. With no cpu controller delegated at all, `check` warns and `up` gives the box memory and pids caps
 only.
 
+**Never call Podman from an agent or a sandbox** (owner's host, 2026-12-07: a test run by an agent did). Under
+`no_new_privs` the setuid `newuidmap` cannot run, so podman there starts a pause process whose namespace maps your uid
+alone (its `uid_map` one line, `0 <your uid> 1`; its status `NoNewPrivs: 1`), and every later podman call of yours and
+of the runner joins it: `check`'s subuid row fails with "your own uid only". `box-container` and the runner's service
+refuse to run Podman under `no_new_privs`, and the suite fails a run that reaches the real podman (`tests/testhome.py`).
+Your steps, in a plain terminal, each line as it is in bash and fish:
+
+```
+cat $XDG_RUNTIME_DIR/libpod/tmp/pause.pid       # the pause process's pid
+cat /proc/<that pid>/uid_map                    # one line: the broken one (grep NoNewPrivs /proc/<that pid>/status: 1)
+podman system migrate                           # stops the boxes and that pause process
+kill <that pid>                                 # only if it still runs
+lane-control box container check                # subuid range: pass (a box stuck Stopping: the steps it prints); then up
+```
+
 One sandbox, never two (owner 2026-12-06): in a box the container is the agents' sandbox, so `up` sets the box's own
 policy to `sandbox: container` and lane-srt is not stacked inside. The box never gets the checkout a project here
 runs from: it gets a fresh clone, and `up <box> --repo <the clone> --beads <a new folder> --box-sandbox <project>`

@@ -168,6 +168,27 @@ class Box(unittest.TestCase):
             self.assertIn("a person's command", r.stderr)
         self.assertEqual(self.calls(), [])
 
+    def test_under_no_new_privs_no_verb_runs_podman(self):
+        """2026-12-07, the owner's host: a podman call under no_new_privs (a test run by an agent) started a pause
+        process with one uid map, and every podman call of the owner's and the runner's joined it after. Every verb, and
+        every podman call of the module, is refused there with one line, before anything is made or asked."""
+        self.assertEqual(self.run_("up", "a", "--scratch").returncode, 0)
+        n = len(self.calls())
+        self.terminal("app.slice/app-term.scope", "cpu io memory pids", nnp=True)
+        line = ("box container: Podman here would start a broken pause process (no newuidmap under no_new_privs); run "
+                "it from a plain terminal or the runner.\n")
+        for args in (("check",), ("check", "a"), ("up", "b", "--scratch"), ("pair", "a"), ("start", "a"),
+                     ("status",), ("down", "a"), ("down", "--all", "--purge")):
+            r = self.run_(*args)
+            self.assertEqual((r.returncode, r.stderr), (1, line), args)
+        self.assertEqual(len(self.calls()), n)
+        self.assertFalse((self.home / ".local" / "share" / "lane-control" / "containers" / "b").exists())
+        m = self.module()
+        with self.assertRaises(m.Fail) as c:
+            m.pod("ps", check=False)
+        self.assertIn("no newuidmap under no_new_privs", str(c.exception))
+        self.assertEqual(len(self.calls()), n)
+
     def test_podman_not_ready_changes_nothing(self):
         for broken, word in (({"rootless": False}, "rootless"), ("uidmap", "subuid range"),
                              ("cgroupfs", "systemd cgroups"), ("v1", "cgroup v2")):
@@ -245,8 +266,11 @@ class Box(unittest.TestCase):
         if not os.stat(newuidmap).st_mode & 0o4000:
             self.skipTest("this file system keeps no setuid bit")
         self.terminal("app.slice/app-term.scope", "cpu io memory pids", nnp=True)
-        self.run_("check", env=env)
-        self.assertIn("no_new_privs", (self.tmp / "results.md").read_text())
+        n = len(self.calls())
+        r = self.run_("check", env=env)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no newuidmap under no_new_privs", r.stderr)  # refused before Podman is asked: no row
+        self.assertEqual(len(self.calls()), n)
         self.terminal("app.slice/app-term.scope", "cpu io memory pids")
         # lc-fwgx: the pause process named by its pid file, its one-line map read from /proc
         run = self.tmp / "run"
@@ -692,11 +716,7 @@ class Box(unittest.TestCase):
         self.assertTrue(all("/usr/local/bin/lane-control" in l for l in execs), execs)
 
     def test_a_podman_call_of_a_check_that_takes_too_long_is_a_result_not_the_end(self):
-        from importlib.machinery import SourceFileLoader
-        loader = SourceFileLoader("lc_box_container", str(SCRIPT))
-        spec = importlib.util.spec_from_loader("lc_box_container", loader)
-        m = importlib.util.module_from_spec(spec)
-        loader.exec_module(m)
+        m = self.module()
         slow = self.tmp / "slow-podman"
         slow.write_text("#!/bin/sh\nsleep 5\n")
         slow.chmod(0o755)
@@ -749,11 +769,20 @@ class Box(unittest.TestCase):
     # --- r1: what a box writes is hostile to the host ----------------------------------------------------------------
 
     def module(self):
+        """box-container loaded in this process, on the stub and this test's /proc: never the real podman. Before
+        2026-12-07 it took PODMAN from this process's environment, which has no LANE_PODMAN, so the r2 M4 test's
+        run_project asked the real podman for its volumes under an agent's no_new_privs and started a pause process
+        with one uid map on the owner's host (testhome's guard now fails a run that does that)."""
         from importlib.machinery import SourceFileLoader
+        from unittest import mock
         loader = SourceFileLoader("lc_box_container", str(SCRIPT))
         spec = importlib.util.spec_from_loader("lc_box_container", loader)
         m = importlib.util.module_from_spec(spec)
         loader.exec_module(m)
+        m.PODMAN, m.PROC = str(STUB), self.tmp / "proc"
+        patch = mock.patch.dict(os.environ, {"PODMAN_STUB_DIR": str(self.stub)})
+        patch.start()
+        self.addCleanup(patch.stop)
         return m
 
     def test_r1_b1_a_scratch_folder_the_box_has_written_is_never_made_again_or_written_through(self):
