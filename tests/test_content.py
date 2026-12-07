@@ -981,7 +981,11 @@ class CoordinatorHandsTests(unittest.TestCase):
     def test_lanes_use_subagents_freely_and_workflows_need_the_owner(self):  # lc-gw4z
         # Orca's own dispatch preamble forbids subagents "unless the task asks": the brief is where the task asks
         self.assertIn("Use built-in subagents freely inside it.", flat(NATIVE_BRIEF))
-        self.assertIn("Workflows (Claude Code's Workflow tool) run only on the owner's own explicit ask.",
+        self.assertIn("Use built-in subagents freely inside it.", flat(AWAY_TEMPLATES / "away-scout-brief.md"))
+        debugger = flat(NATIVE / "debugger.md")
+        self.assertIn("You start no other workers; built-in subagents are fine.", debugger)
+        self.assertNotIn("You start no other agents", debugger)
+        self.assertIn("Workflows (Claude Code's Workflow tool) run only on the owner's own explicit ask (owner 2026-12-07).",
                       flat(ROOT / "core" / "model-routing.md"))
         for path in (ROOT / "core" / "roles.md", *coordinator_facing(), NATIVE_BRIEF):
             with self.subTest(path=path.relative_to(ROOT)):
@@ -4150,5 +4154,6 @@ class NewerOrcaDocTests(unittest.TestCase):
     def test_the_persona_skill_and_template_grew_only_by_what_review_put_back(self):
         # the word counts before this lane, plus the words of the trims review round 1 put back (43 and 34)
         # SKILL.md 4714: "if it exists" (+3, lc-h074); was 4711: PR #125's brief-check line (+32) and the box's cleanup rule (+14, lc-l78.34)
-        for path, most in ((NATIVE / "coordinator.md", 4284 + 43), (NATIVE_SKILL, 4714), (self.AGENTS, 431)):
+        # agents-section.md 444: the two sentences review of PR #136 put back (+14, lc-gw4z); was 431
+        for path, most in ((NATIVE / "coordinator.md", 4284 + 43), (NATIVE_SKILL, 4714), (self.AGENTS, 444)):
             self.assertLessEqual(len(path.read_text().split()), most, path.name)

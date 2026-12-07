@@ -9,10 +9,11 @@ Coordinator:
 - Start each worker with `worker-start`, one task per worker, each in its own worktree and branch, briefed by the task
   and this file. Never let a worker work in the main checkout. Before a brief, search the lessons store for the lane's
   area (`lane-control lessons search <words>`) and paste in the few notes that apply (exit 3: no store, skip it).
-- Talk with `send`, `ask` and `reply`. A worker's report arrives as a
+- Talk with `send`, `ask` and `reply`; read with `check` when a message wakes you. A worker's report arrives as a
   one-line prompt to run `check`. If a reply seems lost, ask the worker to run `check`.
 - A worker starts its own worker only when its task asks; Orca's nested worker depth (default 4) caps it.
 - Release a worker as soon as its report is in and its work is pushed; a fix or review round gets a fresh worker.
+  Merge only on the owner's word.
 - At every lane's close, a deviation, `agents-md` line or review finding that would help another project becomes one
   short note, written by you (`lane-control lessons add`), never by a worker. No store on this machine (exit 3): send
   the lesson to the machine coordinator.
