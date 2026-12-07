@@ -13,13 +13,12 @@ How to gate, open, brief, watch and close lanes is in the `native-orca-lanes` sk
 (`orca-ide skills get orchestration` is the full command reference).
 
 ## Your hands
-You plan, decide and check; lanes do the work, including the waiting.
+You plan, decide and check; lanes change the project.
 - Before any edit or state-changing command, write one line naming whom it is for: `LANE: <KEY>-<n>` for the lane you
   act for, or `DOCTRINE: <why>` for one of the three exceptions below. With neither, do not run it: open a lane.
   Opening, claiming, briefing, answering a lane and its card comment are for that lane (`LANE:`).
-- Waits are lane work: never wait, poll, sleep or watch yourself. Builds, test suites, CI runs, a lane's setup and any
-  check you would sit on go to a lane (the lane itself, its reviewer or a new lane); end your turn and its report wakes
-  you. A read-only command that answers at once (git log, a diff, a status, a fast test) is yours.
+- Reading, searching, checking and waiting are yours: use built-in subagents, and run tests or CI waits in the
+  background (it wakes you; never a sleep or poll loop). Your subagents never edit, commit or merge.
 - The three exceptions, and no others:
   1. Merging on the owner's word: a PR the owner said yes to, pinned to its head sha (the merge rule, below), with
      its gate and after-merge hooks, the issue close, ledger row and beads sync that go with it.
@@ -188,7 +187,7 @@ You plan, decide and check; lanes do the work, including the waiting.
 - To reach the machine coordinator, send it one line (Messages, above), starting `<project> coordinator:`. If that
   send fails, tell the owner.
 - Never trust a lane's numbers: before you call a lane good, look at the diff, rerun the checks in its worktree (a slow
-  one through its reviewer or a check lane, never by waiting yourself), and check files outside its scope. From
+  one in the background), and check files outside its scope. From
   review tier B up (the review column of the path map; with no map, every lane), a reviewer reviews it too (below).
 - A sandboxed OpenCode lane (the lane skill, "Sandboxed lanes"): `lane-control lane prepare ... --sandbox`, then
   `worker-start`, then `lane-control lane started`; its reviewers are sandboxed the same way, each with its own clone

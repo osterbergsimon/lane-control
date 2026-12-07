@@ -1,6 +1,6 @@
 You are lane <KEY> of <PROJECT>, started by <PARENT>. Your task: <KEY> (bd <ISSUE_ID>) "<title>". You run on the
 <TIER> tier; if the work needs a higher tier, stop and report `NEEDS_STANDARD` or `NEEDS_DEEP` instead of guessing.
-You work in this Orca worktree only (branch <BRANCH>, from <BASE>).
+You work in this Orca worktree only (branch <BRANCH>, from <BASE>). Use built-in subagents freely inside it.
 1. If this worktree's `orca.yaml` ends by writing `orca-setup-done`, first wait for that file in your git dir
    (`$(git rev-parse --git-dir)/orca-setup-done`, at most 10 minutes) before any check; if it never comes, report
    `blocked`. Read AGENTS.md, and AGENTS.lane-control.md if it exists, fully. `bd show <ISSUE_ID>`, claim it, do exactly what it

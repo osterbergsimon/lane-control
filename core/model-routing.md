@@ -34,7 +34,7 @@ Do not over-optimize on token cost: correctness and coordinator attention are th
 - Run the deep tier on high effort at least: do the work correctly once instead of badly twice.
 - Proper reviews always; the heaviest cloud multi-agent review only when really needed: very expensive.
 - Escalating to the deep tier is cheap unless the job is huge; escalating to the top tier is expensive and is not a light decision.
-- Coordinators (project and machine) are the planning lanes. Workflows (multi-agent orchestration inside a lane) are allowed where a net positive.
+- Coordinators (project and machine) are the planning lanes. Workflows (Claude Code's Workflow tool) run only on the owner's own explicit ask.
 
 ## Routing: by paths, decided when an issue gets its task key (the issue's `lane:<KEY>-<n>` label)
 1. **Take the tier from the project's path map** for the paths the task will touch. The highest tier wins.

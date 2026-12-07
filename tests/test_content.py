@@ -934,7 +934,8 @@ class LessonsDoctrineTests(unittest.TestCase):
 # --- coordinator hands (UP-4, lc-ay2) -------------------------------------------------------------------------------
 HANDS = ("Before any edit or state-changing command, write one line naming whom it is for: `LANE: <KEY>-<n>` for the "
          "lane you act for, or `DOCTRINE: <why>` for one of the three exceptions below.")
-WAITS = "Waits are lane work: never wait, poll, sleep or watch yourself."
+OWN_CHECKS = ("Reading, searching, checking and waiting are yours: use built-in subagents, and run tests or CI waits in "
+              "the background (it wakes you; never a sleep or poll loop). Your subagents never edit, commit or merge.")
 EXCEPTIONS = ("1. Merging on the owner's word", "2. Closing lanes", "3. Your own records")
 # Coordinator-facing files that are not personas: the sections project-setup or a person pastes into a project.
 HANDS_TEMPLATES = (ROOT / "orchestrators" / "native-orca" / "templates" / "agents-section.md",)
@@ -958,7 +959,7 @@ class CoordinatorHandsTests(unittest.TestCase):
             t = flat(path)
             with self.subTest(path=path.relative_to(ROOT)):
                 self.assertIn(HANDS, t)
-                self.assertIn(WAITS, t)
+                self.assertIn(OWN_CHECKS, t)
                 for needle in EXCEPTIONS:
                     self.assertIn(needle, t)
                 self.assertIn("no others", t)
@@ -969,10 +970,22 @@ class CoordinatorHandsTests(unittest.TestCase):
         self.assertIn("### Coordinator hands", coordinator)
         self.assertIn(HANDS, flat_text(coordinator))
 
-    def test_machine_coordinators_never_wait_either(self):
+    def test_machine_coordinators_check_with_subagents_and_never_loop(self):
         for path in sorted((ROOT / "orchestrators").glob("*/personas/machine-coordinator.md")):
             with self.subTest(path=path.relative_to(ROOT)):
-                self.assertIn(WAITS, flat(path))
+                for needle in ("built-in subagents for reading, searching and checking",
+                               "run a wait in the background (it wakes you; never a sleep or poll loop)",
+                               "Your subagents never edit a repo, commit or merge."):
+                    self.assertIn(needle, flat(path))
+
+    def test_lanes_use_subagents_freely_and_workflows_need_the_owner(self):  # lc-gw4z
+        # Orca's own dispatch preamble forbids subagents "unless the task asks": the brief is where the task asks
+        self.assertIn("Use built-in subagents freely inside it.", flat(NATIVE_BRIEF))
+        self.assertIn("Workflows (Claude Code's Workflow tool) run only on the owner's own explicit ask.",
+                      flat(ROOT / "core" / "model-routing.md"))
+        for path in (ROOT / "core" / "roles.md", *coordinator_facing(), NATIVE_BRIEF):
+            with self.subTest(path=path.relative_to(ROOT)):
+                self.assertNotIn("Waits are lane work", flat(path))
 
     def test_the_native_section_never_tells_the_coordinator_to_block(self):
         self.assertNotIn("check --wait", (ROOT / "orchestrators" / "native-orca" / "templates" /
@@ -1049,7 +1062,7 @@ class NativeLaneSkillTests(unittest.TestCase):
                        "`brief.md` next to this skill", "orca-ide orchestration run-current",
                        "orca-ide orchestration check", "reply", "SendMessage", "--to dispatch:<id>",
                        "worker-release", "orca-ide worktree rm", "worker-stop", "`LANE: <KEY>-<n>`",
-                       "Waits are lane work", "orca-ide skills get orchestration"):
+                       "Run a slow check in the background", "orca-ide skills get orchestration"):
             self.assertIn(needle, t, needle)
 
     def test_report_conventions(self):
@@ -1136,7 +1149,7 @@ class NoCoordinatorWaitLoopTests(unittest.TestCase):
             self.assertIsNotNone(wait_outside_prohibition([line], 0), line)
         spared = [["never `check --wait`, never `sleep 5`"], ["Do not use `gh run watch`."],
                   ["Never type into it, and do not use Orca's", "`orchestration` skill (check --wait)."],
-                  ["waits are lane work: never", "  check --wait; it blocks"]]
+                  ["mail wakes you: never", "  check --wait; it blocks"]]
         for lines in spared:
             self.assertIsNone(wait_outside_prohibition(lines, len(lines) - 1), lines)
         self.assertIsNotNone(wait_outside_prohibition(["never mind.", "Then run tail -f x"], 1))
