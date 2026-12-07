@@ -9,6 +9,8 @@ lc_root() {
     d=$(dirname "$d")
   done
 }
+# LC_SCRIPTS_DIR: where these scripts are, for a feed command in the config (`$LC_SCRIPTS_DIR/usage-feed`, run by budget-state).
+LC_SCRIPTS_DIR=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")"); export LC_SCRIPTS_DIR
 CONF="${PLAYBOOK_CONFIG:-$HOME/.config/rove/playbook.conf.sh}"
 declare -A COORD_CEILING_ADD=( )   # default: no per-project raise (config may override)
 [ -r "$CONF" ] || { echo "no config: $CONF (copy config.example.sh)" >&2; exit 2; }
