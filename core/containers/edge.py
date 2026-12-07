@@ -15,10 +15,13 @@ else:
   the one dialed: no second lookup. Port 443 only.
 - a plain TCP forward per project, from a port Podman publishes on the host's 127.0.0.1 to that project's Orca server,
   so the desktop's Orca can reach it (the project containers publish nothing themselves). A connection from a box's
-  address (`refuse_from`, but for the networks' gateways in `let_from`: the way Podman's port forward comes in, r2
-  M3) gets REFUSED and is closed: a box never reaches another box through the edge (CTR-1 r1 M7).
+  address (`refuse_from`) gets REFUSED and is closed: a box never reaches another box through the edge (CTR-1 r1
+  M7). Let through from there: the edge's own address (rootless Podman's port forward, rootlessport, dials the
+  container's own address from inside its network namespace: the owner's run r5 saw the desktop come from 10.90.0.2,
+  the edge's address on the first box network) and the networks' gateways in `let_from` (r2 M3); no box has either.
 
-Every decision is one line on stderr (`podman logs lc-box-edge`): `allow|deny <host>:<port> (<why>)`. The config is one
+Every decision is one line on stderr (`podman logs lc-box-edge`): `allow|deny <host>:<port> (<why>)`, and for a
+forward `allow|deny forward <port> from <source> (<why>)`. The config is one
 JSON object in LC_EDGE: {"listen": ["<ip>", ...], "port": 3128, "allow": [...], "deny": [...], "forwards": [[<port>,
 "<ip>", <port>], ...], "refuse_from": ["<cidr>", ...], "let_from": ["<ip>", ...]}. Standard library only; python3 -I.
 It runs as pid 1 of its container, where a signal with no handler is ignored: SIGTERM and SIGINT end it (lc-fwgx), so
@@ -187,19 +190,37 @@ class Proxy:
 REFUSED = b"lane-control edge: forward refused (a box)\n"  # box-container's check reads it (r2 M2)
 
 
-def from_box(peer, nets: list, let: "list | tuple" = ()) -> bool:
-    """Whether a connection's source address is in one of the boxes' networks (or cannot be read: refused too), but
-    for the gateways in let (r2 M3): rootless Podman's port forward reaches the edge from a network's gateway, which
-    no box has."""
+def classify(peer, nets: list, let: "list | tuple" = (), own=None) -> "tuple[bool, str]":
+    """(a box, why) for a forward's caller: a source address in one of the boxes' networks is a box (one that cannot
+    be read is refused too), but for two the desktop's way comes from, which no box has:
+    - the edge's own address, the one the connection came in on (own: its sockname). rootless Podman's port forward
+      (rootlessport) dials the container's own address from inside its network namespace, so the desktop arrives
+      from the edge itself (CTR-1 r5: 10.90.0.2). Only the edge's own namespace can send from it: a box has another
+      address and no capability to take one, and Linux drops a packet from outside with a local source. The proxy
+      never dials a private address, so a box cannot make the edge call its own forward either.
+    - a gateway in let (r2 M3): the host's side of a network, which no box has."""
     try:
         ip = ipaddress.ip_address(str((peer or ("",))[0]).split("%")[0])
     except ValueError:
-        return True
+        return True, "a source that cannot be read"
     if getattr(ip, "ipv4_mapped", None):
         ip = ip.ipv4_mapped
+    try:
+        me = ipaddress.ip_address(str((own or ("",))[0]).split("%")[0])
+        me = getattr(me, "ipv4_mapped", None) or me
+    except ValueError:
+        me = None
+    if me is not None and ip == me:
+        return False, "the edge's own address: Podman's port forward"
     if any(ip == ipaddress.ip_address(g) for g in let):
-        return False
-    return any(ip in n for n in nets if n.version == ip.version)
+        return False, "a network's gateway"
+    box = next((n for n in nets if n.version == ip.version and ip in n), None)
+    return (True, f"a box: in {box}") if box else (False, "not in a box network")
+
+
+def from_box(peer, nets: list, let: "list | tuple" = (), own=None) -> bool:
+    """Whether a forward's caller is taken for a box (classify)."""
+    return classify(peer, nets, let, own)[0]
 
 
 async def forward(port: int, ip: str, to: int, refuse_from: list = (), let_from: list = ()) -> None:
@@ -207,8 +228,9 @@ async def forward(port: int, ip: str, to: int, refuse_from: list = (), let_from:
 
     async def one(reader, writer):
         peer = writer.get_extra_info("peername")
-        if from_box(peer, nets, let_from):  # r1 M7: the desktop's way in, never a box's way to another box
-            log(f"deny forward {port} from {peer} (a box)")
+        box, why = classify(peer, nets, let_from, writer.get_extra_info("sockname"))
+        if box:  # r1 M7: the desktop's way in, never a box's way to another box
+            log(f"deny forward {port} from {peer} ({why})")
             try:
                 writer.write(REFUSED)  # the accept is done; this says it was the edge that refused (r2 M2)
                 await writer.drain()
@@ -216,9 +238,11 @@ async def forward(port: int, ip: str, to: int, refuse_from: list = (), let_from:
                 pass
             writer.close()
             return
+        log(f"allow forward {port} from {peer} ({why})")
         try:
             up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(ip, to), 15)
-        except (OSError, asyncio.TimeoutError):
+        except (OSError, asyncio.TimeoutError) as e:
+            log(f"fail forward {port} -> {ip}:{to} ({type(e).__name__})")
             writer.close()
             return
         await splice(reader, writer, up_reader, up_writer)

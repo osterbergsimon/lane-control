@@ -39,7 +39,7 @@ Podman socket must never be handed to an agent (it would let one mount your home
 no capability added (all dropped), no host network; the containers stay in your user's systemd tree, so lane-heavy's
 caps see them. Docker is never used. Under no_new_privs (an agent, a sandbox, some terminals) it runs no Podman at
 all: Podman would start a pause process with one uid map there, and every later podman call joins it. LANE_PODMAN
-names another podman (tests: a stub)."""
+names another podman, LANE_SYSTEMD_RUN another systemd-run (tests: stubs)."""
 import argparse
 import base64
 import hashlib
@@ -66,6 +66,7 @@ import install as INSTALL  # noqa: E402
 import srtpolicy as P  # noqa: E402
 
 PODMAN = os.environ.get("LANE_PODMAN") or "podman"
+SYSTEMD_RUN = os.environ.get("LANE_SYSTEMD_RUN") or "systemd-run"
 CONTEXT = ROOT / "core" / "containers"
 PREFIX = "lc-box"
 OLD_NET = f"{PREFIX}-net"  # the one network every box shared before r1 M7; `up` moves a box off it, `down --all` ends it
@@ -120,11 +121,28 @@ NNP_REFUSED = ("Podman here would start a broken pause process (no newuidmap und
                "terminal or the runner.")
 
 
-def pod(*args, input=None, check=True, timeout=600, capture=True) -> subprocess.CompletedProcess:
+def own_scope() -> list:
+    """The words that start a podman call in a transient scope of its own under your user's systemd, or [] where there
+    is none (no systemd-run, no user bus: the call runs as it is). For the calls that start the edge (CTR-1 r5b): rootless
+    Podman leaves the port forwarder of a published port (rootlessport) in the cgroup of whoever started the
+    container, while pasta, aardvark-dns and the containers get scopes of their own. Started from the trial runner's
+    service, the forwarder ended with the run (systemd ends what is left in a service's cgroup) and the edge kept
+    running with nothing listening on 127.0.0.1. A scope is what netavark does for aardvark-dns; the runner keeps
+    ending the rest of a run's leftovers."""
+    run = shutil.which(SYSTEMD_RUN)
+    rt = os.environ.get("XDG_RUNTIME_DIR") or ""
+    if not run or not (os.environ.get("DBUS_SESSION_BUS_ADDRESS") or (rt and os.path.exists(os.path.join(rt, "bus")))):
+        return []
+    return [run, "--user", "--scope", "--quiet", "--collect", f"--unit={EDGE}-forward-{secrets.token_hex(4)}",
+            f"--description=lane-control: {EDGE}'s port forward (rootlessport)", "--"]
+
+
+def pod(*args, input=None, check=True, timeout=600, capture=True, scope=False) -> subprocess.CompletedProcess:
+    """A podman call; scope: in a scope of its own (own_scope), for a call that starts the edge."""
     if no_new_privs():  # every podman call of lane-control's: a pause process started here breaks every later one
         raise Fail(NNP_REFUSED)
     try:
-        r = subprocess.run([PODMAN, *args], input=input, text=True, timeout=timeout,
+        r = subprocess.run([*(own_scope() if scope else []), PODMAN, *args], input=input, text=True, timeout=timeout,
                            capture_output=capture, stdin=None if input is not None else subprocess.DEVNULL)
     except FileNotFoundError:
         raise Fail(f"{PODMAN} not found: install Podman (rootless), then run this again") from None
@@ -689,9 +707,9 @@ def slots() -> dict:
 
 def edge_conf() -> dict:
     """The edge's config: the policy's domain lists (machine layer), its address on each box's network, one forward
-    per box, and the boxes' networks, from which no forward may be used, but for each box network's gateway (r2 M3):
-    rootless Podman's port forward reaches the edge from the host's side of one of the edge's networks, at that
-    network's gateway, which no box has (a box has .10 or .11 and cannot take another address: no capability)."""
+    per box, and the boxes' networks, from which no forward may be used, but for each box network's gateway (r2 M3),
+    which no box has (a box has .10 or .11 and cannot take another address: no capability). The edge lets its own
+    address through by itself: that is where rootless Podman's port forward comes from (edge.py, r5)."""
     eff = P.effective(P.load(), None)
     have = slots()
     forwards = sorted([port_of(s), ip_of(s), ORCA_PORT] for s in have.values())
@@ -713,15 +731,29 @@ def inspect(name: str) -> "dict | None":
         return None
 
 
+def forwarder_gone(ports) -> list:
+    """The published ports on 127.0.0.1 where nothing listens: the edge runs, but its port forwarder (Podman's
+    rootlessport, a process outside the container) is gone; r5b: it ended with the runner's service that started it."""
+    return [p for p in ports if connects("127.0.0.1", int(p), timeout=2)[1].startswith("ConnectionRefusedError")]
+
+
+FORWARDER_GONE = ("its port forwarder (Podman's rootlessport) is gone, so the desktop cannot reach the boxes (it "
+                  "ends with the cgroup of whatever started the edge, such as a service)")
+
+
 def edge() -> None:
     conf = edge_conf()
     digest = edge_digest(conf)
     have = inspect(EDGE)
     if have and (have.get("Config", {}).get("Labels") or {}).get(f"{LABEL}.conf") == digest:
         if not (have.get("State") or {}).get("Running"):
-            pod("start", EDGE, timeout=60)
-        say(f"edge {EDGE}: exists ({len(conf['allow'])} domains allowed, {len(conf['forwards'])} forwards)")
-        return
+            pod("start", EDGE, timeout=60, scope=True)
+        gone = forwarder_gone(f[0] for f in conf["forwards"])
+        if not gone:
+            say(f"edge {EDGE}: exists ({len(conf['allow'])} domains allowed, {len(conf['forwards'])} forwards)")
+            return
+        say(f"edge {EDGE}: runs, but nothing listens on 127.0.0.1:{', '.join(map(str, gone))}: {FORWARDER_GONE}; "
+            "making it again")
     if have:
         pod("rm", "-f", "-t", "5", EDGE, timeout=60)
     ports = [x for f in conf["forwards"] for x in ("-p", f"127.0.0.1:{f[0]}:{f[0]}")]
@@ -733,7 +765,7 @@ def edge() -> None:
         "--network", OUT_NET, *nets, "--dns", out_dns(), *ports,
         "--read-only", "--cap-drop", "all", "--security-opt", "no-new-privileges",
         "--memory", "256m", "--pids-limit", "256", "--restart", "unless-stopped",
-        "--env", "LC_EDGE=" + json.dumps(conf), image("edge"), timeout=120)
+        "--env", "LC_EDGE=" + json.dumps(conf), image("edge"), timeout=120, scope=True)
     say(f"edge {EDGE}: started (proxy :{PROXY_PORT} on each box's network, {len(conf['allow'])} domains allowed; "
         f"forwards on 127.0.0.1: {', '.join(str(f[0]) for f in conf['forwards'])})")
 
@@ -1444,6 +1476,9 @@ def desktop_way(port: int, host: str = "127.0.0.1") -> tuple:
     (the path is not proven)."""
     try:
         s = socket.create_connection((host, port), timeout=3)
+    except ConnectionRefusedError as e:  # r5b: the edge runs and publishes the port, and nothing listens on it
+        return False, (f"not connected: {type(e).__name__}: nothing listens on {host}:{port} though the edge publishes "
+                       f"it: {FORWARDER_GONE}; make the edge again: lane-control box container up <project> (any box)")
     except OSError as e:
         return False, f"not connected: {type(e).__name__}"
     got = b""
@@ -1639,11 +1674,15 @@ def check_edge(rep: Report) -> None:
 
 
 def edge_log(rep: Report) -> None:
-    """The edge's last decisions (allow, deny, fail with why), after the probes made some."""
-    r = pod("logs", "--tail", "30", EDGE, check=False, timeout=60)
-    tail = [clean(redact(l), True) for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip()][-30:]
-    if tail:
-        rep.note(f"{EDGE}: its last decisions", "\n".join(tail))
+    """The edge's last decisions (allow, deny, fail with why), after the probes made some, and its last forward
+    decisions with their source (r5: the desktop's own were cut off the tail by the boxes' probes)."""
+    r = pod("logs", "--tail", "400", EDGE, check=False, timeout=60)
+    lines = [clean(redact(l), True) for l in ((r.stdout or "") + (r.stderr or "")).splitlines() if l.strip()]
+    if lines[-30:]:
+        rep.note(f"{EDGE}: its last decisions", "\n".join(lines[-30:]))
+    fwd = [l for l in lines if re.match(r"(allow|deny|fail) forward ", l)][-20:]
+    if fwd:
+        rep.note(f"{EDGE}: its last forward decisions", "\n".join(fwd))
 
 
 PROBE = r'''

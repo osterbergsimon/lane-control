@@ -55,7 +55,10 @@ layout before review r1: one network shared by every box, and the edge passing p
   under A's terminal handle, though B had replied: a bound coordinator's mail is in its Run's mailbox); the edge's
   capability row reads its process (inspect lists each capability Podman grants, not ALL); `up` makes a recorded
   pairing's network again; the steps for a stale pause process or a box stuck Stopping; the edge ends on SIGTERM
-  (edge.py changed, so the next `up` builds both images again); the trial runner.
+  (edge.py changed, so the next `up` builds both images again); the trial runner. From r6 (after the runner's runs
+  r5, 172 of 178, and r5b, 176 of 178): the edge lets its own address through (r5's journal: the desktop came in from
+  10.90.0.2, not a gateway); the edge starts in a scope of its own, and `up` makes it again when its port forwarder is
+  gone (r5b).
 
 ## What it is
 
@@ -81,8 +84,10 @@ your home into a container). It refuses an agent session, root and Docker, for e
   allow|deny`; deny wins; no IP address, no private or metadata address after the lookup), and one plain forward per
   box from `127.0.0.1:<port>` on your machine to that box's Orca server, so the desktop can reach it. A connection to
   a forward from any address in the boxes' networks is told "lane-control edge: forward refused (a box)" and closed,
-  so no box reaches another through the edge; only each box network's gateway (`.1`) is let through, because Podman's
-  port forward from `127.0.0.1` comes in from there, and no box has that address or can take it (no capability). The
+  so no box reaches another through the edge. Let through: the edge's own address, because Podman's port forward
+  (rootlessport) dials the container's own address from inside it (run r5 saw the desktop come in from 10.90.0.2), and
+  each box network's gateway (`.1`); no box has either or can take one (no capability). Every forward decision,
+  allowed or refused, is a log line with its source. The
   edge takes the lists when it is made: after `lane-control sandbox allow|deny`, run `up` for any box to make it again
   (`check` says when it is older than the policy). It ends at once on SIGTERM, so `podman stop` does not wait out
   its timeout. Each decision is a line in `podman logs lc-box-edge`, in printable
@@ -343,6 +348,11 @@ folder while it runs, the pairings file `up` applies, your git config and the un
 nothing else, would make the checks a limit, and this trial does not build one. On the first real run, check with
 `systemd-cgls --user-unit lane-control-box-runner.service` that Podman's helpers (pasta, aardvark-dns, the pause
 process) and the boxes are in scopes of their own: systemd ends what is left in the service's cgroup when a run ends.
+Podman leaves the edge's port forwarder (rootlessport) in the cgroup of whatever started the edge, so the runner's
+service ended it with run r5 and the edge ran on with nothing on 127.0.0.1 (r5b). So `up` starts the edge in a
+transient scope of its own (`systemd-run --user --scope`, as netavark does for aardvark-dns; without a user bus, as
+before), makes it again when nothing listens on its port, and `check`'s "reaches the box's Orca" row says so
+and gives that way back.
 
 ## Downloads, mirrors and publishing
 

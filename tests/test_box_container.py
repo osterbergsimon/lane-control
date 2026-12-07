@@ -1190,6 +1190,13 @@ class Box(unittest.TestCase):
         for box in ("10.90.0.10", "10.90.1.10", "10.91.0.10", "10.91.0.11", "10.90.0.2", "10.90.5.1",
                     str(ipaddress.ip_network(pair["subnets"][0]["subnet"]).network_address + 1)):
             self.assertTrue(E.from_box((box, 5), nets, conf["let_from"]), box)  # every box, and no other gateway
+        # r5 (the owner's journal): the desktop through Podman's rootlessport came from 10.90.0.2, the edge's own
+        # address on the first box network, to that same address: let through; a box to it is not
+        self.assertEqual(E.classify(("10.90.0.2", 38704), nets, conf["let_from"], ("10.90.0.2", self.base)),
+                         (False, "the edge's own address: Podman's port forward"))
+        for box, own in (("10.90.0.10", "10.90.0.2"), ("10.90.1.10", "10.90.1.2"), ("10.90.0.2", "10.90.1.2"),
+                         ("10.91.0.11", "10.90.0.2"), ("10.90.1.10", "10.90.0.2")):
+            self.assertTrue(E.from_box((box, 5), nets, conf["let_from"], (own, self.base)), (box, own))
 
         def start(refuse):
             async def go():
@@ -1203,6 +1210,8 @@ class Box(unittest.TestCase):
                     await E.forward(fport, "127.0.0.1", up.sockets[0].getsockname()[1], refuse, conf["let_from"])
                 return up
             return go
+        said = []
+        E.log = said.append
         _, stop = in_thread(start(conf["refuse_from"]))
         try:
             self.run_("check", "a")
@@ -1216,19 +1225,79 @@ class Box(unittest.TestCase):
             sk.bind(("127.0.0.1", 0))
             free = sk.getsockname()[1]
         conf["forwards"] = [[free, "", 0]]
-        _, stop = in_thread(start(["127.0.0.0/8"]))  # an edge that takes this machine for a box
+        _, stop = in_thread(start(["127.0.0.0/8"]))  # the edge's own address in a refused network, as in r5
         try:
-            ok, ev = m.desktop_way(free)
+            ok, ev = m.desktop_way(free)  # 127.0.0.1 to 127.0.0.1: the edge's own address, as rootlessport dials
+            ok2, ev2 = m.desktop_way(free, "127.0.0.2")  # from 127.0.0.1 to 127.0.0.2: another address, a box's
         finally:
             stop()
-        self.assertFalse(ok)
-        self.assertIn("the edge refused this machine as a box (lane-control edge: forward refused (a box))", ev)
+        self.assertEqual(ok, True, ev)
+        self.assertIn("HTTP/1.1 101", ev)
+        self.assertFalse(ok2)
+        self.assertIn("the edge refused this machine as a box (lane-control edge: forward refused (a box))", ev2)
+        # every forward decision is logged with its source, the allowed ones too
+        self.assertTrue(any(re.fullmatch(rf"allow forward {free} from \('127\.0\.0\.1', \d+\) \(the edge's own "
+                                         r"address: Podman's port forward\)", l) for l in said), said)
+        self.assertTrue(any(re.fullmatch(rf"deny forward {free} from \('127\.0\.0\.1', \d+\) \(a box: in "
+                                         r"127\.0\.0\.0/8\)", l) for l in said), said)
+        self.assertTrue(any(l.startswith(f"allow forward {self.base} from ('127.0.0.1', ") for l in said), said)
         with __import__("socket").socket() as sk:
             sk.bind(("127.0.0.1", 0))
             free = sk.getsockname()[1]
-        ok, ev = m.desktop_way(free)  # nothing listens: not connected
+        ok, ev = m.desktop_way(free)  # nothing listens: not connected (r5b: the forwarder is gone), and the way back
         self.assertFalse(ok)
-        self.assertIn("not connected", ev)
+        self.assertIn("not connected: ConnectionRefusedError: nothing listens on 127.0.0.1:", ev)
+        self.assertIn("Podman's rootlessport) is gone", ev)
+        self.assertIn("make the edge again: lane-control box container up <project>", ev)
+
+    def test_r5b_the_edge_starts_in_a_scope_of_its_own_and_up_makes_it_again_when_its_forwarder_is_gone(self):
+        """r5b: rootless Podman leaves the edge's port forwarder (rootlessport) in the cgroup of whatever started the
+        edge; started by the runner's service, it ended with the run and the edge ran on with nothing listening."""
+        import shlex
+        import socket
+        log = self.tmp / "systemd-run.log"
+        sdr = self.tmp / "systemd-run"  # records its words, then runs the command after --
+        sdr.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >>{shlex.quote(str(log))}\n"
+                       "while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n")
+        sdr.chmod(0o755)
+        rt = self.tmp / "rt"
+        rt.mkdir()
+        (rt / "bus").write_text("")
+        env = {"LANE_SYSTEMD_RUN": str(sdr), "XDG_RUNTIME_DIR": str(rt), "DBUS_SESSION_BUS_ADDRESS": ""}
+        scoped = lambda: log.read_text().splitlines() if log.exists() else []  # noqa: E731
+        r = self.run_("up", "proj", "--scratch", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(scoped()), 1, scoped())  # the edge's run only: the box publishes no port
+        self.assertRegex(scoped()[0], r"^--user --scope --quiet --collect --unit=lc-box-edge-forward-[0-9a-f]{8} ")
+        self.assertIn(f" -- {STUB} run -d --name lc-box-edge ", scoped()[0])
+        # the edge runs and nothing listens on its port: up says so and makes it again, in a scope
+        r = self.run_("up", "proj", "--scratch", env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"edge lc-box-edge: runs, but nothing listens on 127.0.0.1:{self.base}: its port forwarder "
+                      "(Podman's rootlessport) is gone", r.stdout)
+        self.assertIn("making it again", r.stdout)
+        self.assertEqual(len(self.runs("lc-box-edge")), 2)
+        self.assertEqual(len(scoped()), 2)
+        with socket.socket() as sk:  # a forwarder that listens: the edge is kept
+            sk.bind(("127.0.0.1", self.base))
+            sk.listen()
+            r = self.run_("up", "proj", "--scratch", env=env)
+            self.assertIn("edge lc-box-edge: exists", r.stdout)
+            self.assertNotIn("nothing listens", r.stdout)
+            st = self.state()
+            st["containers"]["lc-box-edge"]["State"]["Running"] = False
+            self.set_state(st)
+            r = self.run_("up", "proj", "--scratch", env=env)  # a stopped edge is started in a scope too
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.runs("lc-box-edge")), 2)
+        self.assertEqual(len(scoped()), 3)
+        self.assertTrue(scoped()[-1].endswith(f" -- {STUB} start lc-box-edge"), scoped()[-1])
+        # no user bus (another system): the same calls, with no scope
+        (rt / "bus").unlink()
+        r = self.run_("up", "proj", "--scratch", env=env)  # nothing listens again: made again, here with no scope
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self.runs("lc-box-edge")), 3)
+        self.assertEqual(len(scoped()), 3)
 
     def test_r2_m4_up_follows_no_link_the_box_planted_and_never_takes_another_folder_later(self):
         code = self.tmp / "code"
@@ -1443,6 +1512,12 @@ class Edge(unittest.TestCase):
         self.assertTrue(self.E.from_box(("10.90.0.1", 5), nets))  # r2 M3: a gateway only when it is let
         self.assertFalse(self.E.from_box(("10.90.0.1", 5), nets, ["10.90.0.1"]))
         self.assertTrue(self.E.from_box(("10.90.0.10", 5), nets, ["10.90.0.1"]))
+        # r5: the edge's own address, where the connection came in, is Podman's port forward; any other is not
+        self.assertFalse(self.E.from_box(("10.90.0.2", 5), nets, (), ("10.90.0.2", 47700)))
+        self.assertFalse(self.E.from_box(("::ffff:10.90.0.2", 5, 0, 0), nets, (), ("10.90.0.2", 47700)))
+        for peer, own in ((("10.90.0.10", 5), ("10.90.0.2", 47700)), (("10.90.0.2", 5), None),
+                          (("10.90.0.2", 5), ("junk", 1)), (None, ("10.90.0.2", 47700))):
+            self.assertTrue(self.E.from_box(peer, nets, (), own), (peer, own))
 
     def test_r2_m2_the_box_probe_tells_the_edges_refusal_from_a_forward_that_lets_it_through(self):
         import socket
@@ -1472,7 +1547,8 @@ class Edge(unittest.TestCase):
             try:
                 g = {"socket": socket, "a": {"refused": refused}}
                 exec(src, g)
-                return g["forward_closed"]("127.0.0.1", port, 1)
+                # to 127.0.0.2, from 127.0.0.1: not the address it came in on, as a box's is not the edge's (r5)
+                return g["forward_closed"]("127.0.0.2", port, 1)
             finally:
                 stop()
         self.assertEqual(probe_at(["127.0.0.0/8"], b""), (True, "the edge refused it"))

@@ -30,7 +30,9 @@ No test reaches the real podman (CTR-1, 2026-12-07): one run under an agent's no
 process with one uid map, and every podman call of the owner's joined it after. `podman` resolves to a guard first on
 PATH, and LANE_PODMAN names it (box-container reads that first): it runs nothing, records the call and says so, and
 the process that imported this exits 1 at its end when anything called it, LANE_TEST_HOME_GUARD=warn or not, run by
-tests/run.py or not. A test uses tests/stubs/podman (LANE_PODMAN=its path).
+tests/run.py or not. A test uses tests/stubs/podman (LANE_PODMAN=its path). Nor the real systemd-run (CTR-1 r5b:
+box-container starts the edge in a scope of its own): LANE_SYSTEMD_RUN names one that is not there, so the call runs
+without a scope; a test that wants the scope gives its own stub.
 
 On a busy machine its own services write some of these folders too, and the watch cannot tell. For a local run,
 LANE_TEST_HOME_GUARD=warn prints the changed paths and does not fail. It is ignored when CI is set.
@@ -210,6 +212,7 @@ GUARD_BIN.mkdir()
 (GUARD_BIN / "podman").chmod(0o755)
 os.environ["PATH"] = os.pathsep.join([str(GUARD_BIN), *(os.environ.get("PATH") or os.defpath).split(os.pathsep)])
 os.environ["LANE_PODMAN"] = str(GUARD_BIN / "podman")
+os.environ["LANE_SYSTEMD_RUN"] = str(GUARD_BIN / "no-systemd-run")  # never the real one: no transient scope
 _owner = os.getpid()
 
 
