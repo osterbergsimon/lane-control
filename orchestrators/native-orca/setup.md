@@ -41,8 +41,10 @@ decided by its processes, never by a terminal's title or Orca's agent mark (both
 server restart). Three answers: running (left alone); `recorded but dead` (`lane-control project start` clears the
 record and starts it; the old terminal is left open for you to close); and `cannot tell`, when an agent that may be it
 cannot be read or placed. After an Orca restore, a coordinator can run as `claude --resume <id>` in a sandbox whose
-environment lane-control cannot read: it is ruled out only when its command line names another session or Claude's
-transcript for that id is under other folders alone. `cannot tell` starts nothing, so there is never a second
+environment lane-control cannot read. Such an agent is ruled out when its command line names another session, Claude's
+transcript for its resumed id is under other folders alone, it was given a prompt file outside the checkout, herdr's
+process tree with no Orca holds it, or its working directory can be read and is outside the checkout; never when its
+transcript is under this checkout or its readable working directory is in it. `cannot tell` starts nothing, so there is never a second
 coordinator; if the terminal it names is an empty shell, close it and run again. When you can tell it is not running
 and the check cannot, `lane-control coordinator start <project> --force` (a person at a terminal only) asks once,
 starts it and records how it was confirmed (`forced_starts` in the settings store); it never overrides `running`.

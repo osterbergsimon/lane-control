@@ -289,7 +289,9 @@ class CoordinatorStart(Spawn):
                 r = self.spawn("coordinator", "start", str(self.repo), "--force", *yes, env_extra=extra)
                 self.assertEqual(r.returncode, 1, (extra, r.stdout))
                 self.assertIn("is for a person at a terminal", r.stderr)
-                self.assertIn("Nothing was started", r.stderr)
+                # review M3 (lc-voo2): a refusal names the way past it
+                self.assertIn("Nothing was started: run it yourself in a new terminal tab with no agent in it",
+                              r.stderr)
         self.assertEqual((len(self.started()), self.forced()), (1, []))
 
     def test_force_yes_starts_it_and_records_how_it_was_confirmed(self):
@@ -783,6 +785,8 @@ class LaneNew(Spawn):
             r = self.spawn("lane", "new", "app", "app-7", env_extra=extra)
             self.assertEqual(r.returncode, 1, extra)
             self.assertIn("is for a person at a terminal", r.stderr)
+            self.assertIn("Nothing was sent or started: run it yourself in a new Orca terminal tab with no agent in "
+                          "it", r.stderr)  # review M3: the way past it
         self.assertEqual(self.sent(), [])
 
     def test_nothing_is_sent_to_a_coordinator_that_is_not_running(self):

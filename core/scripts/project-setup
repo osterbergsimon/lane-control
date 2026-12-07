@@ -764,7 +764,7 @@ def ruled_out(argv: list, checkout: Path, title: "str | None") -> bool:
     return where == "elsewhere"
 
 
-OTHER_TOOLS = ("herdr", "tmux", "zellij", "screen")  # multiplexers that run agents of their own, never ours
+OTHER_TOOLS = ("herdr",)  # runs agents of its own, never ours. Not tmux, zellij, screen: ours may be resumed there
 PROMPT_FILES = ("--append-system-prompt-file", "--system-prompt-file")  # a coordinator of ours is given neither
 
 
@@ -794,18 +794,22 @@ def inside(path: str, checkout: Path) -> bool:
 
 def elsewhere(d: Path, argv: list, above: list, checkout: Path) -> bool:
     """Whether an agent whose environment cannot be read is surely not this checkout's session, from what can be read
-    (lc-iwh1): a prompt file outside the checkout (ours are given none), another tool's process tree (herdr, tmux,
-    zellij, screen) with no Orca in it, or a working directory outside the checkout when it can be read."""
+    (lc-iwh1): a prompt file outside the checkout (ours are given none), herdr's process tree with no Orca in it, or a
+    working directory outside the checkout when it can be read. Never when it resumed a session whose transcript is
+    under this checkout, or its cwd can be read and is in the checkout: that is evidence it may be ours."""
+    try:
+        cwd = os.readlink(d / "cwd")
+    except OSError:
+        cwd = None
+    if transcript_of(resumed_id(argv), checkout) == "here" or (cwd is not None and inside(cwd, checkout)):
+        return False
     files = [os.path.expanduser(f) for f in flag_values(argv, *PROMPT_FILES)]
     if any(os.path.isabs(f) and not inside(f, checkout) for f in files):
         return True
     names = [os.path.basename(a[0]).lower() for a in above if a]
     if any(n in OTHER_TOOLS for n in names) and not any(re.search("orca", " ".join(a[:2]), re.I) for a in above):
         return True
-    try:
-        return not inside(os.readlink(d / "cwd"), checkout)
-    except OSError:
-        return False
+    return cwd is not None
 
 
 def described(d: Path, argv: list, above: list) -> str:
@@ -3774,7 +3778,9 @@ def agent_caller(place: "Place | None" = None, env=None, tty: "bool | None" = No
     refuses: environment variables can be dropped. Orca's agentIdentity on the tab is no signal (lc-voo2): Orca keeps
     it on a tab that once ran an agent, the owner's own shell too; an agent that runs there is among the parents.
     One exception: a worker list cut at the page cap does not refuse a terminal it has not read, or every call would
-    be refused for good; the other signals decide, and one line on stderr says so."""
+    be refused for good; the other signals decide, and one line on stderr says so.
+    It stops accidents, not a determined agent: one that detaches from its session and gives itself a terminal (a
+    pty) passes."""
     env = os.environ if env is None else env
     marks = [k for k in AGENT_ENV if env.get(k)]
     if marks:
@@ -3807,7 +3813,8 @@ def forced_start(place: Place, repo: Path, project: str, yes: bool) -> str:
     a `y` typed at the one question in a terminal."""
     who = agent_caller(place)
     if who:
-        raise Fail(f"--force is for a person at a terminal, and {who}. Nothing was started")
+        raise Fail(f"--force is for a person at a terminal, and {who}. Nothing was started: run it yourself in a new "
+                   "terminal tab with no agent in it")
     title = session_title("coordinator", project)
     state = session_state(place, title, stored_handle(repo, "coordinator"), "coordinator", repo)
     if state.live:
