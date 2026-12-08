@@ -267,6 +267,8 @@ class PersonTests(Scratch):
                 r = self.lc(*args)  # no terminal on stdin: as an agent's tool runs it
                 self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn("is for a person at a terminal", r.stderr)
+                self.assertIn("Nothing was changed: run it yourself in a new terminal tab with no agent in it",
+                              r.stderr)  # review M3: the way past it
         self.assertEqual([X.ident(e) for e in self.stored()], ["plugin:opencode:foo"])
         self.assertEqual(self.stored(machine=True), [])
         self.assertEqual(self.lc("project", "extras", "list", self.repo).returncode, 0)

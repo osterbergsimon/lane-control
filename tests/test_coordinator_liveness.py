@@ -341,6 +341,87 @@ class Restored(Case):
         self.assertIn("recorded but dead", r.stdout, r.stderr)
         self.assertEqual(len(self.started()), 2)
 
+    def status(self, pid, ppid):
+        (self.e.proc / str(pid) / "status").write_text(f"Name:\tx\nPPid:\t{ppid}\n")
+
+    def hide_cwd(self, pid):
+        """Its working directory denied too, as in another sandbox namespace."""
+        cwd = self.e.proc / str(pid) / "cwd"
+        cwd.unlink()
+        cwd.write_text("")  # not a link: reading it fails
+
+    def under(self, pid, tool):
+        """Process `pid` runs in a shell under `tool`'s server, with no Orca above."""
+        self.status(pid, 4200)
+        self.process(4200, ["/x/bin/zsh"], {})
+        self.status(4200, 4199)
+        self.process(4199, tool, {})
+        self.status(4199, 1)
+
+    def test_another_tools_agent_whose_environment_cannot_be_read_is_ruled_out(self):
+        # lc-iwh1, field 2026-12-07: a Claude under a 5-day-old herdr server blocked every start from an Orca tab
+        for case in ("prompt file", "herdr", "cwd"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.setup_project()
+                self.restart_server()
+                if case == "prompt file":
+                    rules = self.e.home / ".herdr-projects" / "other" / "agent" / "rules.md"
+                    self.unreadable(4201, ["claude", "--append-system-prompt-file", str(rules)])
+                    self.hide_cwd(4201)
+                elif case == "cwd":
+                    (self.e.home / "shop").mkdir()
+                    self.process(4201, ["claude"], {}, cwd=self.e.home / "shop")
+                    (self.e.proc / "4201" / "environ").chmod(0)
+                else:  # nothing in its own command line says so: the tree above it does
+                    self.unreadable(4201, ["claude"])
+                    self.hide_cwd(4201)
+                    self.under(4201, ["/x/bin/herdr", "server"])
+                r = self.e.pause("start", str(self.repo))
+                self.assertIn("recorded but dead", r.stdout, r.stderr + r.stdout)
+                self.assertEqual((r.returncode, len(self.started())), (0, 2))
+
+    def test_what_says_it_may_be_ours_is_not_overruled(self):
+        # review M1, M2: a transcript under this checkout or a readable cwd in it outweighs a prompt file or herdr
+        # above; tmux, zellij and screen are no other tool's (a person may resume the coordinator in one)
+        rules = str(self.e.home / ".herdr-projects" / "other" / "agent" / "rules.md")
+        for case in ("transcript here", "cwd here, prompt file", "cwd here, herdr", "tmux", "zellij", "screen"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.setup_project()
+                self.restart_server()
+                if case == "transcript here":
+                    self.transcript(self.repo, OWN)
+                    self.unreadable(4201, ["claude", "--resume", OWN, "--append-system-prompt-file", rules])
+                    self.hide_cwd(4201)
+                    self.under(4201, ["/x/bin/herdr", "server"])
+                elif case == "cwd here, prompt file":
+                    self.unreadable(4201, ["claude", "--append-system-prompt-file", rules])
+                elif case == "cwd here, herdr":
+                    self.unreadable(4201, ["claude"])
+                    self.under(4201, ["/x/bin/herdr", "server"])
+                else:
+                    self.unreadable(4201, ["claude"])
+                    self.hide_cwd(4201)
+                    self.under(4201, [f"/x/bin/{case}", "new"])
+                r = self.e.pause("start", str(self.repo))
+                self.assertIn("session coordinator: cannot tell", r.stdout, r.stderr + r.stdout)
+                self.assertIn("pid 4201", r.stdout)
+                self.assertEqual((r.returncode, len(self.started())), (1, 1))
+
+    def test_an_agent_that_may_be_it_is_named_with_the_way_past_it(self):
+        # a restored coordinator, under Orca, in this folder: nothing read rules it out
+        self.restore()
+        self.status(4101, 4100)
+        self.process(4100, ["/x/orca-app/orca", "--type=pty-host"], {})
+        self.status(4100, 1)
+        r = self.e.pause("start", str(self.repo))
+        line = next(l for l in r.stdout.splitlines() if l.startswith("session coordinator: cannot tell"))
+        for needed in ("pid 4101", "parent orca", f"cwd {self.repo}", "argv: claude --plugin-dir",
+                       "lane-control coordinator start app --force", "from any terminal you type in"):
+            self.assertIn(needed, line)
+        self.assertEqual(len(self.started()), 1)
+
     def test_after_the_owner_closes_the_empty_shell_it_starts(self):
         # the way out of a doubt that is wrong: no terminal of Orca's can hold the coordinator any more
         self.restore()

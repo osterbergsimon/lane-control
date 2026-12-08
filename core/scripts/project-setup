@@ -617,8 +617,9 @@ class Place:
 
         Doubt, which never starts anything: no process list (a host, no /proc); an agent in the checkout itself with no
         lane role (restored, or started by hand); and an agent whose environment and cwd cannot be read (another sandbox
-        namespace), unless it is ruled out (ruled_out). That is how a coordinator really runs after an Orca restore:
-        `claude --resume <id>`, with no --name and no persona, under a second orca-agents tree (seen 2026-11-26).
+        namespace), unless it is ruled out (ruled_out, elsewhere). That is how a coordinator really runs after an Orca
+        restore: `claude --resume <id>`, with no --name and no persona, under a second orca-agents tree (seen
+        2026-11-26).
         Orca's terminal list gives no process id, so such a process cannot be tied to a terminal.
 
         in_terminal: only an agent that runs in the terminal `handle` counts, and nothing is a doubt."""
@@ -665,12 +666,14 @@ class Place:
                     continue
                 if named:
                     return True, ""
-                if not ruled_out(argv, want, title):
+                above = ancestry(d)
+                if not ruled_out(argv, want, title) and not elsewhere(d, argv, above, want):
                     its = (", and it resumed a session of this folder"
                            if transcript_of(sid, want) == "here" else "")
                     if not doubt or its:
                         doubt = (f"pid {d.name} is an agent whose environment cannot be read (another sandbox "
-                                 f"namespace, as after an Orca restore){its}, so it may be this session")
+                                 f"namespace, as after an Orca restore){its}, so it may be this session "
+                                 f"({described(d, argv, above)})")
         return (None, doubt) if doubt else (False, "")
 
 
@@ -759,6 +762,65 @@ def ruled_out(argv: list, checkout: Path, title: "str | None") -> bool:
     if (names and title not in names) or any("your persona, " in a for a in argv):
         return True
     return where == "elsewhere"
+
+
+OTHER_TOOLS = ("herdr",)  # runs agents of its own, never ours. Not tmux, zellij, screen: ours may be resumed there
+PROMPT_FILES = ("--append-system-prompt-file", "--system-prompt-file")  # a coordinator of ours is given neither
+
+
+def cmdline(d: Path) -> list:
+    return [a.decode(errors="replace") for a in (d / "cmdline").read_bytes().split(b"\0") if a]
+
+
+def ancestry(d: Path) -> list:
+    """The command lines of the processes above process folder `d`, nearest first, as far as they can be read."""
+    out = []
+    for _ in range(64):
+        try:
+            m = re.search(r"^PPid:\s*(\d+)", (d / "status").read_text(), re.M)
+            if not m or int(m.group(1)) <= 1:
+                break
+            d = d.parent / m.group(1)
+            out.append(cmdline(d))
+        except OSError:
+            break
+    return out
+
+
+def inside(path: str, checkout: Path) -> bool:
+    p = Path(path).resolve()
+    return p == checkout or checkout in p.parents
+
+
+def elsewhere(d: Path, argv: list, above: list, checkout: Path) -> bool:
+    """Whether an agent whose environment cannot be read is surely not this checkout's session, from what can be read
+    (lc-iwh1): a prompt file outside the checkout (ours are given none), herdr's process tree with no Orca in it, or a
+    working directory outside the checkout when it can be read. Never when it resumed a session whose transcript is
+    under this checkout, or its cwd can be read and is in the checkout: that is evidence it may be ours."""
+    try:
+        cwd = os.readlink(d / "cwd")
+    except OSError:
+        cwd = None
+    if transcript_of(resumed_id(argv), checkout) == "here" or (cwd is not None and inside(cwd, checkout)):
+        return False
+    files = [os.path.expanduser(f) for f in flag_values(argv, *PROMPT_FILES)]
+    if any(os.path.isabs(f) and not inside(f, checkout) for f in files):
+        return True
+    names = [os.path.basename(a[0]).lower() for a in above if a]
+    if any(n in OTHER_TOOLS for n in names) and not any(re.search("orca", " ".join(a[:2]), re.I) for a in above):
+        return True
+    return cwd is not None
+
+
+def described(d: Path, argv: list, above: list) -> str:
+    """What can be read of a process the live check cannot place: its parent's program, its cwd, a short argv."""
+    try:
+        cwd = os.readlink(d / "cwd")
+    except OSError:
+        cwd = "unreadable"
+    parent = os.path.basename(above[0][0]) if above and above[0] else "unreadable"
+    line = " ".join(argv)
+    return f"parent {parent}, cwd {cwd}, argv: {line[:160]}{'...' if len(line) > 160 else ''}"
 
 
 LOCAL = Place()  # this machine
@@ -3413,14 +3475,16 @@ def session_state(place: Place, title: str, handle: "str | None", role: str, che
     return Session(None, found, doubt, next((t for t in found if t.get("agentIdentity")), None) if doubt else None)
 
 
-def cannot_tell(title: str, state: Session, again: str = "run this again") -> str:
-    """What a start says when it cannot tell: why, that nothing is started, and the owner's way out."""
+def cannot_tell(title: str, state: Session, again: str = "run this again", force: str = "") -> str:
+    """What a start says when it cannot tell: why, that nothing is started, and the owner's way out (`force`: the
+    command that starts it anyway)."""
     look = ", ".join(str(t.get("handle")) for t in state.found)
     close = "; ".join(f"orca-ide terminal close --terminal {t.get('handle')}" for t in state.found)
     return (f"{title}: cannot tell if it runs: {state.doubt}. Nothing is started, so there is never a second one. "
             + (f"Look at {look}: if it runs there, nothing is to do; if that is an empty shell, close it ({close}) and "
                f"{again}" if look else "Look for it in Orca: if it runs, nothing is to do; if not, close the empty "
-               f"terminals in its folder and {again}"))
+               f"terminals in its folder and {again}")
+            + (f". If you can tell it does not run: {force} (asks once; from any terminal you type in)" if force else ""))
 
 
 def stored_handle(repo: Path, role: str):
@@ -3569,7 +3633,8 @@ def _start_session(place: Place, repo: Path, role: str, pin: tuple, mode: str, c
         say(f"session {role}", "exists", title)
         return False
     if state.doubt and not force:
-        say(f"session {role}", "cannot tell", cannot_tell(title, state))
+        say(f"session {role}", "cannot tell", cannot_tell(
+            title, state, force=f"lane-control coordinator start {project} --force" if role == "coordinator" else ""))
         return None
     pending = store_dir(repo) / "launch" / f"{role}.sh"  # removed once its Run is recorded; the agent follows at once
     age = time.time() - pending.stat().st_mtime if pending.is_file() else None
@@ -3708,11 +3773,14 @@ def orca_workers():
 def agent_caller(place: "Place | None" = None, env=None, tty: "bool | None" = None, proc: str = "/proc",
                  pid: "int | None" = None) -> str:
     """'' when a person runs this; else why not. For what only a person may do (lane new, --force): an agent's
-    marker in the environment, no terminal on stdin, an agent among the parent processes, or (with `place`) Orca
-    naming the calling terminal a worker's (every page of its worker list) or marking it an agent's. Every signal
-    counts and doubt refuses: none alone is proof, and environment variables can be dropped. One exception: a worker
-    list cut at the page cap does not refuse a terminal it has not read, or every call would be refused for good; the
-    other signals decide, as when only one page was read, and one line on stderr says so."""
+    marker in the environment, no terminal on stdin, an agent among the parent processes, or (with `place`) the
+    calling terminal a worker's that has not finished in Orca's worker list (every page). Each counts and doubt
+    refuses: environment variables can be dropped. Orca's agentIdentity on the tab is no signal (lc-voo2): Orca keeps
+    it on a tab that once ran an agent, the owner's own shell too; an agent that runs there is among the parents.
+    One exception: a worker list cut at the page cap does not refuse a terminal it has not read, or every call would
+    be refused for good; the other signals decide, and one line on stderr says so.
+    It stops accidents, not a determined agent: one that detaches from its session and gives itself a terminal (a
+    pty) passes."""
     env = os.environ if env is None else env
     marks = [k for k in AGENT_ENV if env.get(k)]
     if marks:
@@ -3727,16 +3795,12 @@ def agent_caller(place: "Place | None" = None, env=None, tty: "bool | None" = No
         return ""
     W = orca_workers()
     try:
-        rows = place.jrun("terminal", "list")["result"]["terminals"]
         workers, _scope, cut = W.pages(
             lambda cursor: place.jrun("orchestration", "worker-list", *W.page_args(cursor)).get("result"))
     except (Fail, KeyError, TypeError, AttributeError, RuntimeError) as e:
-        return f"Orca's terminal or worker list could not be read ({e}), so it cannot tell a person runs it"
-    if any(me in (w.get("terminal"), w.get("agentTerminalHandle")) for w in workers):
+        return f"Orca's worker list could not be read ({e}), so it cannot tell a person runs it"
+    if any(me in (w.get("terminal"), w.get("agentTerminalHandle")) and not W.is_done(w) for w in workers):
         return f"its terminal {me} is a worker's in Orca's worker list"
-    if any(t.get("handle") == me and t.get("agentIdentity") for t in rows):
-        return (f"Orca marks its terminal {me} as an agent's ({next(t for t in rows if t.get('handle') == me)['agentIdentity']}):"
-                " run it in a plain terminal")
     if cut:  # an older row may name it, but refusing would be for good once Orca holds more rows than are read
         print(f"note: {W.CUT} and its terminal {me} is not among the rows read: taken as no worker's, the other "
               "checks decide", file=sys.stderr)
@@ -3749,7 +3813,8 @@ def forced_start(place: Place, repo: Path, project: str, yes: bool) -> str:
     a `y` typed at the one question in a terminal."""
     who = agent_caller(place)
     if who:
-        raise Fail(f"--force is for a person at a terminal, and {who}. Nothing was started")
+        raise Fail(f"--force is for a person at a terminal, and {who}. Nothing was started: run it yourself in a new "
+                   "terminal tab with no agent in it")
     title = session_title("coordinator", project)
     state = session_state(place, title, stored_handle(repo, "coordinator"), "coordinator", repo)
     if state.live:

@@ -96,7 +96,8 @@ def person(what: str) -> None:
         place = ps.Place()
     why = ps.agent_caller(place)
     if why:
-        raise X.ExtrasError(f"{what} is for a person at a terminal, and {why}. Nothing was changed")
+        raise X.ExtrasError(f"{what} is for a person at a terminal, and {why}. Nothing was changed: run it yourself in "
+                            "a new terminal tab with no agent in it")
 
 
 def add_parser(prog: str, project: bool) -> argparse.ArgumentParser:

@@ -160,7 +160,25 @@ class PersonCheck(unittest.TestCase):
                 return self.answers[args[0]]
         self.assertEqual(self.ask(place=Place([{"handle": "term_me"}], [])), "")
         self.assertIn("worker", self.ask(place=Place([], [{"terminal": "term_me"}])))
-        self.assertIn("plain terminal", self.ask(place=Place([{"handle": "term_me", "agentIdentity": "claude"}], [])))
+        self.assertIn("worker", self.ask(place=Place([], [{"terminal": "term_me", "state": "working"}])))
+        # a finished worker's tab, now the owner's shell, is not a worker's any more
+        self.assertEqual(self.ask(place=Place([], [{"terminal": "term_me", "state": "succeeded"}])), "")
+
+    def test_orcas_agent_mark_on_the_tab_alone_is_no_agent(self):
+        # lc-voo2, field 2026-12-07: Orca keeps claude-agent-teams on the owner's tab that once ran an agent
+        class Place:
+            def jrun(self, *args):
+                if args[0] == "terminal":
+                    return {"result": {"terminals": [{"handle": "term_me", "agentIdentity": "claude-agent-teams"}]}}
+                return {"result": {"workers": []}}
+        self.proc_entry(500, ["/x/bin/fish"], 400)
+        self.proc_entry(400, ["/x/orca-app/orca", "--type=pty-host"], 1)
+        self.assertEqual(self.ask(place=Place()), "")
+        # an agent that does run there is among the parents, and refused
+        self.proc_entry(600, ["/bin/bash", "-c", "lane-control coordinator start app --force"], 450)
+        self.proc_entry(450, ["claude", "--name", "x"], 500)
+        self.assertIn("parent process 450 is an agent (claude)", self.m.agent_caller(
+            Place(), env={"ORCA_TERMINAL_HANDLE": "term_me"}, tty=True, proc=str(self.proc), pid=600))
 
 
     @staticmethod
@@ -204,8 +222,8 @@ class PersonCheck(unittest.TestCase):
             mine = self.paged([[{"terminal": "term_me"}]], endless=True)  # seen: still refused
             self.assertIn("is a worker's", self.ask(place=mine))
             marked = self.paged([[]], endless=True, terms=[{"handle": "term_me", "agentIdentity": "claude"}])
-            self.assertIn("plain terminal", self.ask(place=marked))
-        self.assertEqual(err.getvalue(), "")
+            self.assertEqual(self.ask(place=marked), "")  # Orca's mark is no signal (lc-voo2): the note again
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
 
     def test_a_page_with_no_worker_list_refuses(self):
         self.proc_entry(500, ["/x/bin/fish"], 1)
@@ -271,7 +289,9 @@ class CoordinatorStart(Spawn):
                 r = self.spawn("coordinator", "start", str(self.repo), "--force", *yes, env_extra=extra)
                 self.assertEqual(r.returncode, 1, (extra, r.stdout))
                 self.assertIn("is for a person at a terminal", r.stderr)
-                self.assertIn("Nothing was started", r.stderr)
+                # review M3 (lc-voo2): a refusal names the way past it
+                self.assertIn("Nothing was started: run it yourself in a new terminal tab with no agent in it",
+                              r.stderr)
         self.assertEqual((len(self.started()), self.forced()), (1, []))
 
     def test_force_yes_starts_it_and_records_how_it_was_confirmed(self):
@@ -800,6 +820,8 @@ class LaneNew(Spawn):
             r = self.spawn("lane", "new", "app", "app-7", env_extra=extra)
             self.assertEqual(r.returncode, 1, extra)
             self.assertIn("is for a person at a terminal", r.stderr)
+            self.assertIn("Nothing was sent or started: run it yourself in a new Orca terminal tab with no agent in "
+                          "it", r.stderr)  # review M3: the way past it
         self.assertEqual(self.sent(), [])
 
     def test_nothing_is_sent_to_a_coordinator_that_is_not_running(self):

@@ -135,7 +135,8 @@ def script(name: str, *args) -> int:
 def person(place, what: str) -> None:
     why = ps.agent_caller(place)
     if why:
-        raise ps.Fail(f"{what} is for a person at a terminal, and {why}. Nothing was sent or started")
+        raise ps.Fail(f"{what} is for a person at a terminal, and {why}. Nothing was sent or started: run it yourself "
+                      "in a new Orca terminal tab with no agent in it")
 
 
 # --- a project's coordinator -----------------------------------------------------------------------------------------
