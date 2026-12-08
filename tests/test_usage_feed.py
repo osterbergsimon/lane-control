@@ -154,6 +154,11 @@ class Weekly(FeedCase):
     def test_the_figure_is_floored_like_the_old_line(self):
         self.reads([sample(0.299), sample(0.299)], "29 10")
 
+    def test_float_noise_never_reads_a_whole_percent_low(self):
+        # lc-yflq: 0.29 * 100, 0.57 * 100 and 0.58 * 100 land just under the whole number in float
+        for pct in (29, 57, 58):
+            self.reads([sample(pct / 100, pct / 100)], f"{pct} {pct}")
+
 
 class ResetKeys(FeedCase):
     def test_string_reset_keys_compare_by_value_as_jq_did(self):
