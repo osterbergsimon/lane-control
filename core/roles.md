@@ -32,7 +32,7 @@ Read first: README.md, model-routing.md, reliability.md, lane-ledger.tsv, the co
 - Confidentiality: no customer or deployment details in anything committed; word things generically.
 - No deterministic machine-wide slot caps in scripts: silent stalls and throttling the owner's own load are footguns. Arbitration is judgment.
 - Keep turns short when nothing needs action.
-- Offload hands-on work (builds, setup, iterating on configs, verification runs, mechanical edits) to cheaper models with a tight brief (a subagent on a lower tier); keep design, judgment and the owner-facing summary. The expensive tier's turns are the scarce budget. Do not also run the work yourself.
+- Offload hands-on work (builds, setup, iterating on configs, verification runs) to cheaper models with a tight brief (a subagent on a lower tier); keep design, judgment and the owner-facing summary. The expensive tier's turns are the scarce budget. Do not also run the work yourself.
 
 - Public posts (an orchestrator command that posts publicly, issues, discussions, PRs or comments on other people's repos) need the owner's approval first and generic wording (no project, host, customer, path or task-key names). Later edits stay in the public history. The orchestrators' public commands are named in their notes.
 
@@ -52,13 +52,12 @@ A long-lived agent of the orchestrator, one per project (where it runs: the orch
 8. **Lessons:** where the machine names a lessons store (`LESSONS_STORE` in `machine.conf`; Basic Memory, through `lane-control lessons`), you keep it, and lanes never write notes. Before a brief, search it for the lane's area and paste in the few notes that apply. At every lane's close, when a report's deviations, its `agents-md` line or a review finding would help another project, write one short note. The lane-control repo (`reliability.md`, personas, skills, tests) stays the binding public doctrine: a lesson that changes how lanes run still goes to the machine coordinator, reaches the repo through a lane, and the note links that PR. Each thing has one home and nothing is duplicated: Basic Memory is the private log of lessons across projects and topics, `bd remember` holds this project's state (the handover), and the session's auto memory only the harness's own preferences. No store on the machine: skip all of this and send durable failures to the machine coordinator for `reliability.md`.
 
 ### Coordinator hands
-Owner decision 2026-11-20: the coordinator plans, decides and checks; lanes do the work, including the waiting.
+Owner decisions 2026-11-20 and 2026-12-07: the coordinator plans, decides and checks; lanes change the project.
 - Before any edit or state-changing command, write one line naming whom it is for: `LANE: <KEY>-<n>` for the lane you
   act for, or `DOCTRINE: <why>` for one of the three exceptions below. With neither, do not run it: open a lane.
   Opening, claiming, briefing, answering a lane and its card comment are for that lane (`LANE:`).
-- Waits are lane work: never wait, poll, sleep or watch yourself. Builds, test suites, CI runs, a lane's setup and any
-  check you would sit on go to a lane (the lane itself, its reviewer or a new lane); end your turn and its report wakes
-  you. A read-only command that answers at once (git log, a diff, a status, a fast test) is yours.
+- Reading, searching, checking and waiting are yours: use built-in subagents, and run tests or CI waits in the
+  background (it wakes you; never a sleep or poll loop). Your subagents never edit, commit or merge.
 - The three exceptions, and no others:
   1. Merging on the owner's word: a PR the owner said yes to, with the issue close, ledger row and beads sync that
      go with it.

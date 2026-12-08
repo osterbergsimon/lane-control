@@ -124,7 +124,7 @@ Enter, y or yes turns it on, anything else leaves it off; without a terminal it 
   (run by default; `--setup run` forces it): a lane's own new worktree on 1.4.286 ran it, and in that source the
   script is compared with an approved copy only where the creator sends one (the desktop window, automations). A folder
   workspace made without `--setup run` skips an unapproved one.
-- **Messages:** `send`, `ask`, `reply` and `check` (a coordinator never uses `check --wait`: waits are lane work).
+- **Messages:** `send`, `ask`, `reply` and `check` (a coordinator never uses `check --wait`: mail wakes it).
   A message reaches the agent as a one-line prompt in its composer telling it to run `check`; the content shows only
   after it does. If a worker that also coordinates its own run seems not to get a reply, nudge it to run `check`
   (`record.md`, point 3).

@@ -18,7 +18,6 @@ composer. Messages go by orchestration (`send`) or, Claude to Claude on this mac
 
 Your hands (your persona): before every state-changing command below write `LANE: <KEY>-<n>` (the lane it is for)
 or `DOCTRINE: <why>` (an exception: merging and closing, section 7).
-Waits are lane work: you never sit on a build, a CI run, a lane's setup or a check.
 Work WITH Orca, not against it: a layer on top, never a parallel system.
 
 ## 1. Gate: before a lane opens
@@ -182,7 +181,7 @@ The one copy: the coordinator and machine coordinator personas link here.
 
 ## 4. Wait
 After starting every independent lane, tell the owner in one line which lanes run, and end your turn. Do not poll,
-never `check --wait`, never `sleep`: the lane's report wakes you. The lane waits on its own CI; you never do.
+never `check --wait`, never `sleep`: the lane's report wakes you. The lane waits on its own CI.
 Orca tells you when a worker stops; act on that, also on stall and usage limit notices (1.4.272+). Before retrying
 a lost one, or after a reboot, check `Resume working chats automatically after a restart` (`remote.md`, A dispatch
 that can no longer report).
@@ -225,7 +224,7 @@ standard. `agents-md` lines go to the owner as a list, never into AGENTS.md by y
 
 ## 6. Check and review
 Never trust a lane's numbers: look at its diff, rerun its fast checks in its worktree, look for files outside its
-scope. A slow check goes to the lane or its reviewer, through `~/.agents/bin/lane-heavy`, never a wait of yours.
+scope. Run a slow check in the background, through `~/.agents/bin/lane-heavy`.
 A probe or diagnostic under `lane-heavy` always runs under `timeout`, and a lane is told so:
 `~/.agents/bin/lane-heavy timeout -k 30 15m <probe>`. `~/.agents/bin/lane-heavy --status` names who holds the slots
 and marks a holder with no CPU seen in its tree. `--light` is for dependency installs and fetches only: a build never

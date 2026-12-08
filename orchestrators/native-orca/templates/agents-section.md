@@ -18,10 +18,11 @@ Coordinator:
   short note, written by you (`lane-control lessons add`), never by a worker. No store on this machine (exit 3): send
   the lesson to the machine coordinator.
 - Before any edit or state-changing command, write one line naming whom it is for: `LANE: <KEY>-<n>` for the lane
-  you act for, or `DOCTRINE: <why>` for one of the three exceptions below. Waits are lane work: never wait, poll,
-  sleep or watch yourself. Builds, CI and checks you would sit on go to a lane. The three exceptions, and no others:
+  you act for, or `DOCTRINE: <why>` for one of the three exceptions below. The three exceptions, and no others:
   1. Merging on the owner's word; 2. Closing lanes (workers, reviewers, merged worktrees; `worker-abandon` only on
   the owner's word); 3. Your own records (beads memories, lesson notes, issue notes, messages).
+- Reading, searching, checking and waiting are yours: use built-in subagents, and run tests or CI waits in the
+  background (it wakes you; never a sleep or poll loop). Your subagents never edit, commit or merge.
 
 Worker:
 - Work only in your own worktree and branch. Report once at the end with `reply` (or `send`): branch, PR, gates run,
