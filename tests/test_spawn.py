@@ -573,10 +573,11 @@ class Restart(Spawn):
         # lc-l15x: Orca's send receipt says it is not typing its prompt, and restart waited without a word
         self.setup_project()
         handle = self.e.settings(self.repo)["terminals"]["coordinator"]
-        self.e.set_state(delivery_hold=self.HELD)
-        r = self.restart("--wait", "1")
+        self.e.set_state(delivery_hold=self.HELD, mail_state={"read": 0, "delivered_at": None})
+        r = self.restart("--wait", "2", env_extra=self.SOON)  # still unread at the later look: no second note
         self.assertEqual(r.returncode, 1, r.stdout)
-        (line,) = self.notes(r, "order held")
+        (line,) = self.notes(r, "order")
+        self.assertTrue(line.startswith("note: order held"), line)
         for needed in (self.HELD, handle, "orca-ide orchestration check"):
             self.assertIn(needed, line)
         self.assertEqual(len(self.cancels()), 1)
@@ -585,7 +586,7 @@ class Restart(Spawn):
         # lc-l15x: an order stored for an idle coordinator, never typed into its terminal, and no word of it
         self.setup_project()
         handle = self.e.settings(self.repo)["terminals"]["coordinator"]
-        for delivered, said in ((None, "Orca has not typed its prompt"), ("2026-12-07T21:44:09Z", "Orca typed")):
+        for delivered, said in ((None, "Orca has not typed its prompt"), ("2026-12-07T21:44:09Z", "Orca marked it delivered")):
             self.e.set_state(mail_state={"read": 0, "delivered_at": delivered}, sent=[])
             r = self.restart("--wait", "2", env_extra=self.SOON)
             self.assertEqual(r.returncode, 1, r.stdout)
@@ -593,6 +594,15 @@ class Restart(Spawn):
             for needed in (said, handle, "orca-ide orchestration check"):
                 self.assertIn(needed, line)
             self.assertEqual(self.notes(r, "order held"), [])
+
+    def test_an_unread_look_answered_in_another_shape_does_not_end_the_wait(self):
+        # lc-l15x review m1: the look is for a note only, so no answer of it may call the order off early
+        self.setup_project()
+        for answer in ([], {"result": []}, {"result": {"messages": 1}}):
+            self.e.set_state(run_inbox=answer, sent=[])
+            r = self.restart("--wait", "2", env_extra=self.SOON)
+            self.assertEqual((r.returncode, self.notes(r, "order")), (1, []), r.stdout)
+            self.assertIn("no reply from app coordinator within 2s", r.stderr, answer)
 
     def test_an_order_it_has_read_or_answers_gets_no_note(self):
         self.setup_project()

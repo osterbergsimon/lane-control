@@ -288,10 +288,10 @@ def unread_order(place, rid: str, mid: str) -> "dict | None":
     read, or when Orca does not say."""
     try:
         got = place.jrun("orchestration", "inbox", "--terminal", f"run:{rid}", "--limit", "100", "--full")
-    except ps.Fail:  # a note only
+        rows = (got.get("result") or {}).get("messages") or []
+        return next((m for m in rows if isinstance(m, dict) and m.get("id") == mid and m.get("read") == 0), None)
+    except (ps.Fail, AttributeError, TypeError):  # a note only: no failed or odd answer may end the wait
         return None
-    rows = (got.get("result") or {}).get("messages") or []
-    return next((m for m in rows if isinstance(m, dict) and m.get("id") == mid and m.get("read") == 0), None)
 
 
 def restart(target: str, wait: float) -> int:
@@ -356,7 +356,7 @@ def restart(target: str, wait: float) -> int:
     old_term = signal.signal(signal.SIGTERM, terminated)
     try:  # from the order to a done stop, every way out calls the order off first (review M2), except `not now`
         end, answer, unread = time.time() + wait, None, ""
-        look = time.time() + NOTICE
+        look = None if held(sent) else time.time() + NOTICE  # a held order has had its note
         while answer is None:
             try:
                 answer = reply_to(place, me, mid, {f"run:{rid}", term.get("handle")})
@@ -369,7 +369,7 @@ def restart(target: str, wait: float) -> int:
                 if look is not None and time.time() >= look:  # once
                     look, row = None, unread_order(place, rid, mid)
                     if row:
-                        typed = ("Orca typed its prompt there" if row.get("delivered_at")
+                        typed = ("Orca marked it delivered" if row.get("delivered_at")
                                  else "Orca has not typed its prompt there")
                         say("note", "order unread", f"{title} has not read it after {int(NOTICE)}s ({typed}). {nudge}")
                 time.sleep(min(POLL, max(0.2, end - time.time())))

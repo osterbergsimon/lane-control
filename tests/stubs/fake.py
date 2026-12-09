@@ -276,6 +276,8 @@ def orca():
     if cmd == "orchestration inbox":  # a mailbox, read without marking (Orca's --full row fields)
         if state.get("inbox_fails"):
             out({"ok": False, "error": {"message": "stub: inbox failed"}}, 1)
+        if "run_inbox" in state and opt("--terminal").startswith("run:"):  # a Run mailbox answering another shape
+            out(state["run_inbox"])
         rows = [{"id": m["id"], "thread_id": m.get("thread_id"), "from_handle": m.get("from"), "to_handle": m["to"],
                  "subject": m["subject"], "body": m["body"], "sequence": i,
                  **(state.get("mail_state") or {"read": 1, "delivered_at": "2026-01-01T00:00:00Z"})}
