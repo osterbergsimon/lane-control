@@ -81,9 +81,10 @@ cannot tell whether a coordinator runs, nothing is started, and forcing stays yo
   folders. If a start fails there and works in a terminal, run `lane-control coordinator start <project>` in a terminal.
 - A slow start: Orca gives a palette command 30 seconds, so the command answers within 25 (the panel's button within
   100) and says the start is still under way. `coordinator start` runs on its own: Orca stops a worker that has had
-  nothing to answer for five minutes, and the start goes on without it (with the status bar item Orca's docs say the worker is kept running; not tried). A worker that was stopped has forgotten it and refreshes
-  no panel, so look with `lane-control coordinator status <project>` before you press again. (Both times are read from
-  Orca 1.4.286's code, not tried.)
+  nothing to answer for five minutes, and the start goes on without it (with the status bar item Orca's docs say the
+  worker is kept running; not tried). A worker that was stopped has forgotten it and refreshes no panel, so look with
+  `lane-control coordinator status <project>` before you press again. (Both times are read from Orca 1.4.286's code,
+  not tried.)
 - A lane is a workspace of the project with a worker in this computer's Orca; lanes on a paired server are not
   listed. The panel's `Lanes` come straight from Orca's worker list; its waiting list from `lane-control lane list`.
 
