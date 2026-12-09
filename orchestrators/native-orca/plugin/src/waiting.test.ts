@@ -68,14 +68,15 @@ test('a row that cannot be read is said, not dropped', () => {
 })
 
 const ROOT = '/fake/code/demo'
-const LC = '/fake/home/.agents/bin/lane-control'
+const HOME = '/fake/home'
+const LC = `${HOME}/.agents/bin/lane-control`
 const MAIN = { id: 'w1', kind: 'worktree', name: 'demo', projectId: 'repo1', path: ROOT, branch: 'main', hostId: 'local' }
 
 test('the panel state carries the lane list of the project’s main checkout', async () => {
   const calls: string[][] = []
   const system: System = {
     env: {},
-    home: '/fake/home',
+    home: HOME,
     isDir: () => true,
     isExecutable: (path) => path === LC, // no Orca CLI here: nothing but lane-control is run
     run: async (_file, args) => {
