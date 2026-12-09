@@ -1,11 +1,14 @@
 """Which program lane-control takes for Orca's CLI (lc-09m6): never the Orca app's own binary, which under Electron's
 env is plain Node and without it a second Orca, and never another program called `orca`. Every program here is a stub
-in a temp folder; the stand-in app binary only writes a marker, which no test may find."""
+in a temp folder; the stand-in app binary only writes a marker, which no test may find. orca-host-install is never run:
+only its lookup function, cut out of the script."""
 import testhome  # noqa: F401,I001  first: temp HOME and XDG_*, and the watch on the real ones
 import importlib.machinery
 import importlib.util
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +19,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "core"))
 import machineconf  # noqa: E402
+
+HOST_INSTALL = ROOT / "orchestrators" / "native-orca" / "scripts" / "orca-host-install"
 
 
 def load(name: str):
@@ -76,6 +81,14 @@ class MachineLookupTests(Case):
         program(self.tmp / "Orca.app" / "Contents" / "Resources" / "app.asar", "asar")
         with self.env(ORCA_CLI=str(raw)), self.assertRaises(machineconf.NoOrcaCli):
             machineconf.orca_cli()
+
+    def test_the_mac_wrapper_on_path_is_taken(self):
+        contents = self.tmp / "Orca.app" / "Contents"
+        program(contents / "MacOS" / "Orca", "#!/bin/sh\n")
+        program(contents / "Resources" / "app.asar", "asar")
+        wrapper = program(contents / "Resources" / "bin" / "orca-ide", "#!/bin/sh\nexit 0\n")
+        with self.env(wrapper.parent):
+            self.assertEqual(machineconf.orca_cli(), str(wrapper))
 
     def test_the_desktop_shim_when_path_has_only_the_app_binary(self):
         shim = program(self.home / ".config" / "orca" / "linux-orca-cli-shim" / "orca",
@@ -139,6 +152,54 @@ class SetupLookupTests(Case):
     def test_the_box_probe_never_runs_the_app_binary(self):
         self.assertFalse(self.probe(self.app)["orca_cli"])
         self.assertTrue(self.probe(self.app, self.profile)["orca_cli"])
+
+
+class HostInstallLookupTests(Case):
+    """orca-host-install's need_cli, run with the script's die() and the script's path as $0. Nothing else of the script
+    runs: it can wipe a real host's Orca."""
+
+    def setUp(self):
+        super().setUp()
+        self.tools = self.tmp / "tools"  # what need_cli runs, and no folder that could hold a real orca-ide
+        self.tools.mkdir()
+        (self.tools / "python3").symlink_to(sys.executable)
+        for tool in ("dirname", "readlink"):
+            (self.tools / tool).symlink_to(shutil.which(tool))
+
+    def lookup(self, *path: Path, **more):
+        text = HOST_INSTALL.read_text()
+        die = re.search(r"^die\(\) .*$", text, re.M)
+        fn = re.search(r"^need_cli\(\) \{$.*?^\}$", text, re.M | re.S)
+        self.assertIsNotNone(fn, "orca-host-install has no need_cli")
+        run = f"set -eu\n{die[0]}\n{fn[0]}\nneed_cli\nprintf '%s\\n' \"$orca\"\n"
+        env = {"HOME": str(self.home), "PATH": os.pathsep.join(map(str, [*path, self.tools])), **more}
+        return subprocess.run([shutil.which("sh"), "-c", run, str(HOST_INSTALL)], env=env, capture_output=True,
+                              text=True, timeout=60)
+
+    def test_it_passes_over_the_app_binary_on_path_and_in_orca_cli(self):
+        for more in ({}, {"ORCA_CLI": str(self.raw)}):
+            r = self.lookup(self.app, self.profile, **more)
+            self.assertEqual((r.returncode, r.stdout), (0, f"{self.profile / 'orca-ide'}\n"), r.stderr)
+
+    def test_it_falls_back_to_the_desktop_shim(self):
+        shim = program(self.home / ".config" / "orca" / "linux-orca-cli-shim" / "orca",
+                       f"#!/usr/bin/env bash\nexec '{self.wrapper}' \"$@\"\n")
+        r = self.lookup(self.app)
+        self.assertEqual((r.returncode, r.stdout), (0, f"{shim}\n"), r.stderr)
+
+    def test_with_nothing_else_it_stops_and_names_the_refused_path(self):
+        for more in ({}, {"ORCA_CLI": str(self.raw)}):
+            r = self.lookup(self.app, **more)
+            self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+            self.assertIn("orca-host-install: ", r.stderr)
+            self.assertIn(f"{self.raw} is the Orca app itself, not its CLI", r.stderr)
+
+    def test_both_paths_that_run_orca_look_it_up_first(self):
+        text = HOST_INSTALL.read_text()
+        self.assertNotRegex(text, r"command -v orca")
+        for start in ('if [ "$tunnel_only" = 1 ]; then', "# --- pair ---"):
+            part = text.split(start)[1]
+            self.assertLess(part.index("need_cli"), part.index("saved_here"), start)
 
 
 class CallerTests(Case):

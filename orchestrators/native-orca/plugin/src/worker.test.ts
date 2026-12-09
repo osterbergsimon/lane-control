@@ -381,6 +381,10 @@ test('the Orca CLI is never the app’s own binary, nor another program called o
     assert.equal(none.cli, null)
     assert.ok(none.why?.includes(`${raw} is the Orca app itself, not its CLI`), String(none.why))
     assert.ok(none.why?.includes(`${reader} is another program called orca`), String(none.why))
+    // only the app folder on PATH: the desktop shim
+    const shim = join(tmp, 'home', '.config', 'orca', 'linux-orca-cli-shim', 'orca')
+    script(shim, `exec '${wrapper}' "$@"`)
+    assert.equal(on([raw]).cli, shim)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
