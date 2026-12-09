@@ -1,7 +1,7 @@
 // `orca plugin test .` runs this in Node with the same runtime and checks Orca uses. The worker is stubbed.
 import { afterEach, assert, hostError, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel.tsx'
-import type { ProjectState, StartResult } from './protocol.ts'
+import type { LaneRow, ProjectState, StartResult, Waiting } from './protocol.ts'
 
 const CAPABILITIES = ['workspace:read', 'agent:launch']
 const ONBOARD: ProjectState = { kind: 'onboard', workspaceId: 'w1', name: 'demo', why: 'This project has no .lane-control/ folder.' }
@@ -12,8 +12,13 @@ const setUp = (state: 'running' | 'stopped' | 'unknown'): ProjectState => ({
   coordinator: { state, detail: '' },
   lanes: [{ name: 'AB-1', branch: 'user/ab-1', worker: 'ready/live', outcome: 'in_progress', others: 1 }],
   lanesNote: null,
-  budget: ['claude weekly=10 window=3 ceiling=80 step=0 none window_step=0']
+  budget: ['claude weekly=10 window=3 ceiling=80 step=0 none window_step=0'],
+  waiting: { lanes: [], notes: [], error: null, readAt: READ_AT }
 })
+const READ_AT = new Date(2026, 11, 10, 14, 5).getTime()
+const lane = (name: string, pr: number | null, state: LaneRow['state'], ci: LaneRow['ci']): LaneRow => ({ lane: name, issue: 'lc-1', pr, state, ci, idle: '5m' })
+const waiting = (over: Partial<Waiting>): ProjectState => ({ ...(setUp('running') as Extract<ProjectState, { kind: 'set-up' }>), waiting: { lanes: [], notes: [], error: null, readAt: READ_AT, ...over } })
+const items = (v: TestPanel) => JSON.stringify(v.find({ type: 'List', label: 'Open PRs with passing CI' }))
 const context = (workspaceId: string, title = 'a') => ({ context: { workspaceId, branch: 'main', displayName: 'demo', terminals: [{ id: 't1', title }] } })
 
 let view: TestPanel | undefined
@@ -139,4 +144,40 @@ test('a worker that does not answer is said, with a way to ask again', async () 
   view = await mount(panel, { host })
   assert.match(text(view), /no answer/)
   assert.ok(view.find({ label: 'Read the project again' }))
+})
+
+test('open PRs with passing CI are the waiting list; the others are named below it', async () => {
+  const { view } = await show([waiting({ lanes: [lane('AB-1', 11, 'open', 'passing'), lane('AB-2', 12, 'open', 'pending'), lane('AB-3', 13, 'merged', 'passing'), lane('AB-4', 14, 'open', 'none')] })])
+  assert.match(items(view), /#11 AB-1/)
+  assert.ok(!/#12|#13|#14/.test(items(view)))
+  const drawn = text(view)
+  assert.match(drawn, /#12 AB-2 \(CI pending\)/)
+  assert.match(drawn, /#14 AB-4 \(no CI checks\)/)
+  assert.ok(!/#13/.test(drawn)) // merged: nothing to wait for
+  assert.match(drawn, /lane-control cannot say which of them wait for your yes/)
+  assert.match(drawn, /Read at 14:05/)
+  clean(view)
+})
+
+test('nothing ready is said, with the lanes GitHub could not be asked about', async () => {
+  const { view } = await show([waiting({ lanes: [lane('AB-1', null, 'unchecked', 'unknown')], notes: ['GitHub could not be asked'] })])
+  const drawn = text(view)
+  assert.match(drawn, /Could not check with GitHub: AB-1/)
+  assert.match(drawn, /GitHub could not be asked/)
+  assert.ok(!/No open PR with passing CI/.test(drawn)) // not known: a lane could not be checked
+  clean(view)
+})
+
+test('no open PR with passing CI is said so', async () => {
+  const { view } = await show([waiting({})])
+  assert.match(text(view), /No open PR with passing CI/)
+  clean(view)
+})
+
+test('a lane list that failed is said, never shown as nothing waiting', async () => {
+  const { view } = await show([waiting({ error: 'lane-control lane list failed: orca runtime not reachable' })])
+  const drawn = text(view)
+  assert.match(drawn, /lane list failed/)
+  assert.ok(!/No open PR with passing CI/.test(drawn))
+  clean(view)
 })

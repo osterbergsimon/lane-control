@@ -554,8 +554,8 @@ running. After an extras `add` or `remove`, restart each coordinator that should
 
 ## Start a coordinator from Orca (optional plugin)
 
-A small Orca plugin adds the palette command `lane-control: start a coordinator` and a sidebar panel with the
-project's coordinator, lanes and budget. On a project lane-control is set up for, the command starts its coordinator;
+A small Orca plugin adds the palette command `lane-control: start a coordinator`, a sidebar panel with the
+project's coordinator, lanes, open PRs and budget, and the budget step in the status bar. On a project lane-control is set up for, the command starts its coordinator;
 on any other, it opens an agent there with the onboarding prompt. Install it yourself, in your own terminal:
 
 ```bash

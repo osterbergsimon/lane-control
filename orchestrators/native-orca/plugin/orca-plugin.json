@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "lane-control",
   "name": "lane-control",
-  "version": "0.1.0",
-  "description": "Start a lane-control coordinator for the current project, and see its coordinator, lanes and budget.",
+  "version": "0.2.0",
+  "description": "Start a lane-control coordinator for the current project, and see its coordinator, lanes, open PRs and budget.",
   "engines": {
     "orca": ">=1.4.259"
   },
@@ -25,6 +25,19 @@
         "id": "start-coordinator",
         "title": "lane-control: start a coordinator",
         "when": "workspace"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "budget",
+        "text": "budget not read yet",
+        "icon": "gauge",
+        "tooltip": "lane-control: the budget step of the focused project"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
       }
     ]
   },

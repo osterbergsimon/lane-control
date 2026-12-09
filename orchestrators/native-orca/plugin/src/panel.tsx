@@ -1,4 +1,4 @@
-// The sidebar panel: this project's coordinator, lanes and budget. Read only, apart from the start button.
+// The sidebar panel: this project's coordinator, lanes, PRs waiting and budget. Read only, apart from the start button.
 // No build step: Orca strips the types and compiles the JSX when the panel loads.
 import {
   atom,
@@ -22,7 +22,8 @@ import {
   type PanelContext
 } from 'orca'
 
-import type { ProjectState, StartResult } from './protocol.ts'
+import type { LaneRow, ProjectState, StartResult, Waiting } from './protocol.ts'
+import { clock } from './statusbar.ts'
 
 /** null until the worker first answers for the focused workspace. */
 const project = atom<ProjectState | null>(null)
@@ -118,6 +119,42 @@ const COORDINATOR = {
   unknown: { tone: 'warning', word: 'cannot tell' }
 } as const
 
+const CI = { passing: 'CI passing', failing: 'CI failing', pending: 'CI pending', none: 'no CI checks', unknown: 'CI unknown' } as const
+
+/** lane-control has no command that says which PRs wait for the owner, so this shows what it does give. */
+function WaitingList({ waiting }: { waiting: Waiting }) {
+  const open = waiting.lanes.filter((l) => l.state === 'open')
+  const ready = open.filter((l) => l.ci === 'passing')
+  const others = open.filter((l) => l.ci !== 'passing')
+  const unchecked = waiting.lanes.filter((l) => l.state === 'unchecked')
+  const named = (l: LaneRow) => `#${l.pr} ${l.lane} (${CI[l.ci]})`
+  return (
+    <Stack gap="xs">
+      <Heading level={3}>Open PRs, CI passing</Heading>
+      {waiting.error ? (
+        <Text tone="warning" size="xs">{waiting.error}</Text>
+      ) : (
+        <Text muted size="xs">
+          Of the lanes still in Orca's worker list. lane-control cannot say which of them wait for your yes.
+        </Text>
+      )}
+      {ready.length ? (
+        <List label="Open PRs with passing CI">
+          {ready.map((l) => (
+            <ListItem key={`${l.pr} ${l.lane}`} icon="branch" title={`#${l.pr} ${l.lane}`} description={[l.issue, CI[l.ci], `idle ${l.idle}`].filter(Boolean).join(' · ')} />
+          ))}
+        </List>
+      ) : waiting.error || unchecked.length || waiting.notes.length ? null : (
+        <Text muted size="xs">No open PR with passing CI.</Text>
+      )}
+      {others.length ? <Text size="xs">{`Also open: ${others.map(named).join(', ')}`}</Text> : null}
+      {unchecked.length ? <Text tone="warning" size="xs">{`Could not check with GitHub: ${unchecked.map((l) => l.lane).join(', ')}`}</Text> : null}
+      {waiting.notes.length ? <Text tone="warning" size="xs">{waiting.notes.join(' ')}</Text> : null}
+      <Text muted size="xs">{`Read at ${clock(waiting.readAt)}; refresh to read again.`}</Text>
+    </Stack>
+  )
+}
+
 function SetUp({ state }: { state: Extract<ProjectState, { kind: 'set-up' }> }) {
   const { state: how, detail } = state.coordinator
   return (
@@ -160,6 +197,7 @@ function SetUp({ state }: { state: Extract<ProjectState, { kind: 'set-up' }> }) 
         <Text muted size="xs">No lanes in Orca's worker list.</Text>
       )}
       {state.lanesNote ? <Text tone="warning" size="xs">{state.lanesNote}</Text> : null}
+      <WaitingList waiting={state.waiting} />
       <Heading level={3}>Budget</Heading>
       <Code block>{state.budget.join('\n')}</Code>
     </Stack>

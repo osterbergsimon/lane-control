@@ -1,7 +1,8 @@
 // What the plugin knows about lane-control and Orca's worker list. lane-control decides everything: this runs its own
-// `coordinator status`, `coordinator start`, `onboard` and `budget state` forms and reads their words.
-import type { Coordinator, Lane, ProjectState, StartResult } from './protocol.ts'
+// `coordinator status`, `coordinator start`, `onboard`, `budget state` and `lane list` forms and reads their words.
+import type { Coordinator, Lane, ProjectState, StartResult, Waiting } from './protocol.ts'
 import type { Env, Ran, System } from './system.ts'
+import { parseLaneList } from './waiting.ts'
 
 export const PUBLIC_ONBOARDING = 'https://github.com/osterbergsimon/lane-control/blob/main/ONBOARDING.md'
 /** The onboarding prompt where `lane-control onboard` cannot say it: the same line, naming the public copy. */
@@ -155,14 +156,24 @@ export async function budget(system: System, laneControl: string, project: strin
   return out.length ? out : [said({ ...r, stdout: r.stderr }, 1)]
 }
 
+/** The project's lanes with their PRs and CI. It asks GitHub once per lane or so, hence the longer limit. */
+export async function waiting(system: System, laneControl: string, root: string): Promise<Waiting> {
+  const r = await run(system, laneControl, ['lane', 'list', root], 60_000)
+  return parseLaneList(r, Date.now())
+}
+
 export async function projectState(system: System, target: Target): Promise<ProjectState> {
   const { workspaceId, name } = target
   if (!isLocal(target.hostId)) return { kind: 'remote', name, hostId: target.hostId }
   const found = await detect(system, target)
   if (found.kind === 'onboard') return { kind: 'onboard', workspaceId, name, why: found.why }
   if (found.kind === 'error') return { kind: 'error', workspaceId, name, message: found.message }
-  const [listed, money] = await Promise.all([lanes(system, target), budget(system, found.laneControl, found.name)])
-  return { kind: 'set-up', workspaceId, name: found.name, coordinator: found.coordinator, ...listed, budget: money }
+  const [listed, money, prs] = await Promise.all([
+    lanes(system, target),
+    budget(system, found.laneControl, found.name),
+    waiting(system, found.laneControl, target.root)
+  ])
+  return { kind: 'set-up', workspaceId, name: found.name, coordinator: found.coordinator, ...listed, budget: money, waiting: prs }
 }
 
 /** The prompt `lane-control onboard --json` gives (`{"prompt", "path"}`), else the public one. */

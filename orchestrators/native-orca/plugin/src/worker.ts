@@ -2,8 +2,9 @@
 // transpiles it when it loads: no build step. It keeps nothing on disk.
 import type { OrcaWorkerApi } from 'orca/worker'
 
-import { projectState, startCoordinator, type Target } from './lanecontrol.ts'
-import type { ProjectState, StartResult } from './protocol.ts'
+import { budget, detect, find, isLocal, projectState, startCoordinator, type Target } from './lanecontrol.ts'
+import type { PluginStatusBarUpdate, ProjectState, StartResult } from './protocol.ts'
+import { BUDGET_ITEM, budgetItem, clock, EVERY_MS, STALE_MS } from './statusbar.ts'
 import { realSystem, type System } from './system.ts'
 
 /** How long an answer waits for a start before it says the start is still under way. Orca gives a palette command 30 s
@@ -79,6 +80,101 @@ export function register(orca: OrcaWorkerApi, system: System, waits: Waits = WAI
   orca.commands.register('start-coordinator', async () => (await within(waits.command)).message)
 }
 
+/** How often the watcher looks whether a read is due: short, so a computer waking from sleep is noticed soon. */
+const TICK_MS = 30_000
+
+/** Keeps the budget status bar item: the focused project's, read every EVERY_MS and when another project is focused. The
+ * caller drives `tick`. It never leaves a step up that it cannot stand behind: another project, a failed read or an old
+ * one replaces the words. */
+export function watchBudget(orca: OrcaWorkerApi, system: System, now: () => number = Date.now) {
+  /** Only the newest read may change the item. */
+  let newest = 0
+  let startedAt = -Infinity
+  /** The project the item speaks of, and when its reading was taken (null while there is none). */
+  let shown: { key: string; readAt: number | null } | null = null
+  let focused: string | null | undefined
+  const names = new Map<string, string>()
+
+  async function put(mine: number, item: PluginStatusBarUpdate | { id: string; visible: false }): Promise<void> {
+    if (mine !== newest) return
+    await orca.host.call('statusBar.update', item)
+  }
+  const plain = (text: string, tone: 'neutral' | 'warning', tooltip: string): PluginStatusBarUpdate =>
+    ({ id: BUDGET_ITEM, text, tone, tooltip: tooltip.slice(0, 1000), visible: true })
+
+  /** `due`: the interval has passed; otherwise the focus moved, and a fresh reading of the same project stays. */
+  async function read(due: boolean): Promise<void> {
+    const mine = ++newest
+    let label = ''
+    const unknown = (why: string) => put(mine, budgetItem(label || 'lane-control', [`budget unknown: ${why}`], now()))
+    try {
+      const t = await target(orca)
+      if (mine !== newest) return
+      if ('missing' in t) {
+        shown = null
+        return t.missing === 'cut' ? await unknown(CUT) : await put(mine, { id: BUDGET_ITEM, visible: false })
+      }
+      const key = `${t.hostId} ${t.root}`
+      const same = shown?.key === key ? shown : null
+      if (!due && same?.readAt != null && now() - same.readAt < EVERY_MS) return
+      startedAt = now()
+      const laneControl = find(system, 'lane-control')
+      if (!isLocal(t.hostId) || !laneControl || !system.isDir(`${t.root}/.lane-control`)) {
+        shown = null
+        names.delete(key)
+        return await put(mine, { id: BUDGET_ITEM, visible: false })
+      }
+      let name = names.get(key)
+      label = name ?? t.name
+      if (!same) {
+        shown = { key, readAt: null }
+        await put(mine, plain(`${label} · reading the budget…`, 'neutral', 'lane-control budget state is being read.'))
+      }
+      if (!name) {
+        const found = await detect(system, t)
+        if (mine !== newest) return
+        if (found.kind === 'onboard') return await put(mine, { id: BUDGET_ITEM, visible: false })
+        if (found.kind === 'error') return await unknown(found.message)
+        name = label = found.name
+        names.set(key, name)
+      }
+      const lines = await budget(system, laneControl, name)
+      if (mine !== newest) return
+      shown = { key, readAt: now() }
+      await put(mine, budgetItem(name, lines, now()))
+    } catch (error) {
+      if (mine === newest) shown = null // so that coming back to the last project reads it again
+      await unknown(error instanceof Error ? error.message : String(error)).catch((e) => orca.log(`status bar: ${e}`))
+    }
+  }
+
+  async function tick(): Promise<void> {
+    const since = now() - startedAt
+    if (since >= 0 && since < EVERY_MS) return
+    startedAt = now()
+    const old = shown?.readAt
+    if (old != null && now() - old >= STALE_MS) {
+      const label = names.get(shown!.key) ?? 'lane-control'
+      await orca.host
+        .call('statusBar.update', plain(`${label} · budget stale (read ${clock(old)})`, 'warning', 'The last reading is old; reading again.'))
+        .catch((e) => orca.log(`status bar: ${e}`))
+    }
+    await read(true)
+  }
+
+  orca.events.on('workspace.changed', ({ context }) => {
+    const id = context?.workspaceId ?? null
+    if (id === focused) return // terminals open, close and are retitled all the time
+    focused = id
+    void read(false) // not awaited: Orca does not wait for lane-control
+  })
+  return { tick }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
-  register(orca, realSystem())
+  const system = realSystem()
+  register(orca, system)
+  const watcher = watchBudget(orca, system)
+  void watcher.tick()
+  setInterval(() => void watcher.tick(), TICK_MS)
 }

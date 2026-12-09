@@ -72,6 +72,7 @@ async function world(machine: Machine = {}, waits?: Waits) {
       if (what === 'coordinator start') return machine.start ?? ok('session coordinator: started demo coordinator\n')
       if (what === 'budget state') return machine.budget ?? ok('claude weekly=10 window=3 ceiling=80 step=0 none window_step=0\n')
       if (what === 'onboard --json') return machine.onboard ?? ok(OB_JSON)
+      if (what === 'lane list') return ok("demo: no lane in Orca's worker list\n")
       if (what === 'orchestration worker-list') return pages.shift() ?? failed('no more pages')
       return failed(`unexpected: ${file} ${args.join(' ')}`)
     }
@@ -227,7 +228,7 @@ test('the panel state lists the project’s lanes from every page of Orca’s wo
 test('reading the state only reads', async () => {
   const w = await world()
   await w.worker.request('project.state')
-  assert.deepEqual([...new Set(w.calls.map((c) => c.args.slice(0, 2).join(' ')))].sort(), ['budget state', 'coordinator status', 'orchestration worker-list'])
+  assert.deepEqual([...new Set(w.calls.map((c) => c.args.slice(0, 2).join(' ')))].sort(), ['budget state', 'coordinator status', 'lane list', 'orchestration worker-list'])
   assert.equal(w.launches().length, 0)
 })
 

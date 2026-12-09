@@ -13,7 +13,13 @@ const setUp = (coordinator: 'running' | 'stopped' | 'unknown', lanes: boolean): 
   coordinator: { state: coordinator, detail: coordinator === 'unknown' ? 'demo coordinator: cannot tell if it runs' : '' },
   lanes: lanes ? [{ name: 'AB-1', branch: 'user/ab-1', worker: 'ready/live', outcome: 'in_progress', others: 1 }] : [],
   lanesNote: null,
-  budget: ['claude weekly=10 window=3 ceiling=80 step=0 none window_step=0']
+  budget: ['claude weekly=10 window=3 ceiling=80 step=0 none window_step=0'],
+  waiting: {
+    lanes: lanes ? [{ lane: 'AB-1', issue: 'lc-1', pr: 11, state: 'open', ci: 'passing', idle: '5m' }] : [],
+    notes: [],
+    error: lanes ? null : 'lane-control lane list failed: orca runtime not reachable',
+    readAt: 0
+  }
 })
 
 export default defineCheck({
