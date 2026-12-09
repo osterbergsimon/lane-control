@@ -192,15 +192,63 @@ def offline_runners(repo: str) -> list:
     return [x.get("name", "?") for x in runners if x.get("status") != "online"]
 
 
-def orca_cli() -> str:
-    """The Orca CLI: ORCA_CLI, the Orca host CLI (~/.orca/cli/bin/orca), `orca-ide` on PATH, then the desktop shim.
-    Plain `orca` may be another program, so it is never guessed."""
+class NoOrcaCli(FileNotFoundError):
+    """No program here is Orca's CLI; the message names each one refused and why."""
+
+
+def not_orca_cli(path: str) -> str:
+    """Why this program must not be run as Orca's CLI, or "". Not the app's own binary (app.asar in resources/ beside
+    it; on macOS in ../Resources): under Electron's env it is plain Node, without it a second Orca starts (AppRun puts
+    its folder first on PATH, lc-09m6). Nor a program called `orca` that is not Orca's launcher script (GNOME's screen
+    reader has that name), unless Orca wrote it where it is (the host CLI, the desktop shim)."""
+    real = Path(os.path.realpath(path))
+    if (real.parent / "resources" / "app.asar").exists() or (
+            real.parent.name == "MacOS" and (real.parent.parent / "Resources" / "app.asar").exists()):
+        return "is the Orca app itself, not its CLI"
     home = Path.home()
-    for c in (os.environ.get("ORCA_CLI"), home / ".orca" / "cli" / "bin" / "orca", shutil.which("orca-ide"),
-              home / ".config" / "orca" / "linux-orca-cli-shim" / "orca"):
-        if c and os.access(str(c), os.X_OK):
-            return str(c)
-    return "orca-ide"
+    if Path(path).name != "orca" or Path(path) in (home / ".orca" / "cli" / "bin" / "orca",
+                                                  home / ".config" / "orca" / "linux-orca-cli-shim" / "orca"):
+        return ""
+    try:
+        with open(path, "rb") as f:
+            text = f.read(65536)
+    except OSError:
+        text = b""
+    # what Orca writes: the shim and a host's launcher `exec '<program>' ... "$@"`, the packaged one Electron as Node
+    if text.startswith(b"#!") and (re.search(rb"""^exec '[^'\n]+'( '[^'\n]+')? "\$@"\s*$""", text, re.M)
+                                  or b"ELECTRON_RUN_AS_NODE" in text):
+        return ""
+    return "is another program called orca"
+
+
+def find_orca_cli(plain: bool = False) -> "tuple[str, str]":
+    """(Orca's CLI, "") or ("", why none): ORCA_CLI, the Orca host CLI (~/.orca/cli/bin/orca), each `orca-ide` on
+    PATH, the desktop shim, and with `plain` each `orca` on PATH, the first that not_orca_cli accepts."""
+    home = Path.home()
+    folders = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d]
+    given = [os.environ.get("ORCA_CLI"), str(home / ".orca" / "cli" / "bin" / "orca"),
+             *(os.path.join(d, "orca-ide") for d in folders),
+             str(home / ".config" / "orca" / "linux-orca-cli-shim" / "orca"),
+             *(os.path.join(d, "orca") for d in folders if plain)]
+    refused = {}
+    for c in given:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            why = not_orca_cli(c)
+            if not why:
+                return c, ""
+            refused[c] = why
+    said = "; ".join(f"{c} {why}" for c, why in refused.items())
+    return "", ("no Orca CLI found (set ORCA_CLI to resources/bin/orca-ide in Orca's own folder)"
+                + (f": {said}" if said else ""))
+
+
+def orca_cli() -> str:
+    """The Orca CLI (find_orca_cli; plain `orca` on PATH is never guessed). NoOrcaCli when there is none: a bare name
+    would be looked up on PATH again."""
+    cli, why = find_orca_cli()
+    if not cli:
+        raise NoOrcaCli(why)
+    return cli
 
 
 def automation_folder(row: dict) -> "str | None":
@@ -221,7 +269,10 @@ def agent_terminals() -> list:
     running in it, `worktreePath` its folder, `title` the terminal title, `handle` the address). A plain shell, an
     orphaned or disconnected terminal and one on another host are not agents here. OrcaError when Orca is missing,
     down, answers something else or cuts the list short (a cut list could hide the one terminal a project has)."""
-    cli = orca_cli()
+    try:
+        cli = orca_cli()
+    except NoOrcaCli as e:
+        raise OrcaError(str(e)) from None
     try:
         r = subprocess.run([cli, "terminal", "list", "--limit", "100000", "--json"], capture_output=True, text=True,
                            timeout=60)

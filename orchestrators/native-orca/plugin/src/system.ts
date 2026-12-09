@@ -1,7 +1,7 @@
 // The only code that touches the machine: looks for programs and runs them by their path, their arguments never read
 // by a shell. It writes nothing. Everything else gets a `System`, so tests use a fake one.
 import { execFile, spawn } from 'node:child_process'
-import { accessSync, constants, statSync } from 'node:fs'
+import { accessSync, closeSync, constants, openSync, readSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 
 export type Env = Record<string, string | undefined>
@@ -13,6 +13,11 @@ export type System = {
   home: string
   isDir(path: string): boolean
   isExecutable(path: string): boolean
+  exists(path: string): boolean
+  /** The file a path leads to, links followed; the path itself when that cannot be told. */
+  realPath(path: string): string
+  /** The first 64 KiB of a file, '' when it cannot be read. */
+  head(path: string): string
   /** `timeoutMs` 0: no time limit. `outlive` (with no time limit): the program runs to its end even when this process
    * is gone; its two outputs then come back as one, in `stdout`. */
   run(file: string, args: string[], options: RunOptions): Promise<Ran>
@@ -63,6 +68,27 @@ export function realSystem(env: Env = process.env, home: string = homedir()): Sy
         return true
       } catch {
         return false
+      }
+    },
+    exists: (path) => stat(path) !== null,
+    realPath: (path) => {
+      try {
+        return realpathSync(path)
+      } catch {
+        return path
+      }
+    },
+    head: (path) => {
+      try {
+        const file = openSync(path, 'r')
+        try {
+          const bytes = Buffer.alloc(65536)
+          return bytes.toString('utf8', 0, readSync(file, bytes, 0, bytes.length, 0))
+        } finally {
+          closeSync(file)
+        }
+      } catch {
+        return ''
       }
     },
     run: (file, args, options) =>

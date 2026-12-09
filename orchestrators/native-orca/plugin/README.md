@@ -67,6 +67,9 @@ cannot tell whether a coordinator runs, nothing is started, and forcing stays yo
   <project> --on <host>`.
 - The worker finds programs in `~/.agents/bin` first, then Orca's own `PATH`, then `~/.local/bin` and the usual agent
   folders. If a start fails there and works in a terminal, run `lane-control coordinator start <project>` in a terminal.
+- Orca's CLI is `ORCA_CLI`, `~/.orca/cli/bin/orca`, an `orca-ide` on that `PATH`, or the desktop shim. The app's own
+  binary (a Linux app puts its folder first on `PATH`) is never run, nor another program called `orca`: the start of
+  such a file is read to tell.
 - A slow start: Orca gives a palette command 30 seconds, so the command answers within 25 (the panel's button within
   100) and says the start is still under way. `coordinator start` runs on its own: Orca stops a worker that has had
   nothing to answer for five minutes, and the start goes on without it. The plugin has then forgotten it and refreshes

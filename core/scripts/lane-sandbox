@@ -409,7 +409,11 @@ def selftest() -> int:
 
 def orca(*args) -> dict:
     import machineconf
-    r = subprocess.run([machineconf.orca_cli(), *args, "--json"], capture_output=True, text=True, timeout=120,
+    try:
+        cli = machineconf.orca_cli()
+    except machineconf.NoOrcaCli as e:
+        raise SB.SandboxError(str(e)) from None
+    r = subprocess.run([cli, *args, "--json"], capture_output=True, text=True, timeout=120,
                        stdin=subprocess.DEVNULL)
     try:
         d = json.loads(r.stdout or "{}")

@@ -708,7 +708,13 @@ def trial(argv: list) -> int:
     if bad:
         return trial_fail(f"{bad[0]!r} would need quoting in the shell Orca types the command into: give the agent "
                       "plain words (put the rest in the spec)")
-    orca = os.environ.get("LANE_SRT_TRIAL_ORCA") or os.environ.get("ORCA_CLI_COMMAND") or "orca-ide"
+    orca, session = os.environ.get("LANE_SRT_TRIAL_ORCA"), os.environ.get("ORCA_CLI_COMMAND")
+    if not orca:
+        import machineconf
+        try:
+            orca = session if session and not machineconf.not_orca_cli(session) else machineconf.orca_cli()
+        except machineconf.NoOrcaCli as e:
+            return trial_fail(str(e))
     made, why = orca_json([orca, "terminal", "create", "--worktree", opts["--worktree"], "--title",
                            f"lane-srt trial: {agent}", "--command", " ".join(words), "--json"], 60)
     handle = ((made or {}).get("terminal") or {}).get("handle") if made is not None else None

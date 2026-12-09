@@ -136,14 +136,11 @@ def orca_cli(term: "dict | None" = None) -> str:
     given = os.environ.get("LANE_RELAY_ORCA")
     if given:
         return given
+    import machineconf
     cli = (term or {}).get("orca_cli")
-    if isinstance(cli, str) and os.path.isabs(cli) and os.access(cli, os.X_OK):
+    if isinstance(cli, str) and os.path.isabs(cli) and os.access(cli, os.X_OK) and not machineconf.not_orca_cli(cli):
         return cli
-    try:
-        import machineconf
-        return machineconf.orca_cli()
-    except Exception:
-        return "orca-ide"
+    return machineconf.orca_cli()
 
 
 def lock_path() -> Path:

@@ -317,7 +317,11 @@ def refuse_wide(path: str):
 def worker_rows() -> "tuple[list, str]":
     """(Orca's worker rows, '' or what the list leaves out: it is cut, or holds only this terminal's Run)."""
     gaps = []
-    rows = orcaworkers.rows(machineconf.orca_cli(), say=gaps.append)
+    try:
+        cli = machineconf.orca_cli()
+    except machineconf.NoOrcaCli as e:
+        raise RuntimeError(str(e)) from None
+    rows = orcaworkers.rows(cli, say=gaps.append)
     return rows, "".join(f"; {g}, so a worker may be missing" for g in gaps)
 
 

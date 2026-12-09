@@ -61,11 +61,11 @@ class Refused(Exception):
 
 
 def orca_cli() -> str:
+    import machineconf
     try:
-        import machineconf
         return machineconf.orca_cli()
-    except Exception:
-        return "orca-ide"
+    except machineconf.NoOrcaCli as e:
+        raise Refused(str(e)) from None
 
 
 def lane_record(t: dict) -> dict:
