@@ -72,7 +72,11 @@ class BrokerCase(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.t = Path(tmp.name).resolve()
         self.fx = FX.Fixture(self.t)
-        p = mock.patch.dict(os.environ, self.fx.env, clear=True)
+        cli = self.t / "stub" / "orca-ide"  # the broker needs a CLI to name; FakeRun answers, so it never runs
+        cli.parent.mkdir()
+        cli.write_text("#!/bin/sh\nexit 1\n")
+        cli.chmod(0o755)
+        p = mock.patch.dict(os.environ, {**self.fx.env, "ORCA_CLI": str(cli)}, clear=True)
         p.start()
         self.addCleanup(p.stop)
         self.fx.prepare()

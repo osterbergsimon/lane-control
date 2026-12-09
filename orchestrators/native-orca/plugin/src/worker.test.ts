@@ -1,14 +1,14 @@
 // Runs the plugin's worker over a mock Orca host and a fake machine: no real lane-control, Orca or agent is run.
 // The last tests run the real system layer against stub scripts in a temp folder of their own.
 import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 
-import { FALLBACK_PROMPT } from './lanecontrol.ts'
+import { FALLBACK_PROMPT, findOrcaCli } from './lanecontrol.ts'
 import { realSystem, type Ran, type System } from './system.ts'
 import { register, type Waits } from './worker.ts'
 
@@ -42,6 +42,8 @@ function row(dispatch: string, workspace: string, origin = dispatch, more: Recor
 type Machine = {
   installed?: boolean
   setUp?: boolean
+  /** The only `orca-ide` is the Orca app's own binary. */
+  appOnly?: boolean
   agents?: string[]
   status?: Ran | Promise<Ran>
   /** Orca cut its workspace list short. */
@@ -65,6 +67,9 @@ async function world(machine: Machine = {}, waits?: Waits) {
     home: HOME,
     isDir: (path) => machine.setUp !== false && path === `${ROOT}/.lane-control`,
     isExecutable: (path) => executables.has(path),
+    realPath: (path) => path,
+    exists: (path) => machine.appOnly === true && path === '/fake/path/resources/app.asar',
+    head: () => '',
     run: async (file, args, options) => {
       calls.push({ file, args, ...options })
       const what = args.slice(0, 2).join(' ')
@@ -342,6 +347,48 @@ function script(path: string, body: string): void {
   writeFileSync(path, `#!/bin/sh\n${body}\n`)
   chmodSync(path, 0o755)
 }
+
+test('lanes are not listed through the app’s own binary, and the path is said', async () => {
+  const w = await world({ appOnly: true })
+  const state = await w.worker.request('project.state')
+  assert.ok(String(state.lanesNote).includes('/fake/path/orca-ide is the Orca app itself, not its CLI'), String(state.lanesNote))
+  assert.equal(w.ran('orchestration').length, 0)
+})
+
+test('the Orca CLI is never the app’s own binary, nor another program called orca', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'lc-plugin-'))
+  try {
+    // a packaged Orca whose AppRun puts the app folder first on PATH
+    const app = join(tmp, 'app')
+    const raw = join(app, 'orca-ide')
+    const wrapper = join(app, 'resources', 'bin', 'orca-ide')
+    const linked = join(tmp, 'profile', 'orca-ide')
+    const reader = join(tmp, 'gnome', 'orca')
+    const own = join(tmp, 'own', 'orca')
+    script(raw, 'exit 0')
+    script(wrapper, 'exit 0')
+    writeFileSync(join(app, 'resources', 'app.asar'), 'asar')
+    mkdirSync(dirname(linked))
+    symlinkSync(wrapper, linked)
+    script(reader, 'exec -a "$0" /x "$@"')
+    script(own, `exec '/x/node' '/x/cli.js' "$@"`)
+    const on = (path: string[], env: Record<string, string> = {}) =>
+      findOrcaCli(realSystem({ PATH: path.map((p) => dirname(p)).join(':'), ...env }, join(tmp, 'home')))
+    assert.equal(on([raw, linked]).cli, linked)
+    assert.equal(on([linked], { ORCA_CLI: raw }).cli, linked)
+    assert.equal(on([raw], { ORCA_CLI: own }).cli, own)
+    const none = on([raw], { ORCA_CLI: reader })
+    assert.equal(none.cli, null)
+    assert.ok(none.why?.includes(`${raw} is the Orca app itself, not its CLI`), String(none.why))
+    assert.ok(none.why?.includes(`${reader} is another program called orca`), String(none.why))
+    // only the app folder on PATH: the desktop shim
+    const shim = join(tmp, 'home', '.config', 'orca', 'linux-orca-cli-shim', 'orca')
+    script(shim, `exec '${wrapper}' "$@"`)
+    assert.equal(on([raw]).cli, shim)
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
 
 test('the real system layer finds lane-control under HOME and runs it without a shell', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'lc-plugin-'))

@@ -229,7 +229,7 @@ HARNESSES = ("claude", "opencode")
 NATIVE_MODES = ("auto", "bypassPermissions", "default",
                 "acceptEdits", "plan", "dontAsk")  # Claude's own modes; native Orca passes them to Claude as given
 COTAL_GONE = "Orca + Cotal is gone (2026-12-03): native Orca is the one orchestrator; run without --orchestrator"
-ORCA = "orca"  # resolved in main(): ORCA_CLI, the Orca host CLI, the desktop shim, then PATH (may be OrcaSlicer)
+ORCA = "orca"  # resolved in main() by orca_cli()
 LANE_TOOLS = ("lane-limits.sh", "lane-heavy", "lane-room", "lane-tier", "design-shots")  # the library first: a new tool never sees an old one
 # A host gets the whole installed tree at the same sha (copy_to_host), never a list of files.
 
@@ -259,15 +259,21 @@ RETIRED = ("the design lead is retired (owner, 2026-11-21): frontend work runs a
            f"and every frontend lane gets the design reviewer ({DESIGN_KIT})")
 
 
+def machine_conf():
+    core = str(HERE / "core")
+    if core not in sys.path:
+        sys.path.insert(0, core)
+    import machineconf
+    return machineconf
+
+
+def no_orca_cli() -> str:
+    return machine_conf().find_orca_cli(plain=True)[1] or "the Orca CLI is not found (orca-ide; or set ORCA_CLI)"
+
+
 def orca_cli() -> str:
-    home = Path(os.environ.get("HOME", str(Path.home())))
-    # orca-ide: the CLI's own name on Linux (packaged installs put it on PATH; plain `orca` may be GNOME's
-    # screen reader). The desktop shim is written by the app when it runs.
-    for c in (os.environ.get("ORCA_CLI"), home / ".orca" / "cli" / "bin" / "orca", shutil.which("orca-ide"),
-              home / ".config" / "orca" / "linux-orca-cli-shim" / "orca"):
-        if c and os.access(str(c), os.X_OK):
-            return str(c)
-    return shutil.which("orca") or "orca"
+    """Orca's CLI (core/machineconf.py find_orca_cli; here also Orca's own `orca` on PATH), or "" when there is none."""
+    return machine_conf().find_orca_cli(plain=True)[0]
 
 
 SETTING_KEYS = ("root", "name", "models", "permission_mode", "private", "port",
@@ -573,10 +579,12 @@ class Place:
         self.env = env_name(host) if host else None
 
     def argv(self, *args) -> list:
+        if not ORCA:
+            raise Fail(no_orca_cli())
         return [ORCA, *args, *(["--environment", self.env] if self.env else [])]
 
     def found(self) -> bool:
-        return bool(shutil.which(self.argv()[0]))
+        return bool(ORCA and shutil.which(self.argv()[0]))
 
     def run(self, *args, **kw):
         return run(self.argv(*args), **kw)
@@ -4003,7 +4011,7 @@ def resume_standing(repo: Path, force: bool = False, yes: bool = False) -> int:
 def native_preflight(needed: set, place: Place = LOCAL):
     """Orca's runtime reachable and each standing role's harness on PATH."""
     if not place.found():
-        raise Fail("Orca CLI not found (orca-ide; on an Orca host ~/.orca/cli/bin/orca; or set ORCA_CLI)")
+        raise Fail(no_orca_cli())
     p = place.run("status", "--json", check=False, timeout=30)
     try:
         rt = json.loads(p.stdout)["result"]["runtime"]
@@ -4063,7 +4071,7 @@ def engine_row(a, place: Place, harness: str, adapting: bool) -> tuple:
     --no-start) and claude when the onboarding agents run."""
     stops, bins = [], []
     if not place.found():
-        stops.append("Orca CLI not found (orca-ide; on an Orca host ~/.orca/cli/bin/orca; or set ORCA_CLI)")
+        stops.append(no_orca_cli())
     else:
         p = place.run("status", "--json", check=False, timeout=30)
         try:
@@ -4844,9 +4852,13 @@ except OSError:
     installed = None
 out = {"lane_control": installed or ("old" if os.access(lc + "/scripts/project-setup", os.X_OK) else None),
        "agents": [n for n in ("claude", "opencode", "opencode2", "codex") if shutil.which(n, path=path)]}
-# Orca's CLI as project-setup --box-pairing finds it (orca_cli), but never a bare `orca`: that may be another program
-cli = next((c for c in (os.environ.get("ORCA_CLI"), home + "/.orca/cli/bin/orca", shutil.which("orca-ide"),
-                        home + "/.config/orca/linux-orca-cli-shim/orca") if c and os.access(c, os.X_OK)), None)
+# Orca's CLI as project-setup --box-pairing finds it (orca_cli), but never a bare `orca`: that may be another program,
+# and never the Orca app's own binary (app.asar in resources/ beside it), which PATH may name first
+cli = next((c for c in (os.environ.get("ORCA_CLI"), home + "/.orca/cli/bin/orca",
+                        *(os.path.join(d, "orca-ide") for d in os.environ.get("PATH", "").split(os.pathsep) if d),
+                        home + "/.config/orca/linux-orca-cli-shim/orca")
+            if c and os.path.isfile(c) and os.access(c, os.X_OK)
+            and not os.path.exists(os.path.join(os.path.dirname(os.path.realpath(c)), "resources", "app.asar"))), None)
 out["orca_cli"] = bool(cli)
 def orca(*args):
     p = subprocess.run([cli, *args, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
@@ -4969,7 +4981,7 @@ def check_host(a, host: str) -> int:
 
     here, ready = None, False
     if not LOCAL.found():
-        row("orca here", "missing", "(the Orca CLI is not found: orca-ide, or set ORCA_CLI)")
+        row("orca here", "missing", f"({no_orca_cli()})")
     else:
         try:
             rt = json.loads(LOCAL.run("status", "--json", check=False, timeout=30).stdout)["result"]["runtime"]
@@ -5679,7 +5691,7 @@ def native_on_host(a, argv: list, host: str, value_flags: set) -> int:
     owner = False  # with no terminal: whether the owner's own run, the box form, is needed (EASE-1r review M1)
     try:
         if not LOCAL.found():
-            raise Fail("Orca CLI not found here (orca-ide; or set ORCA_CLI)")
+            raise Fail(no_orca_cli())
         if not a.show:  # the copy needs no Orca server on the host yet; --show sends nothing
             copy_to_host(place, a.target)
         rest = host_argv(argv, value_flags, host)

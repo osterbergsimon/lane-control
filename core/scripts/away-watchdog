@@ -94,7 +94,10 @@ def locked():
 
 def orca_json(*args) -> "tuple[dict | None, str]":
     """(result, "") from `<orca> <args> --json`, or (None, why)."""
-    cli = machineconf.orca_cli()
+    try:
+        cli = machineconf.orca_cli()
+    except machineconf.NoOrcaCli as e:
+        return None, str(e)
     try:
         r = subprocess.run([cli, *args, "--json"], capture_output=True, text=True, timeout=ORCA_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as e:

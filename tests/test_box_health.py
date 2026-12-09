@@ -128,13 +128,14 @@ class Env(unittest.TestCase):
         for name, body in (("systemctl", SYSTEMCTL), ("orca", ORCA)):
             (self.bin / name).write_text(body)
             (self.bin / name).chmod(0o755)
+        (self.bin / "orca-ide").symlink_to(self.bin / "orca")  # ORCA_CLI: a stub called `orca` is not Orca's CLI
         (self.bin / "node").symlink_to(sys.executable)  # a helper process whose argv[0] is node
         self.sstate, self.slog = self.tmp / "systemctl.json", self.tmp / "systemctl.log"
         self.ostate, self.olog = self.tmp / "orca.json", self.tmp / "orca.log"
         self.env = {**os.environ, **testhome.env_for(self.home), "XDG_CONFIG_HOME": str(self.conf),
                     "XDG_DATA_HOME": str(self.data), "PATH": f"{self.bin}:{os.environ['PATH']}",
                     "SYSTEMCTL_STATE": str(self.sstate), "SYSTEMCTL_LOG": str(self.slog),
-                    "ORCA_CLI": str(self.bin / "orca"), "ORCA_STUB_STATE": str(self.ostate),
+                    "ORCA_CLI": str(self.bin / "orca-ide"), "ORCA_STUB_STATE": str(self.ostate),
                     "ORCA_STUB_LOG": str(self.olog), "LANE_CHECK_SETTLE": "0", "LANE_TUNNEL_WAIT": "1"}
         for k in ("LANE_SSH_CONFIG", "LANE_CONTROL_SWITCH"):
             self.env.pop(k, None)

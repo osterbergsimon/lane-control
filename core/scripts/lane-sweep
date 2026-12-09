@@ -195,7 +195,7 @@ def supervised() -> set:
             return set()
         rows = orcaworkers.rows(machineconf.orca_cli(), say=lambda why: print(
             f"lane-sweep: {why}: lanes of workers it lacks are reported too", file=sys.stderr))
-    except (SweepError, RuntimeError) as e:
+    except (SweepError, RuntimeError, machineconf.NoOrcaCli) as e:
         print(f"lane-sweep: Orca's workers cannot be read ({e}): supervised lanes are reported too", file=sys.stderr)
         return set()
     return {os.path.realpath(p) for w in rows if orcaworkers.is_live(w) and (p := orcaworkers.path_of(w))}

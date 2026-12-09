@@ -43,11 +43,39 @@ export function find(system: System, name: string): string | null {
   return searchPath(system).map((dir) => `${dir}/${name}`).find((p) => system.isExecutable(p)) ?? null
 }
 
-/** As lane-control looks for it (core/machineconf.py): plain `orca` may be another program, so it is never guessed. */
-export function orcaCli(system: System): string | null {
-  const first = [system.env.ORCA_CLI, `${system.home}/.orca/cli/bin/orca`].find((p) => p && system.isExecutable(p))
-  const shim = `${system.home}/.config/orca/linux-orca-cli-shim/orca`
-  return first ?? find(system, 'orca-ide') ?? (system.isExecutable(shim) ? shim : null)
+const folderOf = (path: string): string => path.slice(0, path.lastIndexOf('/'))
+
+/** Why a program must not be run as Orca's CLI, or null: as core/machineconf.py not_orca_cli says it. */
+function notOrcaCli(system: System, path: string): string | null {
+  const dir = folderOf(system.realPath(path))
+  if (system.exists(`${dir}/resources/app.asar`) || (dir.endsWith('/MacOS') && system.exists(`${folderOf(dir)}/Resources/app.asar`)))
+    return 'is the Orca app itself, not its CLI'
+  const written = [`${system.home}/.orca/cli/bin/orca`, `${system.home}/.config/orca/linux-orca-cli-shim/orca`]
+  if (!path.endsWith('/orca') || written.includes(path)) return null
+  // what Orca writes: the shim and a host's launcher `exec '<program>' ... "$@"`, the packaged one Electron as Node
+  const text = system.head(path)
+  const launcher = /^exec '[^'\n]+'( '[^'\n]+')? "\$@"\s*$/m.test(text) || text.includes('ELECTRON_RUN_AS_NODE')
+  return text.startsWith('#!') && launcher ? null : 'is another program called orca'
+}
+
+/** As lane-control looks for it (core/machineconf.py find_orca_cli): ORCA_CLI, the host CLI, each `orca-ide` on PATH,
+ * the desktop shim. A Linux app puts its own folder first on PATH, so the first `orca-ide` there is the app. */
+export function findOrcaCli(system: System): { cli: string; why: null } | { cli: null; why: string } {
+  const given = [
+    system.env.ORCA_CLI,
+    `${system.home}/.orca/cli/bin/orca`,
+    ...searchPath(system).map((dir) => `${dir}/orca-ide`),
+    `${system.home}/.config/orca/linux-orca-cli-shim/orca`
+  ]
+  const refused = new Map<string, string>()
+  for (const path of given) {
+    if (!path || !system.isExecutable(path)) continue
+    const why = notOrcaCli(system, path)
+    if (!why) return { cli: path, why: null }
+    refused.set(path, why)
+  }
+  const said = [...refused].map(([path, why]) => `${path} ${why}`).join('; ')
+  return { cli: null, why: `no Orca CLI found (set ORCA_CLI to resources/bin/orca-ide in Orca's own folder)${said ? `: ${said}` : ''}` }
 }
 
 function childEnv(system: System): Env {
@@ -111,8 +139,8 @@ function workerRow(w: any): Row {
 
 /** The project's lanes from Orca's worker list: one per workspace other than the main checkout that has a worker. */
 export async function lanes(system: System, target: Target): Promise<{ lanes: Lane[]; lanesNote: string | null }> {
-  const cli = orcaCli(system)
-  if (!cli) return { lanes: [], lanesNote: 'The Orca CLI (orca-ide) was not found, so lanes cannot be listed.' }
+  const { cli, why } = findOrcaCli(system)
+  if (!cli) return { lanes: [], lanesNote: `Lanes cannot be listed: ${why}`.slice(0, 600) }
   const rows: Row[] = []
   let cursor: string | null = null
   let note: string | null = null

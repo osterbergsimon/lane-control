@@ -477,7 +477,7 @@ def machine(folder: "str | None"):
 
 def machine_state(ms, folder: Path):
     mps = ms.project_setup()
-    mps.ORCA = ms.machineconf.orca_cli()
+    mps.ORCA = mps.orca_cli()
     return mps, mps.session_state(mps.Place(), ms.TITLE, None, ms.ROLE, folder)
 
 

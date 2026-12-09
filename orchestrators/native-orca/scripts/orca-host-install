@@ -55,7 +55,9 @@
 # complete slot of that version is already on the host, not that its files were compared), "started|running orcad
 # <port>", "stopped|left orcad-<ver> pid <pid> ...", "one runtime ...", "tunnel orca-tunnel-<host>.service ...", "paired|already-paired
 # <host>".
-# Env: LANE_SSH_CONFIG (a separate ssh config, passed as ssh -F), LANE_TUNNEL_WAIT (seconds for the tunnel to come up, default 20), ORCA_CLI (default orca-ide on PATH, else ~/.config/orca/linux-orca-cli-shim/orca), ORCA_ARTIFACTS (default ~/.config/orca/orcad-artifacts).
+# Env: LANE_SSH_CONFIG (a separate ssh config, passed as ssh -F), LANE_TUNNEL_WAIT (seconds for the tunnel to come up,
+# default 20), ORCA_CLI (Orca's CLI; else found as core/machineconf.py find_orca_cli does: the host CLI, orca-ide on
+# PATH, the desktop shim; never the app's own binary), ORCA_ARTIFACTS (default ~/.config/orca/orcad-artifacts).
 set -eu
 
 die() { echo "orca-host-install: $*" >&2; exit "${2:-1}"; }
@@ -207,9 +209,6 @@ fi
 [ -z "$bundle" ] || [ -f "$bundle" ] || die "--bundle $bundle is not a file" 2
 
 artifacts=${ORCA_ARTIFACTS:-$HOME/.config/orca/orcad-artifacts}
-pkg_cli=$(command -v orca-ide 2>/dev/null || true)
-if [ -n "$pkg_cli" ]; then default_cli=$pkg_cli; else default_cli=$HOME/.config/orca/linux-orca-cli-shim/orca; fi
-orca=${ORCA_CLI:-$default_cli}
 # LANE_SSH_CONFIG: a separate ssh config for trial or throwaway hosts (passed as ssh -F), so they stay out of ~/.ssh/config.
 sshf=""
 if [ -n "${LANE_SSH_CONFIG:-}" ]; then
@@ -280,6 +279,18 @@ prove_tunnel() {
   [ "${3:-0}" = "$n0" ] && [ "${4:-0}" = "$pid" ] || die "tunnel $unit restarted while it was watched ($n0, then ${3:-?} restarts): it flaps (journalctl --user -u $unit)"
   echo "tunnel $unit: its ssh (pid $pid) owns 127.0.0.1:$port, restarted $n0 times, not climbing"
 }
+# Sets $orca to Orca's CLI and $root to lane-control's folder. The lookup is the rest of lane-control's, which never takes
+# the app's own binary: an Orca terminal has the app folder first on PATH, and that `orca-ide` starts a second Orca.
+need_cli() {
+  root=$(dirname "$(readlink -f "$0")")
+  while [ ! -f "$root/.lane-control-root" ]; do
+    [ "$root" != / ] || die "lane-control root not found from $0, so Orca's CLI cannot be looked up"
+    root=$(dirname "$root")
+  done
+  orca=$(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import machineconf
+cli, why = machineconf.find_orca_cli()
+print(cli or why); sys.exit(0 if cli else 1)' "$root/core") || die "$orca"
+}
 saved_here() {
   "$orca" environment list --json 2>/dev/null | python3 -c '
 import json,sys; n=sys.argv[1]
@@ -299,7 +310,7 @@ if [ "$tunnel_only" = 1 ]; then  # restore the direction-1 tunnel of a paired ho
     port=$(sed -n 's/^ExecStart=.* -L 127\.0\.0\.1:\([0-9][0-9]*\):127\.0\.0\.1:[0-9]* .*/\1/p' "$unitfile" 2>/dev/null | head -n 1)
     [ -n "$port" ] || die "no $unit here to read the port from: give --port <the port orca-host-install --pair used>" 2
   fi
-  [ -x "$orca" ] || die "Orca CLI not found at $orca (open Orca once, or set ORCA_CLI)"
+  need_cli
   saved_here || die "$host was never paired here (no environment $name): run orca-host-install $host --pair --port $port"
   servers=$(audit - "$port" list) || die "cannot ssh to $host"
   serving=$(printf '%s\n' "$servers" | awk -v p="$port" '$3 == "server" && $4 == p { print $2; exit }')
@@ -442,6 +453,8 @@ nodesha=$(tr -d '[:space:]' < "$slot/.runtime-node") || die "$slot has no .runti
 case $nodesha in ''|*[!0-9a-f]*) die "$slot/.runtime-node does not hold a sha256" ;; esac
 [ "${#nodesha}" = 64 ] || die "$slot/.runtime-node does not hold a sha256"
 # A packaged orca-ide (resources/bin/orca-ide) carries the node runtime two levels up; else the AppImage cache.
+# Only its place is read here: what is run is need_cli's.
+pkg_cli=$(command -v orca-ide 2>/dev/null || true)
 if [ -z "$appimage_root" ] && [ -n "$pkg_cli" ]; then
   appimage_root=$(dirname "$(dirname "$(readlink -f "$pkg_cli")")")
 fi
@@ -617,7 +630,7 @@ write_tunnel
 prove_tunnel
 
 # --- pair ---
-[ -x "$orca" ] || die "Orca CLI not found at $orca (open Orca once, or set ORCA_CLI)"
+need_cli
 if saved_here && ! answers; then
   # Saved but unreachable: the host's identity changed (its ~/.orca was reset). Pair afresh.
   "$orca" environment rm --environment "$name" --json >/dev/null 2>&1 || die "cannot remove stale environment $name"
@@ -629,12 +642,7 @@ else
   # The code goes to Orca's CLI on stdin, never in argv (ps, /proc), a file or a log (lc-5zn): project-setup's
   # --box-pairing add runs the CLI as its launcher does, with core/scripts/pairing-code-stdin.cjs preloaded, and
   # redacts what Orca says. printf is a shell builtin, so the code is on no command line here either.
-  d=$(dirname "$(readlink -f "$0")")
-  while [ ! -f "$d/.lane-control-root" ]; do
-    [ "$d" != / ] || die "lane-control root not found from $0, so the pairing code has no way in but argv; nothing was saved"
-    d=$(dirname "$d")
-  done
-  outp=$(printf '%s\n' "$url" | ORCA_CLI=$orca "$d/core/scripts/project-setup" --box-pairing add "$name" 2>&1) || {
+  outp=$(printf '%s\n' "$url" | ORCA_CLI=$orca "$root/core/scripts/project-setup" --box-pairing add "$name" 2>&1) || {
     url=""
     case $outp in *lready*paired*) echo "already-paired $name"; exit 0 ;; esac
     die "environment add failed: $outp"; }

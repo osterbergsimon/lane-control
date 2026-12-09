@@ -159,8 +159,8 @@ def project_setup():
 
 
 def orca(*args) -> dict:
-    cmd = [machineconf.orca_cli(), *args, "--json"]
     try:
+        cmd = [machineconf.orca_cli(), *args, "--json"]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         data = json.loads(r.stdout or "{}")
     except (OSError, subprocess.TimeoutExpired, ValueError) as e:
@@ -404,7 +404,11 @@ def sandbox_step():
 def cleanup_step():
     """Whether Orca's workspace cleanup has the merged rule, and the recommended released-workers rule, on for lane
     worktrees, machine-wide. Report only: Orca's settings are never changed (core/cleanup.py)."""
-    for step, what, detail in cleanup.orca_report(machineconf.orca_cli(), box=cleanup.box_here()):
+    try:
+        cli = machineconf.orca_cli()
+    except machineconf.NoOrcaCli as e:
+        return say(cleanup.ORCA_STEP, "skipped", f"({e})")
+    for step, what, detail in cleanup.orca_report(cli, box=cleanup.box_here()):
         say(step, what, detail)
 
 
@@ -603,7 +607,7 @@ def start_step(harness: str, model: str, mode: str, folder: Path, persona: Path,
     """force: lane-control coordinator start machine --force, confirmed there: started also under `cannot tell`
     (never while its agent runs). Returns what it did: exists, cannot tell or created."""
     ps = project_setup()  # its liveness proof: a terminal with the title is none (lc-l78.32)
-    ps.ORCA = machineconf.orca_cli()
+    ps.ORCA = ps.orca_cli()  # "" when there is none: its first Orca call then says why
     try:
         state = ps.session_state(ps.Place(), TITLE, None, ROLE, folder)
     except ps.Fail as e:
