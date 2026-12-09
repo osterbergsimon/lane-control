@@ -78,7 +78,7 @@ def metric(samples, key, reset_key):
     newest = max(resets, key=order)
     series = [(timestamp(s.get("ts")), s[key]) for s in samples
               if is_key(s.get(reset_key)) and s[reset_key] == newest and number(s.get(key))]
-    return math.floor(reading(series) * 100) if series else None
+    return math.floor(reading(series) * 100 + EPS) if series else None  # 0.58 * 100 is 57.99999999999999
 
 
 def main(argv):
