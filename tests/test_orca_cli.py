@@ -170,6 +170,18 @@ class CallerTests(Case):
             self.assertIsNone(result)
             self.assertIn(str(self.raw), why)
 
+    def test_doctor_without_a_cli_leaves_orcas_part_unchecked(self):
+        path = ROOT / "core" / "scripts" / "lane-control"
+        loader = importlib.machinery.SourceFileLoader("lane_control_cli_t", str(path))
+        lc = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(lc)
+        out = {"todo": []}
+        with self.env(self.app):
+            lc.automations(out)
+            lc.idle_workers(out)
+            lc.cleanup_rules(out)
+        self.assertEqual((out["automations"], out["idle_workers"], out["todo"]), (None, None, []))
+
 
 if __name__ == "__main__":
     unittest.main()

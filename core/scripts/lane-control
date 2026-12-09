@@ -404,9 +404,9 @@ def runtime(out: dict) -> None:
 def automations(out: dict) -> None:
     """lane-control paths in Orca's automations (precheck and prompt) that are not the installed `current`."""
     import subprocess
-    cli = _load("lc_machineconf", "core/machineconf.py").orca_cli()
+    mconf = _load("lc_machineconf", "core/machineconf.py")
     try:
-        r = subprocess.run([cli, "automations", "list", "--json"], capture_output=True, text=True, timeout=60,
+        r = subprocess.run([mconf.orca_cli(), "automations", "list", "--json"], capture_output=True, text=True, timeout=60,
                            stdin=subprocess.DEVNULL)
         rows = json.loads(r.stdout)["result"]["automations"]
         if r.returncode != 0 or not isinstance(rows, list):
@@ -435,7 +435,9 @@ def cleanup_rules(out: dict) -> None:
     """One todo when Orca's workspace cleanup rules are off, saying where to turn them on (core/cleanup.py; read only).
     On a box (it has ~/.orca-remote) that is each project's own page."""
     C = _load("lc_cleanup", "core/cleanup.py")
-    cli = _load("lc_machineconf", "core/machineconf.py").orca_cli()
+    cli = _load("lc_machineconf", "core/machineconf.py").find_orca_cli()[0]
+    if not cli:  # no CLI here: no rule can be read, so none is called off
+        return
     out["todo"] += [f"{step}: {what} {detail}" for step, what, detail in C.orca_report(cli, box=C.box_here(I.home()))
                     if what == "off"]
 
@@ -507,7 +509,7 @@ def idle_workers(out: dict) -> None:
     out["worker_list_gaps"] = gaps = []  # the list is cut, or holds only this terminal's Run
     try:
         rows = W.rows(_load("lc_machineconf", "core/machineconf.py").orca_cli(), say=gaps.append)
-    except RuntimeError:
+    except (OSError, RuntimeError):  # OSError: no Orca CLI here
         out["idle_workers"] = None
         return
     idle = [str(w.get("dispatchId")) for w in rows if w.get("host") in (None, "", "local")
