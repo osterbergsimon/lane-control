@@ -14,8 +14,8 @@ through Orca's agent API, inject personas through launch and prompt hooks, keep 
 build a second engine inside Orca. Each one has a hole where lane-control needs it most: after a reboot (restores are
 not hooked), on a box (plugins live per host, and the box's server may not run them), for OpenCode (tool hooks only
 report), and with a sandbox (Orca's launch API takes no wrapper). Guards belong in the agents' own hooks and in the
-sandbox, which already run everywhere lane-control runs. One Orca-only guard is worth a trial: a `terminal.send` guard
-against typing into agent terminals.
+sandbox, which already run everywhere lane-control runs. One Orca-only guard is worth a trial: an `agent.prompt.before`
+guard that refuses `driving` prompts, the ones a CLI or plugin submits into an agent's terminal.
 
 ## How claims are marked
 
@@ -86,7 +86,7 @@ For Claude, blocking works on macOS and Linux and not on Windows ([PR #37303](ht
 | `gh pr merge` only with `--match-head-commit <sha>` (coordinator persona, merge rule) | Claude only; it means parsing shell text in `input.command` | a Claude Code `PreToolUse` hook in the checkout's `.claude/settings.local.json`, next to the persona hook lane-control already installs. It runs on a box too, without Orca, and has Claude's own hook timeout instead of 2 s. Merges also go through `queued-merge` and `away-merge` [repo] |
 | no force-push, no `git pull --rebase` | Claude only | already refused in the lane sandbox for OpenCode lanes [repo] native-orca-lanes skill; for Claude, the same `PreToolUse` hook |
 | no `git stash` | Claude only | the same `PreToolUse` hook |
-| never type into agent terminals (`orca terminal send` into an agent's tab) | **yes, and only Orca can:** `terminal.send` sees text from Orca, the CLI or a plugin, with `inputKind` `driving`, `orchestration` or `launch`. A person typing is never hooked [doc] Hooks | a plugin guard that refuses `driving` text into a terminal `agents.list` shows an agent in. It must use `onError: "pass"`: with `deny`, a crashed worker would block every send, orchestration mail included (`terminal.send` covers `inputKind: "orchestration"`) |
+| never type into agent terminals (`orca terminal send` into an agent's tab) | **yes, and only Orca can, but through `agent.prompt.before`, not `terminal.send`.** `orca terminal send --text … --enter` without `--interrupt` asks for a prompt delivery [source] `out/cli/terminals/terminal-send.js` (`agentPrompt`). When the terminal's foreground process is a recognised agent, Orca submits it with `sendTerminalAgentPrompt`, which runs only `agent.prompt.before` with `inputKind: "driving"` and never `terminal.send`; otherwise it falls back to `sendTerminal` [source] `isTerminalRunningSettledPromptAgent`, `I6e`; [doc] Hooks ("prompts Orca submits to an agent take `agent.prompt.before` instead"). So `terminal.send` sees only text sent without Enter, with `--interrupt`, or into a terminal with no recognised agent. A person typing is never hooked by either [doc] Hooks | an `agent.prompt.before` guard that refuses `inputKind: "driving"`. The event carries `agent`, so it needs no `agents.list` lookup and no capability [doc] Hooks; [ran] `inspect` shows only "adds hooks: agent.prompt.before". It must use `onError: "pass"`: orchestration mail goes through the same hook (`inputKind: "orchestration"`), so with `deny` a crashed worker would block it. A `terminal.send` guard for raw text (no Enter) is optional: that event has only `terminalId`, and `agents.list` answers per workspace [doc] `agents.list`, so it would need `workspace.list` plus `agents.list` inside the 2 s budget. Unverified: whether an agent under the sandbox wrapper still counts as a recognised foreground agent. If not, its prompts fall back to `terminal.send`, so the trial tests both |
 | `budget ceiling` only on the owner's word; person-only forms | a guard on shell text is easy to get round | stays in lane-spawn's person check and the personas |
 
 None of these hooks replaces a rule outright. An agent can get round each one (a script, another agent, a box).
@@ -96,8 +96,11 @@ They catch accidents, as lane-spawn's person check does, and the personas keep t
 
 - **Budget step in the status bar: yes.** `statusBarItems` needs only `declarative`. A plugin with `main` and status
   bar items keeps its worker running while it is enabled, so the worker can poll `lane-control budget state` and call
-  `statusBar.update` [doc] host-api `statusBar.update`. It is desktop only and resets when Orca restarts. Since
-  1.4.300 an item can sit left or right [upstream] PR #61193.
+  `statusBar.update` [doc] host-api `statusBar.update`. It is desktop only and resets when Orca restarts. Left or
+  right placement is merged on main and not yet released: PR [#61193](https://github.com/stablyai/orca/pull/61193)
+  was merged after 1.4.301 and is not in it, and 1.4.300's `StatusBarItemContribution` has no `alignment` field
+  [upstream] merge time vs release times, compare; [doc] manifest. If used, gate it with `orca.host.has` or
+  `engines.orca`.
 - **Lanes panel: yes, extend OB-2.** It already shows the coordinator, the lanes (from `worker-list`) and the budget
   line. Add a list of reviews and PRs waiting for the owner's yes, from `lane-control lane list` (PR, CI, idle).
 - **A Merge button: only as the owner's yes to the coordinator.** Merging is the coordinator's job, with its gate,
@@ -134,7 +137,8 @@ They catch accidents, as lane-spawn's person check does, and the personas keep t
 - The docs name planned contribution points without dates: `taskSources`, `connections`, `agentHarnesses`,
   `sidebarCards`, `skills`, and agent lifecycle `hooks` ("The intended shapes… may still change";
   `docs/reference/plugin-manifest.md` and `plugin-authoring.md`, "Planned contribution points").
-- A team member said of task sources on 2026-08-09: "Coming this week!" ([#8980](https://github.com/stablyai/orca/issues/8980)).
+- A team member said of task sources on 2026-08-09: "Coming this week!" ([#8980](https://github.com/stablyai/orca/issues/8980),
+  closed as a duplicate of the open [#8376](https://github.com/stablyai/orca/issues/8376)).
   They have still not shipped four months later, so take any timing as soft.
 - Open work that would change this plan:
 
@@ -161,7 +165,7 @@ inside Orca, which the AGENTS.md rule ("a layer on top, never a parallel system"
 |---|---|---|---|---|
 | 1 | The owner tries OB-2 in a real Orca (installed from the folder by the owner, never by an agent). Then: a status bar item with the budget step (worker polls `lane-control budget state`); the panel lists reviews and PRs waiting for the owner's yes (`lane-control lane list`); `lane-control update` and `doctor` say when the Orca copy is older than `current` and print the `plugin update` line for the owner | S (a day) | as now: `trusted-worker`, `workspace:read`, `agent:launch`; the status bar needs none | `orca-ide plugin uninstall local.lane-control` |
 | 2 | Person-only buttons through a focused terminal: restart, force start, "yes, merge #n at <sha>". Each opens an Orca terminal that runs the `lane-control` form, and the person answers there. Needs a new person-only form for the owner's merge yes | M | adds `terminal:send` and `workspace:write` (a new approval) | drop the commands; Phase 1 keeps working |
-| 3 | Trial, off by default (a plugin setting): a `terminal.send` guard refusing `driving` text into terminals that run an agent, `onError: "pass"`; it notes each refusal | S | `agent:read` | turn the setting off |
+| 3 | Trial, off by default (a plugin setting): an `agent.prompt.before` guard refusing `inputKind: "driving"`, `onError: "pass"`; it notes each refusal. The trial also sends to a sandboxed agent, in case its prompts fall back to `terminal.send` | S | no capability: the hook entry only (a new approval) | turn the setting off |
 | — | Not built: lifecycle through `agent.launch`/`agent.resume`, persona hooks, ceiling and tiers in plugin settings, `mcpServers`, plugin skills | | | |
 
 Apart from the plugin, the merge-pin, stash and force-push guards go into a Claude Code `PreToolUse` hook installed
@@ -184,7 +188,7 @@ only calls them.
   never show an old step as current.
 - **Box coordinators:** the panel covers this computer's Orca. A coordinator on a box shows only as "on another host"
   until a box can run plugins (#54680).
-- **Fail-closed hooks:** a `deny`-on-error guard on `terminal.send` would stop Orca's own mail when the worker
+- **Fail-closed hooks:** a `deny`-on-error guard on `agent.prompt.before` would stop Orca's own mail when the worker
   crashes. Phase 3 uses `pass` for that reason.
 
 ## Issues I would file (not filed)
@@ -199,7 +203,8 @@ only calls them.
 5. PLUG-5: person-only buttons that open a focused terminal running restart, force start and the merge yes.
 6. A Claude Code `PreToolUse` guard (merge without the head pin, force-push, `git stash`) installed with the persona
    hook, or as part of lc-ituz.
-7. PLUG-6: a trial `terminal.send` guard against typing into agent terminals (off by default, `onError: "pass"`).
+7. PLUG-6: a trial `agent.prompt.before` guard that refuses `driving` prompts into agent terminals (off by default,
+   `onError: "pass"`), tried on a plain and a sandboxed agent.
 8. A recheck of this page when #54680 (plugins on `orcad`) or #43379 (resume and restore hooks) lands, or a
    `skills` or `sidebarCards` point ships.
 
@@ -213,7 +218,8 @@ only calls them.
   `sidebarCards` (refused), with nine hooks (refused), and with `mcpServers` under `engines.orca >=1.4.248`
   (refused); `inspect` on the valid one (the access list it would show). `orca-ide plugin list` read once.
 - The 1.4.300 app bundle's main-process code (`app.asar`, read only): plugin startup in serve mode, the launch-hook
-  skip (`J_o`), the hook runner's limits and error handling (`TH`, `z5c`, `R5c`), the Claude tool-hook receiver,
+  skip (`J_o`), the prompt path of `orca terminal send` (`isTerminalRunningSettledPromptAgent`,
+  `sendTerminalAgentPrompt`, `I6e`), the hook runner's limits and error handling (`TH`, `z5c`, `R5c`), the Claude tool-hook receiver,
   approval fingerprints (`plugin-cli-approval.js`), update timing and the kill list.
 - Claude Code: `claude --help` (2.1.340) and code.claude.com/docs/en/cli-reference (System prompt flags),
   docs/en/context-window (What survives compaction), docs/en/hooks (SessionStart matchers).
