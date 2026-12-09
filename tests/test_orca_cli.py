@@ -196,7 +196,8 @@ class HostInstallLookupTests(Case):
 
     def test_both_paths_that_run_orca_look_it_up_first(self):
         text = HOST_INSTALL.read_text()
-        self.assertNotRegex(text, r"command -v orca")
+        self.assertEqual(len(re.findall(r"^\s*orca=", text, re.M)), 1, "$orca is set in need_cli only")
+        self.assertNotRegex(text, r'(?m)^\s*"\$pkg_cli"')
         for start in ('if [ "$tunnel_only" = 1 ]; then', "# --- pair ---"):
             part = text.split(start)[1]
             self.assertLess(part.index("need_cli"), part.index("saved_here"), start)

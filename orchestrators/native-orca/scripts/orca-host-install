@@ -453,6 +453,8 @@ nodesha=$(tr -d '[:space:]' < "$slot/.runtime-node") || die "$slot has no .runti
 case $nodesha in ''|*[!0-9a-f]*) die "$slot/.runtime-node does not hold a sha256" ;; esac
 [ "${#nodesha}" = 64 ] || die "$slot/.runtime-node does not hold a sha256"
 # A packaged orca-ide (resources/bin/orca-ide) carries the node runtime two levels up; else the AppImage cache.
+# Only its place is read here: what is run is need_cli's.
+pkg_cli=$(command -v orca-ide 2>/dev/null || true)
 if [ -z "$appimage_root" ] && [ -n "$pkg_cli" ]; then
   appimage_root=$(dirname "$(dirname "$(readlink -f "$pkg_cli")")")
 fi
