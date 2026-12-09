@@ -22,6 +22,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import test_coordinator_liveness as liveness  # a module, so its tests are not collected here a second time
@@ -551,6 +552,55 @@ class Restart(Spawn):
         for got in (None, [], {}, {"result": None}, {"result": {"message": None, "relay": None}},
                     {"result": {"messageIds": ["msg_9"]}}):
             self.assertIsNone(sp.message_id(got), got)
+
+    HELD = "Queued. run:run_1's terminal has typed text that is not sent yet; delivery is held until it is sent or " \
+           "cleared."
+    SOON = {"LANE_RESTART_NOTICE": "0.3", "LANE_RESTART_POLL": "0.2"}
+
+    def notes(self, r, what):
+        return [l for l in r.stdout.splitlines() if l.startswith(f"note: {what}")]
+
+    def test_restart_says_nothing_is_sent_yet_before_its_first_look_at_orca(self):
+        # lc-l15x: the checks before the order took 27 s with no line, and the owner went to nudge the coordinator
+        self.setup_project()
+        doubt = SimpleNamespace(live=None, doubt="its terminal is not read yet", found=[])
+        r = self.restart(patches=(("live_coordinator", lambda *a: doubt),))
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("restart: checking app coordinator: nothing has been sent to it yet", r.stdout)
+        self.assertEqual(self.sent(), [])
+
+    def test_an_order_orca_holds_is_said_at_once_with_orcas_reason_and_the_terminal(self):
+        # lc-l15x: Orca's send receipt says it is not typing its prompt, and restart waited without a word
+        self.setup_project()
+        handle = self.e.settings(self.repo)["terminals"]["coordinator"]
+        self.e.set_state(delivery_hold=self.HELD)
+        r = self.restart("--wait", "1")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        (line,) = self.notes(r, "order held")
+        for needed in (self.HELD, handle, "orca-ide orchestration check"):
+            self.assertIn(needed, line)
+        self.assertEqual(len(self.cancels()), 1)
+
+    def test_an_order_not_read_after_a_while_is_said_once(self):
+        # lc-l15x: an order stored for an idle coordinator, never typed into its terminal, and no word of it
+        self.setup_project()
+        handle = self.e.settings(self.repo)["terminals"]["coordinator"]
+        for delivered, said in ((None, "Orca has not typed its prompt"), ("2026-12-07T21:44:09Z", "Orca typed")):
+            self.e.set_state(mail_state={"read": 0, "delivered_at": delivered}, sent=[])
+            r = self.restart("--wait", "2", env_extra=self.SOON)
+            self.assertEqual(r.returncode, 1, r.stdout)
+            (line,) = self.notes(r, "order unread")
+            for needed in (said, handle, "orca-ide orchestration check"):
+                self.assertIn(needed, line)
+            self.assertEqual(self.notes(r, "order held"), [])
+
+    def test_an_order_it_has_read_or_answers_gets_no_note(self):
+        self.setup_project()
+        r = self.restart("--wait", "1", env_extra=self.SOON)  # read (the stub's default), still getting ready
+        self.assertEqual((r.returncode, self.notes(r, "order")), (1, []), r.stdout)
+        self.e.set_state(replies=self.READY, sent=[])
+        r = self.restart("--wait", "5", env_extra=self.SOON)
+        self.assertEqual((r.returncode, self.notes(r, "order")), (0, []), r.stderr + r.stdout)
 
     def test_restart_matches_the_reply_whatever_shape_the_send_answers(self):
         # lc-km6p: the order was delivered and restart said Orca gave no message id

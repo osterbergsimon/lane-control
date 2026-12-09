@@ -266,15 +266,19 @@ def orca():
         # relay's with `dispatchId` too), with --full the whole result. "send_view": "compact" | "relay" is a CLI that
         # answers that shape even with --full
         view = state.get("send_view") or ("full" if "--full" in args else "compact")
-        out({"ok": True, "result": {"full": {"message": {"id": mid}}, "compact": {"messageId": mid},
-                                    "relay": ({"relay": {"messageId": mid, "dispatchId": "ctx_1"}} if "--full" in args
-                                              else {"messageId": mid, "dispatchId": "ctx_1", "queuedFor": "worker"}),
-                                    }[view]})
+        result = {"full": {"message": {"id": mid}}, "compact": {"messageId": mid},
+                  "relay": ({"relay": {"messageId": mid, "dispatchId": "ctx_1"}} if "--full" in args
+                            else {"messageId": mid, "dispatchId": "ctx_1", "queuedFor": "worker"})}[view]
+        if state.get("delivery_hold"):  # Orca stored the mail but is not typing its prompt (a draft, a prompt, ...)
+            warning = {"code": "recipient_delivery_held", "recipient": opt("--to"), "message": state["delivery_hold"]}
+            result["warnings"] = [warning if view == "full" else warning["message"]]
+        out({"ok": True, "result": result})
     if cmd == "orchestration inbox":  # a mailbox, read without marking (Orca's --full row fields)
         if state.get("inbox_fails"):
             out({"ok": False, "error": {"message": "stub: inbox failed"}}, 1)
         rows = [{"id": m["id"], "thread_id": m.get("thread_id"), "from_handle": m.get("from"), "to_handle": m["to"],
-                 "subject": m["subject"], "body": m["body"], "sequence": i}
+                 "subject": m["subject"], "body": m["body"], "sequence": i,
+                 **(state.get("mail_state") or {"read": 1, "delivered_at": "2026-01-01T00:00:00Z"})}
                 for i, m in enumerate(state.get("sent", [])) if m["to"] == opt("--terminal")]
         out({"ok": True, "result": {"messages": rows, "count": len(rows)}})
     if cmd == "orchestration task-list":  # --full rows of one Run (state "tasks")

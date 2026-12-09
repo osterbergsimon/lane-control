@@ -20,16 +20,20 @@ coordinator start  uses the live check (project-setup's session_state): running,
                    asks once (--yes skips the question), starts, and records in the settings store (forced_starts)
                    how it was confirmed, from which terminal, and whether it started. It never overrides a coordinator
                    proven to run (that is restart), and it refuses when an agent may run it (below).
-coordinator restart  closes a coordinator only on its own answer. It sends the running coordinator, by Orca message
-                   from your Orca terminal, an order with a one-time code and an expiry: finish what is in hand, write
-                   the handover, back up, and as the last step reply `ready to stop <code>`, or `not now: <why>` (a
-                   merge in progress is such a why). It waits for that reply (--wait, default 600 seconds), never for
-                   a change in beads. Any way out before a done stop (no reply, another answer, a lane that started
-                   meanwhile, a failed stop, an Orca error, Ctrl-C, SIGTERM) starts and closes nothing, sends `carry
-                   on <code>` first and says so; after `not now` it only says so (the coordinator carries on). On
-                   `ready to stop` it closes it (project-pause stop --no-handover), waits for its process to end, and
-                   starts it (project-pause start); one line per step. Refused, with nothing sent, while a lane of its
-                   Run runs here or on a box, under `cannot tell`, or outside an Orca terminal.
+coordinator restart  closes a coordinator only on its own answer. It first says that nothing is sent yet (its checks
+                   can take half a minute). It sends the running coordinator, by Orca message from your Orca terminal,
+                   an order with a one-time code and an expiry: finish what is in hand, write the handover, back up, and
+                   as the last step reply `ready to stop <code>`, or `not now: <why>` (a merge in progress is such a
+                   why). It waits for that reply (--wait, default 600 seconds), never for a change in beads. Orca types
+                   its message prompt into the coordinator's tab; restart never types there. When Orca says it holds
+                   the order (unsent typed text, an open prompt), or the order is still unread after 30 seconds, one
+                   `note:` line says so and what to type in that tab. Any way out before a done stop (no reply, another
+                   answer, a lane that started meanwhile, a failed stop, an Orca error, Ctrl-C, SIGTERM) starts and
+                   closes nothing, sends `carry on <code>` first and says so; after `not now` it only says so (the
+                   coordinator carries on). On `ready to stop` it closes it (project-pause stop --no-handover), waits
+                   for its process to end, and starts it (project-pause start); one line per step. Refused, with
+                   nothing sent, while a lane of its Run runs here or on a box, under `cannot tell`, or outside an Orca
+                   terminal.
 coordinator status  running, resting, paused, recorded but dead or cannot tell (project-pause status).
 coordinator reread  tells a running coordinator, by Orca message to its Run (the machine coordinator: to its terminal),
                    to reread its persona files, which are read in place; lane-control update runs it for each. Works
@@ -107,6 +111,7 @@ LANE_SUBJECT = "lane-control lane new: {issue}"  # the coordinator persona names
 RESTART_SUBJECT = "lane-control restart {code}: finish, write your handover, back up, then reply"
 CANCEL_SUBJECT = "lane-control restart {code}: carry on"  # the persona names both
 POLL = float(os.environ.get("LANE_RESTART_POLL") or 3)  # seconds between looks at the reply
+NOTICE = float(os.environ.get("LANE_RESTART_NOTICE") or 30)  # seconds before an order still unread is said
 EXIT_WAIT = float(os.environ.get("LANE_RESTART_EXIT_WAIT") or 60)  # seconds for the closed session's process to end
 
 
@@ -270,9 +275,30 @@ def reply_to(place, me: str, mid: str, senders: set) -> "dict | None":
     return None
 
 
+def held(got) -> str:
+    """Orca's own reason for not telling the recipient yet (a `send --full` receipt's `recipient_delivery_held`
+    warning: typed text not sent, an open prompt, an agent it cannot verify), or ''."""
+    res = (got.get("result") if isinstance(got, dict) else None) or {}
+    return " ".join(str(w.get("message") or "") for w in res.get("warnings") or []
+                    if isinstance(w, dict) and w.get("code") == "recipient_delivery_held")
+
+
+def unread_order(place, rid: str, mid: str) -> "dict | None":
+    """The order's row in the coordinator's Run mailbox while it has not been read (`inbox` marks nothing); None once
+    read, or when Orca does not say."""
+    try:
+        got = place.jrun("orchestration", "inbox", "--terminal", f"run:{rid}", "--limit", "100", "--full")
+    except ps.Fail:  # a note only
+        return None
+    rows = (got.get("result") or {}).get("messages") or []
+    return next((m for m in rows if isinstance(m, dict) and m.get("id") == mid and m.get("read") == 0), None)
+
+
 def restart(target: str, wait: float) -> int:
     repo, p, place = native(target)
     title = ps.session_title("coordinator", p["project"])
+    say("restart", "checking", f"{title}: nothing has been sent to it yet; reading Orca first (this can take half a "
+        "minute)")
     state = live_coordinator(repo, p, place)
     if state.doubt:
         raise ps.Fail(f"{title}: cannot tell if it runs: {state.doubt}. A restart needs a running coordinator's own "
@@ -302,12 +328,18 @@ def restart(target: str, wait: float) -> int:
             f"<beads-repo> push, then bd dolt push), and as your very last step reply to this message (orca-ide "
             f"orchestration reply --id <this message's id> --body 'ready to stop {code}') and stop working. Your "
             "terminal is closed only after that reply, and a fresh session resumes from the handover.")
-    mid = message_id(place.jrun("orchestration", "send", "--to", f"run:{rid}", "--subject",
-                                RESTART_SUBJECT.format(code=code), "--body", body, "--full"))
+    sent = place.jrun("orchestration", "send", "--to", f"run:{rid}", "--subject",
+                      RESTART_SUBJECT.format(code=code), "--body", body, "--full")
+    mid = message_id(sent)
     if not mid:
         raise ps.Fail(f"Orca gave no message id for the order to run:{rid}, so no reply could be matched to it. "
                       "Nothing was stopped")
     say("restart 1/4 asked", title, f"(run:{rid}, {mid}, code {code}; waiting up to {int(wait)}s for its reply)")
+    # lane-control never types into its terminal, so when Orca does not either, the person here is told (lc-l15x)
+    nudge = (f"If it sits idle, type in its tab ({term.get('handle')}): run `orca-ide orchestration check`. This "
+             "command keeps waiting")
+    if held(sent):
+        say("note", "order held", f"Orca says: {held(sent)} {nudge}")
 
     def cancel(why: str) -> str:
         try:
@@ -324,6 +356,7 @@ def restart(target: str, wait: float) -> int:
     old_term = signal.signal(signal.SIGTERM, terminated)
     try:  # from the order to a done stop, every way out calls the order off first (review M2), except `not now`
         end, answer, unread = time.time() + wait, None, ""
+        look = time.time() + NOTICE
         while answer is None:
             try:
                 answer = reply_to(place, me, mid, {f"run:{rid}", term.get("handle")})
@@ -333,6 +366,12 @@ def restart(target: str, wait: float) -> int:
                 if time.time() >= end:
                     raise ps.Fail(f"no reply from {title} within {int(wait)}s"
                                   + (f" (the last mailbox read failed: {unread})" if unread else ""))
+                if look is not None and time.time() >= look:  # once
+                    look, row = None, unread_order(place, rid, mid)
+                    if row:
+                        typed = ("Orca typed its prompt there" if row.get("delivered_at")
+                                 else "Orca has not typed its prompt there")
+                        say("note", "order unread", f"{title} has not read it after {int(NOTICE)}s ({typed}). {nudge}")
                 time.sleep(min(POLL, max(0.2, end - time.time())))
         text = " ".join(str(answer.get("body") or "").split())
         if re.match(r"`?not now\b", text, re.I):
