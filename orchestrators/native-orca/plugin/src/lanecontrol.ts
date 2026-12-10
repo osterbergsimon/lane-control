@@ -156,9 +156,13 @@ export async function budget(system: System, laneControl: string, project: strin
   return out.length ? out : [said({ ...r, stdout: r.stderr }, 1)]
 }
 
-/** The project's lanes with their PRs and CI. It asks GitHub once per lane or so, hence the longer limit. */
-export async function waiting(system: System, laneControl: string, root: string): Promise<Waiting> {
-  const r = await run(system, laneControl, ['lane', 'list', root], 60_000)
+/** The project's lanes with their PRs and CI. It asks GitHub once per lane or so, hence the longer limit, and hence
+ * asked apart from `projectState`. */
+export async function waiting(system: System, target: Target): Promise<Waiting> {
+  const laneControl = find(system, 'lane-control')
+  if (!isLocal(target.hostId) || !laneControl || !system.isDir(`${target.root}/.lane-control`))
+    return { lanes: [], notes: [], error: 'lane-control is not set up for this project here.', readAt: Date.now() }
+  const r = await run(system, laneControl, ['lane', 'list', target.root], 60_000)
   return parseLaneList(r, Date.now())
 }
 
@@ -168,12 +172,8 @@ export async function projectState(system: System, target: Target): Promise<Proj
   const found = await detect(system, target)
   if (found.kind === 'onboard') return { kind: 'onboard', workspaceId, name, why: found.why }
   if (found.kind === 'error') return { kind: 'error', workspaceId, name, message: found.message }
-  const [listed, money, prs] = await Promise.all([
-    lanes(system, target),
-    budget(system, found.laneControl, found.name),
-    waiting(system, found.laneControl, target.root)
-  ])
-  return { kind: 'set-up', workspaceId, name: found.name, coordinator: found.coordinator, ...listed, budget: money, waiting: prs }
+  const [listed, money] = await Promise.all([lanes(system, target), budget(system, found.laneControl, found.name)])
+  return { kind: 'set-up', workspaceId, name: found.name, coordinator: found.coordinator, ...listed, budget: money }
 }
 
 /** The prompt `lane-control onboard --json` gives (`{"prompt", "path"}`), else the public one. */

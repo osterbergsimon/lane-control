@@ -228,7 +228,7 @@ test('the panel state lists the project’s lanes from every page of Orca’s wo
 test('reading the state only reads', async () => {
   const w = await world()
   await w.worker.request('project.state')
-  assert.deepEqual([...new Set(w.calls.map((c) => c.args.slice(0, 2).join(' ')))].sort(), ['budget state', 'coordinator status', 'lane list', 'orchestration worker-list'])
+  assert.deepEqual([...new Set(w.calls.map((c) => c.args.slice(0, 2).join(' ')))].sort(), ['budget state', 'coordinator status', 'orchestration worker-list'])
   assert.equal(w.launches().length, 0)
 })
 

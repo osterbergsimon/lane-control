@@ -3523,7 +3523,8 @@ class OrcaPluginContentTests(unittest.TestCase):
                        "`lane-control budget state --project <name>`", "`lane-control onboard --json`",
                        "`orca-ide orchestration worker-list --full`", "--template worker-panel",
                        "`lane-control lane list <main checkout>`", "Status bar item", "every 5 minutes",
-                       "cannot say which of them wait for your yes", "untried"):
+                       "cannot say which of them wait for your yes", "untried",
+                       "the worker has stopped", "`orca-ide plugin restart local.lane-control`"):
             self.assertIn(needle, t, needle)
         for rel in ("README.md", "../../../docs/getting-started.md"):
             self.assertNotIn("plugin enable", (self.PLUGIN / rel).read_text(), rel)
@@ -3572,19 +3573,14 @@ class OrcaPluginContentTests(unittest.TestCase):
             prompt = json.loads(r.stdout)["prompt"]
             self.assertIsInstance(prompt, str)
             self.assertIn("ONBOARDING.md", prompt)
-            node = shutil.which("node")
-            strip = ["--experimental-strip-types", "--no-warnings"]
-            if not node or subprocess.run([node, *strip, "-e", ""], capture_output=True, env=env).returncode:
-                return  # the shape above is checked everywhere; the plugin's own parse needs a node that reads .ts
-            probe = Path(d) / "probe.mjs"
-            probe.write_text(
+            # the shape above is checked everywhere; the plugin's own parse needs a node that reads .ts
+            read = self.node(
+                env, d,
                 f"import {{ onboardingPrompt }} from {json.dumps((self.PLUGIN / 'src' / 'lanecontrol.ts').as_uri())}\n"
                 f"import {{ realSystem }} from {json.dumps((self.PLUGIN / 'src' / 'system.ts').as_uri())}\n"
                 f"console.log(JSON.stringify(await onboardingPrompt(realSystem(process.env, {json.dumps(d)}), "
                 f"{json.dumps(str(cli))})))\n")
-            r = subprocess.run([node, *strip, str(probe)], capture_output=True, text=True, env=env, timeout=60)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(json.loads(r.stdout), {"prompt": prompt, "own": True})
+            self.assertEqual(read, {"prompt": prompt, "own": True})
 
     def test_the_forms_it_runs_exist(self):
         F = load_script("lc_frontdoor_ob2", ROOT / "core" / "frontdoor.py")
@@ -3609,11 +3605,11 @@ class OrcaPluginContentTests(unittest.TestCase):
         self.assertIn("cannot tell if it runs", code)
 
     def node(self, env, folder, code):
-        """What a .mjs probe over the plugin's sources prints, or None where this node cannot read .ts."""
+        """What a .mjs probe over the plugin's sources prints. Skips the test where this node cannot read .ts."""
         node = shutil.which("node")
         strip = ["--experimental-strip-types", "--no-warnings"]
         if not node or subprocess.run([node, *strip, "-e", ""], capture_output=True, env=env).returncode:
-            return None
+            self.skipTest("node cannot strip types")
         probe = Path(folder) / "probe.mjs"
         probe.write_text(code)
         r = subprocess.run([node, *strip, str(probe)], capture_output=True, text=True, env=env, timeout=60)
@@ -3634,8 +3630,7 @@ class OrcaPluginContentTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             item = self.node(env, d, f"import {{ budgetItem }} from {json.dumps((self.PLUGIN / 'src' / 'statusbar.ts').as_uri())}\n"
                                      f"console.log(JSON.stringify(budgetItem('demo', {json.dumps(r.stdout.splitlines())}, 0)))\n")
-            if item:
-                self.assertIn("main 73% · step 2 no-new-work · window: no new work; spare unknown", item["text"])
+            self.assertIn("main 73% · step 2 no-new-work · window: no new work; spare unknown", item["text"])
 
     def test_the_lane_list_it_reads_is_the_one_lane_spawn_prints(self):
         """PLUG-3 (lc-lbl2): the waiting list parses the real table of `lane list`."""
@@ -3657,11 +3652,10 @@ class OrcaPluginContentTests(unittest.TestCase):
             ran = {"code": 0, "stdout": out.getvalue(), "stderr": ""}
             read = self.node(env, d, f"import {{ parseLaneList }} from {json.dumps((self.PLUGIN / 'src' / 'waiting.ts').as_uri())}\n"
                                      f"console.log(JSON.stringify(parseLaneList({json.dumps(ran)}, 0)))\n")
-        if read:
-            self.assertEqual((read["error"], read["notes"]), (None, []))
-            self.assertEqual([(l["lane"], l["pr"], l["state"], l["ci"]) for l in read["lanes"]],
-                             [("AB-1", 11, "open", "passing"), ("AB-2", None, "none", "none"),
-                              ("two words", None, "unchecked", "unknown"), ("AB-4", 14, "merged", "none")])
+        self.assertEqual((read["error"], read["notes"]), (None, []))
+        self.assertEqual([(l["lane"], l["pr"], l["state"], l["ci"]) for l in read["lanes"]],
+                         [("AB-1", 11, "open", "passing"), ("AB-2", None, "none", "none"),
+                          ("two words", None, "unchecked", "unknown"), ("AB-4", 14, "merged", "none")])
 
 
 if __name__ == "__main__":

@@ -72,17 +72,17 @@ const HOME = '/fake/home'
 const LC = `${HOME}/.agents/bin/lane-control`
 const MAIN = { id: 'w1', kind: 'worktree', name: 'demo', projectId: 'repo1', path: ROOT, branch: 'main', hostId: 'local' }
 
-test('the panel state carries the lane list of the project’s main checkout', async () => {
+async function panelWorker(list: () => Ran | Promise<Ran>, setUp = true) {
   const calls: string[][] = []
   const system: System = {
     env: {},
     home: HOME,
-    isDir: () => true,
+    isDir: () => setUp,
     isExecutable: (path) => path === LC, // no Orca CLI here: nothing but lane-control is run
     run: async (_file, args) => {
       calls.push(args)
       if (args[0] === 'coordinator') return ok('demo: stopped (sessions running: none)\n')
-      if (args[0] === 'lane') return ok(LIST)
+      if (args[0] === 'lane') return list()
       return ok('claude weekly=10 window=3 ceiling=80 step=0 none window_step=0\n')
     }
   } as System
@@ -95,10 +95,31 @@ test('the panel state carries the lane list of the project’s main checkout', a
     }
   })
   const worker = await mountWorker({ default: (orca) => register(orca, system) }, { host })
-  const state = await worker.request('project.state')
+  return { worker, calls }
+}
+
+test('the project state does not wait for the lane list', async () => {
+  const { worker, calls } = await panelWorker(() => new Promise<Ran>(() => {}))
+  const slow = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('it waited for the lane list')), 500).unref())
+  const state = await Promise.race([worker.request('project.state'), slow])
   assert.equal(state.kind, 'set-up')
-  if (state.kind !== 'set-up') return
-  assert.equal(state.waiting.lanes.length, 7)
-  assert.ok(state.waiting.readAt > 0)
-  assert.deepEqual(calls.find((a) => a[0] === 'lane'), ['lane', 'list', ROOT])
+  assert.ok(!calls.some((a) => a[0] === 'lane'))
+})
+
+test('the waiting list is its own request, over the project’s main checkout', async () => {
+  const { worker, calls } = await panelWorker(() => ok(LIST))
+  const waiting = await worker.request('project.waiting', { workspaceId: 'w1' })
+  assert.equal(waiting.error, null)
+  assert.equal(waiting.lanes.length, 7)
+  assert.ok(waiting.readAt > 0)
+  assert.deepEqual(calls, [['lane', 'list', ROOT]])
+})
+
+test('no lane list is run for a workspace that is not set up here', async () => {
+  for (const [workspaceId, setUp] of [['gone', true], ['w1', false]] as const) {
+    const { worker, calls } = await panelWorker(() => ok(LIST), setUp)
+    const waiting = await worker.request('project.waiting', { workspaceId })
+    assert.match(waiting.error ?? '', /not set up|no longer/, workspaceId)
+    assert.deepEqual(calls, [])
+  }
 })

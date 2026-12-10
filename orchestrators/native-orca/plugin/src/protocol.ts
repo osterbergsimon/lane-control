@@ -39,7 +39,6 @@ export type ProjectState =
       lanes: Lane[]
       lanesNote: string | null
       budget: string[]
-      waiting: Waiting
     }
   | { kind: 'error'; workspaceId: string | null; name: string; message: string }
 
@@ -54,6 +53,8 @@ declare module 'orca' {
   interface PluginRequests {
     /** The focused workspace's project: its coordinator, lanes and budget. Reads only. */
     'project.state': { output: ProjectState }
+    /** Its lanes' PRs and CI (`lane list`): apart from `project.state`, since it waits on GitHub. Reads only. */
+    'project.waiting': { input: { workspaceId: string }; output: Waiting }
     /** The start button: `coordinator start` for a set-up project, else an agent with the onboarding prompt. */
     'coordinator.start': { input: { workspaceId: string }; output: StartResult }
   }

@@ -11,14 +11,14 @@ const AT = new Date(2026, 11, 10, 14, 5).getTime()
 
 test('the item says the budget, its weekly %, the step and when it was read', () => {
   const item = budgetItem('demo', [line(73, 1, 'pressure')], AT)
-  assert.equal(item.text, 'demo · claude 73% · step 1 pressure · 14:05')
+  assert.equal(item.text, 'demo · claude 73% · step 1 pressure · 10 Dec 14:05')
   assert.equal(item.tone, 'warning')
   assert.equal(item.visible, true)
-  assert.match(item.tooltip, /weekly=73[\s\S]*14:05/)
+  assert.match(item.tooltip, /weekly=73[\s\S]*Read at 10 Dec 14:05/)
 })
 
 test('the colour follows the weekly step and the short window', () => {
-  assert.deepEqual([budgetItem('d', [line(10)], AT).tone, budgetItem('d', [line(10)], AT).text], ['neutral', 'd · claude 10% · step 0 · 14:05'])
+  assert.deepEqual([budgetItem('d', [line(10)], AT).tone, budgetItem('d', [line(10)], AT).text], ['neutral', 'd · claude 10% · step 0 · 10 Dec 14:05'])
   assert.equal(budgetItem('d', [line(79, 4, 'stop')], AT).tone, 'danger')
   assert.equal(budgetItem('d', [line(78, 3, 'push-and-handover')], AT).tone, 'danger')
   const warned = budgetItem('d', [line(10, 0, 'none', 1)], AT)
@@ -31,21 +31,21 @@ test('the colour follows the weekly step and the short window', () => {
 
 test('a budget that could not be read is said beside one that could', () => {
   const item = budgetItem('d', [line(10), 'codex unknown (the usage feed gave no reading)'], AT)
-  assert.equal(item.text, 'd · claude 10% · step 0; codex unknown · 14:05')
+  assert.equal(item.text, 'd · claude 10% · step 0; codex unknown · 10 Dec 14:05')
   assert.equal(item.tone, 'warning')
 })
 
 test('no metered budget and an unmetered one are said as such', () => {
-  assert.equal(budgetItem('d', ['claude unmetered (improve mode: no usage limits on this machine)'], AT).text, 'd · claude unmetered · 14:05')
+  assert.equal(budgetItem('d', ['claude unmetered (improve mode: no usage limits on this machine)'], AT).text, 'd · claude unmetered · 10 Dec 14:05')
   const none = budgetItem('d', ['budget-state: no metered budget (no usage feed in the config): no budget steps; the caps are the limit'], AT)
-  assert.equal(none.text, 'd · no budget steps · 14:05')
+  assert.equal(none.text, 'd · no budget steps · 10 Dec 14:05')
   assert.equal(none.tone, 'neutral')
 })
 
 test('a failed or unreadable reading is unknown, never a step', () => {
   for (const lines of [['budget unknown: budget-state: no config'], ['claude weekly=lots step=1'], []]) {
     const item = budgetItem('d', lines, AT)
-    assert.equal(item.text, 'd · budget unknown · 14:05', lines.join())
+    assert.equal(item.text, 'd · budget unknown · 10 Dec 14:05', lines.join())
     assert.equal(item.tone, 'warning')
     if (lines.length) assert.ok(item.tooltip.includes(lines[0]!), item.tooltip)
   }
@@ -65,7 +65,8 @@ async function world() {
     now: AT,
     budget: ok(line(73, 1, 'pressure')) as Ran | Promise<Ran>,
     status: null as Ran | null,
-    broken: false
+    broken: false,
+    held: null as Promise<void> | null
   }
   const calls: string[] = []
   const system = {
@@ -83,7 +84,8 @@ async function world() {
     capabilities: ['workspace:read', 'agent:launch'],
     results: {
       'workspace.readContext': () => (machine.focused === null ? null : { workspaceId: machine.focused, branch: 'main', displayName: 'x', terminals: [] }),
-      'workspace.list': () => {
+      'workspace.list': async () => {
+        await machine.held
         if (machine.broken) throw new Error('orca is busy')
         return { workspaces: SPACES, truncated: false }
       },
@@ -109,7 +111,7 @@ test('it reads the focused project’s budget at once, then every interval', asy
   const w = await world()
   await w.watcher.tick()
   assert.equal(w.shown().id, 'budget')
-  assert.equal(w.shown().text, 'demo · claude 73% · step 1 pressure · 14:05')
+  assert.equal(w.shown().text, 'demo · claude 73% · step 1 pressure · 10 Dec 14:05')
   assert.deepEqual(w.reads(), ['budget state --project demo'])
   w.machine.now += EVERY_MS - 1
   await w.watcher.tick()
@@ -140,7 +142,7 @@ test('an old reading is marked stale while a new one has not come', async () => 
   w.machine.budget = new Promise<Ran>((resolve) => (answer = resolve))
   const reading = w.watcher.tick()
   await w.settle()
-  assert.equal(w.shown().text, 'demo · budget stale (read 14:05)')
+  assert.equal(w.shown().text, 'demo · budget stale (read 10 Dec 14:05)')
   assert.equal(w.shown().tone, 'warning')
   answer(ok(line(74, 1, 'pressure')))
   await reading
@@ -166,6 +168,51 @@ test('moving within a project reads nothing again', async () => {
   await w.focus('demo-lane')
   await w.focus('demo-lane')
   assert.equal(w.reads().length, 1)
+})
+
+/** A first reading that took 20 s, so the next due one comes while it is not yet EVERY_MS old. */
+async function afterSlowRead() {
+  const w = await world()
+  let answer: (r: Ran) => void = () => {}
+  w.machine.budget = new Promise<Ran>((resolve) => (answer = resolve))
+  const first = w.watcher.tick()
+  await w.settle()
+  w.machine.now += 20_000
+  answer(ok(line(73, 1, 'pressure')))
+  await first
+  w.machine.now = AT + EVERY_MS
+  w.machine.budget = ok(line(75, 1, 'pressure'))
+  return w
+}
+
+test('a focus move within the project keeps the due read under way', async () => {
+  const w = await afterSlowRead()
+  let answer: (r: Ran) => void = () => {}
+  w.machine.budget = new Promise<Ran>((resolve) => (answer = resolve))
+  const due = w.watcher.tick()
+  await w.settle()
+  await w.focus('demo-lane')
+  answer(ok(line(75, 1, 'pressure')))
+  await due
+  await w.settle()
+  assert.match(w.shown().text, /75%/)
+  assert.equal(w.reads().length, 2)
+})
+
+test('a focus move while the due read still asks Orca does not lose that read', async () => {
+  const w = await afterSlowRead()
+  let release: () => void = () => {}
+  w.machine.held = new Promise<void>((resolve) => (release = resolve))
+  const due = w.watcher.tick()
+  await w.settle()
+  const moved = w.focus('demo-lane') // not awaited yet: its own lookup is held too
+  await w.settle()
+  release()
+  await moved
+  await due
+  await w.settle()
+  assert.match(w.shown().text, /75%/)
+  assert.equal(w.reads().length, 2)
 })
 
 test('a late answer for a project no longer in focus is dropped', async () => {

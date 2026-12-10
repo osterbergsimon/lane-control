@@ -2,9 +2,9 @@
 // transpiles it when it loads: no build step. It keeps nothing on disk.
 import type { OrcaWorkerApi } from 'orca/worker'
 
-import { budget, detect, find, isLocal, projectState, startCoordinator, type Target } from './lanecontrol.ts'
+import { budget, detect, find, isLocal, projectState, startCoordinator, waiting, type Target } from './lanecontrol.ts'
 import type { PluginStatusBarUpdate, ProjectState, StartResult } from './protocol.ts'
-import { BUDGET_ITEM, budgetItem, clock, EVERY_MS, STALE_MS } from './statusbar.ts'
+import { BUDGET_ITEM, budgetItem, EVERY_MS, STALE_MS, when } from './statusbar.ts'
 import { realSystem, type System } from './system.ts'
 
 /** How long an answer waits for a start before it says the start is still under way. Orca gives a palette command 30 s
@@ -76,6 +76,11 @@ export function register(orca: OrcaWorkerApi, system: System, waits: Waits = WAI
     if (!('missing' in t)) return projectState(system, t)
     return t.missing === 'cut' ? { kind: 'error', workspaceId: t.workspaceId, name: 'This workspace', message: CUT } : { kind: 'no-workspace' }
   })
+  orca.panels.handle('project.waiting', async ({ workspaceId }) => {
+    const t = await target(orca, workspaceId)
+    if (!('missing' in t)) return waiting(system, t)
+    return { lanes: [], notes: [], error: t.missing === 'cut' ? CUT : 'This workspace is no longer open.', readAt: Date.now() }
+  })
   orca.panels.handle('coordinator.start', async ({ workspaceId }) => within(waits.panel, workspaceId))
   orca.commands.register('start-coordinator', async () => (await within(waits.command)).message)
 }
@@ -87,8 +92,11 @@ const TICK_MS = 30_000
  * caller drives `tick`. It never leaves a step up that it cannot stand behind: another project, a failed read or an old
  * one replaces the words. */
 export function watchBudget(orca: OrcaWorkerApi, system: System, now: () => number = Date.now) {
-  /** Only the newest read may change the item. */
+  /** Only the newest call of `read` learns what is in focus, and only the newest read that went on changes the item. */
+  let asked = 0
   let newest = 0
+  /** A due read that no read has gone on for yet: a focus move that overtakes it takes it over. */
+  let owed = false
   let startedAt = -Infinity
   /** The project the item speaks of, and when its reading was taken (null while there is none). */
   let shown: { key: string; readAt: number | null } | null = null
@@ -104,19 +112,29 @@ export function watchBudget(orca: OrcaWorkerApi, system: System, now: () => numb
 
   /** `due`: the interval has passed; otherwise the focus moved, and a fresh reading of the same project stays. */
   async function read(due: boolean): Promise<void> {
-    const mine = ++newest
+    const turn = ++asked
+    let mine = 0
+    owed ||= due
+    /** From here on this read, and no earlier one, may change the item. */
+    const goOn = (): void => {
+      owed = false
+      mine = ++newest
+    }
     let label = ''
     const unknown = (why: string) => put(mine, budgetItem(label || 'lane-control', [`budget unknown: ${why}`], now()))
     try {
       const t = await target(orca)
-      if (mine !== newest) return
+      if (turn !== asked) return
       if ('missing' in t) {
+        goOn()
         shown = null
         return t.missing === 'cut' ? await unknown(CUT) : await put(mine, { id: BUDGET_ITEM, visible: false })
       }
       const key = `${t.hostId} ${t.root}`
       const same = shown?.key === key ? shown : null
-      if (!due && same?.readAt != null && now() - same.readAt < EVERY_MS) return
+      // before `goOn`: a read of this project that is under way still writes
+      if (!owed && same?.readAt != null && now() - same.readAt < EVERY_MS) return
+      goOn()
       startedAt = now()
       const laneControl = find(system, 'lane-control')
       if (!isLocal(t.hostId) || !laneControl || !system.isDir(`${t.root}/.lane-control`)) {
@@ -143,6 +161,10 @@ export function watchBudget(orca: OrcaWorkerApi, system: System, now: () => numb
       shown = { key, readAt: now() }
       await put(mine, budgetItem(name, lines, now()))
     } catch (error) {
+      if (!mine) {
+        if (turn !== asked) return
+        goOn()
+      }
       if (mine === newest) shown = null // so that coming back to the last project reads it again
       await unknown(error instanceof Error ? error.message : String(error)).catch((e) => orca.log(`status bar: ${e}`))
     }
@@ -156,7 +178,7 @@ export function watchBudget(orca: OrcaWorkerApi, system: System, now: () => numb
     if (old != null && now() - old >= STALE_MS) {
       const label = names.get(shown!.key) ?? 'lane-control'
       await orca.host
-        .call('statusBar.update', plain(`${label} · budget stale (read ${clock(old)})`, 'warning', 'The last reading is old; reading again.'))
+        .call('statusBar.update', plain(`${label} · budget stale (read ${when(old)})`, 'warning', 'The last reading is old; reading again.'))
         .catch((e) => orca.log(`status bar: ${e}`))
     }
     await read(true)

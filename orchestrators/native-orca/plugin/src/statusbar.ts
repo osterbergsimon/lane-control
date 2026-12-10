@@ -15,6 +15,9 @@ const WINDOW = ['', ' · window: no new work', ' · window: push now']
 const TONES = ['neutral', 'warning', 'danger'] as const
 
 export const clock = (at: number): string => new Date(at).toTimeString().slice(0, 5)
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+/** For the status bar item, which stays up when the worker is gone: a time alone would read as today's. */
+export const when = (at: number): string => `${new Date(at).getDate()} ${MONTHS[new Date(at).getMonth()]} ${clock(at)}`
 
 export function budgetItem(project: string, lines: string[], readAt: number): PluginStatusBarUpdate {
   let worst = lines.length ? 0 : 1
@@ -31,7 +34,7 @@ export function budgetItem(project: string, lines: string[], readAt: number): Pl
     worst = Math.max(worst, 1)
     return none ? `${none[1]} unknown` : 'budget unknown'
   })
-  const text = `${project} · ${parts.join('; ') || 'budget unknown'} · ${clock(readAt)}`
-  const tooltip = [...lines, `Read at ${clock(readAt)} for ${project}; read again every ${EVERY_MS / 60_000} min.`].join('\n')
+  const text = `${project} · ${parts.join('; ') || 'budget unknown'} · ${when(readAt)}`
+  const tooltip = [...lines, `Read at ${when(readAt)} for ${project}; read again every ${EVERY_MS / 60_000} min.`].join('\n')
   return { id: BUDGET_ITEM, text, tone: TONES[worst]!, tooltip: tooltip.slice(0, 1000), visible: true }
 }

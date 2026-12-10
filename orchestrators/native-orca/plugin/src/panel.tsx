@@ -31,10 +31,34 @@ const failure = atom<string | null>(null)
 const reading = atom(false)
 const starting = atom(false)
 const outcome = atom<StartResult | null>(null)
+/** The waiting list comes apart from the rest: null until `lane list` has answered. */
+const prs = atom<Waiting | null>(null)
 
 let asked = 0
+let listAsked = 0
+/** The workspace whose list was asked for: a terminal opening or closing never asks again. */
+let listedFor: string | null = null
 let focused: string | null | undefined
 let terminals = ''
+
+async function loadWaiting(workspaceId: string): Promise<void> {
+  const mine = ++listAsked
+  listedFor = workspaceId
+  let answer: Waiting
+  try {
+    answer = await plugin.request('project.waiting', { workspaceId }, { timeoutMs: 120_000 })
+  } catch (error) {
+    const why = error instanceof Error ? error.message : String(error)
+    answer = { lanes: [], notes: [], error: `The lane list could not be read: ${why}`, readAt: Date.now() }
+  }
+  if (mine === listAsked) set(prs, answer)
+}
+
+function forgetWaiting(): void {
+  listAsked++ // an answer still on its way is for what was in focus before
+  listedFor = null
+  set(prs, null)
+}
 
 async function load(): Promise<void> {
   const mine = ++asked
@@ -44,6 +68,7 @@ async function load(): Promise<void> {
     if (mine !== asked) return // a later read answers for what is in focus now
     set(project, answer)
     set(failure, null)
+    if (answer.kind === 'set-up' && answer.workspaceId !== listedFor) void loadWaiting(answer.workspaceId)
   } catch (error) {
     if (mine === asked) set(failure, error instanceof Error ? error.message : String(error))
   }
@@ -52,6 +77,7 @@ async function load(): Promise<void> {
 
 function again(): void {
   set(outcome, null)
+  forgetWaiting()
   void load()
 }
 
@@ -77,10 +103,11 @@ async function start(workspaceId: string): Promise<void> {
 }
 
 /** Runs once before the first render. Nothing polls: the panel reads when the focus moves, when terminals open or
- * close in it, after a start, and when asked. */
+ * close in it, after a start, and when asked. The waiting list is read only when the focus moves and when asked. */
 export function setup(ctx: PanelContext): void {
   focused = undefined
   terminals = ''
+  forgetWaiting()
   ctx.subscriptions.push(
     plugin.on('project.changed', () => {
       if (!read(starting)) void load() // a start from here reads again when it is answered
@@ -122,7 +149,15 @@ const COORDINATOR = {
 const CI = { passing: 'CI passing', failing: 'CI failing', pending: 'CI pending', none: 'no CI checks', unknown: 'CI unknown' } as const
 
 /** lane-control has no command that says which PRs wait for the owner, so this shows what it does give. */
-function WaitingList({ waiting }: { waiting: Waiting }) {
+function WaitingList() {
+  const waiting = read(prs)
+  if (!waiting)
+    return (
+      <Stack gap="xs">
+        <Heading level={3}>Open PRs, CI passing</Heading>
+        <Spinner label="Reading the lanes’ PRs" />
+      </Stack>
+    )
   const open = waiting.lanes.filter((l) => l.state === 'open')
   const ready = open.filter((l) => l.ci === 'passing')
   const others = open.filter((l) => l.ci !== 'passing')
@@ -197,7 +232,7 @@ function SetUp({ state }: { state: Extract<ProjectState, { kind: 'set-up' }> }) 
         <Text muted size="xs">No lanes in Orca's worker list.</Text>
       )}
       {state.lanesNote ? <Text tone="warning" size="xs">{state.lanesNote}</Text> : null}
-      <WaitingList waiting={state.waiting} />
+      <WaitingList />
       <Heading level={3}>Budget</Heading>
       <Code block>{state.budget.join('\n')}</Code>
     </Stack>

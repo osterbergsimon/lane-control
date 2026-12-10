@@ -7,19 +7,22 @@ Start a project's coordinator from Orca, and be onboarded where there is none ye
   start`. Otherwise it starts an agent in this workspace (Claude; OpenCode where that is the only engine) with the
   onboarding prompt: the one `lane-control onboard --json` gives, or, without it,
   `Read https://github.com/osterbergsimon/lane-control/blob/main/ONBOARDING.md and follow it.`
-- **Sidebar panel `lane-control`**: whether the project's coordinator runs, its lanes (from Orca's worker list), the
-  PRs waiting and the budget line. It only reads, apart from its start button, which does what the command does. A
-  project without lane-control gets an empty state with the same button. It reads again when you focus another
-  workspace, when a terminal opens or closes, after a start, and when you press refresh; it never polls.
-- **Your waiting list** (in the panel, headed `Open PRs, CI passing`, untried in a real Orca): the open PRs with passing CI of the lanes that
-  `lane-control lane list` names, with the other open PRs and any lane GitHub could not be asked about named below, and
-  the time it was read. lane-control cannot say which of them wait for your yes: nothing records that. A PR whose lane
-  has left Orca's worker list is not listed. A list that failed says so and is never shown as empty.
+- **Sidebar panel `lane-control`**: whether the project's coordinator runs, its lanes (from Orca's worker list), the PRs
+  waiting and the budget line. It only reads, apart from its start button, which does what the command does. A project
+  without lane-control gets an empty state with the same button. It reads again when you focus another workspace, when a
+  terminal opens or closes, after a start, and when you press refresh; it never polls. The waiting list is asked for
+  apart, so the rest shows without waiting for GitHub; it is read only as the panel opens, when you focus another
+  workspace and on refresh (untried in a real Orca).
+- **Your waiting list** (in the panel, headed `Open PRs, CI passing`, untried in a real Orca): the open PRs with passing
+  CI of the lanes that `lane-control lane list` names, with the other open PRs and any lane GitHub could not be asked
+  about named below, and the time it was read. lane-control cannot say which of them wait for your yes: nothing records
+  that. A PR whose lane has left Orca's worker list is not listed. A list that failed says so and is never shown as
+  empty.
 - **Status bar item** (untried in a real Orca): the focused project's budgets, each with its weekly %, step and any
-  short-window stop, and the time of the reading, for example `demo · claude 73% · step 1 pressure · 14:05`. It is read
-  when you focus another project and every 5 minutes. A failed or unreadable reading shows `budget unknown`, one over
-  10 minutes old `budget stale`; a project without lane-control here, one on another host or no workspace hides it.
-  Hover for the lines `budget state` printed.
+  short-window stop, and the date and time of the reading, for example
+  `demo · claude 73% · step 1 pressure · 10 Dec 14:05`. It is read when you focus another project and every 5 minutes. A
+  failed or unreadable reading shows `budget unknown`, one over 10 minutes old `budget stale`; a project without
+  lane-control here, one on another host or no workspace hides it. Hover for the lines `budget state` printed.
 
 ## Install
 
@@ -75,6 +78,8 @@ cannot tell whether a coordinator runs, nothing is started, and forcing stays yo
 
 ## Limits
 
+- The status bar item stays up when its worker is gone. If its time does not move, the worker has stopped:
+  `orca-ide plugin restart local.lane-control`.
 - Projects on this computer only. For one on another host the panel says so: use `lane-control coordinator status
   <project> --on <host>`.
 - The worker finds programs in `~/.agents/bin` first, then Orca's own `PATH`, then `~/.local/bin` and the usual agent
