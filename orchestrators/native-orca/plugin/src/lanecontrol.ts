@@ -1,7 +1,8 @@
 // What the plugin knows about lane-control and Orca's worker list. lane-control decides everything: this runs its own
-// `coordinator status`, `coordinator start`, `onboard` and `budget state` forms and reads their words.
-import type { Coordinator, Lane, ProjectState, StartResult } from './protocol.ts'
+// `coordinator status`, `coordinator start`, `onboard`, `budget state` and `lane list` forms and reads their words.
+import type { Coordinator, Lane, ProjectState, StartResult, Waiting } from './protocol.ts'
 import type { Env, Ran, System } from './system.ts'
+import { parseLaneList } from './waiting.ts'
 
 export const PUBLIC_ONBOARDING = 'https://github.com/osterbergsimon/lane-control/blob/main/ONBOARDING.md'
 /** The onboarding prompt where `lane-control onboard` cannot say it: the same line, naming the public copy. */
@@ -153,6 +154,16 @@ export async function budget(system: System, laneControl: string, project: strin
   if (r.code !== 0) return [`budget unknown: ${said(r, 1)}`]
   const out = lines(r.stdout).slice(0, 10)
   return out.length ? out : [said({ ...r, stdout: r.stderr }, 1)]
+}
+
+/** The project's lanes with their PRs and CI. It asks GitHub once per lane or so, hence the longer limit, and hence
+ * asked apart from `projectState`. */
+export async function waiting(system: System, target: Target): Promise<Waiting> {
+  const laneControl = find(system, 'lane-control')
+  if (!isLocal(target.hostId) || !laneControl || !system.isDir(`${target.root}/.lane-control`))
+    return { lanes: [], notes: [], error: 'lane-control is not set up for this project here.', readAt: Date.now() }
+  const r = await run(system, laneControl, ['lane', 'list', target.root], 60_000)
+  return parseLaneList(r, Date.now())
 }
 
 export async function projectState(system: System, target: Target): Promise<ProjectState> {
