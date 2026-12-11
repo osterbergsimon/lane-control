@@ -1,0 +1,949 @@
+#!/usr/bin/env python3
+"""box-runner: the box container trial's runner (CTR-1, lc-2h6n; docs/containers.md, "The trial runner").
+
+The owner's decision (2026-12-07, "runner, any branch head"): the coordinator can run the trial on real Podman without
+touching Podman. You install it once; from then on a request file starts one run of a fixed plan, from a commit that
+is the head of a branch on lane-control's public https remote, as you, with Podman. A convenience, not a wall: the
+checks below bind a requester that can write the queue and nothing else of the runner (docs, "What it does not stop").
+
+  lane-control box container runner install [--projects A B] [--remote URL]
+        once, by you, in a plain terminal, from a clean checkout of the reviewed head: a systemd user .path and
+        .service (the service runs in your user manager, outside Orca, so Podman's cgroups are right). Projects A and
+        B (default scratch, scratch2), the remote, git, python3, PATH and the run's time are fixed here.
+  lane-control box container runner uninstall
+        the two units go, and the runner's own folder; waiting requests are refused; results and logs stay.
+  lane-control box container runner status
+        installed or not, the units' state, the projects, the queue and the last results.
+  lane-control box container runner request <commit> --label L --plan full|check|down [--id ID]
+        writes a request (the coordinator's way to ask); the result is box-results/<id>.done.
+
+A request is a file box-results/requests/<id>.req (the folder only you can read; id: a-z, 0-9 and -, at most 40,
+starting with a letter or digit), a plain file of yours, mode 0600 or stricter, with exactly these three lines:
+
+  commit=<40 hex digits: the head of a branch on the remote>
+  label=<a-z, 0-9 and -, 1 to 20, starting with a letter or digit>
+  plan=full|check|down
+
+full: up A, up B, pair A --to B, start A --restart, start B --restart, check A --peer B --label L (it stops at the
+first step that fails); check: the check only; down: down A, down B (no --purge). Anything else in the file, a link, a
+wrong owner or mode, a name of another form: refused, logged, moved to box-results/refused/, nothing run. Each run
+fetches the commit into a new folder of its own (git init, the branch's head over https, checked out detached; git's
+global and system config, hooks, replace refs and attribute files off; removed after), and only the plan's fixed
+commands run, from that folder's core/scripts/box-container, by python3 -I, with no shell. One request per start of
+the service, one at a time (a lock); the run's time (45 minutes) bounds it and systemd ends the service's whole cgroup
+a little after. Its output in box-results/run-<id>.log, then box-results/<id>.done: the exit code (143: stopped by
+SIGTERM; interrupted: found unfinished at the next start) and the results summary line. Under no_new_privs serve runs
+no plan and refuses the waiting requests (Podman there starts a broken pause process). LANE_SYSTEMCTL (install,
+uninstall, status), LANE_GIT and LANE_BOX_RUNNER_TIMEOUT (install, into config.json) name other commands and another
+time (tests: stubs); the service reads none of them."""
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+UNIT = "lane-control-box-runner"
+RUN_TIME = 45 * 60
+GRACE = 180  # TimeoutStartSec is the run's time plus this: the runner ends its own run first, systemd the rest
+KILL_GRACE = 10
+LS_REMOTE_TIME = 60
+PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,39}$")  # box-container's own
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+FIELDS = {"commit": re.compile(r"^[0-9a-f]{40}$"), "label": re.compile(r"^[a-z0-9][a-z0-9-]{0,19}$"),
+          "plan": re.compile(r"^(full|check|down)$")}
+MAX_REQUEST = 256
+MAX_DONE = 4096
+TAIL = 64 * 1024  # the results line is read from the run log's last 64 KiB
+SAFE = re.compile(r"^[A-Za-z0-9_./+@:=,-]+$")  # what a path in a unit may hold, unquoted and unescaped
+# https only, no user or password in it: the remote is public, so git needs none of your config or credentials
+REMOTE_RE = re.compile(r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9_./~-]+$")
+PROTOCOLS = ("https",)  # git's protocol allow list for the runner's own git (tests add file for a local remote)
+BRANCH_RE = re.compile(r"^refs/heads/[A-Za-z0-9_./-]{1,200}$")
+AGENT_VARS = ("CLAUDECODE", "OPENCODE", "LANE_SRT_INSIDE")
+XDG_VARS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+# what a run's children take from the service's environment; HOME, the XDG folders and PATH come from config.json
+PASS_VARS = ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "USER", "LOGNAME")
+# box-container's clean(): no escape sequence or other control character reaches your terminal
+CTRL = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]?|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[P^_X][^\x1b]*(?:\x1b\\)?|\x1b.?"
+                  r"|[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069]")
+
+SERVE_ROOT = None  # serve: the data folder the installed runner.py lives in (never HOME or XDG_* read at run time)
+# 2026-12-07: a podman call under no_new_privs starts a pause process with one uid map (Podman's setuid newuidmap
+# cannot run there), and every later podman call of yours joins it. serve runs no plan there. A fixed path, never a
+# variable (the service reads none); the tests' copy of the installed runner is the one place it is another.
+PROC_STATUS = "/proc/self/status"
+NNP_REFUSED = ("Podman here would start a broken pause process (no newuidmap under no_new_privs); run it from a plain "
+               "terminal or the runner.")
+
+
+class Fail(Exception):
+    pass
+
+
+class Stopped(BaseException):
+    """SIGTERM: systemd's stop (uninstall, logout, shutdown, or the run's TimeoutStartSec)."""
+
+
+def say(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def clean(text, one_line: bool = False) -> str:
+    t = CTRL.sub("", str(text if text is not None else ""))
+    return " ".join(t.split()) if one_line else t
+
+
+def home() -> Path:
+    return Path(os.environ.get("HOME") or os.path.expanduser("~"))
+
+
+def data_root() -> Path:  # core/install.py's
+    if SERVE_ROOT:
+        return SERVE_ROOT
+    return Path(os.environ.get("XDG_DATA_HOME") or home() / ".local" / "share") / "lane-control"
+
+
+def results() -> Path:
+    return data_root() / "box-results"
+
+
+def requests_dir() -> Path:
+    return results() / "requests"
+
+
+def refused_dir() -> Path:
+    return results() / "refused"
+
+
+def runner_dir() -> Path:
+    return data_root() / "box-runner"
+
+
+def unit_dir() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or home() / ".config") / "systemd" / "user"
+
+
+def private_dir(p: Path, make: bool = True) -> None:
+    """p a folder of yours that only you can read, never a link: made so when missing (make), else refused."""
+    if make and not os.path.lexists(p):
+        p.mkdir(mode=0o700, parents=True)
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        raise Fail(f"{p} is missing: the runner is not installed (lane-control box container runner install)") \
+            from None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise Fail(f"refused: {p} is a link or not a folder of yours")
+    if make:
+        os.chmod(p, 0o700)
+    elif st.st_mode & 0o077:
+        raise Fail(f"refused: {p} is open to others (mode {stat.S_IMODE(st.st_mode):o}, not 700)")
+
+
+def write_private(path: Path, text: str, mode: int = 0o600) -> None:
+    """path written whole, by a new file renamed over it: never through a link."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        os.unlink(tmp)
+        raise
+
+
+def read_small(path: Path, limit: int) -> "str | None":
+    """A plain file of yours at path, never through a link, at most limit bytes; else None."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > limit:
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as f:
+            now = os.fstat(f.fileno())
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                return None
+            return f.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def agent_session() -> bool:
+    return any(os.environ.get(k) for k in AGENT_VARS)
+
+
+def no_new_privs() -> bool:
+    try:
+        with open(PROC_STATUS) as f:
+            return bool(re.search(r"^NoNewPrivs:\s*1", f.read(), re.M))
+    except OSError:
+        return False
+
+
+def refuse_agent(verb: str) -> None:
+    if agent_session():
+        raise Fail(f"refused: an agent session runs this; `runner {verb}` is the owner's, typed in a plain terminal "
+                   "(it lets requests run code as you, with Podman)")
+    if os.getuid() == 0:
+        raise Fail("refused: run as your own user, never root")
+
+
+def log(line: str) -> None:
+    """One line in box-results/runner.log (what was refused, what ran)."""
+    try:
+        fd = os.open(results() / "runner.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+    except OSError:
+        return
+
+
+# --- the request ----------------------------------------------------------------------------------------------------
+
+def parse(raw: bytes) -> dict:
+    """{commit, label, plan} from a request's bytes: exactly the three lines, each once, nothing else."""
+    if len(raw) > MAX_REQUEST:
+        raise Fail(f"longer than {MAX_REQUEST} bytes")
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise Fail("not plain ASCII") from None
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if len(lines) != 3:
+        raise Fail(f"{len(lines)} lines, not 3 (commit=, label=, plan=)")
+    got = {}
+    for line in lines:
+        key, eq, value = line.partition("=")
+        if not eq or key not in FIELDS:
+            raise Fail(f"a line that is not commit=, label= or plan=: {line[:40]!r}")
+        if key in got:
+            raise Fail(f"{key}= twice")
+        if not FIELDS[key].fullmatch(value):
+            raise Fail(f"{key}= is not of its form: {value[:50]!r}")
+        got[key] = value
+    return got
+
+
+def read_request(entry: str) -> "tuple[str, dict]":
+    """(its id, the request) of an entry in the requests folder, or Fail with why it is refused."""
+    if not entry.endswith(".req") or not ID_RE.fullmatch(entry[:-4]):
+        raise Fail("its name is not <id>.req (id: a-z, 0-9, -, at most 40)")
+    rid, path = entry[:-4], requests_dir() / entry
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise Fail("a link")
+    if not stat.S_ISREG(st.st_mode):
+        raise Fail("not a plain file")
+    if st.st_uid != os.getuid():
+        raise Fail(f"not yours (owner uid {st.st_uid})")
+    if st.st_mode & 0o077:
+        raise Fail(f"mode {stat.S_IMODE(st.st_mode):o}: others can read or write it (0600 at most)")
+    if st.st_nlink != 1:
+        raise Fail(f"{st.st_nlink} names for one file (a hard link)")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        now = os.fstat(f.fileno())
+        if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) or not stat.S_ISREG(now.st_mode):
+            raise Fail("changed while it was read")
+        raw = f.read(MAX_REQUEST + 1)
+    req = parse(raw)
+    if any(os.path.lexists(p) for p in (results() / f"run-{rid}.log", results() / f"{rid}.done")):
+        raise Fail(f"id {rid} was used before (its log or result is there): give a new one")
+    return rid, req
+
+
+def take_out(entry: str) -> None:
+    """The entry leaves the queue: moved to refused/ under a short name of the runner's own (a rename: no link is
+    followed), else removed, so the path unit never starts the service again for it."""
+    src = requests_dir() / entry
+    try:
+        os.rename(src, refused_dir() / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{time.monotonic_ns()}.req")
+        return
+    except OSError as e:
+        log(f"could not move {entry!r} to refused/ ({e.strerror}): removed instead")
+    try:
+        if stat.S_ISDIR(os.lstat(src).st_mode):
+            shutil.rmtree(src)
+        else:
+            os.unlink(src)
+    except OSError as e:
+        log(f"could not remove {entry!r} from the queue either ({e.strerror}): `runner status`")
+
+
+def refuse(entry: str, why: str) -> None:
+    """Logged, the entry out of the queue, and the result <id>.done says why."""
+    log(f"refused {entry!r}: {why}")
+    say(f"refused {entry!r}: {why}")
+    rid = entry[:-4] if entry.endswith(".req") else ""
+    done = results() / f"{rid}.done"
+    if ID_RE.fullmatch(rid) and not os.path.lexists(done) and not os.path.lexists(results() / f"run-{rid}.log"):
+        try:
+            write_private(done, f"exit=refused\nwhy={why}\n")
+        except OSError as e:
+            log(f"could not write {rid}.done: {e.strerror}")
+    take_out(entry)
+
+
+# --- config.json: written at install, checked on every read ---------------------------------------------------------
+
+def safe_dir(p: str) -> bool:
+    """An absolute folder that is not group or other writable and not inside a git work tree (m5)."""
+    if not (os.path.isabs(p) and SAFE.fullmatch(p) and "/../" not in p + "/" and "/./" not in p + "/"):
+        return False
+    try:
+        st = os.stat(p)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o022:
+        return False
+    q = Path(p)
+    return not any(os.path.lexists(d / ".git") for d in (q, *q.parents))
+
+
+def checked(c: dict) -> dict:
+    """config.json's content, or Fail: every field of its form."""
+    def bad(what):
+        raise Fail(f"config.json: {what} is not of its form: install again")
+    if not isinstance(c, dict) or set(c) != {"projects", "remote", "path", "git", "python", "env", "timeout"}:
+        bad("its set of keys")
+    p = c["projects"]
+    if not (isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) and PROJECT_RE.fullmatch(x) for x in p)
+            and p[0] != p[1]):
+        bad("projects")
+    if not (isinstance(c["remote"], str) and REMOTE_RE.fullmatch(c["remote"])):
+        bad("remote")
+    path = c["path"]
+    if not (isinstance(path, str) and path and all(safe_dir(d) for d in path.split(":"))):
+        bad("path")
+    for k in ("git", "python"):
+        x = c[k]
+        if not (isinstance(x, str) and os.path.isabs(x) and SAFE.fullmatch(x) and os.path.isfile(x)
+                and os.access(x, os.X_OK) and safe_dir(os.path.dirname(x))):
+            bad(k)
+    env = c["env"]
+    if not (isinstance(env, dict) and "HOME" in env and set(env) <= {"HOME", *XDG_VARS} and
+            all(isinstance(v, str) and os.path.isabs(v) and SAFE.fullmatch(v) for v in env.values())):
+        bad("env")
+    t = c["timeout"]
+    if not (isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) and 1 <= t <= 24 * 3600):
+        bad("timeout")
+    return c
+
+
+def config() -> dict:
+    f = runner_dir() / "config.json"
+    fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd) as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise Fail(f"{f} is not a plain file")
+        return checked(json.loads(fh.read(64 * 1024)))
+
+
+def run_time(value) -> float:
+    """The run's time in seconds: a finite number from 1 to a day."""
+    try:
+        t = float(value)
+    except (TypeError, ValueError):
+        raise Fail(f"the run's time {value!r} is no number") from None
+    if not (math.isfinite(t) and 1 <= t <= 24 * 3600):
+        raise Fail(f"the run's time {value!r} is not a finite number of seconds from 1 to 86400")
+    return t
+
+
+# --- one run --------------------------------------------------------------------------------------------------------
+
+def plan_steps(plan: str, a: str, b: str, label: str) -> list:
+    """The plan's fixed commands, as box-container's arguments."""
+    check = ["check", a, "--peer", b, "--label", label]
+    if plan == "full":
+        return [["up", a, "--scratch"], ["up", b, "--scratch"], ["pair", a, "--to", b], ["start", a, "--restart"],
+                ["start", b, "--restart"], check]
+    if plan == "check":
+        return [check]
+    return [["down", a], ["down", b]]
+
+
+def child_env(conf: dict) -> dict:
+    """A run's children's environment, from a short allow list (m4): nothing else of the service's reaches them."""
+    env = {k: os.environ[k] for k in PASS_VARS if os.environ.get(k)}
+    env.update(conf["env"])
+    env.update(PATH=conf["path"], GIT_TERMINAL_PROMPT="0", GIT_NO_REPLACE_OBJECTS="1", GIT_ATTR_NOSYSTEM="1",
+               GIT_CEILING_DIRECTORIES=str(runner_dir()))
+    return env
+
+
+def git_env(conf: dict) -> dict:
+    """The runner's own git: none of your git config either (the remote is public)."""
+    return {**child_env(conf), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def git_args() -> list:
+    """-c for every git the runner runs: no hooks, fsmonitor, attribute file, upkeep or protocol but https."""
+    args = []
+    for kv in ("core.hooksPath=/dev/null", "core.fsmonitor=false", "core.attributesFile=/dev/null",
+               "maintenance.auto=false", "gc.auto=0", "protocol.allow=never",
+               *(f"protocol.{p}.allow=always" for p in PROTOCOLS)):
+        args += ["-c", kv]
+    return args
+
+
+class Run:
+    def __init__(self, rid: str, req: dict, conf: dict):
+        self.rid, self.req, self.conf = rid, req, conf
+        self.deadline = time.monotonic() + conf["timeout"]
+        self.env, self.genv = child_env(conf), git_env(conf)
+        self.path = results() / f"run-{rid}.log"
+        self.work = None
+        self.branch = ""
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        self.out = os.fdopen(fd, "w+")
+
+    def note(self, line: str) -> None:
+        self.out.write(line + "\n")
+        self.out.flush()
+
+    def call(self, argv: list, cwd: str, limit: float = None) -> int:
+        """argv, no shell, its own process group, output to the log; 124 when the run's time is up."""
+        left = self.deadline - time.monotonic()
+        if limit is not None:
+            left = min(left, limit)
+        self.note(f"=== {time.strftime('%H:%M:%S')} {' '.join(argv)}")
+        if left <= 0:
+            self.note("=== not run: the run's time is up")
+            return 124
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.STDOUT, cwd=cwd,
+                             env=self.genv if argv[:1] == [self.conf["git"]] else self.env, start_new_session=True)
+        try:
+            rc = p.wait(timeout=left)
+        except subprocess.TimeoutExpired:
+            stop_group(p)
+            self.note(f"=== timeout: the whole run may take {self.conf['timeout']:g}s; its process group was stopped")
+            return 124
+        except Stopped:
+            stop_group(p)
+            self.note("=== stopped: SIGTERM (systemd's stop); its process group was stopped")
+            raise
+        self.note(f"=== exit {rc}")
+        return rc
+
+    def git(self, *args, capture=False, limit=None) -> subprocess.CompletedProcess:
+        argv = [self.conf["git"], *git_args(), *args]
+        if capture:
+            left = max(1, min(self.deadline - time.monotonic(), limit or float("inf")))
+            return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, env=self.genv,
+                                  cwd=str(self.work), timeout=left)
+        return subprocess.CompletedProcess(argv, self.call(argv, cwd=str(self.work), limit=limit))
+
+    def checkout(self) -> "Path | None":
+        """The commit, fetched into a new folder of this run's own and checked out detached, once it is the head of a
+        branch on the remote; that folder's box-container, or None (why: in the log)."""
+        remote, commit = self.conf["remote"], self.req["commit"]
+        self.work = Path(tempfile.mkdtemp(prefix=f"run-{self.rid}.", dir=runner_dir()))
+        if self.git("init", "--quiet", "--template=", str(self.work)).returncode:
+            return None
+        # the folder's own config, for box-container's git too (it lays this tree out for the boxes)
+        for kv in ("core.hooksPath=/dev/null", "core.fsmonitor=false", "core.attributesFile=/dev/null",
+                   "maintenance.auto=false", "gc.auto=0"):
+            if self.git("config", *kv.split("=", 1)).returncode:
+                return None
+        try:
+            heads = self.git("ls-remote", "--heads", remote, capture=True, limit=LS_REMOTE_TIME)
+        except subprocess.TimeoutExpired:
+            self.note(f"=== git ls-remote {remote} took more than {LS_REMOTE_TIME}s")
+            return None
+        if heads.returncode != 0:
+            self.note(f"=== git ls-remote {remote} failed ({heads.returncode}): "
+                      f"{clean(heads.stderr.strip()[-300:], True)}")
+            return None
+        branches = sorted(ref for sha, _, ref in (l.partition("\t") for l in heads.stdout.splitlines())
+                          if sha == commit and BRANCH_RE.fullmatch(ref))
+        if not branches:
+            self.note(f"=== refused: {commit} is not the head of a branch on {remote}")
+            return None
+        self.branch = branches[0][len("refs/heads/"):]
+        self.note(f"=== {commit} is the head of {self.branch} on {remote}")
+        if self.git("fetch", "--quiet", "--no-tags", "--depth=1", remote, branches[0]).returncode:
+            return None
+        got = self.git("rev-parse", "--verify", "--quiet", "FETCH_HEAD^{commit}", capture=True).stdout.strip()
+        if got != commit:
+            self.note(f"=== refused: {self.branch} moved to {got or '?'} before the fetch: ask again")
+            return None
+        if self.git("-c", "advice.detachedHead=false", "checkout", "--quiet", "--force", "--detach", commit).returncode:
+            return None
+        head = self.git("rev-parse", "HEAD", capture=True).stdout.strip()
+        script = self.work / "core" / "scripts" / "box-container"
+        if head != commit or not (os.path.lexists(script) and stat.S_ISREG(os.lstat(script).st_mode)):
+            self.note(f"=== refused: the run's folder is at {head or '?'}, or has no core/scripts/box-container")
+            return None
+        return script
+
+    def go(self) -> int:
+        a, b = self.conf["projects"]
+        self.note(f"=== run {self.rid}: plan {self.req['plan']}, commit {self.req['commit']}, label {self.req['label']}"
+                  f", projects {a} {b}")
+        script = self.checkout()
+        if not script:
+            return 2
+        rc = 0
+        for args in plan_steps(self.req["plan"], a, b, self.req["label"]):
+            got = self.call([self.conf["python"], "-I", str(script), *args], cwd=str(runner_dir()))
+            rc = rc or got
+            if got and (self.req["plan"] != "down" or got == 124):
+                break  # full stops at the first failing step; down takes both, unless the time is up
+        return rc
+
+    def summary(self) -> str:
+        """The results summary line check printed last ("results: <file> (N failed of M)"), from the last 64 KiB of
+        the log this run holds open (never read again by its path)."""
+        try:
+            self.out.flush()
+            size = os.fstat(self.out.fileno()).st_size
+            raw = os.pread(self.out.fileno(), TAIL, max(0, size - TAIL))
+        except OSError:
+            return ""
+        lines = raw.decode("utf-8", "replace").splitlines()
+        return next((clean(l, True) for l in reversed(lines) if l.startswith("results: ")), "")[:300]
+
+    def close(self) -> None:
+        if self.work:
+            shutil.rmtree(self.work, ignore_errors=True)
+        self.out.close()
+
+
+def stop_group(p: subprocess.Popen) -> None:
+    for sig, wait in ((signal.SIGTERM, KILL_GRACE), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(p.pid, sig)
+        except ProcessLookupError:
+            return
+        try:
+            p.wait(timeout=wait)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def finish(rid: str, text: str) -> None:
+    try:
+        write_private(results() / f"{rid}.done", text)
+    except OSError as e:
+        log(f"run {rid}: could not write {rid}.done ({e.strerror}); its log is run-{rid}.log")
+
+
+def run_one(entry: str, rid: str, req: dict, conf: dict) -> int:
+    """The request's log made first (O_EXCL), then the request out of the queue, then the run; its result always."""
+    try:
+        run = Run(rid, req, conf)
+    except OSError as e:
+        refuse(entry, f"no log could be made: {e.strerror}")
+        return 2
+    try:
+        os.unlink(requests_dir() / entry)  # read: it leaves the queue before it runs
+    except OSError as e:
+        run.note(f"=== not run: could not take {entry} out of the queue ({e.strerror})")
+        take_out(entry)
+        run.close()
+        finish(rid, f"exit=refused\nwhy=could not take it out of the queue: {e.strerror}\nlog={run.path}\n")
+        return 2
+    log(f"run {rid}: plan {req['plan']}, commit {req['commit']}, label {req['label']}")
+    stopped = False
+    try:
+        rc = run.go()
+    except Stopped:
+        rc, stopped = 143, True
+    except Exception as e:  # noqa: BLE001  the result says it; the next request goes on
+        run.note(f"=== the runner failed: {type(e).__name__}: {clean(e, True)[:300]}")
+        rc = 2
+    line = run.summary()
+    try:
+        run.close()
+    except OSError:
+        pass
+    finish(rid, f"exit={rc}\nresults={line or 'none'}\ncommit={req['commit']}\nbranch={run.branch or 'none'}\n"
+                f"plan={req['plan']}\nlabel={req['label']}\nlog={run.path}\n")
+    log(f"run {rid}: exit {rc}; {line or 'no results line'}")
+    say(f"run {rid}: exit {rc}; {line or 'no results line'}")
+    if stopped:
+        raise Stopped()
+    return rc
+
+
+def mark_interrupted() -> None:
+    """A run-<id>.log with no <id>.done was cut short (SIGKILL, a crash, the machine off): its result says so."""
+    try:
+        names = os.listdir(results())
+    except OSError:
+        return
+    for n in names:
+        rid = n[4:-4] if n.startswith("run-") and n.endswith(".log") else ""
+        if ID_RE.fullmatch(rid) and not os.path.lexists(results() / f"{rid}.done"):
+            log(f"run {rid}: its log has no result: interrupted")
+            finish(rid, f"exit=interrupted\nwhy=the runner was stopped before it wrote a result\n"
+                        f"log={results() / n}\n")
+
+
+def on_term(_sig, _frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise Stopped()
+
+
+def serve(_a) -> int:
+    """What the service runs: one request (the first that is not refused), then it ends; systemd's path unit starts
+    it again while the queue is not empty, and ends the service's whole cgroup when it ends."""
+    global SERVE_ROOT
+    if agent_session():
+        raise Fail("refused: an agent session runs this; the runner's service runs it (systemd)")
+    me = Path(os.path.abspath(__file__))
+    if me.parent.name != "box-runner" or me.name != "runner.py":
+        raise Fail(f"refused: serve is the installed runner's ({me} is not box-runner/runner.py)")
+    SERVE_ROOT = me.parent.parent
+    signal.signal(signal.SIGTERM, on_term)
+    try:
+        for d in (results(), requests_dir()):
+            private_dir(d, make=False)
+        private_dir(refused_dir())
+        private_dir(runner_dir(), make=False)
+        lock = os.open(runner_dir() / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say("another run holds the lock: the service starts again when it ends")
+            os.close(lock)
+            return 0
+        try:
+            mark_interrupted()
+            try:
+                conf = config()
+            except (OSError, ValueError, KeyError, TypeError, Fail) as e:
+                why = f"the runner's config.json is unreadable or wrong ({clean(e, True)[:200]}): install again"
+                log(f"no run: {why}")
+                for entry in sorted(os.listdir(requests_dir())):
+                    refuse(entry, why)  # out of the queue, so the path unit does not start the service for ever
+                raise Fail(why) from None
+            if no_new_privs():  # the unit sets no NoNewPrivileges; something else ran this: no plan runs
+                log(f"no run: {NNP_REFUSED}")
+                for entry in sorted(os.listdir(requests_dir())):
+                    refuse(entry, NNP_REFUSED)  # out of the queue, so the path unit does not start it for ever
+                raise Fail(NNP_REFUSED)
+            tried = set()
+            while True:
+                entries = sorted(e for e in os.listdir(requests_dir()) if e not in tried)
+                if not entries:
+                    return 0
+                entry = entries[0]
+                tried.add(entry)
+                try:
+                    rid, req = read_request(entry)
+                except (Fail, OSError) as e:
+                    refuse(entry, str(e) if isinstance(e, Fail) else f"{type(e).__name__}: {e.strerror}")
+                    continue
+                run_one(entry, rid, req, conf)
+                return 0  # one request per start of the service
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            os.close(lock)
+    except Stopped:
+        say("stopped: SIGTERM")
+        return 143
+
+
+# --- install, uninstall, status, request ----------------------------------------------------------------------------
+
+def systemctl(*args) -> subprocess.CompletedProcess:
+    cmd = os.environ.get("LANE_SYSTEMCTL") or "systemctl"
+    try:
+        return subprocess.run([cmd, "--user", *args], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              timeout=60)
+    except FileNotFoundError:
+        raise Fail(f"{cmd} not found: the runner needs a systemd user manager") from None
+
+
+def units(python: str, path: str, timeout: float) -> dict:
+    run = runner_dir() / "runner.py"
+    for p in (python, str(run), str(requests_dir()), path):
+        if not SAFE.fullmatch(p):
+            raise Fail(f"refused: {p} has a character a unit file would need escaped: nothing was installed")
+    return {
+        f"{UNIT}.path": f"""# lane-control box container runner (CTR-1, docs/containers.md): written by `runner install`
+[Unit]
+Description=lane-control box container runner: a request waits
+
+[Path]
+DirectoryNotEmpty={requests_dir()}
+Unit={UNIT}.service
+
+[Install]
+WantedBy=default.target
+""",
+        f"{UNIT}.service": f"""# lane-control box container runner (CTR-1, docs/containers.md): written by `runner install`
+# In your user manager, outside Orca: Podman's cgroups are right here. No NoNewPrivileges: Podman's newuidmap needs
+# its setuid bit. Delegate: Podman reads this unit's own controllers (memory, pids, cpu) as the boxes' limits.
+# One request per start; TimeoutStartSec (the run's time plus {GRACE}s) ends the whole cgroup, whatever left the
+# run's process group.
+[Unit]
+Description=lane-control box container runner: one requested trial plan from a pushed branch head
+
+[Service]
+Type=oneshot
+ExecStart={python} -I {run} serve
+Environment=PATH={path}
+Delegate=yes
+TimeoutStartSec={int(math.ceil(timeout)) + GRACE}
+""",
+    }
+
+
+def tree_of_runner() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def install_git(git: str, tree: Path, *args) -> subprocess.CompletedProcess:
+    return subprocess.run([git, *git_args(), "-C", str(tree), *args], capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL, timeout=60,
+                          env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+                               "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"})
+
+
+def kept_path() -> "tuple[str, list]":
+    """(PATH for the runs, the entries dropped): absolute folders, not group or other writable, outside git work trees."""
+    kept, dropped = [], []
+    for d in (os.environ.get("PATH") or "").split(":"):
+        if d and d not in kept:
+            (kept if safe_dir(d) else dropped).append(d)
+    return ":".join(kept), dropped
+
+
+def which(name: str, path: str) -> str:
+    for d in path.split(":"):
+        f = os.path.join(d, name)
+        if os.path.isfile(f) and os.access(f, os.X_OK):
+            return f
+    return ""
+
+
+def cmd_install(a) -> int:
+    refuse_agent("install")
+    a_, b_ = a.projects
+    for p in (a_, b_):
+        if not PROJECT_RE.fullmatch(p):
+            raise Fail(f"{p!r} is not a project name for a box")
+    if a_ == b_:
+        raise Fail("two different projects")
+    timeout = run_time(os.environ.get("LANE_BOX_RUNNER_TIMEOUT") or RUN_TIME)
+    path, dropped = kept_path()
+    if not path:
+        raise Fail("refused: no folder of your PATH is safe to keep (absolute, not group or other writable, outside "
+                   "git work trees)")
+    git = os.environ.get("LANE_GIT") or which("git", path)
+    python = which("python3", path) or sys.executable
+    for what, f in (("git", git), ("python3", python)):
+        if not (f and os.path.isabs(f) and safe_dir(os.path.dirname(f))):
+            raise Fail(f"refused: no {what} in a kept PATH folder ({f or 'none found'}): nothing was installed")
+    tree = tree_of_runner()
+    remote = a.remote
+    if not remote:
+        r = install_git(git, tree, "remote", "get-url", "origin")
+        remote = r.stdout.strip() if r.returncode == 0 else ""
+    if not REMOTE_RE.fullmatch(remote or ""):
+        shown = clean(re.sub(r"//[^/]*@", "//<user>@", remote or ""), True)  # N4: a password is never printed
+        raise Fail(f"refused: the remote {shown or '(none found)'!r} is not a public https URL with no "
+                   "user or password in it: only what was pushed there runs. Give --remote https://<host>/<path>")
+    me = Path(__file__).resolve()
+    if not (tree / ".lane-control-root").exists():
+        raise Fail(f"refused: install from a lane-control checkout ({tree} is none)")
+    head = install_git(git, tree, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    dirty = install_git(git, tree, "status", "--porcelain", "--untracked-files=no")
+    if head.returncode or not re.fullmatch(r"[0-9a-f]{40}", head.stdout.strip()) or dirty.returncode:
+        raise Fail(f"refused: {tree} is no git checkout git can read: install from a clean checkout of the reviewed "
+                   "head")
+    if dirty.stdout.strip():
+        raise Fail(f"refused: {tree} has changes not committed: install from a clean checkout of the reviewed head "
+                   f"({clean(dirty.stdout.strip(), True)[:200]})")
+    env = {"HOME": str(home()), **{k: os.environ[k] for k in XDG_VARS if os.environ.get(k)}}
+    for k, v in env.items():
+        if not (os.path.isabs(v) and SAFE.fullmatch(v)):
+            raise Fail(f"refused: {k}={v!r} is not an absolute path a unit can hold")
+    text = me.read_bytes()
+    conf = checked({"projects": [a_, b_], "remote": remote, "path": path, "git": git, "python": python, "env": env,
+                    "timeout": timeout})
+    made = units(python, path, timeout)
+    for d in (results(), requests_dir(), refused_dir(), runner_dir()):
+        private_dir(d)
+    write_private(runner_dir() / "runner.py", text.decode(), 0o700)
+    write_private(runner_dir() / "config.json", json.dumps(conf, indent=1) + "\n")
+    unit_dir().mkdir(parents=True, exist_ok=True)
+    for name, text_ in made.items():
+        write_private(unit_dir() / name, text_, 0o644)
+    for args in (("daemon-reload",), ("enable", "--now", f"{UNIT}.path")):
+        r = systemctl(*args)
+        if r.returncode:
+            raise Fail(f"systemctl --user {' '.join(args)} failed: {clean(r.stderr.strip()[-300:], True)}")
+    say(f"installed: {unit_dir() / (UNIT + '.path')} and {UNIT}.service (enabled: a link in default.target.wants; "
+        "the service runs in your user manager, outside Orca)")
+    say(f"runner: {runner_dir() / 'runner.py'}, sha256 {hashlib.sha256(text).hexdigest()}, from {tree} at "
+        f"{head.stdout.strip()}")
+    say(f"projects: {a_} and {b_} (scratch boxes); remote: {remote}; a run takes {timeout:g}s at most")
+    say(f"git: {git}; python3: {python}; PATH kept: {path}" +
+        (f"; dropped (writable by others or in a git work tree): {':'.join(dropped)}" if dropped else ""))
+    say(f"what it runs: a request in {requests_dir()} (lane-control box container runner request <commit> --label L "
+        "--plan full|check|down): up, pair, start, check or down of those two boxes, from that commit when it is the "
+        "head of a branch on the remote, fetched into a new folder for that run")
+    say("what you give up: code from any pushed branch head of that remote runs as you, with rootless Podman, when a "
+        "request names it. A convenience, not a wall: an agent in the lane-srt sandbox cannot write a request; an "
+        "agent outside it can write this runner itself (docs/containers.md, 'The trial runner')")
+    say(f"results: {results()}/<id>.done and run-<id>.log. Undo: lane-control box container runner uninstall")
+    return 0
+
+
+def cmd_uninstall(_a) -> int:
+    refuse_agent("uninstall")
+    d = runner_dir()
+    if os.path.lexists(d) and not stat.S_ISDIR(os.lstat(d).st_mode):
+        raise Fail(f"refused: {d} is a link or no folder: nothing was changed; remove it yourself")
+    files = [unit_dir() / f"{UNIT}.path", unit_dir() / f"{UNIT}.service"]
+    gone, left = [], []
+    if any(os.path.lexists(f) for f in files):
+        for args in (("disable", "--now", f"{UNIT}.path"), ("stop", f"{UNIT}.service")):
+            r = systemctl(*args)
+            if r.returncode:
+                raise Fail(f"systemctl --user {' '.join(args)} failed ({clean(r.stderr.strip()[-200:], True)}): "
+                           "nothing was removed (a run may be live); try again, or stop it yourself")
+        systemctl("reset-failed", f"{UNIT}.path", f"{UNIT}.service")  # a failed unit would stay listed
+    for f in files:
+        if os.path.lexists(f):
+            os.unlink(f)
+            gone.append(f.name)
+    if gone:
+        r = systemctl("daemon-reload")
+        if r.returncode:
+            left.append(f"systemctl --user daemon-reload failed ({clean(r.stderr.strip()[-200:], True)}): run it")
+    if os.path.lexists(d):
+        shutil.rmtree(d)
+        gone.append(str(d))
+    if os.path.isdir(requests_dir()) and not os.path.islink(requests_dir()):
+        for entry in sorted(os.listdir(requests_dir())):
+            if os.path.isdir(refused_dir()) and not os.path.islink(refused_dir()):
+                refuse(entry, "the runner was uninstalled before it ran")
+                left.append(f"refused waiting request {entry!r}")
+    say(f"removed: {', '.join(gone) or 'nothing (not installed)'}; kept: {results()} (results, logs)")
+    for line in left:
+        say(f"left: {line}")
+    say("the trial's boxes, networks, volumes, images and scratch projects stay: lane-control box container down --all "
+        "--purge (and --images) takes them")
+    return 0
+
+
+def cmd_status(_a) -> int:
+    path, svc = unit_dir() / f"{UNIT}.path", f"{UNIT}.service"
+    if not os.path.lexists(path):
+        say("runner: not installed (the owner's line: lane-control box container runner install)")
+        return 0
+    try:
+        enabled = systemctl("is-enabled", f"{UNIT}.path").stdout.strip() or "unknown"
+        active = systemctl("is-active", f"{UNIT}.path").stdout.strip() or "unknown"
+        running = systemctl("is-active", svc).stdout.strip() or "unknown"
+    except (Fail, subprocess.TimeoutExpired, OSError):
+        enabled = active = running = "unknown (no systemctl here)"
+    enabled, active, running = (clean(x, True)[:40] for x in (enabled, active, running))
+    say(f"runner: {UNIT}.path {enabled}, {active}; {svc} {running}")
+    if "failed" in (active, running):
+        say(f"a unit has failed: journalctl --user -u {svc}, then systemctl --user reset-failed {UNIT}.path {svc} "
+            f"and systemctl --user start {UNIT}.path")
+    try:
+        conf = config()
+        say(f"projects: {conf['projects'][0]} and {conf['projects'][1]}; remote: {conf['remote']}")
+    except (OSError, ValueError, KeyError, TypeError, Fail) as e:
+        say(f"config: unreadable or wrong ({type(e).__name__})")
+    try:
+        queued = sorted(os.listdir(requests_dir()))
+    except OSError:
+        queued = []
+    say(f"queued: {', '.join(repr(q) for q in queued[:20]) or 'none'}" +
+        (f" and {len(queued) - 20} more" if len(queued) > 20 else ""))
+    done = []
+    try:
+        with os.scandir(results()) as it:
+            for e in it:
+                if e.name.endswith(".done") and ID_RE.fullmatch(e.name[:-5]):
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        done.append((st.st_mtime, e.name))
+    except OSError:
+        pass
+    for _, name in sorted(done)[-5:]:
+        text = read_small(results() / name, MAX_DONE)
+        say(f"{name}: {clean(text, True)[:200] if text is not None else '(not a plain file of yours, or too big)'}")
+    return 0
+
+
+def cmd_request(a) -> int:
+    req = {"commit": a.commit, "label": a.label, "plan": a.plan}
+    for k, v in req.items():
+        if not FIELDS[k].fullmatch(v or ""):
+            raise Fail(f"{k} {v!r} is not of its form ({FIELDS[k].pattern})")
+    rid = a.id or f"{a.label}-{time.strftime('%Y%m%d-%H%M%S')}"
+    if not ID_RE.fullmatch(rid):
+        raise Fail(f"id {rid!r}: a-z, 0-9 and -, at most 40")
+    private_dir(results(), make=False)
+    private_dir(requests_dir(), make=False)
+    if any(os.path.lexists(p) for p in (results() / f"{rid}.done", results() / f"run-{rid}.log",
+                                        requests_dir() / f"{rid}.req")):
+        raise Fail(f"id {rid} is taken: give another (--id)")
+    tmp = results() / f".{rid}.req.{os.getpid()}"  # written beside the queue, then moved in whole
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("".join(f"{k}={v}\n" for k, v in req.items()))
+    os.rename(tmp, requests_dir() / f"{rid}.req")
+    say(f"requested {rid}: plan {a.plan} at {a.commit}; result: {results() / (rid + '.done')}, log: "
+        f"{results() / ('run-' + rid + '.log')}")
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="lane-control box container runner", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog="docs/containers.md, 'The trial runner': what it runs, what you give up.")
+    sub = p.add_subparsers(dest="verb", required=True)
+    i = sub.add_parser("install", help="the owner's, once: the .path and .service units")
+    i.add_argument("--projects", nargs=2, default=["scratch", "scratch2"], metavar=("A", "B"))
+    i.add_argument("--remote", help="lane-control's public https URL (default: this tree's origin)")
+    sub.add_parser("uninstall", help="the units and the runner's folder go; waiting requests are refused")
+    sub.add_parser("status", help="installed, its state, the queue, the last results")
+    r = sub.add_parser("request", help="ask for a run (the coordinator's)")
+    r.add_argument("commit")
+    r.add_argument("--label", required=True)
+    r.add_argument("--plan", required=True, choices=("full", "check", "down"))
+    r.add_argument("--id", help="the request's id (default: <label>-<date>-<time>)")
+    sub.add_parser("serve", help="what the service runs")
+    return p
+
+
+def main(argv=None) -> int:
+    a = parser().parse_args(argv)
+    try:
+        return {"install": cmd_install, "uninstall": cmd_uninstall, "status": cmd_status, "request": cmd_request,
+                "serve": serve}[a.verb](a)
+    except Fail as e:
+        print(f"box runner: {clean(e)}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

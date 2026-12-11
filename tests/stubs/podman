@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""A stand-in for podman (CTR-1, tests/test_box_container.py): it runs nothing and starts nothing. Every call is one
+JSON line in $PODMAN_STUB_DIR/calls.jsonl (its argv, and its stdin when it reads one); images, networks, volumes and
+containers are kept in $PODMAN_STUB_DIR/state.json, so `up` twice, `down` and `check` see what the last call made.
+`podman info` answers $PODMAN_STUB_DIR/info.json; `exec ... python3 -I -` (the escape probes) answers probes.json;
+`exec <c> orca-ide ...` answers as an Orca server that is ready, mints a pairing link (PAIRING_SECRET below, so a test
+can look for it anywhere it must not be) and lists terminals.json."""
+import json
+import os
+import sys
+from pathlib import Path
+
+D = Path(os.environ["PODMAN_STUB_DIR"])
+STATE = D / "state.json"
+PAIRING_SECRET = "orca://pair?code=STUBPAIRINGSECRETdoNotLeak0123456789"
+argv = sys.argv[1:]
+
+
+def load():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {"images": [], "networks": {}, "volumes": {}, "containers": {}, "paired": {}}
+
+
+def save(s):
+    STATE.write_text(json.dumps(s, indent=1))
+
+
+def out(obj, rc=0):
+    print(obj if isinstance(obj, str) else json.dumps(obj))
+    sys.exit(rc)
+
+
+s = load()
+reads = argv[:1] == ["exec"] and "-i" in argv[:3]
+raw = sys.stdin.buffer.read() if reads else b""
+stdin = raw.decode("utf-8", "replace")
+with open(D / "calls.jsonl", "a") as f:
+    f.write(json.dumps({"argv": argv, "stdin": stdin if len(raw) < 10000 else f"<{len(raw)} bytes>"}) + "\n")
+if os.environ.get("PODMAN_STUB_FAIL") and argv[:1] == [os.environ["PODMAN_STUB_FAIL"]]:
+    print(f"Error: stub failure of {argv[0]}{os.environ.get('PODMAN_STUB_FAIL_SAY', '')}", file=sys.stderr)
+    sys.exit(125)
+
+if argv == ["--version"]:
+    out("podman version 5.8.8")
+if argv[:1] == ["info"]:
+    out((D / "info.json").read_text())
+
+
+def opts(args, names):
+    """{flag: [values]} for flags that take a value, and the positionals after them."""
+    got, pos, i = {}, [], 0
+    while i < len(args):
+        a = args[i]
+        if a in names:
+            got.setdefault(a, []).append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        pos.append(a)
+        i += 1
+    return got, pos
+
+
+kind = argv[0] if argv else ""
+if kind in ("image", "network", "volume", "container") and argv[1:2] == ["exists"]:
+    table = {"image": s["images"], "network": s["networks"], "volume": s["volumes"], "container": s["containers"]}
+    sys.exit(0 if argv[2] in table[kind] else 1)
+if kind == "build":
+    o, _ = opts(argv[1:], {"-t", "--target", "--label", "-f"})
+    s["images"].append(o["-t"][0])
+    save(s)
+    print(f"built {o['-t'][0]}")
+    sys.exit(0)
+if kind == "network":
+    if argv[1] == "create":
+        o, pos = opts(argv[2:], {"--subnet", "--label"})
+        if pos[0] in s["networks"]:
+            print(f"Error: network name {pos[0]} already used", file=sys.stderr)
+            sys.exit(125)
+        taken = [n for n, v in s["networks"].items() if o["--subnet"][0] in [x["subnet"] for x in v["subnets"]]]
+        if taken:  # as Podman: a subnet in use by another network is refused
+            print(f"Error: subnet {o['--subnet'][0]} is already used on the host or by another config ({taken[0]})",
+                  file=sys.stderr)
+            sys.exit(125)
+        s["networks"][pos[0]] = {"name": pos[0], "internal": "--internal" in argv, "dns_enabled": True,
+                                 "subnets": [{"subnet": o["--subnet"][0]}],
+                                 "labels": dict(x.split("=", 1) for x in o.get("--label", []))}
+        save(s)
+        out(pos[0])
+    if argv[1] == "inspect":
+        out([s["networks"][argv[2]]])
+    if argv[1] == "ls":
+        out(list(s["networks"].values()))
+    if argv[1] in ("connect", "disconnect"):
+        o, pos = opts(argv[2:], {"--ip"})
+        net, name = pos
+        c = s["containers"].get(name)
+        if not c or net not in s["networks"]:
+            print(f"Error: no such {net} or {name}", file=sys.stderr)
+            sys.exit(125)
+        nets = c["NetworkSettings"]["Networks"]
+        if argv[1] == "connect":
+            nets[net] = {"IPAddress": o.get("--ip", [""])[0]}
+        else:
+            nets.pop(net, None)
+        save(s)
+        out("")
+    if argv[1] == "rm":
+        used = [n for n, c in s["containers"].items() if argv[2] in c["NetworkSettings"]["Networks"]]
+        if used:  # as Podman: a network in use is not removed (without -f, which removes the containers)
+            print(f"Error: {argv[2]} is in use by {used}", file=sys.stderr)
+            sys.exit(2)
+        s["networks"].pop(argv[2], None)
+        save(s)
+        out(argv[2])
+if kind == "volume":
+    if argv[1] == "create":
+        o, pos = opts(argv[2:], {"--label"})
+        s["volumes"][pos[0]] = {"Name": pos[0], "Labels": dict(x.split("=", 1) for x in o.get("--label", []))}
+        save(s)
+        out(pos[0])
+    if argv[1] == "ls":
+        out(list(s["volumes"].values()))
+    if argv[1] == "rm":
+        s["volumes"].pop(argv[2], None)
+        save(s)
+        out(argv[2])
+if kind == "run":
+    o, pos = opts(argv[1:], {"--name", "--hostname", "--label", "--network", "--userns", "--cap-drop", "--security-opt",
+                             "--memory", "--memory-swap", "--cpus", "--pids-limit", "--restart", "-v", "-p", "--env",
+                             "--dns"})
+    name = o["--name"][0]
+    if name in s["containers"]:
+        print(f"Error: the container name {name!r} is already in use", file=sys.stderr)
+        sys.exit(125)
+    size = {"g": 1024 ** 3, "m": 1024 ** 2}
+    mem = o.get("--memory", ["0"])[0]
+    mem_b = int(mem[:-1]) * size[mem[-1]] if mem[-1:] in size else int(mem)
+    ports = {}
+    for p in o.get("-p", []):
+        ip, hp, cp = p.split(":")
+        ports[f"{cp}/tcp"] = [{"HostIp": ip, "HostPort": hp}]
+    mounts = []
+    for v in o.get("-v", []):
+        src, dst = v.split(":")[:2]
+        mounts.append({"Type": "bind" if src.startswith("/") else "volume", "Source": src, "Destination": dst})
+    s["containers"][name] = {
+        "Name": name, "Image": pos[0] if pos else "",
+        "State": {"Running": True, "Pid": int(os.environ.get("PODMAN_STUB_PID") or 0)},
+        "Config": {"Hostname": o.get("--hostname", [name])[0], "Env": o.get("--env", []),
+                   "User": "agent" if "lc-box:" in (pos[0] if pos else "") else "65534:65534",
+                   "Labels": dict(x.split("=", 1) for x in o.get("--label", []))},
+        "HostConfig": {"Privileged": "--privileged" in argv, "CapAdd": [], "CapDrop": ["ALL"],
+                       "SecurityOpt": o.get("--security-opt", []), "Memory": mem_b,
+                       "MemorySwap": mem_b, "PidsLimit": int(o.get("--pids-limit", ["0"])[0]),
+                       "NanoCpus": int(float(o.get("--cpus", ["0"])[0]) * 1e9), "PortBindings": ports,
+                       "UsernsMode": o.get("--userns", [""])[0]},
+        "NetworkSettings": {"Networks": {n.split(":")[0]: {} for n in o.get("--network", [])}},
+        "Mounts": mounts}
+    save(s)
+    out("0123456789ab")
+if kind in ("container", "inspect") and argv[1:2] == ["inspect"]:
+    c = s["containers"].get(argv[2])
+    if not c:
+        print(f"Error: no such container {argv[2]}", file=sys.stderr)
+        sys.exit(125)
+    out([c])
+if kind == "logs":  # what a test wrote in logs-<name>.txt
+    f = D / f"logs-{argv[-1]}.txt"
+    print(f.read_text() if f.exists() else "", end="")
+    sys.exit(0)
+if kind in ("start", "restart"):
+    s["containers"][argv[-1]]["State"]["Running"] = True
+    save(s)
+    out(argv[-1])
+if kind == "rm":
+    s["containers"].pop(argv[-1], None)
+    save(s)
+    out(argv[-1])
+if kind == "ps":
+    out([{"Names": [n], "State": c["State"].get("Status") or ("running" if c["State"]["Running"] else "exited"),
+          "Ports": [{"host_ip": b["HostIp"], "host_port": b["HostPort"]}
+                    for v in c["HostConfig"]["PortBindings"].values() for b in v]}
+         for n, c in s["containers"].items()])
+if kind == "images":
+    out([{"Id": i, "Names": [i]} for i in s["images"]])
+if kind == "rmi":
+    s["images"] = [i for i in s["images"] if i != argv[1]]
+    save(s)
+    out(argv[1])
+if kind == "exec":
+    o, pos = opts(argv[1:], {"-w", "--env"})
+    name, cmd = pos[0], list(argv[argv.index(pos[0]) + 1:])
+    if cmd and cmd[0].startswith(("/usr/", "/bin/")):  # the host runs each by its full path (r1 m2)
+        cmd[0] = cmd[0].rsplit("/", 1)[1]
+    if cmd[:1] == ["orca-ide"]:
+        if cmd[1:2] == ["status"] and os.environ.get("PODMAN_STUB_STATUS"):  # a box answering as it likes
+            out(os.environ["PODMAN_STUB_STATUS"], 1)
+        if cmd[1:2] == ["status"]:
+            out({"ok": True, "result": {"runtime": {"reachable": True, "state": "ready", "appVersion": "1.4.291"}}})
+        if cmd[1:3] == ["pair", "devices"]:  # its own CLI, then one device per server that paired with it
+            ids = ["cli-own"] + s.setdefault("devices", {}).get(name, [])
+            out({"ok": True, "result": {"devices": [{"deviceId": i, "name": i, "scope": "runtime"} for i in ids]}})
+        if cmd[1:3] == ["pair", "revoke"]:
+            have = s.setdefault("devices", {}).get(name, [])
+            if cmd[3] not in have:
+                out({"ok": False, "error": {"code": "device_not_found", "message": "No device"}}, 1)
+            have.remove(cmd[3])
+            s.setdefault("revoked", []).append(cmd[3])
+            s.setdefault("shut", []).append(s.get("owner", {}).get(cmd[3], ""))  # that server is shut out
+            save(s)
+            out({"ok": True, "result": {"revoked": cmd[3]}})
+        if cmd[1:2] == ["pair"]:
+            if os.environ.get("PODMAN_STUB_MINT_FAIL"):  # a refusal that quotes the link it would not give
+                out({"ok": True, "result": {"available": False, "reason": f"refused {PAIRING_SECRET}\x1b]0;t\x07"}})
+            out({"ok": True, "result": {"available": True, "scope": "runtime", "pairingUrl": PAIRING_SECRET}})
+        if cmd[1:3] == ["terminal", "list"]:
+            if "--environment" in cmd:
+                env = cmd[cmd.index("--environment") + 1]
+                if env not in s["paired"].get(name, []) or f"{name}>{env}" in s.get("shut", []):
+                    out({"ok": False, "error": {"code": "invalid_argument", "message": f"Unknown {env}"}}, 1)
+            f = D / "terminals.json"
+            out({"ok": True, "result": {"terminals": json.loads(f.read_text()).get(name, []) if f.exists() else []}})
+        if cmd[1:3] == ["terminal", "close"]:
+            f = D / "terminals.json"
+            t = json.loads(f.read_text()) if f.exists() else {}
+            t[name] = [x for x in t.get(name, []) if x.get("handle") != cmd[cmd.index("--terminal") + 1]]
+            f.write_text(json.dumps(t))
+            out({"ok": True, "result": {"closed": True}})
+        if cmd[1:3] == ["orchestration", "send"]:
+            # kept on the server --on names, in its coordinator's Run mailbox (run:<id>, as a bound coordinator's mail
+            # is), and a copy on the sender's; PODMAN_STUB_REPLY: B's coordinator replies with that body ({nonce} is
+            # the question's), into the asker's Run mailbox on its own server (PODMAN_STUB_REPLY_ON=to: on B's)
+            def arg(k):
+                return cmd[cmd.index(k) + 1] if k in cmd else ""
+            to, nonce = arg("--on") or name, arg("--subject").rsplit(" ", 1)[-1]
+            mail = s.setdefault("mail", {})
+            mail.setdefault(to, []).insert(0, {"id": "msg_0123abcd", "from_handle": arg("--from"),
+                                               "to_handle": f"run:run_{to}", "body": arg("--body")})
+            mail.setdefault(name, []).insert(0, {"id": "msg_sentcopy", "from_handle": arg("--from"),
+                                                 "to_handle": arg("--to"), "body": arg("--body")})
+            if os.environ.get("PODMAN_STUB_REPLY"):
+                where = to if os.environ.get("PODMAN_STUB_REPLY_ON") == "to" else name
+                mail.setdefault(where, []).insert(0, {
+                    "id": "msg_reply5", "from_handle": arg("--to"), "to_handle": f"run:run_{name}",
+                    "body": os.environ["PODMAN_STUB_REPLY"].replace("{nonce}", nonce)})
+            save(s)
+            out({"ok": True, "result": {"messageId": "msg_0123abcd", "status": "queued"}})
+        if cmd[1:3] == ["orchestration", "inbox"]:  # --terminal keeps the mail addressed to that handle only
+            rows = s.get("mail", {}).get(name, [])
+            if "--terminal" in cmd:
+                rows = [m for m in rows if m["to_handle"] == cmd[cmd.index("--terminal") + 1]]
+            out({"ok": True, "result": {"messages": rows, "count": len(rows)}})
+        if cmd[1:3] == ["terminal", "read"]:  # what a coordinator held by a dialog shows
+            extra = [os.environ["PODMAN_STUB_SCREEN"]] if os.environ.get("PODMAN_STUB_SCREEN") else []
+            out({"ok": True, "result": {"terminal": {"handle": cmd[cmd.index("--terminal") + 1], "status": "running",
+                                                     "tail": ["Bypass Permissions mode", "1. No, exit",
+                                                              "2. Yes, I accept", *extra]}}})
+        if cmd[1:3] == ["environment", "list"]:
+            out({"ok": True, "result": {"environments": [{"name": n} for n in s["paired"].get(name, [])]}})
+        out({"ok": False, "error": {"code": "stub", "message": "not modelled"}}, 1)
+    if cmd[:2] == ["sh", "-c"] and "lane-control" in cmd[2] and "tar" in cmd[2]:
+        out("installed " + cmd[2].split("echo ")[1].split(" ")[0])
+    if cmd and cmd[0].endswith("core/scripts/project-setup") and "--box-pairing" in cmd:
+        op, env = cmd[cmd.index("--box-pairing") + 1:cmd.index("--box-pairing") + 3]
+        if op == "status":
+            out("reachable" if env in s["paired"].get(name, []) else "missing")
+        if op == "add" and os.environ.get("PODMAN_STUB_ADD_FAIL"):  # a refusal that quotes the link it was given
+            print(f"could not add: {stdin.strip()} \x1b]0;t\x07", file=sys.stderr)
+            sys.exit(1)
+        if op == "add":
+            if not stdin.strip().startswith("orca://"):
+                print("no code on stdin", file=sys.stderr)
+                sys.exit(2)
+            s["paired"].setdefault(name, []).append(env)
+            dev = f"dev-{name}-{len(s.get('revoked', [])) + len(s.setdefault('devices', {}).get(env, []))}"
+            s["devices"].setdefault(env, []).append(dev)  # the server it paired with lists a device for it
+            s.setdefault("owner", {})[dev] = f"{name}>{env}"
+            s["shut"] = [x for x in s.get("shut", []) if x != f"{name}>{env}"]
+            save(s)
+            out("paired")
+        if op == "rm":
+            s["paired"][name] = [e for e in s["paired"].get(name, []) if e != env]
+            save(s)
+        out("removed")
+    if cmd[:3] == ["gh", "auth", "status"]:  # what a test put in gh-<name>.txt; else no login
+        f = D / f"gh-{name}.txt"
+        print(f.read_text() if f.exists() else "You are not logged into any GitHub hosts. To log in, run: gh auth "
+              "login", file=sys.stderr)
+        sys.exit(0 if f.exists() else 1)
+    if cmd[:2] == ["sh", "-c"] and ".beads" in cmd[2]:  # bd init and the checkout's link, made in the box
+        s.setdefault("beads", {})
+        made = []
+        for k in ("init", "link"):
+            if ("bd init" in cmd[2]) == (k == "init") and k not in s["beads"].get(name, []):
+                s["beads"].setdefault(name, []).append(k)
+                made.append(k)
+        save(s)
+        out("made" if made else "have")
+    if cmd[:3] == ["lane-control", "coordinator", "start"]:  # the box's own lane-control
+        f = D / "terminals.json"
+        t = json.loads(f.read_text()) if f.exists() else {}
+        t.setdefault(name, []).append({"handle": f"term_new_{cmd[3]}", "title": f"{cmd[3]} coordinator"})
+        f.write_text(json.dumps(t))
+        out(f"session coordinator: started (terminal term_new_{cmd[3]})" + os.environ.get("PODMAN_STUB_SAY", ""))
+    if cmd[:3] == ["python3", "-I", "-c"] and "srtpolicy" in cmd[3]:  # the box's own sandbox policy
+        if "status_line" in cmd[3]:
+            done = s.get('sandbox', {}).get(name) == 'container'
+            out(f"sandbox: container (machine: agents in container {name}; lane-srt is not stacked inside; agents "
+                f"bypass permissions)\nbypass dialog answered: {done}\ntrust answered: {done}")
+        s.setdefault("sandbox", {})[name] = "container"
+        save(s)
+        out("container")
+    if cmd[:3] == ["python3", "-I", "-c"] and "create_connection" in cmd[3]:  # row 3: a network the two share
+        mine = s["containers"][name]["NetworkSettings"]["Networks"]
+        to = cmd[3].split("(('", 1)[1].split("'", 1)[0]
+        hit = any(n in mine and (v or {}).get("IPAddress") == to
+                  for c in s["containers"].values() for n, v in c["NetworkSettings"]["Networks"].items())
+        out("connected" if hit else "")
+    if cmd[:3] == ["python3", "-I", "-"]:
+        f = D / "probes.json"
+        out(f.read_text() if f.exists() else "[]")
+    if cmd[:1] == ["ss"]:  # Orca's own loopback listener takes a new port at each start
+        s["ss"] = s.get("ss", 0) + 1
+        save(s)
+        out(f"LISTEN 0 511 0.0.0.0:6768 0.0.0.0:*\nLISTEN 0 511 127.0.0.1:{33000 + s['ss']} 0.0.0.0:*")
+    sys.exit(0)
+print("podman stub: not modelled: " + " ".join(argv), file=sys.stderr)
+sys.exit(125)

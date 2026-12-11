@@ -3550,7 +3550,10 @@ def launcher(repo: Path, role: str, pin: tuple, mode: str, checkout: Path, title
     makes it), then the harness with the markers, started as the adapter says. Orca types --command into the login
     shell, so it only gets `sh <this file>`; the first message and the JSON go in here, quoted for sh."""
     harness, model = pin
-    cmd = load_harness(harness).start_command(role, persona_files(repo, role), model, mode)
+    boxed = load_srtpolicy().box_mode(mode, checkout)  # in a box: bypass, the container is the sandbox (CTR-1)
+    if boxed != mode:
+        say(f"session {role}", "permissions", f"{boxed} (in a box: the container is the sandbox; was {mode})")
+    cmd = load_harness(harness).start_command(role, persona_files(repo, role), model, boxed)
     drop_moved(repo)
     if harness == "claude" and role == "coordinator":  # its own extras, given at launch: no lane reads them (lc-7c6)
         at = cmd.index("claude") + 3  # after `claude --model <model>`: every flag here takes its own value
@@ -4000,17 +4003,33 @@ def resume_standing(repo: Path, force: bool = False, yes: bool = False) -> int:
     return 0
 
 
+def runtime_ready(place: Place) -> bool:
+    """Orca's runtime answers `status` as reachable and ready. In a box (CTR-1) its server may still be starting
+    (just made or restarted, nobody to open it), so there it waits for it, LANE_BOX_ORCA_WAIT seconds (90), saying so;
+    on a host one answer."""
+    wait = int(os.environ.get("LANE_BOX_ORCA_WAIT") or 90) if load_srtpolicy().in_box() else 0
+    end, said = time.monotonic() + wait, False
+    while True:
+        p = place.run("status", "--json", check=False, timeout=30)
+        try:
+            rt = json.loads(p.stdout)["result"]["runtime"]
+            if rt.get("reachable") and rt.get("state") == "ready":
+                return True
+        except (json.JSONDecodeError, KeyError, TypeError):
+            pass
+        if time.monotonic() >= end:
+            return False
+        if not said:
+            say("orca", "waiting", f"the box's Orca server is not ready yet; waiting up to {wait}s")
+            said = True
+        time.sleep(2)
+
+
 def native_preflight(needed: set, place: Place = LOCAL):
     """Orca's runtime reachable and each standing role's harness on PATH."""
     if not place.found():
         raise Fail("Orca CLI not found (orca-ide; on an Orca host ~/.orca/cli/bin/orca; or set ORCA_CLI)")
-    p = place.run("status", "--json", check=False, timeout=30)
-    try:
-        rt = json.loads(p.stdout)["result"]["runtime"]
-        ok = rt.get("reachable") and rt.get("state") == "ready"
-    except (json.JSONDecodeError, KeyError, TypeError):
-        ok = False
-    if not ok:
+    if not runtime_ready(place):
         raise Fail("orca runtime not reachable (`orca-ide status`): open Orca, or connect the host in Orca first")
     for h in sorted(needed):
         if not shutil.which(BINARIES[h]):
@@ -4065,13 +4084,7 @@ def engine_row(a, place: Place, harness: str, adapting: bool) -> tuple:
     if not place.found():
         stops.append("Orca CLI not found (orca-ide; on an Orca host ~/.orca/cli/bin/orca; or set ORCA_CLI)")
     else:
-        p = place.run("status", "--json", check=False, timeout=30)
-        try:
-            rt = json.loads(p.stdout)["result"]["runtime"]
-            up = rt.get("reachable") and rt.get("state") == "ready"
-        except (json.JSONDecodeError, KeyError, TypeError):
-            up = False
-        if not up:
+        if not runtime_ready(place):
             stops.append("orca runtime not reachable (`orca-ide status`): open Orca, or connect the host in Orca first")
     needed = {} if a.no_start else {harness: f"this project starts {harness} sessions"}
     if adapting:
@@ -5797,6 +5810,8 @@ def listens_beyond_loopback(port: int) -> bool:
 
 LAUNCHER_CLI = 'CLI="$RESOURCES_DIR/app.asar.unpacked/out/cli/index.js"'  # Orca's packaged resources/bin/orca-ide
 LAUNCHER_EXEC = 'ELECTRON_RUN_AS_NODE=1 exec "$ELECTRON" "$CLI" "$@"'
+SERVER_EXEC = 'exec "$node" "$root/orcad/out/cli/index.js" "$@"'  # the server-only tarball's bin/orca-ide
+SERVER_NODE = re.compile(r'^node="\$root/(runtimes/node-[0-9a-f]{16,}/bin/node)"\s*$', re.M)
 
 
 def cli_parts(cli: str, depth: int = 0, handoff: bool = True) -> tuple:
@@ -5804,7 +5819,9 @@ def cli_parts(cli: str, depth: int = 0, handoff: bool = True) -> tuple:
     launcher `cli` names, without running it. Three shapes: the one Orca writes on a host (~/.orca/cli/bin/orca:
     `exec '<node>' '<cli.js>' "$@"`), the desktop's shim (~/.config/orca/linux-orca-cli-shim/orca: `exec '<launcher>'
     "$@"`) and the packaged launcher (resources/bin/orca-ide: Electron as node on resources/app.asar.unpacked/out/cli/
-    index.js, after handing off once to ORCA_CLI_COMMAND as it does itself). Anything else is refused."""
+    index.js, after handing off once to ORCA_CLI_COMMAND as it does itself). A fourth, the launcher of Orca's
+    server-only tarball (orca-server-<ver>-<target>/bin/orca-ide, the one a box container runs): its bundled node on
+    orcad/out/cli/index.js, both under the tarball's root. Anything else is refused."""
     no = Fail(f"{cli} is not an Orca CLI launcher setup knows, so the pairing code cannot reach it by stdin; nothing "
               "was saved")
     if depth > 4:
@@ -5820,6 +5837,15 @@ def cli_parts(cli: str, depth: int = 0, handoff: bool = True) -> tuple:
     m = re.search(r"""^exec '([^']+)' "\$@"\s*$""", text, re.M)
     if m:
         return cli_parts(m.group(1), depth + 1, handoff)
+    node = SERVER_NODE.search(text)
+    if SERVER_EXEC in text and node:
+        root = Path(cli).resolve().parent.parent
+        exe, js = root / node.group(1), root / "orcad" / "out" / "cli" / "index.js"
+        if not (exe.is_file() and os.access(exe, os.X_OK) and js.is_file()):
+            raise no
+        # as the launcher sets them: Electron's switch on, the app and runtime pointers it unsets cleared
+        return str(exe), str(js), None, {"ELECTRON_RUN_AS_NODE": "1", "ORCA_APP_EXECUTABLE": "",
+                                         "ORCA_SERVE_RUNTIME": ""}
     if LAUNCHER_CLI not in text or LAUNCHER_EXEC not in text:
         raise no
     real = Path(cli).resolve()

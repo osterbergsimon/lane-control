@@ -209,7 +209,7 @@ def layers(pol: dict) -> dict:
         if not isinstance(lay, dict):
             continue
         said = {}
-        if lay.get("sandbox") in ("on", "off"):
+        if lay.get("sandbox") in ("on", "off", "container"):
             said["sandbox"] = lay["sandbox"]
         for side in ("allow", "deny"):
             n = sum(len(v) for v in P.lists(lay, side).values())

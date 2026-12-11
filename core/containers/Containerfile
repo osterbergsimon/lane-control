@@ -1,0 +1,99 @@
+# lane-control box containers (CTR-1, docs/containers.md): one rootless container per project, with its own Orca
+# server, and one edge container that is the only way out (an allowlist proxy) and the desktop's way in (a port
+# forward per project). Built by `lane-control box container up` (core/scripts/box-container); plain OCI, so
+# `podman build`, `buildah` and other builders read it alike, on any Linux host. No secret goes into an image: agent
+# logins live in each container's own home volume, made by the owner after `up`.
+#
+# Every outside fetch goes through one build arg per source, so a mirror can stand in for each in an airgapped estate
+# (docs/containers.md lists every download): BASE (an image registry), DEBIAN_MIRROR and DEBIAN_SECURITY_MIRROR
+# (Debian's packages, checked by apt against Debian's signed lists), GITHUB_DOWNLOADS (the release files of Orca, gh
+# and bd), NPM_REGISTRY (Claude Code's and OpenCode's native builds, as plain tarballs: no npm, no Node). Every
+# version is pinned and every file is checked against the checksum written here, whatever served it. To move one,
+# change its version and checksum lines together and run `lane-control box container check` again.
+ARG BASE=docker.io/library/debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG DEBIAN_MIRROR=http://deb.debian.org/debian
+ARG DEBIAN_SECURITY_MIRROR=http://deb.debian.org/debian-security
+ARG GITHUB_DOWNLOADS=https://github.com
+ARG NPM_REGISTRY=https://registry.npmjs.org
+
+# --- the edge: python3 (with its standard library: python3-minimal has no asyncio), no agent, no login ---
+FROM ${BASE} AS edge
+ARG DEBIAN_MIRROR
+ARG DEBIAN_SECURITY_MIRROR
+RUN sed -i -e "s#^URIs: http://deb.debian.org/debian\$#URIs: ${DEBIAN_MIRROR}#" \
+           -e "s#^URIs: http://deb.debian.org/debian-security\$#URIs: ${DEBIAN_SECURITY_MIRROR}#" \
+           /etc/apt/sources.list.d/debian.sources \
+ && grep -qx "URIs: ${DEBIAN_MIRROR}" /etc/apt/sources.list.d/debian.sources \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends python3 \
+ && rm -rf /var/lib/apt/lists/*
+COPY edge.py /usr/local/lib/lc-edge/edge.py
+# smoke: edge.py loads here (every import it makes), or the build stops
+RUN python3 -I -c "import importlib.util as u; s = u.spec_from_file_location('edge', '/usr/local/lib/lc-edge/edge.py'); s.loader.exec_module(u.module_from_spec(s))"
+USER 65534:65534
+ENTRYPOINT ["python3", "-I", "/usr/local/lib/lc-edge/edge.py"]
+
+# --- a project's box: Orca's server, Claude Code, OpenCode, gh, bd, git ---
+FROM ${BASE} AS box
+ARG DEBIAN_MIRROR
+ARG DEBIAN_SECURITY_MIRROR
+ARG GITHUB_DOWNLOADS
+ARG NPM_REGISTRY
+# Orca: the official server-only tarball (its own Node inside), the same version as the desktop (a pairing needs one
+# version both sides)
+ARG ORCA_VERSION=1.4.291
+ARG ORCA_SHA256=e12ddca09642f198cfcf5cfc30a96a14643a9412b7649c86b496dafd8338d633
+ARG GH_VERSION=2.102.0
+ARG GH_SHA256=bb766f710eef8ede859c18578c72c327597cd4c8a85b06001b1f3843c6019386
+ARG BD_VERSION=1.0.4
+ARG BD_SHA256=643e602e27f666c8726abff0f22001e2b5883988fa960204bde20a3129d448a5
+# Claude Code and OpenCode: the native linux-x64 packages npm would pick, by their registry tarball (the sha512 is
+# the registry's own integrity value, in hex)
+ARG CLAUDE_VERSION=2.1.336
+ARG CLAUDE_SHA512=15118123d2547d7468120039105928fce902fe5df30d1c04411d37dafd136527b52aef9eb2d59734175b6cefefeee6602daf30fe348b422c49e781f061d9358b
+ARG OPENCODE_VERSION=2.2.1
+ARG OPENCODE_SHA512=66a353def7d10e9fbfa3ba65cfb5f9f956f969b9f19ee7e5450c10daddac5c86a801df0b8dadb80feef3f2bb9944df577d969b51fbc162e0cbc78c41bae6a77e
+RUN sed -i -e "s#^URIs: http://deb.debian.org/debian\$#URIs: ${DEBIAN_MIRROR}#" \
+           -e "s#^URIs: http://deb.debian.org/debian-security\$#URIs: ${DEBIAN_SECURITY_MIRROR}#" \
+           /etc/apt/sources.list.d/debian.sources \
+ && grep -qx "URIs: ${DEBIAN_MIRROR}" /etc/apt/sources.list.d/debian.sources \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl git python3 procps iproute2 less \
+ && rm -rf /var/lib/apt/lists/*
+RUN set -eu; cd /tmp; \
+    get() { curl -fsSL --retry 3 -o "$1" "$2"; echo "$3  $1" | "$4" -c -; }; \
+    get orca.tgz "${GITHUB_DOWNLOADS}/stablyai/orca/releases/download/v${ORCA_VERSION}/orca-server-linux-x64.tar.gz" "$ORCA_SHA256" sha256sum; \
+    mkdir -p /opt/orca-server; tar -xzf orca.tgz -C /opt/orca-server --strip-components=1; \
+    ln -s /opt/orca-server/bin/orca-ide /usr/local/bin/orca-ide; ln -s orca-ide /usr/local/bin/orca; \
+    get gh.tgz "${GITHUB_DOWNLOADS}/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_amd64.tar.gz" "$GH_SHA256" sha256sum; \
+    tar -xzf gh.tgz --strip-components=2 -C /usr/local/bin "gh_${GH_VERSION}_linux_amd64/bin/gh"; \
+    get bd.tgz "${GITHUB_DOWNLOADS}/gastownhall/beads/releases/download/v${BD_VERSION}/beads_${BD_VERSION}_linux_amd64.tar.gz" "$BD_SHA256" sha256sum; \
+    mkdir bd; tar -xzf bd.tgz -C bd; install -m 755 bd/bd /usr/local/bin/bd; \
+    get claude.tgz "${NPM_REGISTRY}/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-${CLAUDE_VERSION}.tgz" "$CLAUDE_SHA512" sha512sum; \
+    tar -xzf claude.tgz package/claude; install -m 755 package/claude /usr/local/bin/claude; \
+    get opencode.tgz "${NPM_REGISTRY}/@opencode/cli-linux-x64/-/cli-linux-x64-${OPENCODE_VERSION}.tgz" "$OPENCODE_SHA512" sha512sum; \
+    tar -xzf opencode.tgz package/bin/opencode; install -m 755 package/bin/opencode /usr/local/bin/opencode; \
+    rm -rf /tmp/*
+# smoke: each tool runs here, or the build stops (a scratch HOME, removed after)
+RUN set -eu; export HOME=/tmp/smoke; mkdir -p "$HOME"; \
+    orca-ide --version; gh --version; bd --version; claude --version; opencode --version; git --version; \
+    rm -rf /tmp/smoke
+RUN useradd -m -d /agent -u 1000 -U -s /bin/bash agent \
+ && mkdir -p /agent/code \
+ && chown agent:agent /agent/code \
+ && printf '#!/bin/sh\nexec "$HOME/.local/share/lane-control/current/core/scripts/lane-control" "$@"\n' > /usr/local/bin/lane-control \
+ && chmod 755 /usr/local/bin/lane-control \
+ && printf 'lane-control box\n' > /etc/lane-control-box \
+ && chmod 644 /etc/lane-control-box
+# The agents update themselves from nowhere: the image is the pin (rebuild to move them).
+ENV DISABLE_AUTOUPDATER=1 \
+    OPENCODE_DISABLE_AUTOUPDATE=1 \
+    PATH=/agent/.local/bin:/agent/.agents/bin:/usr/local/bin:/usr/bin:/bin
+USER agent
+WORKDIR /agent
+# Orca's own server, by the tarball's launcher (it sets what `serve` needs to run headless, with no app installed):
+# on every address of this container (its networks are internal ones: its own, with the edge, and its pairings'),
+# never public, no pairing link printed (box-container mints each one with `orca-ide pair`, read from a pipe).
+# By its full path: the agent writes ~/.local/bin, first on PATH (CTR-1 r1 m2). /etc/lane-control-box above is root's
+# and read-only: with /run/.containerenv it is what tells lane-control it runs in a real box, not a toolbox (r1 m5).
+CMD ["/usr/local/bin/orca-ide", "serve", "--port", "6768", "--bind", "0.0.0.0", "--refuse-public", "--no-pairing", "--json"]

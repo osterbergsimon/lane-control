@@ -37,6 +37,16 @@ class DefaultHomeTests(unittest.TestCase):
         self.assertNotIn("LANE_TEST_HOME_GUARD", os.environ)  # read once; a child run is strict unless told
         self.assertNotIn(testhome.BY_RUNNER, os.environ)  # tests/run.py's word to its own files only, never handed on
 
+    def test_podman_is_the_guard_on_path_and_in_lane_podman(self):  # CTR-1, 2026-12-07: never the real one
+        guard = str(testhome.GUARD_BIN / "podman")
+        self.assertEqual(shutil.which("podman"), guard)
+        self.assertEqual(os.environ["LANE_PODMAN"], guard)
+        r = subprocess.run(["podman", "--version"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 125)
+        self.assertIn("a test called the real podman", r.stderr)
+        self.assertEqual(testhome.real_podman_calls()[-1:], ["podman --version"])
+        testhome.REAL_PODMAN_CALLS.unlink()  # this test's own call: the run must not fail for it
+
     def test_real_home_is_the_opt_out_and_is_undone(self):
         before = dict(os.environ)
         with testhome.real_home():
@@ -263,6 +273,16 @@ class Leak(unittest.TestCase):
             r, _ = self.run_suite(AWAY, *how, LANE_TEST_HOME_GUARD="warn", CI="true")
             self.assertEqual(r.returncode, 1, r.stderr)
             self.assertNotIn("WARNING, not failed", r.stderr)
+
+    def test_a_call_of_the_real_podman_fails_the_run_whatever_the_opt_out(self):  # CTR-1, 2026-12-07
+        for how, extra in ((SUITE, {}), (ONE_MODULE, {}), (SUITE, {"LANE_TEST_HOME_GUARD": "warn"}),
+                           (ONE_MODULE, {testhome.BY_RUNNER: "1"})):
+            r, _ = self.run_suite("podman info --format json || true; podman volume ls || true", *how, **extra)
+            self.assertEqual(r.returncode, 1, (how, extra, r.stderr))
+            self.assertIn("testhome: a test called the real podman (podman info --format json): nothing was run",
+                          r.stderr)
+            self.assertIn("FAILED: a test called the real podman (the guard ran nothing):\n  podman info --format json\n"
+                          "  podman volume ls\n", r.stderr)
 
     def test_only_the_word_warn_opts_out(self):
         r, _ = self.run_suite(AWAY, *SUITE, LANE_TEST_HOME_GUARD="1")

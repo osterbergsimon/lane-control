@@ -537,6 +537,8 @@ you run`, ready to paste; the onboarding session gives you its ones in one block
 |---|---|
 | `lane-control project setup [<repo>]` | asks you: the remote, beads, Claude's folder question, the commit of the adapted files, the push. It does not refuse an agent session, so agents print it for you and never run it |
 | `lane-control box setup <repo> <host>` | asks you what project setup asks, and whether this machine's Orca may pair with the box; like project setup, agents print it for you |
+| `lane-control box container up\|pair\|start\|check\|status\|down <project>` | runs Podman, which works only outside an agent sandbox, and never hands an agent its socket (that would let it mount your home); it refuses an agent session |
+| `lane-control box container runner install\|uninstall` | the trial runner: once installed, a request the coordinator writes (`runner request`) runs a fixed plan of the verbs above for two scratch boxes, from a pushed branch head, as you, with Podman; it refuses an agent session |
 | `lane-control machine setup` | asks you for the machine coordinator's model and Claude's folder question; like project setup, agents print it for you |
 | `lane-control project extras add\|remove ...`, `lane-control machine extras add\|remove ...` | refuses an agent; then restart each coordinator, since a coordinator reads its extras when it starts |
 | `lane-control coordinator restart <project>` | refuses an agent, in one line naming this command; asks the coordinator to stop, then starts it again. A changed persona needs none: `lane-control coordinator reread <project>` |

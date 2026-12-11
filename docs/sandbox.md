@@ -369,6 +369,10 @@ setup or the first change; no sandbox can write it. It has `allow` and `deny` li
 read and write dirs, and a `projects` map with the same lists per project. In one layer the last word wins; across the
 machine and project layers, against lane-srt's carve-outs and in srt itself, deny beats allow.
 
+One sandbox, never two (owner 2026-12-06): `sandbox: container` (set by `lane-control box container up`,
+docs/containers.md) means a project's agents run in its box, where the container is the sandbox and lane-srt is not
+stacked; on this machine no agent of such a project starts (`lane-control sandbox on --project <p>` gives it back).
+
 - `lane-control sandbox allow <domain|ip|dir> [--write] [--project p]`: a dir is readable, with `--write` writable.
 - `lane-control sandbox deny <domain|ip|dir> [--write] [--project p]`: a dir with `--write` stays readable; a domain
   takes its subdomains with it (`*.<domain>`), so a wildcard allow cannot let them through (r1 m6).

@@ -564,12 +564,15 @@ class BoxDispatch(DispatchBase):
         self.assertIn("`lane-control project remove-host` is now `lane-control box remove`", r.stderr)
         self.assertIn("lane-control box remove", self.run_([self.cli, "project", "remove-host", "--help"]).stdout)
 
-    def test_box_help_lists_its_forms_then_the_box_help(self):
+    def test_box_help_lists_its_forms_and_each_verb_has_its_options(self):
+        # two scripts since CTR-1 (box-container), so the group's help is the listing alone, as for lane and sandbox
         r = self.run_([self.cli, "box", "--help"])
-        self.assertEqual(r.returncode, 7)  # the stub's: project-setup --box --help, the box options' help
-        for v in ("setup", "check", "remove"):
+        self.assertEqual(r.returncode, 0)
+        for v in ("setup", "check", "remove", "container"):
             self.assertIn(f"lane-control box {v}", r.stdout)
-        self.assertEqual(json.loads(r.stdout.splitlines()[-1])["args"], ["--box", "--help"])
+        self.assertIn("lane-control box <verb> --help: that verb's options.", r.stdout)
+        r = self.run_([self.cli, "box", "setup", "--help"])
+        self.assertEqual((r.returncode, json.loads(r.stdout.splitlines()[-1])["args"]), (7, ["--box", "--help"]))
 
 
 class PersonOnly(unittest.TestCase):

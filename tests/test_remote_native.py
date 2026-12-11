@@ -2182,6 +2182,39 @@ class CliPartsTests(unittest.TestCase):
         cli.write_text("#!/usr/bin/env sh\nexport ORCA_USER_DATA_PATH='/x/.orca'\nexec '/x/node' '/x/cli.js' \"$@\"\n")
         self.assertEqual(self.parts(cli)[:3], ("/x/node", "/x/cli.js", "/x/.orca"))
 
+    def server_tarball(self):
+        """Orca's server-only tarball, unpacked: its own launcher, node and CLI, as the box image has it."""
+        root = self.tmp / "orca-server-1.4.286-linux-x64"
+        node = root / "runtimes" / ("node-" + "a7ec1b37" * 8) / "bin" / "node"
+        node.parent.mkdir(parents=True)
+        node.write_text("#!/bin/sh\n")
+        node.chmod(0o755)
+        (root / "orcad" / "out" / "cli").mkdir(parents=True)
+        (root / "orcad" / "out" / "cli" / "index.js").write_text("// cli\n")
+        (root / "bin").mkdir()
+        launcher = root / "bin" / "orca-ide"
+        launcher.write_text('#!/bin/sh\nset -e\nself=$0\nroot=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd -P)\n'
+                            f'node="$root/runtimes/{node.parent.parent.name}/bin/node"\n'
+                            'unset ORCA_APP_EXECUTABLE ORCA_SERVE_RUNTIME\nELECTRON_RUN_AS_NODE=1\n'
+                            'export ELECTRON_RUN_AS_NODE\nexec "$node" "$root/orcad/out/cli/index.js" "$@"\n')
+        launcher.chmod(0o755)
+        return root, node, launcher
+
+    def test_the_server_tarballs_launcher_runs_its_node_on_its_cli(self):
+        root, node, launcher = self.server_tarball()
+        link = self.tmp / "usr-local-bin" / "orca-ide"  # the box image links it from /usr/local/bin
+        link.parent.mkdir()
+        link.symlink_to(launcher)
+        exe, js, data, env = self.parts(link)
+        self.assertEqual((exe, js, data), (str(node), str(root / "orcad/out/cli/index.js"), None))
+        self.assertEqual(env, {"ELECTRON_RUN_AS_NODE": "1", "ORCA_APP_EXECUTABLE": "", "ORCA_SERVE_RUNTIME": ""})
+
+    def test_the_server_tarballs_launcher_without_its_node_is_refused(self):
+        _, node, launcher = self.server_tarball()
+        node.unlink()
+        with self.assertRaises(self.m.Fail):
+            self.parts(launcher)
+
     def test_anything_else_is_refused_without_running_it(self):
         cli = self.tmp / "other"
         cli.write_text("#!/bin/sh\necho hi\n")
