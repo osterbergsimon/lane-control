@@ -38,8 +38,7 @@ was there before (or changed since it wrote it), never through a symlink. Applyi
 (a fetch, a pin, a changed file, a committed or foreign file) the folder is left with none of lane-control's extras and
 every problem is named. What was written is recorded in <state>/lane-control/extras/<folder>.json (with the
 worktree's identity), refresh applies every recorded worktree of the project again (so a removed extra is really
-taken out), and the repo's git exclude names exactly the files the records hold. Setup's onboarding agents run with no
-MCP server and no settings files (project-setup agent_cmd), so they get no extras.
+taken out), and the repo's git exclude names exactly the files the records hold.
 
 Read by core/scripts/lane-extras (the commands), core/scripts/project-setup (apply, render, launch, check) and
 core/scripts/lane-control (doctor)."""

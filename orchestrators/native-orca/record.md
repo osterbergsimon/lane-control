@@ -2,8 +2,8 @@
 
 Status: in use
 
-Orca worktrees and Orca's own orchestration (run, task, worker, check), with no Cotal. Setup: `setup.md`. The section
-project-setup writes into a project: `adapter.py`.
+Orca worktrees and Orca's own orchestration (run, task, worker, check), with no Cotal. Setup: `setup.md`. The sections
+written into a project (by the onboarding lane, `adapter.py sections`, and kept current by project-setup): `adapter.py`.
 
 ## Owner decisions
 - 2026-11-19: a coordinator follows the machine coordinator only on budget and machine matters, and checks the facts

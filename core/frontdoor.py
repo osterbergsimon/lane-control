@@ -370,7 +370,7 @@ def hint(old: str, argv: list, stream=None) -> None:
 # project-setup prints the ones a run needs together (owner_block). (the commands of one row, why it is yours)
 PERSON_ONLY = (
     (("lane-control project setup [<repo>]",),
-     "asks you: the remote, beads, Claude's folder question, the commit of the adapted files, the push. It does not "
+     "asks you: the remote, beads, Claude's folder question, the commit of orca.yaml, the push. It does not "
      "refuse an agent session, so agents print it for you and never run it"),
     (("lane-control box setup <repo> <host>",),
      "asks you what project setup asks, and whether this machine's Orca may pair with the box; like project setup, "
